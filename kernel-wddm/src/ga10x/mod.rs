@@ -78,11 +78,36 @@ pub unsafe fn boot_probe(
     klog::record_u64x2(b"G10bar3", bar2.physical_address, bar2.size);
 
     let pci = (o as *mut Ga10xOs).cast::<c_void>();
+    // Try GSP-RM 620.85 (the RM API generation the rest of this driver speaks) through the
+    // GMCAPI path first; fall back to 580.178.04, whose chain is verified on GA106.
+    let gmc = gmc_profile_index();
+    let mut rc = gmc.map_or(gsp::EOPNOTSUPP, |i| {
+        nv_rs_core::profile::select(Some(i));
+        klog::record(b"G10gmc", i as u64, 0, 0, 0);
+        let r = unsafe { run_once(pci) };
+        klog::record(b"G10gmcRc", r as u64, 0, 0, 0);
+        r
+    });
+    if rc != 0 {
+        nv_rs_core::profile::select(None);
+        rc = unsafe { run_once(pci) };
+    }
+    unsafe { klog::flush_to_file() };
+    unsafe { os::nv_rs_clock_store_free(pci) };
+    rc
+}
+
+fn gmc_profile_index() -> Option<usize> {
+    nv_rs_core::profile::PROFILES
+        .iter()
+        .position(|p| p.firmware.gsp_ga10x.starts_with(b"nvidia/620.85."))
+}
+
+unsafe fn run_once(pci: *mut c_void) -> i32 {
     let Some(state) = gsp::alloc_state() else {
-        unsafe { os::nv_rs_clock_store_free(pci) };
         return gsp::ENOMEM;
     };
-    let rc = match gsp::boot(state, pci, 0) {
+    match gsp::boot(state, pci, 0) {
         Ok(mut g) => {
             klog::record(b"G10UP", 0, 0, 0, 0);
             unsafe { klog::flush_to_file() };
@@ -115,9 +140,5 @@ pub unsafe fn boot_probe(
             }
             f.error
         }
-    };
-    unsafe { klog::flush_to_file() };
-    // The session is gone: nothing references the OS block any more.
-    unsafe { os::nv_rs_clock_store_free(pci) };
-    rc
+    }
 }
