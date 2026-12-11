@@ -50,6 +50,17 @@ pub fn is_wpr2_up(io: &impl crate::gpu::MmioAccess) -> bool {
     hi != u32::MAX && hi >= 0x10
 }
 
+/// Decides whether `DxgkDdiStartDevice` may report success after the live GSP-RM boot attempt.
+///
+/// The miniport advertises GpuMmu, `VirtualAddressingSupported` and a dedicated paging node
+/// unconditionally. Admitting the adapter without a ready GSP-RM made VidMm bugcheck 0x7E in
+/// `VIDMM_GLOBAL::InitPagingProcessVaSpace` on every boot (observed `[O]` on GA106 `10de:2504`,
+/// `try_start_live` -> `NV_ERR_NOT_SUPPORTED`). A pending sanctioned FLR/SBR keeps the previous
+/// behaviour, because PnP restarts the device stack on the freshly reset GPU.
+pub fn start_device_admissible(gsp_ready: bool, reset_restart_pending: bool) -> bool {
+    gsp_ready || reset_restart_pending
+}
+
 /// `_kgspLockdownReleasedOrFmcError` (`GH100`/`GB202`, verified in `621.01` `0x140956be0..0x140956c3b`):
 /// - `Ok(false)` while `MAILBOX0/1` still hold `fmc_args_dma`
 /// - `Ok(true)` once `FALCON_HWCFG2.RISCV_BR_PRIV_LOCKDOWN == 0` (even if LibOS3 already overwrote
@@ -570,6 +581,17 @@ impl LibosMemoryRegionInitArgument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_device_rejects_adapter_without_live_gsp_rm() {
+        // GA106 on v0.2.0: GSP boot NOT_SUPPORTED, no FLR pending -> must not be admitted.
+        assert!(!start_device_admissible(false, false));
+        // Ready GSP-RM (GB202 live path) is admitted.
+        assert!(start_device_admissible(true, false));
+        // Pending FLR/SBR: PnP restarts the stack, keep reporting success as before.
+        assert!(start_device_admissible(false, true));
+        assert!(start_device_admissible(true, true));
+    }
 
     #[test]
     fn selects_expected_driver_store_firmware_and_gb202_wpr_meta() {

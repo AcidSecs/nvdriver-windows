@@ -1867,11 +1867,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             };
             // If GSP boot failed (e.g. prior FECS/GR fault left GPU dirty even with WPR2 clear),
             // trigger sanctioned PCIe FLR/SBR via pci.sys and retry GSP boot once.
+            let mut flr_restart_pending = false;
             if !gsp.ready && gsp_res.is_err() {
                 klog::record(b"GspFlr", 1, 0, 0, 0);
                 unsafe { ctx.bar0_map.unmap() };
                 let flr_st = unsafe { try_function_level_reset(ctx.physical_device_object) };
                 if flr_st == crate::nt::STATUS_PENDING {
+                    flr_restart_pending = true;
                     klog::record(b"FlrPend", u64::from(flr_st as u32), 1, 0, 0);
                 } else {
                     let wait_250ms: i64 = -2_500_000;
@@ -1961,6 +1963,23 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     u32::from(gsp.ready),
                     gsp_res.err().map_or(0u32, |e| e.0),
                 );
+            }
+            // Without a live GSP-RM the adapter must not be admitted: DriverCaps / PhysicalAdapterCaps
+            // still advertise GpuMmu + a dedicated paging node, and VidMm then bugchecks 0x7E in
+            // `VIDMM_GLOBAL::InitPagingProcessVaSpace` on every boot (observed [O] on GA106 10de:2504,
+            // issue #55). Fail StartDevice so PnP reports a clean Code 10 and dxgkrnl calls
+            // `DxgkDdiRemoveDevice`, which tears the session, adapter and BAR0 mapping down.
+            if !nv_win_core::gpu::gsp_boot::start_device_admissible(gsp.ready, flr_restart_pending)
+            {
+                klog::record(
+                    b"GspNoAdm",
+                    u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
+                    u64::from(identity.boot_id.chip_id),
+                    0,
+                    0,
+                );
+                unsafe { klog::flush_to_file() };
+                return NtStatus::NOT_SUPPORTED.raw();
             }
         }
     }
