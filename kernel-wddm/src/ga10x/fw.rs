@@ -22,7 +22,10 @@ const PREFIX: &[u8] = b"\\SystemRoot\\System32\\drivers\\nvdriver_fw\\";
 const MAX_PATH: usize = 160;
 
 /// Loads a NUL-terminated firmware name. The handle is a pool-allocated [`FirmwareBuffer`].
-pub(crate) unsafe fn request_cstr(_pci: *mut c_void, name: *const u8) -> Result<Requested, RequestError> {
+pub(crate) unsafe fn request_cstr(
+    _pci: *mut c_void,
+    name: *const u8,
+) -> Result<Requested, RequestError> {
     if name.is_null() {
         return Err(RequestError::Loader(-22));
     }
@@ -61,17 +64,25 @@ pub(crate) unsafe fn request_cstr(_pci: *mut c_void, name: *const u8) -> Result<
     let (Some(data), size) = (NonNull::new(slice.as_ptr().cast_mut()), slice.len()) else {
         return Err(RequestError::NoData);
     };
-    let boxed = unsafe { super::os::nv_rs_clock_store_alloc(core::mem::size_of::<FirmwareBuffer>()) }
-        .cast::<FirmwareBuffer>();
+    let boxed =
+        unsafe { super::os::nv_rs_clock_store_alloc(core::mem::size_of::<FirmwareBuffer>()) }
+            .cast::<FirmwareBuffer>();
     let Some(handle) = NonNull::new(boxed) else {
         return Err(RequestError::Loader(-12));
     };
     unsafe { core::ptr::write(boxed, fw) };
     crate::klog::record(b"G10fwOk", size as u64, 0, 0, 0);
-    Ok(Requested { handle: handle.cast(), data, size })
+    Ok(Requested {
+        handle: handle.cast(),
+        data,
+        size,
+    })
 }
 
-pub(crate) unsafe fn request_bytes(pci: *mut c_void, raw: &[u8]) -> Result<Requested, RequestError> {
+pub(crate) unsafe fn request_bytes(
+    pci: *mut c_void,
+    raw: &[u8],
+) -> Result<Requested, RequestError> {
     if raw.is_empty() || raw.len() >= 96 {
         return Err(RequestError::Loader(-22));
     }

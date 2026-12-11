@@ -182,6 +182,9 @@ pub struct GspRuntimeSession {
     pub page_runs: [PageRun; MAX_IMAGE_RUNS],
     pub scratch: [u8; SCRATCH_BYTES],
     pub wire_buf: [u8; 131_072],
+    /// GA10x: GSP-RM booted by nvdriver's Linux core (FWSEC-FRTS + Booter); when up, every RM RPC
+    /// goes through its queues instead of this session's.
+    pub ga10x: crate::ga10x::Ga10xLive,
 }
 
 impl GspRuntimeSession {
@@ -201,6 +204,10 @@ impl GspRuntimeSession {
             (*ptr).log_cursor = LibosLogCursor::new();
             (*ptr).cc_state = ConfidentialComputeState::new();
             (*ptr).static_info = GspStaticConfigInfo::default();
+            ptr::write(
+                ptr::addr_of_mut!((*ptr).ga10x),
+                crate::ga10x::Ga10xLive::NONE,
+            );
         }
         ptr
     }
@@ -626,6 +633,12 @@ impl GspRuntimeSession {
     /// and frees DMA only once GSP RISC-V is confirmed halted (preventing DMA-after-free).
     #[inline(never)]
     pub unsafe fn stop_live(&mut self, bar0: &mut MappedBar0) {
+        if self.ga10x.is_up() {
+            // GA10x: FWSEC-SB + Booter Unload through the Linux core, not the GB202 FSP path.
+            self.ready = false;
+            unsafe { self.ga10x.shutdown() };
+            return;
+        }
         if !self.fsp_sent && !self.ready {
             self.release_dma();
             return;
@@ -817,6 +830,9 @@ impl GspRuntimeSession {
     pub unsafe fn destroy(ptr: *mut Self) {
         if !ptr.is_null() {
             unsafe {
+                if (*ptr).ga10x.is_up() {
+                    (*ptr).ga10x.shutdown();
+                }
                 // Only free DMA if `stop_live` already cleared `fsp_sent`.
                 if !(*ptr).fsp_sent {
                     (*ptr).release_dma();
@@ -1798,6 +1814,14 @@ impl GspRuntimeSession {
         payload: &mut [u8],
         timeout_us: u64,
     ) -> Result<NvStatus, NvStatus> {
+        if self.ready && self.ga10x.is_up() {
+            let n = payload.len().min(self.wire_buf.len());
+            self.wire_buf[..n].copy_from_slice(&payload[..n]);
+            let (res, got) = self.ga10x_wire(function, n)?;
+            let m = got.min(payload.len()).min(self.wire_buf.len());
+            payload[..m].copy_from_slice(&self.wire_buf[..m]);
+            return Ok(NvStatus(res));
+        }
         if !self.ready || self.shm_dma.is_none() {
             return Err(NvStatus::NOT_SUPPORTED);
         }
@@ -1870,6 +1894,17 @@ impl GspRuntimeSession {
             self.wire_buf[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
             total
         };
+        if self.ga10x.is_up() {
+            let (res, got) = self.ga10x_wire(func::GSP_RM_CONTROL, encoded_len)?;
+            if res != 0 {
+                return Ok(NvStatus(res));
+            }
+            let (rep_hdr, rep_params) = RmControlHeader::decode(&self.wire_buf[..got])
+                .map_err(|_| NvStatus::INVALID_DATA)?;
+            let copy_len = rep_params.len().min(params.len());
+            params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
+            return Ok(NvStatus(rep_hdr.status));
+        }
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
         let dl = now_us().saturating_add(500_000);
         let mut got_primary = false;
@@ -2008,6 +2043,17 @@ impl GspRuntimeSession {
         let encoded_len = req_hdr
             .encode(params, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        if self.ga10x.is_up() {
+            let (res, got) = self.ga10x_wire(func::GSP_RM_ALLOC, encoded_len)?;
+            if res != 0 {
+                return Ok(NvStatus(res));
+            }
+            let (rep_hdr, rep_params) =
+                RmAllocHeader::decode(&self.wire_buf[..got]).map_err(|_| NvStatus::INVALID_DATA)?;
+            let copy_len = rep_params.len().min(params.len());
+            params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
+            return Ok(NvStatus(rep_hdr.status));
+        }
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_ALLOC, encoded_len)?;
         let dl = now_us().saturating_add(500_000);
         while now_us() < dl {
@@ -2070,6 +2116,17 @@ impl GspRuntimeSession {
         let encoded_len = req
             .encode(&mut self.wire_buf[..FREE_PAYLOAD_BYTES])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        if self.ga10x.is_up() {
+            let (res, got) = self.ga10x_wire(func::FREE, encoded_len)?;
+            if res != 0 {
+                return Ok(NvStatus(res));
+            }
+            if got >= FREE_PAYLOAD_BYTES {
+                let st = u32::from_le_bytes(self.wire_buf[0x0c..0x10].try_into().unwrap());
+                return Ok(NvStatus(st));
+            }
+            return Ok(NvStatus(0));
+        }
         let seq = self.push_wire_rpc(Some(bar0), func::FREE, encoded_len)?;
         let dl = now_us().saturating_add(500_000);
         while now_us() < dl {
@@ -2321,5 +2378,23 @@ impl GspRuntimeSession {
             }
         }
         dispatch_escape_with_gsp(rm_server, identity, None, buf)
+    }
+}
+
+impl GspRuntimeSession {
+    /// GA10x: one RM RPC through the Linux-core session, request in `wire_buf[..len]`, reply
+    /// payload back in `wire_buf`. Returns `(rpc_result, reply bytes)`.
+    fn ga10x_wire(&mut self, function: u32, len: usize) -> Result<(u32, usize), NvStatus> {
+        let Self {
+            ga10x, wire_buf, ..
+        } = self;
+        ga10x
+            .rpc(function, &mut wire_buf[..], len)
+            .map_err(|e| match e {
+                -110 => NvStatus::TIMEOUT,
+                -19 => NvStatus::NOT_SUPPORTED,
+                -7 => NvStatus::INVALID_ARGUMENT,
+                _ => NvStatus::INVALID_DATA,
+            })
     }
 }

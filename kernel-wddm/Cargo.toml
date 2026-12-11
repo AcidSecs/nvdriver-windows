@@ -24,3 +24,8 @@ opt-level = 2
 lto = true
 overflow-checks = true
 strip = "none"
+
+[features]
+# Test builds only: admit GA10x (RTX 30) adapters once GSP-RM is up. The WDDM memory and
+# channel paths are not ported to Ampere yet, so default builds keep refusing them.
+ga10x-admit = []

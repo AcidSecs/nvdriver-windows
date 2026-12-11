@@ -37,7 +37,7 @@ fn cfg32(o: &Ga10xOs, off: u32) -> u32 {
 ///
 /// # Safety
 /// `bar0` must be the adapter's mapped BAR0; called at PASSIVE_LEVEL from StartDevice.
-pub unsafe fn boot_probe(
+pub unsafe fn boot_live(
     bar0: &MappedBar0,
     bar1: PciResourceBar,
     bar2: PciResourceBar,
@@ -45,9 +45,9 @@ pub unsafe fn boot_probe(
     device_handle: *mut c_void,
     read_space: Option<DeviceSpaceFn>,
     write_space: Option<DeviceSpaceFn>,
-) -> i32 {
+) -> Result<Ga10xLive, i32> {
     let o = os::nv_rs_clock_store_alloc_typed::<Ga10xOs>();
-    let Some(o) = o else { return gsp::ENOMEM };
+    let Some(o) = o else { return Err(gsp::ENOMEM) };
     o.bar0 = bar0.base_ptr();
     o.bar0_len = bar0.mapped_len();
     o.device_handle = device_handle;
@@ -73,28 +73,79 @@ pub unsafe fn boot_probe(
     i.oor_arch = 0;
     i.hypervisor_type = 2; // Hyper-V (the only tested guest); 4 = none
     i.is_passthru = 1;
-    klog::record(b"G10start", u64::from(id), u64::from(sub), u64::from(rev), bar0.mapped_len() as u64);
+    klog::record(
+        b"G10start",
+        u64::from(id),
+        u64::from(sub),
+        u64::from(rev),
+        bar0.mapped_len() as u64,
+    );
     klog::record_u64x2(b"G10bar1", bar1.physical_address, bar1.size);
     klog::record_u64x2(b"G10bar3", bar2.physical_address, bar2.size);
 
     let pci = (o as *mut Ga10xOs).cast::<c_void>();
-    // Try GSP-RM 620.85 (the RM API generation the rest of this driver speaks) through the
-    // GMCAPI path first; fall back to 580.178.04, whose chain is verified on GA106.
-    let gmc = gmc_profile_index();
-    let mut rc = gmc.map_or(gsp::EOPNOTSUPP, |i| {
+    // GSP-RM 620.85.02 first (the RM API generation the rest of this driver speaks, over the
+    // GMCAPI queues); 580.178.04 (verified on GA106) as the fallback.
+    let mut r = gmc_profile_index().map_or(Err(gsp::EOPNOTSUPP), |i| {
         nv_rs_core::profile::select(Some(i));
         klog::record(b"G10gmc", i as u64, 0, 0, 0);
         let r = unsafe { run_once(pci) };
-        klog::record(b"G10gmcRc", r as u64, 0, 0, 0);
+        klog::record(
+            b"G10gmcRc",
+            r.as_ref().err().map_or(0, |&e| e as u64),
+            0,
+            0,
+            0,
+        );
         r
     });
-    if rc != 0 {
+    if r.is_err() {
         nv_rs_core::profile::select(None);
-        rc = unsafe { run_once(pci) };
+        r = unsafe { run_once(pci) };
     }
     unsafe { klog::flush_to_file() };
-    unsafe { os::nv_rs_clock_store_free(pci) };
-    rc
+    match r {
+        Ok(gsp) => Ok(Ga10xLive {
+            gsp,
+            os: pci.cast(),
+        }),
+        Err(e) => {
+            unsafe { os::nv_rs_clock_store_free(pci) };
+            Err(e)
+        }
+    }
+}
+
+/// Boot test: [`boot_live`], then [`Ga10xLive::shutdown`]. Returns 0 or the boot's errno.
+///
+/// # Safety
+/// As [`boot_live`].
+pub unsafe fn boot_probe(
+    bar0: &MappedBar0,
+    bar1: PciResourceBar,
+    bar2: PciResourceBar,
+    bar0_res: PciResourceBar,
+    device_handle: *mut c_void,
+    read_space: Option<DeviceSpaceFn>,
+    write_space: Option<DeviceSpaceFn>,
+) -> i32 {
+    match unsafe {
+        boot_live(
+            bar0,
+            bar1,
+            bar2,
+            bar0_res,
+            device_handle,
+            read_space,
+            write_space,
+        )
+    } {
+        Ok(mut live) => {
+            unsafe { live.shutdown() };
+            0
+        }
+        Err(e) => e,
+    }
 }
 
 fn gmc_profile_index() -> Option<usize> {
@@ -103,23 +154,76 @@ fn gmc_profile_index() -> Option<usize> {
         .position(|p| p.firmware.gsp_ga10x.starts_with(b"nvidia/620.85."))
 }
 
-unsafe fn run_once(pci: *mut c_void) -> i32 {
+/// A running GA10x GSP-RM session (nvdriver's Linux core) and the OS block it was booted with.
+pub struct Ga10xLive {
+    gsp: *mut gsp::Ga10xGsp,
+    os: *mut Ga10xOs,
+}
+
+// The session is only touched under the adapter's GSP lock.
+unsafe impl Send for Ga10xLive {}
+
+impl Ga10xLive {
+    /// No session (all-zero memory is this too).
+    pub const NONE: Self = Self {
+        gsp: core::ptr::null_mut(),
+        os: core::ptr::null_mut(),
+    };
+
+    /// Whether a GA10x GSP-RM session is running.
+    pub fn is_up(&self) -> bool {
+        !self.gsp.is_null()
+    }
+
+    /// One RM RPC: the request is `buf[..tx_len]`, the reply payload replaces it.
+    /// Returns `(rpc_result, reply bytes)`.
+    pub fn rpc(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), i32> {
+        if self.gsp.is_null() {
+            return Err(-19);
+        }
+        unsafe { &mut *self.gsp }.rpc_inplace(function, buf, tx_len)
+    }
+
+    /// Whether GSP-RM uses the 6xx (GMCAPI) queues.
+    pub fn is_gmc(&self) -> bool {
+        !self.gsp.is_null() && unsafe { &*self.gsp }.is_gmc()
+    }
+
+    /// Stops GSP-RM (FWSEC-SB, Booter Unload) and frees the session. When firmware may still
+    /// reach system memory the memory is leaked instead of freed under the GPU.
+    ///
+    /// # Safety
+    /// Called once, at PASSIVE_LEVEL, with no RPC in flight.
+    pub unsafe fn shutdown(&mut self) {
+        let this = core::mem::replace(self, Self::NONE);
+        let Some(mut g) = (unsafe { gsp::Heap::from_raw(this.gsp) }) else {
+            return;
+        };
+        let st = g.get().fini();
+        klog::record(b"G10fini", u64::from(st.dma_closed), 0, 0, 0);
+        unsafe { klog::flush_to_file() };
+        if st.dma_closed {
+            drop(g);
+            unsafe { os::nv_rs_clock_store_free(this.os.cast()) };
+        } else {
+            let _ = g.into_raw();
+        }
+    }
+}
+
+unsafe fn run_once(pci: *mut c_void) -> Result<*mut gsp::Ga10xGsp, i32> {
     let Some(state) = gsp::alloc_state() else {
-        return gsp::ENOMEM;
+        return Err(gsp::ENOMEM);
     };
     match gsp::boot(state, pci, 0) {
-        Ok(mut g) => {
+        Ok(g) => {
             klog::record(b"G10UP", 0, 0, 0, 0);
-            unsafe { klog::flush_to_file() };
-            let st = g.get().fini();
-            klog::record(b"G10fini", u64::from(st.dma_closed), 0, 0, 0);
-            if !st.dma_closed {
-                // Firmware may still reach the DMA: leak the state rather than free it under the GPU.
-                let _ = g.into_raw();
-                unsafe { klog::flush_to_file() };
-                return 0;
-            }
-            0
+            Ok(g.into_raw())
         }
         Err(f) => {
             klog::record(
@@ -134,11 +238,33 @@ unsafe fn run_once(pci: *mut c_void) -> i32 {
                 klog::record(b"G10fini", u64::from(st.dma_closed), 1, 0, 0);
                 if !st.dma_closed {
                     let _ = g.into_raw();
-                    unsafe { klog::flush_to_file() };
-                    return f.error;
                 }
             }
-            f.error
+            Err(f.error)
         }
+    }
+}
+
+impl Ga10xLive {
+    /// Copies what the WDDM layer reads from GSP-RM's static info (VRAM size, BAR PDE bases,
+    /// GSP-RM's internal client/device/subdevice handles).
+    pub fn fill_static(&self, out: &mut nv_win_core::gpu::gsp_rpc::GspStaticConfigInfo) {
+        if self.gsp.is_null() {
+            return;
+        }
+        let s = &unsafe { &*self.gsp }.static_gmc;
+        out.fb_length = s.fb_length;
+        out.bar1_pde_base = s.bar1_pde;
+        out.bar2_pde_base = s.bar2_pde;
+        out.internal_client = s.client;
+        out.internal_device = s.device;
+        out.internal_subdevice = s.subdevice;
+        klog::record(
+            b"G10si",
+            s.fb_length,
+            s.bar1_pde,
+            u64::from(s.client),
+            u64::from(s.subdevice),
+        );
     }
 }

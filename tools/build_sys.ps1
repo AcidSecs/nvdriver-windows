@@ -17,7 +17,8 @@ $env:RUSTFLAGS = "-C target-feature=-avx,-avx2,-fma -C link-arg=/DEBUG:NONE"
 
 Push-Location $KmdDir
 try {
-    cargo build --release --manifest-path (Join-Path $KmdDir "Cargo.toml")
+    $featArgs = @(); if ($env:NVWIN_FEATURES) { $featArgs = @("--features", $env:NVWIN_FEATURES) }
+    cargo build --release --manifest-path (Join-Path $KmdDir "Cargo.toml") @featArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build for kernel-wddm failed with exit code $LASTEXITCODE"
     }

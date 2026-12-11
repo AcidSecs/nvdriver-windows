@@ -1983,6 +1983,36 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                             })
                         }
                     };
+                    #[cfg(feature = "ga10x-admit")]
+                    {
+                        let live = unsafe {
+                            crate::ga10x::boot_live(
+                                &ctx.bar0_map,
+                                bar1,
+                                bar2,
+                                bar0,
+                                ctx.dxgk_interface.device_handle,
+                                space(ctx.dxgk_interface.dxgk_cb_read_device_space),
+                                space(ctx.dxgk_interface.dxgk_cb_write_device_space),
+                            )
+                        };
+                        match live {
+                            Ok(l) if l.is_gmc() => {
+                                gsp.ga10x = l;
+                                gsp.ga10x.fill_static(&mut gsp.static_info);
+                                gsp.internal_subdevice = gsp.static_info.internal_subdevice;
+                                gsp.ready = true;
+                                klog::record(b"G10ADMIT", 1, 0, 0, 0);
+                            }
+                            Ok(mut l) => {
+                                // R580 fallback: the WDDM layer speaks the 6xx RM API only.
+                                unsafe { l.shutdown() };
+                                klog::record(b"G10ADMIT", 0, 580, 0, 0);
+                            }
+                            Err(e) => klog::record(b"G10ADMIT", 0, e as u64, 0, 0),
+                        }
+                    }
+                    #[cfg(not(feature = "ga10x-admit"))]
                     let rc = unsafe {
                         crate::ga10x::boot_probe(
                             &ctx.bar0_map,
@@ -1994,17 +2024,22 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                             space(ctx.dxgk_interface.dxgk_cb_write_device_space),
                         )
                     };
+                    #[cfg(not(feature = "ga10x-admit"))]
                     klog::record(b"G10probe", rc as u64, 0, 0, 0);
                 }
-                klog::record(
-                    b"GspNoAdm",
-                    u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
-                    u64::from(identity.boot_id.chip_id),
-                    0,
-                    0,
-                );
-                unsafe { klog::flush_to_file() };
-                return NtStatus::NOT_SUPPORTED.raw();
+                if gsp.ready {
+                    // GA10x admitted (ga10x-admit test builds): carry on with StartDevice.
+                } else {
+                    klog::record(
+                        b"GspNoAdm",
+                        u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
+                        u64::from(identity.boot_id.chip_id),
+                        0,
+                        0,
+                    );
+                    unsafe { klog::flush_to_file() };
+                    return NtStatus::NOT_SUPPORTED.raw();
+                }
             }
         }
     }

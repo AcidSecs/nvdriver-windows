@@ -41,14 +41,19 @@ impl BootBusMaster {
         Ok(())
     }
 
-    pub(crate) unsafe fn confirm_disabled_for_gen(&mut self, pci: *mut c_void, _suspend_gen: u64) -> Result<(), i32> {
+    pub(crate) unsafe fn confirm_disabled_for_gen(
+        &mut self,
+        pci: *mut c_void,
+        _suspend_gen: u64,
+    ) -> Result<(), i32> {
         if self.0 {
             let mut cmd = 0u32;
             let rc = unsafe { nv_rs_ga10x_cfg_read32(pci, PCI_COMMAND, &mut cmd) };
             if rc != 0 {
                 return Err(rc);
             }
-            let rc = unsafe { nv_rs_ga10x_cfg_write32(pci, PCI_COMMAND, cmd & !PCI_COMMAND_MASTER) };
+            let rc =
+                unsafe { nv_rs_ga10x_cfg_write32(pci, PCI_COMMAND, cmd & !PCI_COMMAND_MASTER) };
             if rc != 0 {
                 return Err(rc);
             }

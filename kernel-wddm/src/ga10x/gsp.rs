@@ -19,8 +19,8 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
-use super::dma::LinuxDma;
 use super::compat::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
+use super::dma::LinuxDma;
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
@@ -1458,7 +1458,8 @@ impl Ga10xGsp {
     pub(crate) fn booted_driver_version(&self) -> &'static [u8] {
         // a driver profile (ga10x_gsp_rm) boots that release's GSP-RM and presents its interface
         if self.gmc {
-            return nv_rs_core::rmapi::abi::identity(nv_rs_core::rmapi::abi::Abi::Gmc).driver_version;
+            return nv_rs_core::rmapi::abi::identity(nv_rs_core::rmapi::abi::Abi::Gmc)
+                .driver_version;
         }
         match self.release {
             nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => b"580.196.07",
@@ -1471,38 +1472,79 @@ impl Ga10xGsp {
     }
 
     fn observe_staged(&self, role: u32, handle: *mut c_void) {
-        if self.provenance_id == 0 { return; }
+        if self.provenance_id == 0 {
+            return;
+        }
         let version = if self.gmc {
             nv_rs_core::profile::current().version.as_bytes()
         } else {
             self.booted_driver_version()
         };
         // This handle remains owned by the caller until release_firmware.
-        unsafe { nv_rs_provenance_staged(self.pci, self.provenance_id, role, handle,
-                                        version.as_ptr(), version.len() as u32) };
+        unsafe {
+            nv_rs_provenance_staged(
+                self.pci,
+                self.provenance_id,
+                role,
+                handle,
+                version.as_ptr(),
+                version.len() as u32,
+            )
+        };
     }
 
     /// Facts already read by the existing owner. These partial observations
     /// do not constitute a complete topology or board-limit digest.
     pub(crate) fn observe_startup(&self, pci: &PciInfo, info: &fw::StaticInfo) {
         let id = self.provenance_id;
-        if id == 0 { return; }
+        if id == 0 {
+            return;
+        }
         let chip = self.boot_id;
         let product = u64::from(pci.vendor) << 16 | u64::from(pci.device);
         let subsystem = u64::from(pci.subsystem_vendor) << 16 | u64::from(pci.subsystem_device);
-        self.note(b"provenance v1 identity (attempt, chip, product, subsystem)\0",
-                  id, u64::from(chip.chip_id), product, subsystem);
-        self.note(b"provenance v1 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
-                  id, u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
-                  u64::from(pci.revision), u64::from(self.gmc));
-        self.note(b"provenance v1 engine report (attempt, caps0, caps1, caps2)\0",
-                  id, u64::from(info.engine_caps[0]), u64::from(info.engine_caps[1]), u64::from(info.engine_caps[2]));
-        self.note(b"provenance v1 memory (attempt, fb bytes, heap base, heap limit)\0",
-                  id, info.fb_length, info.heap_base, info.heap_limit);
-        self.note(b"provenance v1 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
-                  id, pci.bar_len[0], pci.bar_len[1], pci.bar_len[2]);
-        self.note(b"provenance v1 limits (attempt, pma bytes, max user va, split vas)\0",
-                  id, info.pma_total, pci.max_user_va, u64::from(info.split_vas));
+        self.note(
+            b"provenance v1 identity (attempt, chip, product, subsystem)\0",
+            id,
+            u64::from(chip.chip_id),
+            product,
+            subsystem,
+        );
+        self.note(
+            b"provenance v1 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
+            id,
+            u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
+            u64::from(pci.revision),
+            u64::from(self.gmc),
+        );
+        self.note(
+            b"provenance v1 engine report (attempt, caps0, caps1, caps2)\0",
+            id,
+            u64::from(info.engine_caps[0]),
+            u64::from(info.engine_caps[1]),
+            u64::from(info.engine_caps[2]),
+        );
+        self.note(
+            b"provenance v1 memory (attempt, fb bytes, heap base, heap limit)\0",
+            id,
+            info.fb_length,
+            info.heap_base,
+            info.heap_limit,
+        );
+        self.note(
+            b"provenance v1 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
+            id,
+            pci.bar_len[0],
+            pci.bar_len[1],
+            pci.bar_len[2],
+        );
+        self.note(
+            b"provenance v1 limits (attempt, pma bytes, max user va, split vas)\0",
+            id,
+            info.pma_total,
+            pci.max_user_va,
+            u64::from(info.split_vas),
+        );
     }
 
     #[inline(never)]
@@ -1572,30 +1614,38 @@ impl Ga10xGsp {
     /// to GSP-RM under a radix3 table (`kgspCreateRadix3(pExternalBindata)`, `bindataArgs`).
     #[inline(never)]
     fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
-        let (data, size, handle) = self.request_fw_bytes(profile_fw(nv_rs_core::profile::current().firmware.gsp_ga10x)).inspect_err(|&e| {
-            self.error(
-                b"gmc: gsp firmware: nvidia/<profile release>/gsp_ga10x.bin (error)\0",
-                e as u64,
-                0,
-                0,
-                0,
-            )
-        })?;
+        let (data, size, handle) = self
+            .request_fw_bytes(profile_fw(
+                nv_rs_core::profile::current().firmware.gsp_ga10x,
+            ))
+            .inspect_err(|&e| {
+                self.error(
+                    b"gmc: gsp firmware: nvidia/<profile release>/gsp_ga10x.bin (error)\0",
+                    e as u64,
+                    0,
+                    0,
+                    0,
+                )
+            })?;
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
         if r.is_ok() {
             self.observe_staged(0, handle);
         }
         unsafe { nv_rs_firmware_release(handle) };
         r?;
-        let (data, size, handle) = self.request_fw_bytes(profile_fw(nv_rs_core::profile::current().firmware.ucodes_ga10x)).inspect_err(|&e| {
-            self.error(
-                b"gmc: gsp firmware: nvidia/<profile release>/ucodes_ga10x.bin (error)\0",
-                e as u64,
-                0,
-                0,
-                0,
-            )
-        })?;
+        let (data, size, handle) = self
+            .request_fw_bytes(profile_fw(
+                nv_rs_core::profile::current().firmware.ucodes_ga10x,
+            ))
+            .inspect_err(|&e| {
+                self.error(
+                    b"gmc: gsp firmware: nvidia/<profile release>/ucodes_ga10x.bin (error)\0",
+                    e as u64,
+                    0,
+                    0,
+                    0,
+                )
+            })?;
         let bytes = unsafe { core::slice::from_raw_parts(data, size) };
         self.ucodes_radix3.free();
         let r = Radix3::alloc(self.pci, bytes).inspect_err(|&e| {
@@ -1712,8 +1762,11 @@ impl Ga10xGsp {
         }
         let shm_bytes = if self.gmc {
             // GspMsgQueuesInit: page table, command queue, status queue in one block
-            gsp_gmc::queue_page_table(gsp_gmc::queue::command_queue_bytes(), gsp_gmc::queue::status_queue_bytes()).1
-                + gsp_gmc::queue::command_queue_bytes()
+            gsp_gmc::queue_page_table(
+                gsp_gmc::queue::command_queue_bytes(),
+                gsp_gmc::queue::status_queue_bytes(),
+            )
+            .1 + gsp_gmc::queue::command_queue_bytes()
                 + gsp_gmc::queue::status_queue_bytes()
         } else {
             self.queues = fw::Queues::new(QUEUE_BYTES);
@@ -1770,7 +1823,10 @@ impl Ga10xGsp {
     /// registry, `bindataArgs` = the `ucodes_ga10x.bin` radix3 table).
     #[inline(never)]
     fn queues_init_gmc(&mut self) -> Result<(), i32> {
-        let (ptes, pt_bytes) = gsp_gmc::queue_page_table(gsp_gmc::queue::command_queue_bytes(), gsp_gmc::queue::status_queue_bytes());
+        let (ptes, pt_bytes) = gsp_gmc::queue_page_table(
+            gsp_gmc::queue::command_queue_bytes(),
+            gsp_gmc::queue::status_queue_bytes(),
+        );
         let shm_dma = self.shm.addr();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         // portMemSet(pVaKernel, 0, sharedBufSize)
@@ -1793,7 +1849,10 @@ impl Ga10xGsp {
         let dma = &mut self.dma;
         // the command queue's header page (msgqTxHeader, the rest zero), stored before `regHead` is reset
         let r = self.mq.tx_create(
-            &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
+            &mut PciRegIo(
+                self.pci,
+                self.tearing_down.then_some(&self.teardown_write_failed),
+            ),
             gsp_gmc::queue::command_queue_bytes() as u32,
             gsp_gmc::queue::element_size_min(),
             gsp_gmc::queue::header_align(),
@@ -2385,8 +2444,13 @@ impl Ga10xGsp {
                 }
             }
             function::EVENT_GSP_POST_NOCAT_RECORD | function::EVENT_UCODE_LIBOS_PRINT => {
-                self.note(b"boot msg (function, length, w0, w1)\0", u64::from(m.function), n as u64,
-                    u64::from(fw::rd32(p, 0).unwrap_or(0)), u64::from(fw::rd32(p, 4).unwrap_or(0)));
+                self.note(
+                    b"boot msg (function, length, w0, w1)\0",
+                    u64::from(m.function),
+                    n as u64,
+                    u64::from(fw::rd32(p, 0).unwrap_or(0)),
+                    u64::from(fw::rd32(p, 4).unwrap_or(0)),
+                );
             }
             function::EVENT_PERF_BRIDGELESS_INFO_UPDATE
             | function::GSP_SET_SYSTEM_INFO
@@ -2443,7 +2507,10 @@ impl Ga10xGsp {
             return false;
         }
         if self.gmc {
-            return self.mq.rx_maybe_available(&mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)));
+            return self.mq.rx_maybe_available(&mut PciRegIo(
+                self.pci,
+                self.tearing_down.then_some(&self.teardown_write_failed),
+            ));
         }
         self.msgq_used() >= 1
     }
@@ -3086,8 +3153,11 @@ impl Ga10xGsp {
         // Only downgrade to 580.178.04 when a bundled-booter family lacks 580.196.07 bundled
         // booters; external-booter families like Ada (AD10x, loading `ad102/gsp/*-580.bin`)
         // must keep the requested 580.x release so `580.196.07/gsp_ga10x.bin` is tried first.
-        if booters_for(self.fw_family, nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04)
-            .is_some()
+        if booters_for(
+            self.fw_family,
+            nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04,
+        )
+        .is_some()
             && booters_for(self.fw_family, self.release).is_none()
         {
             self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
@@ -3101,7 +3171,12 @@ impl Ga10xGsp {
         );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
-        if self.gmc && !matches!(self.fw_family, GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Ga10x) {
+        if self.gmc
+            && !matches!(
+                self.fw_family,
+                GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Ga10x
+            )
+        {
             self.error(
                 b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0",
                 u64::from(boot0),
@@ -3695,14 +3770,12 @@ impl Ga10xGsp {
         // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
         {
             let mut io = PciRegIo(self.pci, None);
-            if let Some((before, target, after)) =
-                super::compat::apply_opt_in_pcie_gen_override(
-                    self.pci,
-                    &mut io,
-                    nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
-                    sleep_us,
-                )
-            {
+            if let Some((before, target, after)) = super::compat::apply_opt_in_pcie_gen_override(
+                self.pci,
+                &mut io,
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
+                sleep_us,
+            ) {
                 self.note(
                     b"PCIe link speed override (before, target, after)\0",
                     before as u64,
@@ -3907,7 +3980,8 @@ impl Ga10xGsp {
                 continue;
             }
             let q = |i: u64| {
-                u64::from(buf.rd32(&self.dma, i * 8)) | u64::from(buf.rd32(&self.dma, i * 8 + 4)) << 32
+                u64::from(buf.rd32(&self.dma, i * 8))
+                    | u64::from(buf.rd32(&self.dma, i * 8 + 4)) << 32
             };
             let put = q(0);
             self.note(b"libos log (index, put)\0", li as u64, put, 0, 0);
@@ -4182,7 +4256,10 @@ impl Ga10xGsp {
             if firmware_exposed || self.ga100_hbm_baseline != 0 {
                 quiesced = !invalidated && self.unload();
             }
-            let disabled = unsafe { self.bus_master.confirm_disabled_for_gen(self.pci, self.suspend_gen) };
+            let disabled = unsafe {
+                self.bus_master
+                    .confirm_disabled_for_gen(self.pci, self.suspend_gen)
+            };
             if let Err(rc) = disabled {
                 if rc != ESTALE || dma_exposed {
                     quiesced = false;
@@ -4195,9 +4272,17 @@ impl Ga10xGsp {
                     );
                 }
             }
-            if quiesced && !invalidated && disabled.is_ok() && flush_exposed && self.rd(0) != u32::MAX {
+            if quiesced
+                && !invalidated
+                && disabled.is_ok()
+                && flush_exposed
+                && self.rd(0) != u32::MAX
+            {
                 if fsp::boots_through_fsp(self.fw_family) {
-                    let _ = fsp::program_sysmem_flush(&mut PciRegIo(self.pci, self.teardown_writes()), 0);
+                    let _ = fsp::program_sysmem_flush(
+                        &mut PciRegIo(self.pci, self.teardown_writes()),
+                        0,
+                    );
                 } else {
                     self.wr(0x10_0c10, 0);
                     if !self.turing() {
@@ -4206,7 +4291,8 @@ impl Ga10xGsp {
                 }
             }
             quiesced &= !self.teardown_write_failed.get()
-                && (!dma_exposed || !unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) });
+                && (!dma_exposed
+                    || !unsafe { boot_dma_invalidated_for(self.pci, self.suspend_gen) });
         }
         self.tearing_down = false;
         if quiesced {
@@ -4371,7 +4457,11 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
 
 impl Ga10xGsp {
     fn stat_queue_offset_gmc() -> (u64, u64) {
-        let pt = gsp_gmc::queue_page_table(gsp_gmc::queue::command_queue_bytes(), gsp_gmc::queue::status_queue_bytes()).1;
+        let pt = gsp_gmc::queue_page_table(
+            gsp_gmc::queue::command_queue_bytes(),
+            gsp_gmc::queue::status_queue_bytes(),
+        )
+        .1;
         (pt, pt + gsp_gmc::queue::command_queue_bytes())
     }
 
@@ -4423,7 +4513,8 @@ impl Ga10xGsp {
         }
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        let elements = msgq_gmc::bytes_to_elements(msgq_gmc::ELEMENT_HDR_BYTES.saturating_add(size));
+        let elements =
+            msgq_gmc::bytes_to_elements(msgq_gmc::ELEMENT_HDR_BYTES.saturating_add(size));
         let default_end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
         let end = match deadline {
             Some(d) => default_end.min(d),
@@ -4520,7 +4611,15 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), &mut mem, elem);
+        let r = msgq_gmc::receive_status_whole(
+            &mut self.mq,
+            &mut PciRegIo(
+                self.pci,
+                self.tearing_down.then_some(&self.teardown_write_failed),
+            ),
+            &mut mem,
+            elem,
+        );
         match r {
             Ok(msgq_gmc::Received::Record(t)) => {
                 self.gmc_rx_stalls = 0;
@@ -4600,7 +4699,10 @@ impl Ga10xGsp {
             // a failed read of the head gets a few short retries (a transient read recovers, a persistent one does
             // not hold the RM lock); a failed dispatch of a record is final; a head still being published is waited
             // for until the deadline
-            if (r.is_err() && !out.rx_failed) || read_failures > GMC_HEAD_READ_RETRIES || now_ns() > end {
+            if (r.is_err() && !out.rx_failed)
+                || read_failures > GMC_HEAD_READ_RETRIES
+                || now_ns() > end
+            {
                 self.error(
                     b"gmc: status queue head stays unreadable or incomplete: GSP-RM transport stopped (stalls)\0",
                     u64::from(self.gmc_rx_stalls),
@@ -5029,7 +5131,10 @@ impl Ga10xGsp {
             self.shm.read(&mut self.dma, stat, &mut hdr)?;
             let their = msgq_gmc::TxHeader::from_bytes(&hdr).unwrap_or_default();
             let r = self.mq.rx_link(
-                &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
+                &mut PciRegIo(
+                    self.pci,
+                    self.tearing_down.then_some(&self.teardown_write_failed),
+                ),
                 &their,
                 gsp_gmc::queue::status_queue_bytes() as u32,
                 gsp_gmc::queue::element_size_min(),
@@ -5305,19 +5410,23 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
 }
 
 #[cfg(test)]
-pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
-    let queues    = fw::Queues::new(3 * GSP_PAGE);
-    let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
-    let mut elem  = std::vec![0; fw::MAX_ELEMENT_BYTES];
+pub(crate) fn with_test_enodev_transport<T>(
+    published: bool,
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
+    let queues = fw::Queues::new(3 * GSP_PAGE);
+    let mut shm = std::vec![0u32; queues.total_bytes() as usize / 4];
+    let mut elem = std::vec![0; fw::MAX_ELEMENT_BYTES];
     let mut state = alloc_state().unwrap();
-    let gsp       = state.get();
-    gsp.queues    = queues;
-    gsp.shm_cpu   = shm.as_mut_ptr().cast();
+    let gsp = state.get();
+    gsp.queues = queues;
+    gsp.shm_cpu = shm.as_mut_ptr().cast();
     gsp.shm_bytes = queues.total_bytes() as usize;
-    gsp.elem      = elem.as_mut_ptr();
-    gsp.running   = published;
+    gsp.elem = elem.as_mut_ptr();
+    gsp.running = published;
     // A queued zeroed record has no valid RPC header or page count.
-    gsp.shm_wr32(queues.msgq_write_ptr(), u32::from(published)).unwrap();
+    gsp.shm_wr32(queues.msgq_write_ptr(), u32::from(published))
+        .unwrap();
 
     let result = run(gsp);
     assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), u32::from(published));
@@ -5457,4 +5566,11 @@ pub(crate) fn boot(
         });
     }
     Ok(h)
+}
+
+impl Ga10xGsp {
+    /// Whether this session runs the 6xx (GMCAPI) queues.
+    pub(crate) fn is_gmc(&self) -> bool {
+        self.gmc
+    }
 }

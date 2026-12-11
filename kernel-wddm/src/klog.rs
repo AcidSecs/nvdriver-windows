@@ -53,7 +53,12 @@ fn push_hex_u64_locked(buf: &mut KlogBuf, val: u64, digits: usize) {
     let mut tmp = [0u8; 18];
     tmp[0] = b'0';
     tmp[1] = b'x';
-    let d = digits.clamp(1, 16);
+    // Values wider than the requested digits print in full (16) instead of truncating.
+    let d = if digits < 16 && (val >> (digits * 4)) != 0 {
+        16
+    } else {
+        digits.clamp(1, 16)
+    };
     for i in 0..d {
         let shift = (d - 1 - i) * 4;
         tmp[2 + i] = HEX[((val >> shift) & 0xf) as usize];

@@ -36,7 +36,11 @@ pub struct Ga10xOs {
 }
 
 fn os<'a>(pci: *mut c_void) -> Option<&'a Ga10xOs> {
-    if pci.is_null() { None } else { Some(unsafe { &*pci.cast::<Ga10xOs>() }) }
+    if pci.is_null() {
+        None
+    } else {
+        Some(unsafe { &*pci.cast::<Ga10xOs>() })
+    }
 }
 
 // ---- registers --------------------------------------------------------------------------
@@ -59,7 +63,11 @@ pub unsafe fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -
     0
 }
 
-pub unsafe fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32 {
+pub unsafe fn nv_rs_pci_write32_unless_suspend_revoked(
+    pci: *mut c_void,
+    offset: u64,
+    value: u32,
+) -> i32 {
     unsafe { nv_rs_pci_write32_irq(pci, offset, value) }
 }
 
@@ -73,7 +81,14 @@ pub unsafe fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut 
     let mut v = 0u32;
     let mut n = 0u32;
     let st = unsafe {
-        f(o.device_handle, DXGK_WHICHSPACE_CONFIG, (&raw mut v).cast(), offset, 4, &mut n)
+        f(
+            o.device_handle,
+            DXGK_WHICHSPACE_CONFIG,
+            (&raw mut v).cast(),
+            offset,
+            4,
+            &mut n,
+        )
     };
     if st < 0 || n != 4 {
         return -5;
@@ -90,9 +105,20 @@ pub unsafe fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32)
     let mut v = value;
     let mut n = 0u32;
     let st = unsafe {
-        f(o.device_handle, DXGK_WHICHSPACE_CONFIG, (&raw mut v).cast(), offset, 4, &mut n)
+        f(
+            o.device_handle,
+            DXGK_WHICHSPACE_CONFIG,
+            (&raw mut v).cast(),
+            offset,
+            4,
+            &mut n,
+        )
     };
-    if st < 0 || n != 4 { -5 } else { 0 }
+    if st < 0 || n != 4 {
+        -5
+    } else {
+        0
+    }
 }
 
 pub(crate) unsafe fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32 {
@@ -118,10 +144,18 @@ pub unsafe fn nv_rs_pci_bdf(
     func: *mut u8,
 ) -> bool {
     unsafe {
-        if !domain.is_null() { *domain = 0 }
-        if !bus.is_null() { *bus = 0 }
-        if !dev.is_null() { *dev = 0 }
-        if !func.is_null() { *func = 0 }
+        if !domain.is_null() {
+            *domain = 0
+        }
+        if !bus.is_null() {
+            *bus = 0
+        }
+        if !dev.is_null() {
+            *dev = 0
+        }
+        if !func.is_null() {
+            *func = 0
+        }
     }
     true
 }
@@ -194,7 +228,14 @@ pub unsafe fn nv_rs_ga10x_note(_pci: *mut c_void, what: *const u8, a: u64, b: u6
     klog::record(b"G10v", a, b, c, d);
 }
 
-pub unsafe fn nv_rs_ga10x_error(_pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64) {
+pub unsafe fn nv_rs_ga10x_error(
+    _pci: *mut c_void,
+    what: *const u8,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+) {
     klog::record_str(b"G10ERR", text_of(what));
     klog::record(b"G10ERRv", a, b, c, d);
 }
@@ -221,7 +262,14 @@ pub unsafe fn nv_rs_ga10x_text(
 pub unsafe fn nv_rs_unlock_ada_tensor() -> bool {
     false
 }
-pub unsafe fn nv_rs_ada_tensor_unlock_log(_gpu_id: u32, _status: u8, _plm: u32, _ss0: u32, _ss1: u32) {}
+pub unsafe fn nv_rs_ada_tensor_unlock_log(
+    _gpu_id: u32,
+    _status: u8,
+    _plm: u32,
+    _ss0: u32,
+    _ss1: u32,
+) {
+}
 pub unsafe fn nv_rs_rmapi_set_tensor_fp32_rate(_gpu_id: u32, _rate: u8) {}
 pub unsafe fn nv_rs_dyn_bar1_p2p() -> bool {
     false
@@ -310,7 +358,9 @@ pub unsafe fn nv_rs_gsp_radix3_alloc(
     let page_addr = |rr: &Radix3, p: usize| -> u64 {
         let run = p * GSP_PAGE / RUN_BYTES;
         let within = (p * GSP_PAGE) % RUN_BYTES;
-        rr.runs[run].as_ref().map_or(0, |d| d.phys_addr() + within as u64)
+        rr.runs[run]
+            .as_ref()
+            .map_or(0, |d| d.phys_addr() + within as u64)
     };
     // tables[0] = lvl0, [1..=n_lvl1] = lvl1, then lvl2.
     for t in 0..1 + n_lvl1 + n_lvl2 {
@@ -377,7 +427,11 @@ pub unsafe fn nv_rs_gsp_radix3_abandon_pci(_handle: *mut c_void) {}
 // ---- DMA backend (nvdriver `kernel/dma.rs` C side) ---------------------------------------
 
 /// One context per GSP session; allocations are individual [`DmaAllocation`]s.
-pub(crate) unsafe fn nv_rs_dma_context_create(_pci: *mut c_void, _bits: u32, result: *mut *mut c_void) -> i32 {
+pub(crate) unsafe fn nv_rs_dma_context_create(
+    _pci: *mut c_void,
+    _bits: u32,
+    result: *mut *mut c_void,
+) -> i32 {
     if result.is_null() {
         return -22;
     }
@@ -385,7 +439,11 @@ pub(crate) unsafe fn nv_rs_dma_context_create(_pci: *mut c_void, _bits: u32, res
     unsafe { *result = 1usize as *mut c_void };
     0
 }
-pub(crate) unsafe fn nv_rs_dma_context_create_dev(dev: *mut c_void, bits: u32, result: *mut *mut c_void) -> i32 {
+pub(crate) unsafe fn nv_rs_dma_context_create_dev(
+    dev: *mut c_void,
+    bits: u32,
+    result: *mut *mut c_void,
+) -> i32 {
     unsafe { nv_rs_dma_context_create(dev, bits, result) }
 }
 pub(crate) unsafe fn nv_rs_dma_context_close(_ctx: *mut c_void) -> i32 {
@@ -402,12 +460,19 @@ pub(crate) unsafe fn nv_rs_dma_context_abandon_pci(_ctx: *mut c_void) -> i32 {
     0
 }
 
-pub(crate) unsafe fn nv_rs_dma_allocate(_ctx: *mut c_void, bytes: u64, alignment: u64, result: *mut RawBacking) -> i32 {
+pub(crate) unsafe fn nv_rs_dma_allocate(
+    _ctx: *mut c_void,
+    bytes: u64,
+    alignment: u64,
+    result: *mut RawBacking,
+) -> i32 {
     if result.is_null() || bytes == 0 || alignment > GSP_PAGE as u64 * 16 {
         return -22;
     }
     let size = (bytes as usize).div_ceil(GSP_PAGE) * GSP_PAGE;
-    let Some(mut d) = alloc_dma(size) else { return -12 };
+    let Some(mut d) = alloc_dma(size) else {
+        return -12;
+    };
     let va = d.as_mut_ptr();
     let phys = d.phys_addr();
     if alignment > 1 && phys % alignment != 0 {
@@ -437,20 +502,38 @@ fn alloc_of<'a>(b: *const RawBacking) -> Option<&'a mut DmaAllocation> {
         return None;
     }
     let t = unsafe { (*b).token } as *mut DmaAllocation;
-    if t.is_null() { None } else { Some(unsafe { &mut *t }) }
+    if t.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *t })
+    }
 }
 
-pub(crate) unsafe fn nv_rs_dma_map(_ctx: *mut c_void, backing: *const RawBacking, result: *mut RawMapping) -> i32 {
-    let Some(d) = alloc_of(backing) else { return -22 };
+pub(crate) unsafe fn nv_rs_dma_map(
+    _ctx: *mut c_void,
+    backing: *const RawBacking,
+    result: *mut RawMapping,
+) -> i32 {
+    let Some(d) = alloc_of(backing) else {
+        return -22;
+    };
     if result.is_null() {
         return -22;
     }
     unsafe {
-        *result = RawMapping { token: (*backing).token, address: d.phys_addr(), bytes: (*backing).bytes };
+        *result = RawMapping {
+            token: (*backing).token,
+            address: d.phys_addr(),
+            bytes: (*backing).bytes,
+        };
     }
     0
 }
-pub(crate) unsafe fn nv_rs_dma_unmap(_ctx: *mut c_void, _b: *const RawBacking, _m: *const RawMapping) -> i32 {
+pub(crate) unsafe fn nv_rs_dma_unmap(
+    _ctx: *mut c_void,
+    _b: *const RawBacking,
+    _m: *const RawMapping,
+) -> i32 {
     0
 }
 pub(crate) unsafe fn nv_rs_dma_release(_ctx: *mut c_void, backing: *const RawBacking) -> i32 {
@@ -476,27 +559,65 @@ fn span(backing: *const RawBacking, offset: u64, bytes: u64) -> Option<*mut u8> 
     Some(unsafe { d.as_mut_ptr().add(offset as usize) })
 }
 
-pub(crate) unsafe fn nv_rs_dma_read(_ctx: *mut c_void, backing: *const RawBacking, offset: u64, destination: *mut u8, bytes: u64) -> i32 {
-    let Some(p) = span(backing, offset, bytes) else { return -22 };
+pub(crate) unsafe fn nv_rs_dma_read(
+    _ctx: *mut c_void,
+    backing: *const RawBacking,
+    offset: u64,
+    destination: *mut u8,
+    bytes: u64,
+) -> i32 {
+    let Some(p) = span(backing, offset, bytes) else {
+        return -22;
+    };
     unsafe { ptr::copy_nonoverlapping(p, destination, bytes as usize) };
     0
 }
-pub(crate) unsafe fn nv_rs_dma_write(_ctx: *mut c_void, backing: *const RawBacking, offset: u64, source: *const u8, bytes: u64) -> i32 {
-    let Some(p) = span(backing, offset, bytes) else { return -22 };
+pub(crate) unsafe fn nv_rs_dma_write(
+    _ctx: *mut c_void,
+    backing: *const RawBacking,
+    offset: u64,
+    source: *const u8,
+    bytes: u64,
+) -> i32 {
+    let Some(p) = span(backing, offset, bytes) else {
+        return -22;
+    };
     unsafe { ptr::copy_nonoverlapping(source, p, bytes as usize) };
     0
 }
-pub(crate) unsafe fn nv_rs_dma_read_word(_ctx: *mut c_void, b: *const RawBacking, _m: *const RawMapping, offset: u64, value: *mut u32) -> i32 {
-    let Some(p) = span(b, offset, 4) else { return -22 };
+pub(crate) unsafe fn nv_rs_dma_read_word(
+    _ctx: *mut c_void,
+    b: *const RawBacking,
+    _m: *const RawMapping,
+    offset: u64,
+    value: *mut u32,
+) -> i32 {
+    let Some(p) = span(b, offset, 4) else {
+        return -22;
+    };
     unsafe { *value = ptr::read_volatile(p.cast::<u32>()) };
     0
 }
-pub(crate) unsafe fn nv_rs_dma_write_word(_ctx: *mut c_void, b: *const RawBacking, _m: *const RawMapping, offset: u64, value: u32) -> i32 {
-    let Some(p) = span(b, offset, 4) else { return -22 };
+pub(crate) unsafe fn nv_rs_dma_write_word(
+    _ctx: *mut c_void,
+    b: *const RawBacking,
+    _m: *const RawMapping,
+    offset: u64,
+    value: u32,
+) -> i32 {
+    let Some(p) = span(b, offset, 4) else {
+        return -22;
+    };
     unsafe { ptr::write_volatile(p.cast::<u32>(), value) };
     0
 }
-pub(crate) unsafe fn nv_rs_dma_cpu_ptr(_ctx: *mut c_void, b: *const RawBacking, _m: *const RawMapping, cpu_out: *mut *mut c_void, bytes_out: *mut u64) -> i32 {
+pub(crate) unsafe fn nv_rs_dma_cpu_ptr(
+    _ctx: *mut c_void,
+    b: *const RawBacking,
+    _m: *const RawMapping,
+    cpu_out: *mut *mut c_void,
+    bytes_out: *mut u64,
+) -> i32 {
     let Some(p) = span(b, 0, 0) else { return -22 };
     unsafe {
         *cpu_out = p.cast();
@@ -504,15 +625,30 @@ pub(crate) unsafe fn nv_rs_dma_cpu_ptr(_ctx: *mut c_void, b: *const RawBacking, 
     }
     0
 }
-pub(crate) unsafe fn nv_rs_dma_flush_sysmem(_context: *mut c_void, _backing: *const RawBacking) -> i32 {
+pub(crate) unsafe fn nv_rs_dma_flush_sysmem(
+    _context: *mut c_void,
+    _backing: *const RawBacking,
+) -> i32 {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     0
 }
-pub(crate) unsafe fn nv_rs_dma_sync_device(_ctx: *mut c_void, _b: *const RawBacking, _m: *const RawMapping, _offset: u64, _bytes: u64) -> i32 {
+pub(crate) unsafe fn nv_rs_dma_sync_device(
+    _ctx: *mut c_void,
+    _b: *const RawBacking,
+    _m: *const RawMapping,
+    _offset: u64,
+    _bytes: u64,
+) -> i32 {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     0
 }
-pub(crate) unsafe fn nv_rs_dma_sync_cpu(_ctx: *mut c_void, _b: *const RawBacking, _m: *const RawMapping, _offset: u64, _bytes: u64) -> i32 {
+pub(crate) unsafe fn nv_rs_dma_sync_cpu(
+    _ctx: *mut c_void,
+    _b: *const RawBacking,
+    _m: *const RawMapping,
+    _offset: u64,
+    _bytes: u64,
+) -> i32 {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     0
 }
@@ -520,5 +656,9 @@ pub(crate) unsafe fn nv_rs_dma_sync_cpu(_ctx: *mut c_void, _b: *const RawBacking
 /// Zeroed non-paged pool block for `T` (valid all-zero types only).
 pub fn nv_rs_clock_store_alloc_typed<'a, T>() -> Option<&'a mut T> {
     let p = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<T>()) }.cast::<T>();
-    if p.is_null() { None } else { Some(unsafe { &mut *p }) }
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *p })
+    }
 }
