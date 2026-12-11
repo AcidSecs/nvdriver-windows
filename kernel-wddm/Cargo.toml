@@ -12,6 +12,10 @@ crate-type = ["cdylib"]
 [dependencies]
 nv-win-abi = { path = "../src/common/abi" }
 nv-win-core = { path = "../src/nvidia" }
+# GA10x/TU10x GSP-RM boot (FWSEC-FRTS, Booter, LibOS, queues): the shared Linux core,
+# whose GA10x path is verified on GA102/GA106 hardware.
+nv-rs-core = { git = "https://github.com/nvdriver/nvdriver", rev = "74cd12d2631706533562b1fe3e4d9d8f05469577" }
+nv-rs-abi = { git = "https://github.com/nvdriver/nvdriver", rev = "74cd12d2631706533562b1fe3e4d9d8f05469577" }
 
 [profile.release]
 panic = "abort"

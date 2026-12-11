@@ -21,6 +21,16 @@ pub struct MappedBar0 {
 }
 
 impl MappedBar0 {
+    /// The mapped register window (null when unmapped).
+    pub const fn base_ptr(&self) -> *mut u8 {
+        self.base
+    }
+
+    /// Bytes mapped at [`Self::base_ptr`].
+    pub const fn mapped_len(&self) -> usize {
+        self.size
+    }
+
     pub const fn unmapped() -> Self {
         Self {
             base: core::ptr::null_mut(),

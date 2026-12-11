@@ -1971,6 +1971,31 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             // `DxgkDdiRemoveDevice`, which tears the session, adapter and BAR0 mapping down.
             if !nv_win_core::gpu::gsp_boot::start_device_admissible(gsp.ready, flr_restart_pending)
             {
+                // GA10x (issue #2, milestone 1): boot GSP-RM through FWSEC-FRTS + Booter Load,
+                // record the outcome, unload it again. Admission stays closed either way.
+                if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Ampere {
+                    let space = |p: Pvoid| -> Option<crate::ga10x::os::DeviceSpaceFn> {
+                        if p.is_null() {
+                            None
+                        } else {
+                            Some(unsafe {
+                                core::mem::transmute::<Pvoid, crate::ga10x::os::DeviceSpaceFn>(p)
+                            })
+                        }
+                    };
+                    let rc = unsafe {
+                        crate::ga10x::boot_probe(
+                            &ctx.bar0_map,
+                            bar1,
+                            bar2,
+                            bar0,
+                            ctx.dxgk_interface.device_handle,
+                            space(ctx.dxgk_interface.dxgk_cb_read_device_space),
+                            space(ctx.dxgk_interface.dxgk_cb_write_device_space),
+                        )
+                    };
+                    klog::record(b"G10probe", rc as u64, 0, 0, 0);
+                }
                 klog::record(
                     b"GspNoAdm",
                     u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
