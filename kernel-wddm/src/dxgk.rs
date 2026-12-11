@@ -1984,7 +1984,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                         }
                     };
                     #[cfg(feature = "ga10x-admit")]
-                    {
+                    if crate::ga10x::admit_marker_claim() {
                         let live = unsafe {
                             crate::ga10x::boot_live(
                                 &ctx.bar0_map,
@@ -2002,7 +2002,11 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 gsp.ga10x.fill_static(&mut gsp.static_info);
                                 gsp.internal_subdevice = gsp.static_info.internal_subdevice;
                                 gsp.ready = true;
-                                klog::record(b"G10ADMIT", 1, 0, 0, 0);
+                                if gsp.static_info.fb_length != 0 {
+                                    ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+                                }
+                                klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
+                                unsafe { klog::flush_to_file() };
                             }
                             Ok(mut l) => {
                                 // R580 fallback: the WDDM layer speaks the 6xx RM API only.
@@ -2011,6 +2015,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                             }
                             Err(e) => klog::record(b"G10ADMIT", 0, e as u64, 0, 0),
                         }
+                    } else {
+                        klog::record(b"G10ADMIT", 0, 0x10c, 0, 0); // lock left by a crashed test
                     }
                     #[cfg(not(feature = "ga10x-admit"))]
                     let rc = unsafe {
@@ -2588,6 +2594,16 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 ctx.adapter.bar1.size,
                                 s1,
                             );
+                            for (tag, sd) in [(b"G10seg0".as_slice(), &*s0), (b"G10seg1".as_slice(), &*s1)] {
+                                klog::record(
+                                    tag,
+                                    u64::from_le_bytes(sd[0x00..0x08].try_into().unwrap()),
+                                    u64::from_le_bytes(sd[0x10..0x18].try_into().unwrap()),
+                                    u64::from_le_bytes(sd[0x18..0x20].try_into().unwrap()),
+                                    u64::from_le_bytes(sd[0x28..0x30].try_into().unwrap()),
+                                );
+                            }
+                            klog::record_u64x2(b"G10bar1", ctx.adapter.bar1.physical_address, ctx.adapter.bar1.size);
                         }
                         NtStatus::SUCCESS.raw()
                     }
@@ -2820,6 +2836,30 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             q.output_data_size,
             status as u32,
         );
+    }
+    // GA10x bring-up: every query and the first 32 output bytes, written through to disk so the
+    // record survives a VidMm bugcheck.
+    let g10 = unsafe { ctx.gsp_session.as_ref() }.is_some_and(|g| g.ga10x.is_up());
+    if g10 {
+        let mut w = [0u64; 4];
+        if !q.output_data.is_null() {
+            let n = (q.output_data_size as usize).min(32);
+            let o = unsafe { core::slice::from_raw_parts(q.output_data.cast::<u8>(), n) };
+            for (k, c) in o.chunks(8).enumerate() {
+                let mut b = [0u8; 8];
+                b[..c.len()].copy_from_slice(c);
+                w[k] = u64::from_le_bytes(b);
+            }
+        }
+        klog::record(
+            b"G10QAI",
+            u64::from(q.r#type) << 32 | u64::from(status as u32),
+            w[0],
+            w[1],
+            0,
+        );
+        klog::record(b"G10QAIb", u64::from(q.output_data_size), w[2], w[3], 0);
+        unsafe { klog::flush_to_file() };
     }
     status
 }

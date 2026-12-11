@@ -268,3 +268,60 @@ impl Ga10xLive {
         );
     }
 }
+
+const fn utf16z<const N: usize>(s: &[u8]) -> [u16; N] {
+    let mut o = [0u16; N];
+    let mut i = 0;
+    while i < s.len() && i + 1 < N {
+        o[i] = s[i] as u16;
+        i += 1;
+    }
+    o
+}
+
+/// Crash guard for `ga10x-admit` test builds: creates `\SystemRoot\Temp\nvwin_ga10x_admit.lock`
+/// and returns `true` only if it did not exist. A test that crashes the guest leaves the file
+/// behind, so the next boot refuses the adapter instead of crashing again; the test harness
+/// deletes the file after a clean run.
+pub fn admit_marker_claim() -> bool {
+    use crate::nt::{
+        Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwClose,
+        ZwCreateFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT,
+        GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
+    };
+    const FILE_CREATE: u32 = 2;
+    static PATH: [u16; 48] = utf16z(b"\\SystemRoot\\Temp\\nvwin_ga10x_admit.lock");
+    let mut ustr = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut ustr, PATH.as_ptr()) };
+    let mut oa = ObjectAttributes {
+        length: core::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &mut ustr,
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        security_descriptor: core::ptr::null_mut(),
+        security_quality_of_service: core::ptr::null_mut(),
+    };
+    let mut handle: Handle = core::ptr::null_mut();
+    let mut iosb = IoStatusBlock::default();
+    let st = unsafe {
+        ZwCreateFile(
+            &mut handle,
+            GENERIC_WRITE,
+            &mut oa,
+            &mut iosb,
+            core::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+            FILE_CREATE,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    klog::record(b"G10lock", st as u32 as u64, 0, 0, 0);
+    if st < 0 || handle.is_null() {
+        return false;
+    }
+    unsafe { ZwClose(handle) };
+    true
+}

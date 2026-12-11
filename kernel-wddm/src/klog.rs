@@ -206,7 +206,7 @@ pub unsafe fn flush_to_file() {
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ,
             FILE_OVERWRITE_IF,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | 0x2, // FILE_WRITE_THROUGH: survive a bugcheck
             core::ptr::null_mut(),
             0,
         )
