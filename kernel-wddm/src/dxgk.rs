@@ -1657,6 +1657,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
     reset_deferred_completions();
     reset_returned_fences();
+    reset_pending_preemptions();
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
@@ -3209,8 +3210,9 @@ static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; 8] = [
 /// Completions found inside `DxgkDdiSubmitCommand*` are NOT reported from within the DDI:
 /// dxgkrnl queues the packet on the node's hardware queue only after the DDI returns, so a
 /// `DMA_COMPLETED` for that fence raised from inside the DDI names a fence the scheduler has
-/// not queued yet and triggers BUGCHECK 0x119 (Arg1=1, Arg2 = last queued fence < Arg3 =
-/// reported fence; observed live as 0x2/0x3 and 0x31/0x34 on RTX 5090). The submit paths
+/// not queued yet and risks BUGCHECK 0x119 Arg1=1. (The 0x119 crashes seen live on RTX 5090
+/// turned out to be the preemption path instead: Arg2 = reported fence, Arg3 = dxgkrnl's
+/// queue head, see `dxgk_ddi_preempt_command`.) The submit paths
 /// record the highest such fence per node here and `hw_completion_poller` reports it once the
 /// DDI has returned.
 static DEFERRED_DONE_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
@@ -3336,6 +3338,63 @@ fn reset_returned_fences() {
     for node in 0..RETURNED_FENCE.len() {
         RETURNED_FENCE[node].store(0, Ordering::Release);
         RETURNED_US[node].store(0, Ordering::Release);
+    }
+}
+
+/// Preemption requests waiting for the node's in-flight work to finish (0 = none pending).
+static PREEMPT_PENDING_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static PREEMPT_PENDING_ENG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static PREEMPT_PENDING_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// After this long, report the preemption anyway (old behaviour) rather than let the TDR fire.
+const PREEMPT_MAX_WAIT_US: u64 = 500_000;
+
+fn node_has_work_in_flight(node: usize) -> bool {
+    let sub = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
+    let done = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+    sub != 0 && fence_after(sub, done)
+}
+
+/// Reports deferred preemptions whose node has drained. Returns true while any is still pending.
+unsafe fn flush_pending_preemptions(ctx: &WddmAdapterContext, now_us: u64) -> bool {
+    let mut pending = false;
+    for node in 0..PREEMPT_PENDING_FENCE.len() {
+        let fence = PREEMPT_PENDING_FENCE[node].load(Ordering::Acquire);
+        if fence == 0 {
+            continue;
+        }
+        let since = PREEMPT_PENDING_US[node].load(Ordering::Acquire);
+        let timed_out = now_us.saturating_sub(since) >= PREEMPT_MAX_WAIT_US;
+        if node_has_work_in_flight(node) && !timed_out {
+            pending = true;
+            continue;
+        }
+        if PREEMPT_PENDING_FENCE[node]
+            .compare_exchange(fence, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            pending = true;
+            continue;
+        }
+        let eng = PREEMPT_PENDING_ENG[node].load(Ordering::Acquire);
+        let last_done = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+        if timed_out {
+            klog::record(
+                b"PreTmo",
+                u64::from(fence),
+                node as u64,
+                u64::from(last_done),
+                u64::from(LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire)),
+            );
+        }
+        unsafe { notify_dma_preempted_sync(ctx, fence, node as u32, eng, last_done) };
+    }
+    pending
+}
+
+fn reset_pending_preemptions() {
+    for node in 0..PREEMPT_PENDING_FENCE.len() {
+        PREEMPT_PENDING_FENCE[node].store(0, Ordering::Release);
+        PREEMPT_PENDING_US[node].store(0, Ordering::Release);
     }
 }
 
@@ -3560,6 +3619,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         {
             let flush_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
             if unsafe { flush_deferred_completions(ctx, flush_now_us) } {
+                any_pending = true;
+            }
+            if unsafe { flush_pending_preemptions(ctx, flush_now_us) } {
                 any_pending = true;
             }
         }
@@ -4397,16 +4459,32 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         u64::from(eng_ord),
         u64::from(arg.flags),
     );
-    let last_done = if (node_ord as usize) < 8 {
-        LAST_NOTIFIED_NODE_FENCE[node_ord as usize].load(Ordering::Acquire)
-    } else {
-        0
-    };
     let st = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.preempt_command(fence)
     };
-    unsafe { notify_dma_preempted_sync(ctx, fence, node_ord, eng_ord, last_done) };
+    // The GPU work already handed to the hardware cannot actually be preempted. Reporting
+    // DMA_PREEMPTED while it is still running makes dxgkrnl drop and resubmit those packets
+    // under new fence IDs; the old fence then completes later and BUGCHECK 0x119 Arg1=1 follows
+    // (reported fence Arg2 below dxgkrnl's queue head Arg3: seen as 0x2/0x3 and 0x33/0x36).
+    // So when work is in flight, `hw_completion_poller` reports the preemption only once every
+    // submitted fence on the node has been reported complete.
+    let node = node_ord as usize;
+    let poller_live = !ctx.hw_exec.is_null() && !ctx.poller_thread.is_null();
+    if node < PREEMPT_PENDING_FENCE.len() && poller_live && node_has_work_in_flight(node) {
+        let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+        PREEMPT_PENDING_ENG[node].store(eng_ord, Ordering::Release);
+        PREEMPT_PENDING_US[node].store(now_us, Ordering::Release);
+        PREEMPT_PENDING_FENCE[node].store(fence, Ordering::Release);
+        klog::record(b"PreDefer", u64::from(fence), u64::from(node_ord), 0, 0);
+    } else {
+        let last_done = if node < 8 {
+            LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire)
+        } else {
+            0
+        };
+        unsafe { notify_dma_preempted_sync(ctx, fence, node_ord, eng_ord, last_done) };
+    }
     NtStatus::from_nv_status(st).raw()
 }
 
@@ -4790,6 +4868,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    reset_pending_preemptions();
     klog::record(b"TdrRst", 0, 0, 0, 0);
     if !ctx.hw_exec.is_null() {
         let hw = unsafe { &*ctx.hw_exec };
