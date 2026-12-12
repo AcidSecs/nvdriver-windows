@@ -3161,6 +3161,7 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
                 return 0;
             }
             LAST_NOTIFIED_NODE_FENCE[node].store(fence, Ordering::Release);
+            STAT_NOTIFIES.fetch_add(1, Ordering::Relaxed);
         }
     } else if s.data.interrupt_type == 2 {
         // DXGK_INTERRUPT_DMA_PREEMPTED:
@@ -3270,6 +3271,7 @@ unsafe fn flush_deferred_completions(ctx: &WddmAdapterContext, now_us: u64) -> b
             continue;
         }
         let eng = DEFERRED_DONE_ENG[node].load(Ordering::Acquire);
+        STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
         unsafe { notify_dma_completed_sync(ctx, allowed, node as u32, eng) };
         if allowed != fence {
             pending = true;
@@ -3289,6 +3291,54 @@ static RETURNED_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const RETURNED_GRACE_US: u64 = 50;
 
 /// Call as the last step of a successful submit DDI.
+/// Throughput counters, logged once a second by `hw_completion_poller` while work is flowing
+/// (`StatA` / `StatB` klog lines) to find where per-packet latency goes.
+static STAT_SUBMITS: AtomicU32 = AtomicU32::new(0);
+static STAT_NOTIFIES: AtomicU32 = AtomicU32::new(0);
+static STAT_POLLS: AtomicU32 = AtomicU32::new(0);
+static STAT_DDI_US_SUM: AtomicU32 = AtomicU32::new(0);
+static STAT_DDI_US_MAX: AtomicU32 = AtomicU32::new(0);
+static STAT_N_CH: AtomicU32 = AtomicU32::new(0);
+static STAT_N_D3D: AtomicU32 = AtomicU32::new(0);
+static STAT_N_DEF: AtomicU32 = AtomicU32::new(0);
+
+fn stat_ddi_done(t0_us: u64) {
+    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let dt = now_us.saturating_sub(t0_us).min(u64::from(u32::MAX)) as u32;
+    STAT_SUBMITS.fetch_add(1, Ordering::Relaxed);
+    STAT_DDI_US_SUM.fetch_add(dt, Ordering::Relaxed);
+    STAT_DDI_US_MAX.fetch_max(dt, Ordering::Relaxed);
+}
+
+/// Logs and resets the counters if any packet was submitted since the last call.
+fn stat_flush(elapsed_ms: u64) {
+    let submits = STAT_SUBMITS.swap(0, Ordering::Relaxed);
+    let notifies = STAT_NOTIFIES.swap(0, Ordering::Relaxed);
+    let polls = STAT_POLLS.swap(0, Ordering::Relaxed);
+    let ddi_sum = STAT_DDI_US_SUM.swap(0, Ordering::Relaxed);
+    let ddi_max = STAT_DDI_US_MAX.swap(0, Ordering::Relaxed);
+    let n_ch = STAT_N_CH.swap(0, Ordering::Relaxed);
+    let n_d3d = STAT_N_D3D.swap(0, Ordering::Relaxed);
+    let n_def = STAT_N_DEF.swap(0, Ordering::Relaxed);
+    if submits == 0 && notifies == 0 {
+        return;
+    }
+    klog::record(
+        b"StatA",
+        u64::from(submits),
+        u64::from(notifies),
+        u64::from(polls),
+        elapsed_ms,
+    );
+    klog::record(
+        b"StatB",
+        u64::from(ddi_sum),
+        u64::from(ddi_max),
+        u64::from(n_ch & 0xffff) | (u64::from(n_d3d & 0xffff) << 16),
+        u64::from(n_def),
+    );
+}
+
 fn mark_submit_returned(node_ordinal: u32, fence_id: u32) {
     let node = node_ordinal as usize;
     if node >= RETURNED_FENCE.len() {
@@ -3467,6 +3517,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     // ~31 ms/token = two ticks). Request a 0.5 ms tick for as long as the poller runs.
     let timer_res = unsafe { crate::nt::ExSetTimerResolution(POLLER_TIMER_RES_100NS, 1) };
     klog::record(b"PollTmr", u64::from(timer_res), 0, 0, 0);
+    let mut stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
         if !ctx.hw_exec.is_null() {
@@ -3521,6 +3572,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                                 ch.stall_fence.store(0, Ordering::Release);
                             }
                             let eng = ch.engine_ordinal.load(Ordering::Acquire);
+                            STAT_N_CH.fetch_add(1, Ordering::Relaxed);
                             unsafe { notify_dma_completed_sync(ctx, done, ch.node_ordinal, eng) };
                         }
                     } else {
@@ -3617,6 +3669,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     true
                 };
                 if done_now {
+                    STAT_N_D3D.fetch_add(1, Ordering::Relaxed);
                     unsafe {
                         notify_dma_completed_sync(ctx, item.fence_id, item.node_ord, item.eng_ord)
                     };
@@ -3632,6 +3685,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
             if unsafe { flush_pending_preemptions(ctx, flush_now_us) } {
                 any_pending = true;
+            }
+            STAT_POLLS.fetch_add(1, Ordering::Relaxed);
+            let stat_elapsed_us = flush_now_us.saturating_sub(stat_t0_us);
+            if stat_elapsed_us >= 1_000_000 {
+                stat_flush(stat_elapsed_us / 1000);
+                stat_t0_us = flush_now_us;
             }
         }
         // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
@@ -4204,6 +4263,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
+    let stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
@@ -4225,6 +4285,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     // Report it after this DDI returns (see `defer_dma_completed`), never from inside it.
     if fence_id != 0 {
         defer_dma_completed(fence_id, node_ord, eng_ord);
+    }
+    stat_ddi_done(stat_t0_us);
+    if fence_id != 0 {
         mark_submit_returned(node_ord, fence_id);
     }
     NtStatus::SUCCESS.raw()
@@ -4246,6 +4309,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
+    let stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     let ch = if arg.h_context.is_null() {
         0
     } else {
@@ -4417,6 +4481,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         // Reported by `hw_completion_poller` once this DDI has returned.
         defer_dma_completed(fence_id, node_ord, eng_ord);
     }
+    stat_ddi_done(stat_t0_us);
     mark_submit_returned(node_ord, fence_id);
     NtStatus::SUCCESS.raw()
 }
