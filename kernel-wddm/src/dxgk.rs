@@ -1656,6 +1656,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         f.store(0, Ordering::Release);
     }
     reset_deferred_completions();
+    reset_returned_fences();
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
@@ -3261,14 +3262,81 @@ unsafe fn flush_deferred_completions(ctx: &WddmAdapterContext, now_us: u64) -> b
             continue;
         }
         let stamp = DEFERRED_DONE_US[node].load(Ordering::Acquire);
-        if now_us.saturating_sub(stamp) < DEFERRED_DONE_MIN_AGE_US {
+        let allowed = reportable_fence(node as u32, fence, now_us);
+        if now_us.saturating_sub(stamp) < DEFERRED_DONE_MIN_AGE_US || !fence_after(allowed, prev) {
             pending = true;
             continue;
         }
         let eng = DEFERRED_DONE_ENG[node].load(Ordering::Acquire);
-        unsafe { notify_dma_completed_sync(ctx, fence, node as u32, eng) };
+        unsafe { notify_dma_completed_sync(ctx, allowed, node as u32, eng) };
+        if allowed != fence {
+            pending = true;
+        }
     }
     pending
+}
+
+/// Per-node watermark of submission fences whose `DxgkDdiSubmitCommand*` call has returned.
+/// dxgkrnl puts a packet on the node's hardware queue only after the DDI returns, so no
+/// DMA_COMPLETED may name a fence above this mark (BUGCHECK 0x119 Arg1=1 otherwise; seen live
+/// as 0x2/0x3 and 0x32/0x33 when the completion poller saw the GPU semaphore advance while the
+/// submit DDI was still inside its 200 us `submit_async` wait).
+static RETURNED_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static RETURNED_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Grace period after the DDI returns before its own fence may be reported.
+const RETURNED_GRACE_US: u64 = 50;
+
+/// Call as the last step of a successful submit DDI.
+fn mark_submit_returned(node_ordinal: u32, fence_id: u32) {
+    let node = node_ordinal as usize;
+    if node >= RETURNED_FENCE.len() {
+        return;
+    }
+    // Timestamp first: a reader that sees the new fence also sees this (or a newer) time.
+    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    RETURNED_US[node].store(now_us, Ordering::Release);
+    let mut cur = RETURNED_FENCE[node].load(Ordering::Acquire);
+    while cur == 0 || fence_after(fence_id, cur) {
+        match RETURNED_FENCE[node].compare_exchange(
+            cur,
+            fence_id,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Highest fence `<= fence_id` that may be reported on `node_ordinal` right now, or 0 if none.
+fn reportable_fence(node_ordinal: u32, fence_id: u32, now_us: u64) -> u32 {
+    let node = node_ordinal as usize;
+    if node >= RETURNED_FENCE.len() {
+        return fence_id;
+    }
+    let ret = RETURNED_FENCE[node].load(Ordering::Acquire);
+    if ret == 0 {
+        return 0;
+    }
+    let stamp = RETURNED_US[node].load(Ordering::Acquire);
+    let limit = if now_us.saturating_sub(stamp) >= RETURNED_GRACE_US {
+        ret
+    } else {
+        ret.wrapping_sub(1)
+    };
+    if fence_after(fence_id, limit) {
+        limit
+    } else {
+        fence_id
+    }
+}
+
+fn reset_returned_fences() {
+    for node in 0..RETURNED_FENCE.len() {
+        RETURNED_FENCE[node].store(0, Ordering::Release);
+        RETURNED_US[node].store(0, Ordering::Release);
+    }
 }
 
 fn reset_deferred_completions() {
@@ -3364,12 +3432,18 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         }
                         s += 1;
                     }
-                    if cur != not && cur.wrapping_sub(not) < 0x8000_0000 && all_sibs_done {
-                        let done = if cur.wrapping_sub(sub) < 0x8000_0000 {
-                            sub
-                        } else {
-                            cur
-                        };
+                    // Never report a fence whose submit DDI has not returned yet.
+                    let gpu_done = if cur.wrapping_sub(sub) < 0x8000_0000 {
+                        sub
+                    } else {
+                        cur
+                    };
+                    let done = reportable_fence(ch.node_ordinal, gpu_done, now_us);
+                    if cur != not
+                        && cur.wrapping_sub(not) < 0x8000_0000
+                        && all_sibs_done
+                        && fence_after(done, not)
+                    {
                         if ch
                             .notified_fence
                             .compare_exchange(not, done, Ordering::AcqRel, Ordering::Acquire)
@@ -3445,7 +3519,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             let item = ctx.d3d_q[(head & 63) as usize];
             any_pending = true;
             let poll_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-            if poll_now_us.saturating_sub(item.enqueued_us) < 100 {
+            if poll_now_us.saturating_sub(item.enqueued_us) < 100
+                || reportable_fence(item.node_ord, item.fence_id, poll_now_us) != item.fence_id
+            {
                 break;
             }
             let already_aborted = (item.node_ord as usize) < 8 && {
@@ -4077,6 +4153,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     // Report it after this DDI returns (see `defer_dma_completed`), never from inside it.
     if fence_id != 0 {
         defer_dma_completed(fence_id, node_ord, eng_ord);
+        mark_submit_returned(node_ord, fence_id);
     }
     NtStatus::SUCCESS.raw()
 }
@@ -4261,6 +4338,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         // Reported by `hw_completion_poller` once this DDI has returned.
         defer_dma_completed(fence_id, node_ord, eng_ord);
     }
+    mark_submit_returned(node_ord, fence_id);
     NtStatus::SUCCESS.raw()
 }
 
