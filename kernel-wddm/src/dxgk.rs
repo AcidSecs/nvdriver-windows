@@ -8,7 +8,7 @@ use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
     hook_major_functions, set_active_adapter_ctx,
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -1655,6 +1655,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     for f in &LAST_SUBMITTED_NODE_FENCE {
         f.store(0, Ordering::Release);
     }
+    reset_deferred_completions();
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
@@ -3204,6 +3205,79 @@ static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; 8] = [
     AtomicU32::new(0),
 ];
 
+/// Completions found inside `DxgkDdiSubmitCommand*` are NOT reported from within the DDI:
+/// dxgkrnl queues the packet on the node's hardware queue only after the DDI returns, so a
+/// `DMA_COMPLETED` for that fence raised from inside the DDI names a fence the scheduler has
+/// not queued yet and triggers BUGCHECK 0x119 (Arg1=1, Arg2 = last queued fence < Arg3 =
+/// reported fence; observed live as 0x2/0x3 and 0x31/0x34 on RTX 5090). The submit paths
+/// record the highest such fence per node here and `hw_completion_poller` reports it once the
+/// DDI has returned.
+static DEFERRED_DONE_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static DEFERRED_DONE_ENG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static DEFERRED_DONE_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Minimum age of a deferred completion before the poller reports it.
+const DEFERRED_DONE_MIN_AGE_US: u64 = 100;
+
+#[inline]
+fn fence_after(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < 0x8000_0000
+}
+
+/// Records a completion observed inside a submit DDI; reported later by the poller.
+#[inline(never)]
+fn defer_dma_completed(fence_id: u32, node_ordinal: u32, engine_ordinal: u32) {
+    let node = node_ordinal as usize;
+    if node >= DEFERRED_DONE_FENCE.len() {
+        return;
+    }
+    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    DEFERRED_DONE_ENG[node].store(engine_ordinal, Ordering::Release);
+    DEFERRED_DONE_US[node].store(now_us, Ordering::Release);
+    let mut cur = DEFERRED_DONE_FENCE[node].load(Ordering::Acquire);
+    while cur == 0 || fence_after(fence_id, cur) {
+        match DEFERRED_DONE_FENCE[node].compare_exchange(
+            cur,
+            fence_id,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Poller side: reports deferred completions older than `DEFERRED_DONE_MIN_AGE_US`.
+/// Returns true while any deferred completion is still waiting to be reported.
+unsafe fn flush_deferred_completions(ctx: &WddmAdapterContext, now_us: u64) -> bool {
+    let mut pending = false;
+    for node in 0..DEFERRED_DONE_FENCE.len() {
+        let fence = DEFERRED_DONE_FENCE[node].load(Ordering::Acquire);
+        if fence == 0 {
+            continue;
+        }
+        let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+        if !fence_after(fence, prev) {
+            continue;
+        }
+        let stamp = DEFERRED_DONE_US[node].load(Ordering::Acquire);
+        if now_us.saturating_sub(stamp) < DEFERRED_DONE_MIN_AGE_US {
+            pending = true;
+            continue;
+        }
+        let eng = DEFERRED_DONE_ENG[node].load(Ordering::Acquire);
+        unsafe { notify_dma_completed_sync(ctx, fence, node as u32, eng) };
+    }
+    pending
+}
+
+fn reset_deferred_completions() {
+    for node in 0..DEFERRED_DONE_FENCE.len() {
+        DEFERRED_DONE_FENCE[node].store(0, Ordering::Release);
+        DEFERRED_DONE_US[node].store(0, Ordering::Release);
+    }
+}
+
 #[inline(never)]
 unsafe fn notify_dma_completed_sync(
     ctx: &WddmAdapterContext,
@@ -3406,6 +3480,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
             ctx.d3d_q_head
                 .store(head.wrapping_add(1), Ordering::Release);
+        }
+        {
+            let flush_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+            if unsafe { flush_deferred_completions(ctx, flush_now_us) } {
+                any_pending = true;
+            }
         }
         // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
         // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
@@ -3993,10 +4073,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.submit_command(0, fence_id, false);
     }
-    // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer;
-    // notify completion at DIRQL so paging node fences never stall.
+    // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer.
+    // Report it after this DDI returns (see `defer_dma_completed`), never from inside it.
     if fence_id != 0 {
-        unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+        defer_dma_completed(fence_id, node_ord, eng_ord);
     }
     NtStatus::SUCCESS.raw()
 }
@@ -4175,10 +4255,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
     }
-    // Fast path: notify completion immediately if hardware already finished within 200 us;
+    // Fast path: hardware already finished within 200 us -> deferred report (poller, ~100 us);
     // otherwise the background completion poller notifies DIRQL as soon as sem_dma advances.
     if completed_now {
-        unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+        // Reported by `hw_completion_poller` once this DDI has returned.
+        defer_dma_completed(fence_id, node_ord, eng_ord);
     }
     NtStatus::SUCCESS.raw()
 }
