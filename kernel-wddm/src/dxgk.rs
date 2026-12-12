@@ -4230,6 +4230,13 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     NtStatus::SUCCESS.raw()
 }
 
+/// How long `DxgkDdiSubmitCommandVirtual` busy-waits for its own work to finish before
+/// returning. Was 200 us: the DDI then blocked dxgkrnl's submission thread for up to 200 us per
+/// packet, so the GPU idled between back-to-back packets (llama.cpp generation measured at a
+/// rock-steady ~25 ms/token). Completions are reported by `hw_completion_poller` regardless
+/// (see `defer_dma_completed`), so the spin bought nothing but latency.
+const SUBMIT_FAST_SPIN_US: u64 = 0;
+
 unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSubmitCommandVirtual,
@@ -4385,7 +4392,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         &gp_entries[..gp_count],
                         fence_id,
                         eng_ord,
-                        200,
+                        SUBMIT_FAST_SPIN_US,
                     )
                 };
             }
