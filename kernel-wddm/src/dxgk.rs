@@ -3452,12 +3452,21 @@ unsafe fn notify_dma_completed_sync(
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
 /// so `GR0` and `COPY0` can pipeline concurrently without deadlocking `dxgmms2`.
+/// Clock tick requested while the completion poller runs: 0.5 ms (100 ns units).
+const POLLER_TIMER_RES_100NS: u32 = 5_000;
+
 unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     if start_ctx.is_null() {
         unsafe { PsTerminateSystemThread(0) };
         return;
     }
     let ctx = unsafe { &mut *(start_ctx.cast::<WddmAdapterContext>()) };
+    // The poller's 100 us / 1 ms sleeps below are rounded up to the system clock tick, which is
+    // 15.6 ms unless someone raised it. Every GPU completion is reported from this thread, so
+    // each CPU<->GPU round trip cost up to a full tick (llama.cpp generation measured at
+    // ~31 ms/token = two ticks). Request a 0.5 ms tick for as long as the poller runs.
+    let timer_res = unsafe { crate::nt::ExSetTimerResolution(POLLER_TIMER_RES_100NS, 1) };
+    klog::record(b"PollTmr", u64::from(timer_res), 0, 0, 0);
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
         if !ctx.hw_exec.is_null() {
@@ -3639,6 +3648,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
         }
     }
+    unsafe { crate::nt::ExSetTimerResolution(0, 0) };
     unsafe { PsTerminateSystemThread(0) };
 }
 
