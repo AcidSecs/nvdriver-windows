@@ -269,6 +269,56 @@ pub fn log_gate_state(bar0: &MappedBar0, tag: &[u8], topo: bool) {
     }
 }
 
+/// Finds channel `chid` in the runlist GSP-RM submitted for copy engine `ce` (device info type 0x13, instance `ce`)
+/// and returns its NV_RAMRL entry: (instance pa, instance target 5:4, USERD pa, USERD target 7:6). Only a runlist
+/// in video memory is read (through PRAMIN).
+fn find_rl_chan(bar0: &mut MappedBar0, ce: u32, chid: u32) -> Option<(u64, u32, u64, u32)> {
+    let rows = (bar0.read32(0x0002_24fc) >> 20).min(256);
+    let (mut n, mut ty, mut inst, mut rl) = (0u32, u32::MAX, 0u32, 0u32);
+    let mut found = 0u32;
+    for i in 0..rows {
+        let d = bar0.read32(0x0002_2800 + i * 4);
+        if d == 0 && n == 0 {
+            continue;
+        }
+        match n {
+            0 => {
+                ty = (d >> 24) & 0x3f;
+                inst = (d >> 16) & 0xf;
+            }
+            2 => rl = d & 0x00ff_fc00,
+            _ => {}
+        }
+        n += 1;
+        if d & 0x8000_0000 != 0 {
+            continue;
+        }
+        if ty == 0x13 && inst == ce && rl != 0 {
+            found = rl;
+            break;
+        }
+        (n, ty, rl) = (0, u32::MAX, 0);
+    }
+    if found == 0 {
+        return None;
+    }
+    let (blo, bhi, sub) = (bar0.read32(found + 0x80), bar0.read32(found + 0x84), bar0.read32(found + 0x88));
+    if blo & 3 != 0 {
+        return None;
+    }
+    let base = u64::from(bhi & 0xff) << 32 | u64::from(blo & 0xffff_f000);
+    for k in 0..u64::from(sub & 0xffff).min(64) {
+        let lo = vram_read64(bar0, base + k * 16);
+        let hi = vram_read64(bar0, base + k * 16 + 8);
+        if lo & 1 == 0 && (hi & 0xfff) as u32 == chid {
+            let userd = (lo & 0xffff_ff00) | ((lo >> 32) & 0xff) << 32;
+            let inst_pa = (hi & 0xffff_f000) | (hi >> 32) << 32;
+            return Some((inst_pa, ((lo >> 4) & 3) as u32, userd, ((lo >> 6) & 3) as u32));
+        }
+    }
+    None
+}
+
 /// Reads 8 bytes of video memory through the BAR0 window (0x1700), restoring the window after.
 fn vram_read64(bar0: &mut MappedBar0, pa: u64) -> u64 {
     let old = bar0.read32(0x1700);
@@ -440,6 +490,9 @@ pub fn log_fifo_state(bar0: &mut MappedBar0) {
 
 /// GA10x (not GA100) classes: upstream nvdriver `chip_arch.rs` `PrimaryClasses` (Ampere, impl != 0).
 const CLASS_AMPERE_CHANNEL_GPFIFO_A: u32 = 0xc56f;
+/// engine-selftest experiment: the copy test channel passes no instance/RAMFC/USERD memory to GSP-RM. Off: GSP-RM
+/// refuses that (NV_ERR_INVALID_ARGUMENT, 13 Dec); on GSP a client channel's memory must come from the client.
+const RM_OWNED_COPY_CHANNEL: bool = false;
 const CLASS_AMPERE_COMPUTE_B: u32 = 0xc7c0;
 const CLASS_AMPERE_B: u32 = 0xc797;
 const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
@@ -2041,6 +2094,13 @@ impl HwExecManager {
             } else {
                 (0x2_0000_0000u64 + (ch_idx as u64) * 0x1000, None)
             };
+            if RM_OWNED_COPY_CHANNEL {
+                // Experiment: no instance block, RAMFC or USERD memory from us; GSP-RM decides (`HwRmOwn`).
+                for off in [0x98usize, 0xb0, 0xc8] {
+                    self.rpc_buf[off..off + 24].fill(0);
+                }
+            }
+            if !RM_OWNED_COPY_CHANNEL {
             vram_zero_page(bar0, inst_pa);
             let mut descs = [(0x98usize, inst_pa, 0x1000u64), (0xc8, inst_pa, 0x200), (0xb0, 0, 0)];
             if let Some(u) = userd_pa {
@@ -2073,6 +2133,7 @@ impl HwExecManager {
                 ch_idx as u64,
                 userd_pa.unwrap_or(0) | (userd_io != 0) as u64,
             );
+            }
         }
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
         // internalFlags = PRIVILEGE_KERNEL(2) | ERROR_NOTIFIER_NONE(1<<2) | ECC_NONE(1<<4) = 0x16
@@ -2309,6 +2370,30 @@ impl HwExecManager {
             Err(e) => e.0,
         };
         let work_submit_token = u32::from_le_bytes(self.rpc_buf[0..4].try_into().unwrap());
+        if RM_OWNED_COPY_CHANNEL && cfg!(feature = "engine-selftest") && is_ampere() && engine_type != ENGINE_GR0 {
+            // Where GSP-RM put this channel's instance block and USERD (its runlist entry), USERD mapped through
+            // BAR1 when it is in video memory (`HwRmOwn`: inst | target, USERD | target, chid, mapped).
+            let chid = work_submit_token & 0xfff;
+            let e = find_rl_chan(bar0, engine_type - ENGINE_COPY0, chid);
+            let bar1 = BAR1_PHYS.load(Ordering::Relaxed);
+            if let Some((ip, it, up, ut)) = e {
+                if ut == 0 && bar1 != 0 {
+                    let io = unsafe {
+                        crate::nt::MmMapIoSpaceEx(
+                            bar1 + (up & !0xfff),
+                            0x1000,
+                            crate::nt::PAGE_READWRITE | crate::nt::PAGE_NOCACHE,
+                        )
+                    };
+                    if !io.is_null() {
+                        userd_io = io as usize + (up & 0xfff) as usize;
+                    }
+                }
+                klog::record(b"HwRmOwn", ip | u64::from(it), up | u64::from(ut), u64::from(chid), userd_io as u64);
+            } else {
+                klog::record(b"HwRmOwn", u64::MAX, u64::MAX, u64::from(chid), 0);
+            }
+        }
         klog::record(
             b"HwSch",
             u64::from(s_stsg),
@@ -3462,7 +3547,7 @@ impl HwExecManager {
                 }
                 self.channels[i].instance_dma.take();
                 if self.channels[i].userd_io != 0 {
-                    unsafe { crate::nt::MmUnmapIoSpace(self.channels[i].userd_io as _, 0x1000) };
+                    unsafe { crate::nt::MmUnmapIoSpace((self.channels[i].userd_io & !0xfff) as _, 0x1000) };
                     self.channels[i].userd_io = 0;
                 }
                 self.channels[i].userd_dma.take();
