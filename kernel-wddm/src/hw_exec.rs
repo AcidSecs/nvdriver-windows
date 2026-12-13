@@ -509,6 +509,10 @@ const RM_OWNED_COPY_CHANNEL: bool = false;
 /// (root, PD2, PD1, PD0, PT: five pages at KMD VRAM + 0x20000) is in video memory, covering only the KMD window.
 /// Off: works (host runs through it, 13 Dec) but the copy engine still blocks, so page-table placement is not it.
 const VRAM_PT_COPY_CHANNEL: bool = false;
+/// engine-selftest experiment: privilege level (NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE: 0 USER, 1 ADMIN,
+/// 2 KERNEL) for the copy test channel. nouveau allocates its channels as USER or ADMIN, never KERNEL.
+/// ADMIN (1) tried 13 Dec: same RAMFC, copy engine still blocks.
+const COPY_CHANNEL_PRIVILEGE: u32 = 2;
 const CLASS_AMPERE_COMPUTE_B: u32 = 0xc7c0;
 const CLASS_AMPERE_B: u32 = 0xc797;
 const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
@@ -2223,7 +2227,12 @@ impl HwExecManager {
         }
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
         // internalFlags = PRIVILEGE_KERNEL(2) | ERROR_NOTIFIER_NONE(1<<2) | ECC_NONE(1<<4) = 0x16
-        self.rpc_buf[0xfc..0x100].copy_from_slice(&0x16u32.to_le_bytes());
+        let mut iflags = 0x16u32;
+        if cfg!(feature = "engine-selftest") && is_ampere() && engine_type != ENGINE_GR0 {
+            // Experiment: the copy test channel at nouveau's privilege (ADMIN for priv channels) instead of KERNEL.
+            iflags = (iflags & !3) | COPY_CHANNEL_PRIVILEGE;
+        }
+        self.rpc_buf[0xfc..0x100].copy_from_slice(&iflags.to_le_bytes());
 
         let res_ch = gsp.forward_rm_alloc_live(
             bar0,
