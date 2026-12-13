@@ -5325,6 +5325,19 @@ impl Ga10xGsp {
             s.bar2_pde_base,
             u64::from(s.internal_client) << 32 | u64::from(s.internal_device),
         );
+        for r in s
+            .fb_regions
+            .iter()
+            .take((s.num_fb_regions as usize).min(s.fb_regions.len()))
+        {
+            self.note(
+                b"gmc: FB region (base, limit, reserved, protected)\0",
+                r.base,
+                r.limit,
+                r.reserved,
+                u64::from(r.protected),
+            );
+        }
         self.save_logs_gmc(b'u');
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
         if !self.vbios.is_null() {
