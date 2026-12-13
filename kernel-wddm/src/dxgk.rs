@@ -49,7 +49,7 @@ use crate::nt::{
 };
 use crate::pci::{
     extract_all_bars_from_cm_resource_list, read_pci_cfg_snapshot, try_function_level_reset,
-    MappedBar0,
+    write_pci_command, MappedBar0, PciCfgSnapshot, PCI_COMMAND_MEMORY_SPACE,
 };
 use crate::sync::SpinLock;
 use core::ffi::c_void;
@@ -1638,15 +1638,17 @@ unsafe extern "system" fn dxgk_ddi_add_device(
 }
 
 /// Records the GPU's PCI config state (Vendor/Device, Command/Status, PM cap offset, PMCSR)
-/// via `DxgkCbReadDeviceSpace`. `a=0xffffffffffffffff` means config space was unreadable.
+/// via `DxgkCbReadDeviceSpace` and returns it. `a=0xffffffffffffffff` means config space was
+/// unreadable.
 #[inline(never)]
-fn log_pci_cfg(tag: &[u8], ctx: &WddmAdapterContext) {
-    match unsafe {
+fn log_pci_cfg(tag: &[u8], ctx: &WddmAdapterContext) -> Option<PciCfgSnapshot> {
+    let snap = unsafe {
         read_pci_cfg_snapshot(
             ctx.dxgk_interface.dxgk_cb_read_device_space,
             ctx.dxgk_interface.device_handle,
         )
-    } {
+    };
+    match snap {
         Some(s) => klog::record(
             tag,
             u64::from(s.vendor_device),
@@ -1656,12 +1658,50 @@ fn log_pci_cfg(tag: &[u8], ctx: &WddmAdapterContext) {
         ),
         None => klog::record(tag, u64::MAX, 0, 0, 0),
     }
+    snap
+}
+
+/// If config space is readable but PCI Command Memory Space Enable (bit 1) is clear, sets it
+/// through `DxgkCbWriteDeviceSpace` and logs `PrbMemEn` (`a` = write NTSTATUS, `b` = old
+/// Command, `c` = new Command) followed by a `PrbCfgM` re-read.
+///
+/// Observed live on an RTX 5090 behind a USB4/TB5 bridge: `PrbCfg b=0x00100404` (bus master
+/// on, memory decode off, PMCSR D0), so every BAR0 read returned all-ones.
+#[inline(never)]
+fn ensure_memory_decode(ctx: &WddmAdapterContext, snap: Option<PciCfgSnapshot>) {
+    let Some(s) = snap else {
+        return;
+    };
+    if s.command_status == u32::MAX {
+        return;
+    }
+    let old_cmd = (s.command_status & 0xffff) as u16;
+    if (old_cmd & PCI_COMMAND_MEMORY_SPACE) != 0 {
+        return;
+    }
+    let new_cmd = old_cmd | PCI_COMMAND_MEMORY_SPACE;
+    let st = unsafe {
+        write_pci_command(
+            ctx.dxgk_interface.dxgk_cb_write_device_space,
+            ctx.dxgk_interface.device_handle,
+            new_cmd,
+        )
+    };
+    klog::record(
+        b"PrbMemEn",
+        u64::from(st as u32),
+        u64::from(old_cmd),
+        u64::from(new_cmd),
+        0,
+    );
+    let _ = log_pci_cfg(b"PrbCfgM", ctx);
 }
 
 /// Probes BAR0 and, when the GPU answers all-ones (`INSUFFICIENT_RESOURCES` = `0x1a`), records
 /// why and tries to recover instead of failing immediately:
 ///
-/// 1. `PrbCfg`: PCI config snapshot (is the function present, is Memory Space enabled, D-state).
+/// 1. `PrbCfg`: PCI config snapshot (is the function present, is Memory Space enabled, D-state);
+///    if Memory Space Enable is clear, set it (`PrbMemEn`, `PrbCfgM`).
 /// 2. Polls `PMC_BOOT_0` every 50 ms for up to 1 s (`PrbPoll`), then re-probes.
 /// 3. One sanctioned `pci.sys` reset via `try_function_level_reset` (`PrbRst`), BAR0 remap,
 ///    `PrbCfg2` snapshot, final re-probe.
@@ -1689,8 +1729,9 @@ unsafe fn probe_with_recovery(
         Err(_) => {}
     }
 
-    // Step 1: explain the all-ones read.
-    log_pci_cfg(b"PrbCfg", ctx);
+    // Step 1: explain the all-ones read, and re-enable MMIO decoding if it is off.
+    let snap = log_pci_cfg(b"PrbCfg", ctx);
+    ensure_memory_decode(ctx, snap);
 
     // Step 2: give a freshly hot-plugged device time to start decoding MMIO.
     let wait_50ms: i64 = -500_000;
@@ -1727,7 +1768,8 @@ unsafe fn probe_with_recovery(
         return Err(nv_win_abi::NvStatus::INSUFFICIENT_RESOURCES);
     };
     ctx.bar0_map = remapped;
-    log_pci_cfg(b"PrbCfg2", ctx);
+    let snap2 = log_pci_cfg(b"PrbCfg2", ctx);
+    ensure_memory_decode(ctx, snap2);
     ctx.adapter
         .start_with_bars_mmio(bar0, bar1, bar2, &ctx.bar0_map)
 }

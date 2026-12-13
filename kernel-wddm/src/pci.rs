@@ -146,6 +146,50 @@ const DXGK_WHICHSPACE_CONFIG: u32 = 0;
 type DxgkCbReadDeviceSpaceFn =
     unsafe extern "system" fn(Handle, u32, Pvoid, u32, u32, *mut u32) -> NtStatusRaw;
 
+/// `DXGKCB_WRITE_DEVICE_SPACE` (`dispmprt.h`):
+/// `(DeviceHandle, DataType, Buffer, Offset, Length, *BytesWritten) -> NTSTATUS`.
+type DxgkCbWriteDeviceSpaceFn =
+    unsafe extern "system" fn(Handle, u32, Pvoid, u32, u32, *mut u32) -> NtStatusRaw;
+
+/// PCI Command register bit 1: Memory Space Enable (MMIO BAR decoding).
+pub const PCI_COMMAND_MEMORY_SPACE: u16 = 0x0002;
+
+/// Writes the 16-bit PCI Command register (config `+0x04`) through dxgkrnl's
+/// `DxgkCbWriteDeviceSpace`. Only the Command half is written so the Status register's
+/// RW1C error bits are never touched. Returns the NTSTATUS of the write.
+///
+/// # Safety
+/// `write_device_space` must be the `DxgkCbWriteDeviceSpace` pointer from the
+/// `DXGKRNL_INTERFACE` received in `DxgkDdiStartDevice` (or null), and the caller must be at
+/// `PASSIVE_LEVEL`.
+#[inline(never)]
+pub unsafe fn write_pci_command(
+    write_device_space: Pvoid,
+    device_handle: Handle,
+    command: u16,
+) -> NtStatusRaw {
+    if write_device_space.is_null() {
+        return STATUS_NOT_SUPPORTED_RAW;
+    }
+    let write_fn: DxgkCbWriteDeviceSpaceFn = unsafe { core::mem::transmute(write_device_space) };
+    let mut value: u16 = command;
+    let mut bytes_written: u32 = 0;
+    let st = unsafe {
+        write_fn(
+            device_handle,
+            DXGK_WHICHSPACE_CONFIG,
+            (&mut value as *mut u16).cast(),
+            0x04,
+            2,
+            &mut bytes_written,
+        )
+    };
+    if st >= 0 && bytes_written != 2 {
+        return STATUS_NOT_SUPPORTED_RAW;
+    }
+    st
+}
+
 /// Minimal PCI configuration-space snapshot used to explain an all-ones BAR0 probe.
 #[derive(Clone, Copy, Default)]
 pub struct PciCfgSnapshot {
