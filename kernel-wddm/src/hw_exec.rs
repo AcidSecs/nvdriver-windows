@@ -4254,6 +4254,22 @@ impl HwExecManager {
             sub_n = k;
         }
         let mut n = unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) };
+        {
+            // `D3dRd`: node << 32 | fence, GPFIFO VA, count << 32 | entries read, PA/aperture of the VA page.
+            static D3DRD_LOGGED: AtomicU32 = AtomicU32::new(0);
+            if D3DRD_LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
+                let pa = unsafe { self.walk_va_to_pa(ch_idx, gp_va & !0xfff, bar1_pa, bar1_size) }
+                    .map(|(pa, ap)| pa | u64::from(ap) << 60)
+                    .unwrap_or(u64::MAX);
+                klog::record(
+                    b"D3dRd",
+                    u64::from(self.channels[ch_idx].node_ordinal) << 32 | u64::from(fence_id),
+                    gp_va,
+                    u64::from(gp_count) << 32 | n as u64,
+                    pa,
+                );
+            }
+        }
         if ((self.channels[ch_idx].node_ordinal == 3 && n >= 1)
             || (self.channels[ch_idx].node_ordinal == 0 && n >= 4))
             && n < 255

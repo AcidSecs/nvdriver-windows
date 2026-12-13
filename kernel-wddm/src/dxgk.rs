@@ -5243,6 +5243,38 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     // The paging context: its DMA buffer holds the copy-engine methods BuildPagingBuffer wrote for TRANSFER/FILL
     // (page table updates were already done by the CPU there). Run it on the paging channel and wait.
     let ga10x_paging = ch != 0 && ch == PAGING_CTX.load(Ordering::Relaxed) && crate::hw_exec::is_ampere();
+    {
+        // First 64 submissions per driver load: `SubV` ctx, node<<32|fence, dma VA, size<<32|priv size.
+        static SUBV_LOGGED: AtomicU32 = AtomicU32::new(0);
+        if !ga10x_paging && SUBV_LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
+            klog::record(
+                b"SubV",
+                u64::from(ch),
+                u64::from(node_ord) << 32 | u64::from(fence_id),
+                arg.dma_buffer_virtual_address,
+                u64::from(arg.dma_buffer_size) << 32 | u64::from(arg.dma_buffer_umd_private_data_size),
+            );
+            let pn = arg.dma_buffer_private_data_size as usize;
+            if !arg.dma_buffer_private_data.is_null() && pn >= 0x28 {
+                let pd = arg.dma_buffer_private_data.cast::<u8>();
+                let rd = |o: usize| unsafe { core::ptr::read_unaligned(pd.add(o).cast::<u64>()) };
+                // `SubVp`: priv[0x20] (D3D GPFIFO VA), priv[0x08] (off at +0x0c), nonzero u64s from
+                // +0x354 << 32 | first nonzero offset, priv[0x18] (D3D GPFIFO count).
+                let (mut nz, mut first) = (0u64, 0u64);
+                let mut o = 0x354usize;
+                while o + 8 <= pn {
+                    if rd(o) != 0 {
+                        if nz == 0 {
+                            first = o as u64;
+                        }
+                        nz += 1;
+                    }
+                    o += 8;
+                }
+                klog::record(b"SubVp", if pn >= 0x28 { rd(0x20) } else { 0 }, rd(8), nz << 32 | first, rd(0x18));
+            }
+        }
+    }
     if ga10x_paging
         && arg.dma_buffer_size != 0
         && arg.dma_buffer_virtual_address != 0
@@ -5536,7 +5568,42 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt(
     .raw()
 }
 
+/// Escapes logged so far (`Esc` klog lines; first 512 per boot, then failures only).
+static ESC_LOGGED: AtomicU32 = AtomicU32::new(0);
+
 unsafe extern "system" fn dxgk_ddi_escape(
+    miniport_device_context: Pvoid,
+    escape: *const DxgkArgEscape,
+) -> NtStatusRaw {
+    let st = unsafe { dxgk_ddi_escape_inner(miniport_device_context, escape) };
+    if !escape.is_null() {
+        let esc = unsafe { &*escape };
+        let n = esc.private_driver_data_size as usize;
+        let mut w = [0u32; 4]; // escape id (+0x10), RM status (+0x2c), RM cmd (+0x38), word +0x34
+        if !esc.private_driver_data.is_null() && n >= 0x3c {
+            let b = esc.private_driver_data.cast::<u8>();
+            for (i, off) in [0x10usize, 0x2c, 0x38, 0x34].iter().enumerate() {
+                w[i] = unsafe { core::ptr::read_unaligned(b.add(*off).cast::<u32>()) };
+            }
+        }
+        let fail = st != NtStatus::SUCCESS.raw() || (n >= 0x30 && w[1] != 1); // +0x2c = 1: NVL_ESC_STATUS_SUCCESS
+        if ESC_LOGGED.fetch_add(1, Ordering::Relaxed) < 512 || fail {
+            klog::record(
+                if fail { b"EscF" } else { b"Esc" },
+                u64::from(st as u32) << 32 | n as u64,
+                u64::from(w[0]) << 32 | u64::from(w[1]),
+                u64::from(w[2]) << 32 | u64::from(w[3]),
+                0,
+            );
+            if fail {
+                unsafe { klog::flush_to_file() };
+            }
+        }
+    }
+    st
+}
+
+unsafe fn dxgk_ddi_escape_inner(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
 ) -> NtStatusRaw {
