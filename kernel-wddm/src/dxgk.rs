@@ -4132,7 +4132,10 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 while i < count {
                     let src = unsafe { *upd.p_page_table_entries.add(if repeat { 0 } else { i }) };
                     let valid = (src.flags & 1) != 0 && (src.flags & 2) == 0;
-                    let cached = (src.flags & 4) != 0 || ((src.flags >> 5) & 0x1f) == 1;
+                    // GA10x: system memory is never cached in the GPU L2 (VOL), as nouveau maps host memory: CPU writes
+                    // do not reach L2 lines, so a reused push buffer ran stale bytes and the copy engines hung (13 Dec).
+                    let cached = ((src.flags >> 5) & 0x1f) == 1
+                        || ((src.flags & 4) != 0 && !crate::hw_exec::is_ampere());
                     let ro = (src.flags & 8) != 0;
                     let seg = ((src.flags >> 5) & 0x1f) as u32;
                     let ap = if seg == 1 {

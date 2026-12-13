@@ -513,6 +513,11 @@ const VRAM_PT_COPY_CHANNEL: bool = false;
 /// 2 KERNEL) for the copy test channel. nouveau allocates its channels as USER or ADMIN, never KERNEL.
 /// ADMIN (1) tried 13 Dec: same RAMFC, copy engine still blocks.
 const COPY_CHANNEL_PRIVILEGE: u32 = 2;
+/// engine-selftest: run `probe_gsp_ce` (GSP-RM's own copy channel state + a VRAM alloc/free) before and after the
+/// copy semaphore tests.
+const CE_PROBE_GSP: bool = false;
+/// engine-selftest: busy-wait this long before each copy semaphore test.
+const CE_TEST_GAP_US: u64 = 0;
 const CLASS_AMPERE_COMPUTE_B: u32 = 0xc7c0;
 const CLASS_AMPERE_B: u32 = 0xc797;
 const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
@@ -823,11 +828,11 @@ impl HwExecManager {
         fill_invalid_pdes_4k(&mut kmd_pd0, true);
 
         // Wire PD4[0] -> PD3
-        if let Ok(pde4) = mmu_pde(pd3.phys_addr(), Aperture::SystemCoherent, false) {
+        if let Ok(pde4) = mmu_pde(pd3.phys_addr(), Aperture::SystemCoherent, is_ampere()) {
             unsafe { ptr::write_volatile(pd4.as_mut_ptr().cast::<u64>(), pde4) };
         }
         // Wire KMD_PD1[511] -> KMD_PD0
-        if let Ok(pde1) = mmu_pde(kmd_pd0.phys_addr(), Aperture::SystemCoherent, false) {
+        if let Ok(pde1) = mmu_pde(kmd_pd0.phys_addr(), Aperture::SystemCoherent, is_ampere()) {
             unsafe {
                 ptr::write_volatile(kmd_pd1.as_mut_ptr().cast::<u64>().add(KMD_PD1_INDEX), pde1);
             }
@@ -835,7 +840,7 @@ impl HwExecManager {
         // Wire KMD_PD0[255] -> KMD_PT (SMALL 4K half)
         if let Ok([lo, hi]) = mmu_dual_pde0(
             None,
-            Some((kmd_pt.phys_addr(), Aperture::SystemCoherent, false)),
+            Some((kmd_pt.phys_addr(), Aperture::SystemCoherent, is_ampere())),
         ) {
             unsafe {
                 let p0 = kmd_pd0.as_mut_ptr().cast::<u64>().add(KMD_PD0_INDEX * 2);
@@ -870,7 +875,7 @@ impl HwExecManager {
             return;
         };
         if let Some(ref kmd_pd1) = self.vaspaces[idx].kmd_pd1_dma {
-            if let Ok(pde) = mmu_pde(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false) {
+            if let Ok(pde) = mmu_pde(kmd_pd1.phys_addr(), Aperture::SystemCoherent, is_ampere()) {
                 unsafe {
                     ptr::write_volatile(pd2_cpu.cast::<u64>().add(KMD_PD2_INDEX), pde);
                 }
@@ -895,7 +900,9 @@ impl HwExecManager {
                     address: pa,
                     aperture: Aperture::SystemCoherent,
                     protection: Protection::ReadWriteAtomic,
-                    cached: true,
+                    // GA10x: system memory uncached in L2 (VOL), as nouveau maps host memory; else a re-used push buffer
+                    // slot runs stale bytes from L2 (copy engine "hang", 13 Dec).
+                    cached: !is_ampere(),
                     access_counters_disabled: true,
                 },
                 6, // NV_MMU_PTE_KIND_GENERIC_MEMORY
@@ -935,7 +942,7 @@ impl HwExecManager {
                 let pt_pa = pt.phys_addr();
                 if let Some(ref mut pd0) = self.vaspaces[va_idx].kmd_pd0_dma {
                     if let Ok([lo, hi]) =
-                        mmu_dual_pde0(None, Some((pt_pa, Aperture::SystemCoherent, false)))
+                        mmu_dual_pde0(None, Some((pt_pa, Aperture::SystemCoherent, is_ampere())))
                     {
                         unsafe {
                             let dst = pd0.as_mut_ptr().cast::<u64>().add(pd0_idx * 2);
@@ -953,7 +960,7 @@ impl HwExecManager {
                         address: phys_base + (p as u64) * K4,
                         aperture: Aperture::SystemCoherent,
                         protection: Protection::ReadWriteAtomic,
-                        cached: true,
+                        cached: !is_ampere(),
                         access_counters_disabled: true,
                     },
                     6,
@@ -1892,7 +1899,7 @@ impl HwExecManager {
         let idx = unsafe { self.get_or_create_vaspace(root_pd2_pa)? };
         // Always refresh PD3[0] -> WDDM's root PD2
         if let Some(ref mut pd3) = self.vaspaces[idx].pd3_dma {
-            if let Ok(pde3) = mmu_pde(root_pd2_pa, root_ap, false) {
+            if let Ok(pde3) = mmu_pde(root_pd2_pa, root_ap, is_ampere() && !matches!(root_ap, Aperture::Video)) {
                 unsafe { ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3) };
                 fence(Ordering::SeqCst);
             }
@@ -2093,7 +2100,7 @@ impl HwExecManager {
         let rpd2 = self.vaspaces[va_idx].root_pd2_pa;
         if rpd2 != 0 {
             if let Some(ref kmd_pd1) = self.vaspaces[va_idx].kmd_pd1_dma {
-                if let Ok(pde) = mmu_pde(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false) {
+                if let Ok(pde) = mmu_pde(kmd_pd1.phys_addr(), Aperture::SystemCoherent, is_ampere()) {
                     let rp = unsafe {
                         crate::nt::MmMapIoSpaceEx(rpd2, 0x1000, crate::nt::PAGE_READWRITE)
                     };
@@ -2986,6 +2993,73 @@ impl HwExecManager {
     /// release by the copy engine (no flush, then with a flush), or by compute and 3D on a GR channel.
     /// Logs `HwEngT` (variant, value read back, fence, GP_GET) and stops at the first one that does not finish.
     #[inline(never)]
+    /// engine-selftest probe: is GSP-RM's own channel on copy engine `lce` (chid 0) still working?
+    /// `GspCe` (phase): USERD GP_GET << 32 | GP_PUT, RAMFC GP_GET << 32 | GP_PUT, channel RAM word, instance pa.
+    /// Then GSP-RM allocates and frees 4 MiB of video memory (NV01_MEMORY_LOCAL_USER; freed memory is scrubbed
+    /// with its copy channel), 100 ms pass and the state is logged again (phase + 1). `GspCeM`: alloc, free status.
+    #[inline(never)]
+    unsafe fn probe_gsp_ce(&mut self, gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0, lce: u32, phase: u64) {
+        let Some((inst, _, userd, _)) = find_rl_chan(bar0, lce, 0) else {
+            klog::record(b"GspCe", phase, 0, 0, 0);
+            return;
+        };
+        let rl = {
+            let rows = (bar0.read32(0x0002_24fc) >> 20).min(256);
+            let (mut n, mut ty, mut ins, mut r, mut f) = (0u32, u32::MAX, 0u32, 0u32, 0u32);
+            for i in 0..rows {
+                let d = bar0.read32(0x0002_2800 + i * 4);
+                if d == 0 && n == 0 {
+                    continue;
+                }
+                match n {
+                    0 => {
+                        ty = (d >> 24) & 0x3f;
+                        ins = (d >> 16) & 0xf;
+                    }
+                    2 => r = d & 0x00ff_fc00,
+                    _ => {}
+                }
+                n += 1;
+                if d & 0x8000_0000 != 0 {
+                    continue;
+                }
+                if ty == 0x13 && ins == lce && r != 0 {
+                    f = r;
+                    break;
+                }
+                (n, ty, r) = (0, u32::MAX, 0);
+            }
+            f
+        };
+        let state = |bar0: &mut MappedBar0, ph: u64| {
+            let u = vram_read64(bar0, userd + 0x88);
+            let gp_put = vram_read64(bar0, inst) & 0xffff_ffff;
+            let gp_get = vram_read64(bar0, inst + 0x10) >> 32;
+            let chram = if rl != 0 {
+                let base = bar0.read32(rl + 4) & !0xf;
+                u64::from(bar0.read32(base))
+            } else {
+                0
+            };
+            klog::record(b"GspCe", ph, (u & 0xffff_ffff) << 32 | u >> 32, gp_get << 32 | gp_put, chram << 40 | inst);
+        };
+        state(bar0, phase);
+        let (c, d) = (gsp.static_info.internal_client, gsp.static_info.internal_device);
+        let h = self.alloc_rm_handle();
+        zero_slice(&mut self.rpc_buf[..0x80]);
+        // attr = LOCATION_VIDMEM (26:25 = 0) | PHYSICALITY_CONTIGUOUS (28:27 = 2); size 4 MiB.
+        self.rpc_buf[0x18..0x1c].copy_from_slice(&(2u32 << 27).to_le_bytes());
+        self.rpc_buf[0x40..0x48].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        let ra = gsp.forward_rm_alloc_live(bar0, c, d, h, 0x40, &mut self.rpc_buf[..0x80]);
+        let sa = ra.map_or_else(|e| e.0, |v| v.0);
+        let off = u64::from_le_bytes(self.rpc_buf[0x50..0x58].try_into().unwrap_or([0; 8]));
+        let sf = if sa == 0 { gsp.forward_rm_free_live(bar0, c, d, h).map_or_else(|e| e.0, |v| v.0) } else { u32::MAX };
+        klog::record(b"GspCeM", phase, u64::from(sa), u64::from(sf), off);
+        let t0 = now_us();
+        while now_us().saturating_sub(t0) < 100_000 {}
+        state(bar0, phase + 1);
+    }
+
     unsafe fn engine_self_test(
         &mut self,
         gsp: &mut GspRuntimeSession,
@@ -3006,6 +3080,9 @@ impl HwExecManager {
         let target = self.channels[ch_idx].sem_va + SEM_OFF as u64;
         if !gr {
             self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
+            if CE_PROBE_GSP {
+                unsafe { self.probe_gsp_ce(gsp, bar0, engine_type - ENGINE_COPY0, 0x10) };
+            }
         }
         // Copy engine: the semaphore-only launches below come first (`HwEngT`), the copy bisect after them.
         // Engine gating forced off for the copy-engine tests: ENG_CLK 1:0 and BLK_CLK 3:2 = RUN (0) in the 11
@@ -3053,14 +3130,16 @@ impl HwExecManager {
             let (Some(pb), Some(sem)) = (ch.fence_pb_dma.as_mut(), ch.sem_dma.as_mut()) else {
                 return;
             };
-            let pb_ptr = unsafe { pb.as_mut_ptr().add(PB_OFF).cast::<u32>() };
+            // Each test its own 32-byte slot: the GPU can keep an earlier test's push buffer bytes cached.
+            let pb_slot = PB_OFF + (i % 4) * 0x20;
+            let pb_ptr = unsafe { pb.as_mut_ptr().add(pb_slot).cast::<u32>() };
             let sem_ptr = unsafe { sem.as_mut_ptr().add(SEM_OFF).cast::<u32>() };
             unsafe { ptr::write_volatile(sem_ptr, 0) };
             for (k, &w) in words[..n].iter().enumerate() {
                 unsafe { ptr::write_volatile(pb_ptr.add(k), w) };
             }
             fence(Ordering::SeqCst);
-            let pb_va = ch.fence_pb_va + PB_OFF as u64;
+            let pb_va = ch.fence_pb_va + pb_slot as u64;
             let Ok(gp) = GpEntry::encode(
                 HostFormat::Hopper { segment_base: 0 },
                 pb_va,
@@ -3070,9 +3149,23 @@ impl HwExecManager {
                 return;
             };
             let fence_id = 0x55ab + i as u32;
+            if !gr && CE_TEST_GAP_US != 0 {
+                let t0 = now_us();
+                while now_us().saturating_sub(t0) < CE_TEST_GAP_US {}
+            }
             let (sv, gg, _) =
                 unsafe { self.submit_and_wait(bar0, ch_idx, &[gp.0], fence_id, 100_000) };
             let got = unsafe { ptr::read_volatile(sem_ptr) };
+            if !gr {
+                // `HwEngL`: the semaphore again 1, 10 and 100 ms after the fence (does the copy engine write late?).
+                let mut late = [0u64; 3];
+                for (k, us) in [1_000u64, 10_000, 100_000].into_iter().enumerate() {
+                    let t0 = now_us();
+                    while now_us().saturating_sub(t0) < us {}
+                    late[k] = u64::from(unsafe { ptr::read_volatile(sem_ptr) });
+                }
+                klog::record(b"HwEngL", i as u64, late[0], late[1], late[2]);
+            }
             klog::record(
                 b"HwEngT",
                 u64::from(engine_type) << 32 | u64::from(ctl),
@@ -3084,6 +3177,9 @@ impl HwExecManager {
                 if !gr {
                     log_gate_state(bar0, b"GtHung", false);
                     self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
+                    if CE_PROBE_GSP {
+                        unsafe { self.probe_gsp_ce(gsp, bar0, engine_type - ENGINE_COPY0, 0x20) };
+                    }
                 }
                 // The copy engines GSP-RM has and what each can do (`CE_GET_ALL_CAPS`).
                 zero_slice(&mut self.rpc_buf[..0x88]);
