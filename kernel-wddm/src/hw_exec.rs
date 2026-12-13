@@ -305,7 +305,7 @@ pub fn log_bar2_walk(bar0: &mut MappedBar0, va: u64) {
 /// ENGINE_STATUS +0x200 + 0x40 e, +0x224 + 0x40 e, runlist interrupts +0x100); then each PBDMA that has an
 /// interrupt or is busy (`HgPbd`: id, INTR_0 0x40108, INTR_1 0x40148, CHID 0x40120 << 32 | STATUS 0x4015c).
 #[inline(never)]
-pub fn log_fifo_state(bar0: &MappedBar0) {
+pub fn log_fifo_state(bar0: &mut MappedBar0) {
     if !is_ampere() {
         return;
     }
@@ -362,6 +362,21 @@ pub fn log_fifo_state(bar0: &MappedBar0) {
                     r(0x220 + e) << 32 | r(0x004),
                     r(0x000) << 32 | r(0x008),
                 );
+                // The runlist RM submitted (`HgRlB`: SUBMIT_BASE_LO 0x80 (TARGET 1:0, PTR 31:12), BASE_HI 0x84,
+                // SUBMIT 0x88 (LENGTH 15:0, OFFSET 31:16)), then each 16-byte entry (`HgRlE`, dev_ram.ref
+                // NV_RAMRL_ENTRY: TSG = word0 bit 0, TIMESLICE_SCALE 19:16, TIMEOUT 31:24, LENGTH word1, TSGID word2;
+                // channel = USERD target 7:6 / ptr word0 31:8 + word1, INST target 5:4, CHID word2 11:0, inst
+                // ptr word2 31:12 + word3) while it is in video memory (read through PRAMIN).
+                let (blo, bhi, sub) = (bar0.read32(rl + 0x80), bar0.read32(rl + 0x84), bar0.read32(rl + 0x88));
+                let base = u64::from(bhi & 0xff) << 32 | u64::from(blo & 0xffff_f000);
+                klog::record(b"HgRlB", u64::from(ty << 8 | inst), u64::from(blo), u64::from(bhi), u64::from(sub));
+                if blo & 3 == 0 && base != 0 {
+                    for k in 0..u64::from(sub & 0xffff).min(8) {
+                        let lo = vram_read64(bar0, base + k * 16);
+                        let hi = vram_read64(bar0, base + k * 16 + 8);
+                        klog::record(b"HgRlE", u64::from(ty << 8 | inst) << 32 | k, lo, hi, base + k * 16);
+                    }
+                }
                 let ch = bar0.read32(rl + 0x004) & 0xffff_fff0;
                 if ch != 0 && ch != 0xbadf_5040 & 0xffff_fff0 {
                     let c = |i: u32| u64::from(bar0.read32(ch + i * 4));
