@@ -104,6 +104,8 @@ const CTRL_TSG_PROMOTE_METHOD_BUFFERS: u32 = 0xa06c_010a;
 /// `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (u32).
 const CTRL_CE_GET_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
 const CTRL_CHAN_GPFIFO_SCHEDULE: u32 = 0xa06f_0103;
+/// `NVA06F_CTRL_CMD_BIND` (engineType u32): ties a channel to its engine (nouveau `r535_chan_ramfc_write`).
+const CTRL_CHAN_BIND: u32 = 0xa06f_0104;
 const CTRL_CHAN_STOP_CHANNEL: u32 = 0xa06f_0112;
 const CTRL_CHAN_GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
 
@@ -242,6 +244,72 @@ fn vram_zero_page(bar0: &mut MappedBar0, pa: u64) {
     }
     let _ = bar0.read32(base);
     bar0.write32(0x1700, old);
+}
+
+/// GA10x: logs host state for a hang, register layout from nouveau `ga100` (`top`, `fifo`): for GR and each copy
+/// engine in the device info (0x22800), its runlist's engine status (`HgEng`: type << 8 | instance, runlist base,
+/// ENGINE_STATUS +0x200 + 0x40 e, +0x224 + 0x40 e, runlist interrupts +0x100); then each PBDMA that has an
+/// interrupt or is busy (`HgPbd`: id, INTR_0 0x40108, INTR_1 0x40148, CHID 0x40120 << 32 | STATUS 0x4015c).
+#[inline(never)]
+pub fn log_fifo_state(bar0: &MappedBar0) {
+    if !is_ampere() {
+        return;
+    }
+    let rows = (bar0.read32(0x0002_24fc) >> 20).min(256);
+    let (mut n, mut ty, mut inst, mut rl, mut eng) = (0u32, u32::MAX, 0u32, 0u32, 0u32);
+    for i in 0..rows {
+        let d = bar0.read32(0x0002_2800 + i * 4);
+        if d == 0 && n == 0 {
+            continue;
+        }
+        match n {
+            0 => {
+                ty = (d >> 24) & 0x3f;
+                inst = (d >> 16) & 0xf;
+            }
+            2 => {
+                rl = d & 0x00ff_fc00;
+                eng = d & 3;
+            }
+            _ => {}
+        }
+        n += 1;
+        if d & 0x8000_0000 != 0 {
+            continue;
+        }
+        if (ty == 0 || ty == 0x13) && rl != 0 {
+            klog::record(
+                b"HgEng",
+                u64::from(ty << 8 | inst),
+                u64::from(rl),
+                u64::from(bar0.read32(rl + 0x200 + eng * 0x40)) << 32
+                    | u64::from(bar0.read32(rl + 0x224 + eng * 0x40)),
+                u64::from(bar0.read32(rl + 0x100)),
+            );
+        }
+        (n, ty, rl, eng) = (0, u32::MAX, 0, 0);
+    }
+    for id in 0..16u32 {
+        let b = 0x0004_0000 + id * 0x800;
+        let (i0, i1, st) = (bar0.read32(b + 0x108), bar0.read32(b + 0x148), bar0.read32(b + 0x15c));
+        if i0 == 0xbadf_5040 || (i0 == 0 && i1 == 0 && st & 0xe000 == 0) {
+            continue;
+        }
+        klog::record(
+            b"HgPbd",
+            u64::from(id),
+            u64::from(i0),
+            u64::from(i1),
+            u64::from(bar0.read32(b + 0x120)) << 32 | u64::from(st),
+        );
+        if st & 0xe000 != 0 && i0 != 0xbadf_1100 {
+            // The whole busy PBDMA, 0x000..0x210: offset, then six words as three pairs (`HgPbR`).
+            for o in (0..0x210u32).step_by(0x18) {
+                let w = |k: u32| u64::from(bar0.read32(b + o + k * 4));
+                klog::record(b"HgPbR", u64::from(o), w(0) << 32 | w(1), w(2) << 32 | w(3), w(4) << 32 | w(5));
+            }
+        }
+    }
 }
 
 /// GA10x (not GA100) classes: upstream nvdriver `chip_arch.rs` `PrimaryClasses` (Ampere, impl != 0).
@@ -426,6 +494,8 @@ pub struct HwExecManager {
     pub rpc_buf: [u8; 0x1000],
     /// Off-stack scratch buffer for D3D12 GPU-resident GPFIFO entries.
     pub d3d_gp_scratch: [u64; 256],
+    /// engine-selftest: the KMD fence leaves out RELEASE_WFI (false = normal fence).
+    pub fence_no_wfi: bool,
 }
 
 #[inline(never)]
@@ -1995,6 +2065,25 @@ impl HwExecManager {
             klog::record(b"HwEng", u64::from(chan_h), 0, 0, u64::from(s_ce));
         }
 
+        // 3b. GA10x copy channels: bind the channel to its engine before scheduling, as nouveau does on GSP-RM.
+        if is_ampere() && engine_type != ENGINE_GR0 {
+            self.rpc_buf[..4].copy_from_slice(&engine_type.to_le_bytes());
+            let r_bind = gsp.forward_rm_control_obj_live(
+                bar0,
+                client,
+                chan_h,
+                CTRL_CHAN_BIND,
+                &mut self.rpc_buf[..4],
+            );
+            klog::record(
+                b"HwBind",
+                u64::from(chan_h),
+                u64::from(engine_type),
+                u64::from(r_bind.map_or_else(|e| e.0, |v| v.0)),
+                0,
+            );
+        }
+
         // 4. Schedule TSG & Channel (`bEnable = 1`).
         self.rpc_buf[0] = 1;
         self.rpc_buf[1] = 0;
@@ -2259,7 +2348,7 @@ impl HwExecManager {
 
     /// Logs the copy engines' shared registers, one logical engine's and the channel's instance block (0x200..0x2c0), eight words a line.
     #[inline(never)]
-    fn log_ce_regs(&self, bar0: &MappedBar0, ch_idx: usize, lce: u32) {
+    fn log_ce_regs(&self, bar0: &mut MappedBar0, ch_idx: usize, lce: u32) {
         let line = |tag: &[u8], w: &dyn Fn(u32) -> u32| {
             let q = |i: u32| u64::from(w(i + 1)) << 32 | u64::from(w(i));
             klog::record(tag, q(0), q(2), q(4), q(6));
@@ -2267,10 +2356,36 @@ impl HwExecManager {
         for r in 0..4u32 {
             line(b"CeTop", &|i| bar0.read32(0x0010_4000 + r * 0x20 + i * 4));
         }
+        // dev_ce.ref (ga102): PCE2LCE_CONFIG(0..5) 0x104100, GRCE_CONFIG(0..1) 0x1041c0, then
+        // PCE_PIPESTATUS(4), (5) at 0x105058 + 0xc0 i, LCE_STATUS / BIND_STATUS of LCE 0..4.
+        line(b"CeMap", &|i| match i {
+            0..=5 => bar0.read32(0x0010_4100 + i * 4),
+            _ => bar0.read32(0x0010_41c0 + (i - 6) * 4),
+        });
+        line(b"CeMap2", &|i| match i {
+            0 | 1 => bar0.read32(0x0010_5058 + (4 + i) * 0xc0),
+            2..=6 => bar0.read32(0x0010_4404 + (i - 2) * 0x80),
+            _ => bar0.read32(0x0010_4400 + lce * 0x80),
+        });
         for r in 0..4u32 {
             line(b"CeLce", &|i| {
                 bar0.read32(0x0010_4400 + lce * 0x80 + r * 0x20 + i * 4)
             });
+        }
+        if cfg!(feature = "engine-selftest") {
+            // the instance block is in VRAM under this feature: 0x000..0x2ff through PRAMIN (`CeVin`)
+            let pa = 0x2_0000_0000u64 + ch_idx as u64 * 0x1000;
+            let mut w = [0u32; 0xc0];
+            let old = bar0.read32(0x1700);
+            bar0.write32(0x1700, (pa >> 16) as u32);
+            let _ = bar0.read32(0x1700);
+            for (i, v) in w.iter_mut().enumerate() {
+                *v = bar0.read32(0x0070_0000 + (pa & 0xffff) as u32 + i as u32 * 4);
+            }
+            bar0.write32(0x1700, old);
+            for r in 0..24u32 {
+                line(b"CeVin", &|i| w[(r * 8 + i) as usize]);
+            }
         }
         if let Some(ref m) = self.channels[ch_idx].instance_dma {
             for r in 0..6u32 {
@@ -2285,8 +2400,11 @@ impl HwExecManager {
         }
     }
 
-    /// Copy engine: 16 bytes copied inside the semaphore page, first by physical address (`HwCeCp` 0), then by
-    /// GPU virtual address (1). No semaphore, no flush. Returns whether both arrived.
+    /// Copy engine bisect, each test its own submission (`HwCeCp` t): 0 and 1 VRAM to VRAM by physical address (filled
+    /// and read back through PRAMIN, which goes through the L2: no flush needed), 2 system memory by physical address
+    /// with FLUSH_ENABLE, all with a fence without RELEASE_WFI (does the host get past the launch?), then 3 system
+    /// memory by GPU virtual address with FLUSH_ENABLE and the normal fence. Each copy is polled for up to 500 ms. Logged per test: engine << 32 | t, dst words 0 and 3, fence value, GP_GET | copied << 32.
+    /// Returns whether all copied.
     #[inline(never)]
     unsafe fn ce_copy_tests(
         &mut self,
@@ -2296,31 +2414,57 @@ impl HwExecManager {
     ) -> bool {
         const PB_OFF: usize = 0xF80;
         const SRC: usize = 0x200;
-        for t in 0..2u32 {
+        let vram = 0x2_0000_8000u64 + (ch_idx as u64) * 0x1000;
+        let pramin = |bar0: &mut MappedBar0, o: u64, w: Option<u32>| -> u32 {
+            let old = bar0.read32(0x1700);
+            bar0.write32(0x1700, ((vram + o) >> 16) as u32);
+            let _ = bar0.read32(0x1700);
+            let at = 0x0070_0000 + ((vram + o) & 0xffff) as u32;
+            if let Some(v) = w {
+                bar0.write32(at, v);
+            }
+            let v = bar0.read32(at);
+            bar0.write32(0x1700, old);
+            v
+        };
+        let mut all = true;
+        for t in 0..4u32 {
             let dst = 0x300 + 0x40 * t as usize;
             let ch = &mut self.channels[ch_idx];
             let (Some(pb), Some(sem)) = (ch.fence_pb_dma.as_mut(), ch.sem_dma.as_mut()) else {
                 return false;
             };
-            let base = if t == 0 { sem.phys_addr() } else { ch.sem_va };
+            let base = match t {
+                0 | 1 => vram,
+                3 => ch.sem_va,
+                _ => sem.phys_addr(),
+            };
             let page = sem.as_mut_ptr();
-            for k in 0..4 {
-                unsafe {
-                    ptr::write_volatile(
-                        page.add(SRC + 4 * k).cast::<u32>(),
-                        0xc0de_0000 | (t << 8) | k as u32,
-                    );
-                    ptr::write_volatile(page.add(dst + 4 * k).cast::<u32>(), 0);
+
+
+            for k in 0..4u32 {
+                let v = 0xc0de_0000 | (t << 8) | k;
+                if t < 2 {
+                    pramin(bar0, SRC as u64 + 4 * u64::from(k), Some(v));
+                    pramin(bar0, dst as u64 + 4 * u64::from(k), Some(0));
+                } else {
+                    unsafe {
+                        ptr::write_volatile(page.add(SRC + 4 * k as usize).cast::<u32>(), v);
+                        ptr::write_volatile(page.add(dst + 4 * k as usize).cast::<u32>(), 0);
+                    }
                 }
             }
             let (src_va, dst_va) = (base + SRC as u64, base + dst as u64);
-            // 0x260/0x264: SRC/DST_PHYS_MODE (1 = coherent system memory); 0x400..0x40c: OFFSET_IN/OUT;
+            // 0x260/0x264: SRC/DST_PHYS_MODE (0 = local FB, 1 = coherent system memory); 0x400..0x40c: OFFSET_IN/OUT;
             // 0x418: LINE_LENGTH_IN; 0x300: LAUNCH_DMA = NON_PIPELINED | SRC/DST PITCH (| SRC/DST PHYSICAL).
-            let launch = 2 | 1 << 7 | 1 << 8 | if t == 0 { 1 << 12 | 1 << 13 } else { 0 };
+            let target = if t < 2 { 0 } else { 1 };
+            // FLUSH_ENABLE (bit 2): without it the written lines can stay in the GPU L2 after the launch.
+            let flush = if t < 2 { 0 } else { 1 << 2 };
+            let launch = 2 | flush | 1 << 7 | 1 << 8 | if t != 3 { 1 << 12 | 1 << 13 } else { 0 };
             let words = [
                 0x2002_8098,
-                1,
-                1,
+                target,
+                target,
                 0x2004_8100,
                 (src_va >> 32) as u32,
                 src_va as u32,
@@ -2345,25 +2489,44 @@ impl HwExecManager {
                 return false;
             };
             let fence_id = 0x55b0 + t;
+            self.fence_no_wfi = t < 3;
             let (sv, gg, _) =
                 unsafe { self.submit_and_wait(bar0, ch_idx, &[gp.0], fence_id, 100_000) };
-            let Some(sem) = self.channels[ch_idx].sem_dma.as_ref() else {
-                return false;
-            };
-            let rd = |o: usize| unsafe { ptr::read_volatile(sem.as_ptr().add(o).cast::<u32>()) };
-            let ok = (0..4).all(|k| rd(dst + 4 * k) == rd(SRC + 4 * k));
+            self.fence_no_wfi = false;
+            // the copy may land after a fence that does not wait for the engine: give it 20 ms
+            let start = now_us();
+            let (mut d0, mut d3, mut ok) = (0u32, 0u32, false);
+            while now_us().saturating_sub(start) < 500_000 {
+                let rd = |bar0: &mut MappedBar0, o: usize| -> u32 {
+                    if t < 2 {
+                        pramin(bar0, o as u64, None)
+                    } else {
+                        let Some(sem) = self.channels[ch_idx].sem_dma.as_ref() else {
+                            return 0;
+                        };
+                        unsafe { ptr::read_volatile(sem.as_ptr().add(o).cast::<u32>()) }
+                    }
+                };
+                d0 = rd(bar0, dst);
+                d3 = rd(bar0, dst + 12);
+                ok = (0..4).all(|k| rd(bar0, dst + 4 * k) == rd(bar0, SRC + 4 * k));
+                if ok {
+                    break;
+                }
+            }
             klog::record(
                 b"HwCeCp",
                 u64::from(engine_type) << 32 | u64::from(t),
-                u64::from(rd(dst)) | u64::from(rd(dst + 12)) << 32,
+                u64::from(d0) | u64::from(d3) << 32,
                 sv,
                 u64::from(gg) | u64::from(ok) << 32,
             );
-            if sv != u64::from(fence_id) || !ok {
+            all &= ok;
+            if sv != u64::from(fence_id) {
                 return false;
             }
         }
-        true
+        all
     }
 
     /// GA10x: work that reaches the engine itself (the `0x55aa` self-test only uses the host): a semaphore
@@ -2393,6 +2556,8 @@ impl HwExecManager {
         }
         if !gr && !unsafe { self.ce_copy_tests(bar0, ch_idx, engine_type) } {
             self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
+            log_fifo_state(bar0);
+            gsp.drain_events_to_klog(bar0);
             return;
         }
         // (first header, control word): the report semaphore's D word on GR, LAUNCH_DMA on a copy engine.
@@ -2554,7 +2719,11 @@ impl HwExecManager {
             ptr::write_volatile(pb_ptr.add(2), (ch.sem_va >> 32) as u32);
             ptr::write_volatile(pb_ptr.add(3), fence_id);
             ptr::write_volatile(pb_ptr.add(4), 0);
-            ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
+            // SEM_EXECUTE: RELEASE, RELEASE_WFI (bit 20, left out under `fence_no_wfi`), 64-bit payload.
+            ptr::write_volatile(
+                pb_ptr.add(5),
+                if self.fence_no_wfi { 0x0100_0001 } else { 0x0110_0001 },
+            );
             ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
             ptr::write_volatile(pb_ptr.add(7), 0);
         }
@@ -3272,6 +3441,7 @@ impl HwExecManager {
             };
         }
         if is_ampere() {
+            log_fifo_state(bar0);
             // `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_{ADDR,INST,INFO,STATUS}` (read only).
             let mut f = [0u32; 6];
             for (i, d) in f.iter_mut().enumerate() {

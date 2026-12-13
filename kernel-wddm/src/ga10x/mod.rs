@@ -212,7 +212,35 @@ impl Ga10xLive {
         if self.gsp.is_null() {
             return 0;
         }
-        unsafe { &mut *self.gsp }.drain_events()
+        let g = unsafe { &mut *self.gsp };
+        // Nothing on Windows consumes GSP-RM's posted (client notifier) events: empty the ring here, or once it
+        // holds 256 the drain stops reading the queue for good and RC / Xid / fault events are never seen.
+        let (mut total, mut posted) = (0usize, 0u32);
+        for _ in 0..8 {
+            let n = g.drain_events();
+            total += n;
+            let mut popped = 0u32;
+            while let Some(ev) = g.take_posted_event() {
+                if posted < 4 {
+                    klog::record(
+                        b"G10post",
+                        u64::from(ev.event),
+                        u64::from(ev.notify_index),
+                        u64::from(ev.data),
+                        u64::from(ev.status),
+                    );
+                }
+                popped += 1;
+                posted += 1;
+            }
+            if n == 0 && popped == 0 {
+                break;
+            }
+        }
+        if total != 0 || posted != 0 {
+            klog::record(b"G10drn", total as u64, u64::from(posted), 0, 0);
+        }
+        total
     }
 
     /// Whether GSP-RM uses the 6xx (GMCAPI) queues.
