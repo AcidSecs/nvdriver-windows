@@ -9,6 +9,9 @@ use crate::admin::{
     hook_major_functions, set_active_adapter_ctx,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use nv_win_core::gpu::submit_fence::{
+    self, fence_after, raise_watermark, DeferredCompletion, PendingPreemption,
+};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -3219,13 +3222,6 @@ static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; 8] = [
 static DEFERRED_DONE_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static DEFERRED_DONE_ENG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static DEFERRED_DONE_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// Minimum age of a deferred completion before the poller reports it.
-const DEFERRED_DONE_MIN_AGE_US: u64 = 100;
-
-#[inline]
-fn fence_after(a: u32, b: u32) -> bool {
-    a != b && a.wrapping_sub(b) < 0x8000_0000
-}
 
 /// Records a completion observed inside a submit DDI; reported later by the poller.
 #[inline(never)]
@@ -3237,44 +3233,38 @@ fn defer_dma_completed(fence_id: u32, node_ordinal: u32, engine_ordinal: u32) {
     let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     DEFERRED_DONE_ENG[node].store(engine_ordinal, Ordering::Release);
     DEFERRED_DONE_US[node].store(now_us, Ordering::Release);
-    let mut cur = DEFERRED_DONE_FENCE[node].load(Ordering::Acquire);
-    while cur == 0 || fence_after(fence_id, cur) {
-        match DEFERRED_DONE_FENCE[node].compare_exchange(
-            cur,
-            fence_id,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+    raise_node_watermark(&DEFERRED_DONE_FENCE[node], fence_id);
+}
+
+/// Raises a per-node fence watermark to `fence_id` unless it is already at or after it.
+fn raise_node_watermark(mark: &AtomicU32, fence_id: u32) {
+    let mut cur = mark.load(Ordering::Acquire);
+    while let Some(new) = raise_watermark(cur, fence_id) {
+        match mark.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => break,
             Err(v) => cur = v,
         }
     }
 }
 
-/// Poller side: reports deferred completions older than `DEFERRED_DONE_MIN_AGE_US`.
+/// Poller side: reports deferred completions older than `submit_fence::DEFERRED_DONE_MIN_AGE_US`.
 /// Returns true while any deferred completion is still waiting to be reported.
 unsafe fn flush_deferred_completions(ctx: &WddmAdapterContext, now_us: u64) -> bool {
     let mut pending = false;
     for node in 0..DEFERRED_DONE_FENCE.len() {
         let fence = DEFERRED_DONE_FENCE[node].load(Ordering::Acquire);
-        if fence == 0 {
-            continue;
-        }
         let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-        if !fence_after(fence, prev) {
-            continue;
-        }
         let stamp = DEFERRED_DONE_US[node].load(Ordering::Acquire);
         let allowed = reportable_fence(node as u32, fence, now_us);
-        if now_us.saturating_sub(stamp) < DEFERRED_DONE_MIN_AGE_US || !fence_after(allowed, prev) {
-            pending = true;
-            continue;
-        }
-        let eng = DEFERRED_DONE_ENG[node].load(Ordering::Acquire);
-        STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
-        unsafe { notify_dma_completed_sync(ctx, allowed, node as u32, eng) };
-        if allowed != fence {
-            pending = true;
+        match submit_fence::deferred_completion(fence, stamp, prev, allowed, now_us) {
+            DeferredCompletion::Nothing => {}
+            DeferredCompletion::Wait => pending = true,
+            DeferredCompletion::Report { fence, more } => {
+                let eng = DEFERRED_DONE_ENG[node].load(Ordering::Acquire);
+                STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
+                unsafe { notify_dma_completed_sync(ctx, fence, node as u32, eng) };
+                pending |= more;
+            }
         }
     }
     pending
@@ -3287,8 +3277,6 @@ unsafe fn flush_deferred_completions(ctx: &WddmAdapterContext, now_us: u64) -> b
 /// submit DDI was still inside its 200 us `submit_async` wait).
 static RETURNED_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static RETURNED_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// Grace period after the DDI returns before its own fence may be reported.
-const RETURNED_GRACE_US: u64 = 50;
 
 /// Call as the last step of a successful submit DDI.
 /// Throughput counters, logged once a second by `hw_completion_poller` while work is flowing
@@ -3347,18 +3335,7 @@ fn mark_submit_returned(node_ordinal: u32, fence_id: u32) {
     // Timestamp first: a reader that sees the new fence also sees this (or a newer) time.
     let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     RETURNED_US[node].store(now_us, Ordering::Release);
-    let mut cur = RETURNED_FENCE[node].load(Ordering::Acquire);
-    while cur == 0 || fence_after(fence_id, cur) {
-        match RETURNED_FENCE[node].compare_exchange(
-            cur,
-            fence_id,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(v) => cur = v,
-        }
-    }
+    raise_node_watermark(&RETURNED_FENCE[node], fence_id);
 }
 
 /// Highest fence `<= fence_id` that may be reported on `node_ordinal` right now, or 0 if none.
@@ -3368,20 +3345,8 @@ fn reportable_fence(node_ordinal: u32, fence_id: u32, now_us: u64) -> u32 {
         return fence_id;
     }
     let ret = RETURNED_FENCE[node].load(Ordering::Acquire);
-    if ret == 0 {
-        return 0;
-    }
     let stamp = RETURNED_US[node].load(Ordering::Acquire);
-    let limit = if now_us.saturating_sub(stamp) >= RETURNED_GRACE_US {
-        ret
-    } else {
-        ret.wrapping_sub(1)
-    };
-    if fence_after(fence_id, limit) {
-        limit
-    } else {
-        fence_id
-    }
+    submit_fence::reportable_fence(ret, stamp, now_us, fence_id)
 }
 
 fn reset_returned_fences() {
@@ -3395,13 +3360,11 @@ fn reset_returned_fences() {
 static PREEMPT_PENDING_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static PREEMPT_PENDING_ENG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static PREEMPT_PENDING_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// After this long, report the preemption anyway (old behaviour) rather than let the TDR fire.
-const PREEMPT_MAX_WAIT_US: u64 = 500_000;
-
 fn node_has_work_in_flight(node: usize) -> bool {
-    let sub = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
-    let done = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-    sub != 0 && fence_after(sub, done)
+    submit_fence::work_in_flight(
+        LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire),
+        LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire),
+    )
 }
 
 /// Reports deferred preemptions whose node has drained. Returns true while any is still pending.
@@ -3409,15 +3372,20 @@ unsafe fn flush_pending_preemptions(ctx: &WddmAdapterContext, now_us: u64) -> bo
     let mut pending = false;
     for node in 0..PREEMPT_PENDING_FENCE.len() {
         let fence = PREEMPT_PENDING_FENCE[node].load(Ordering::Acquire);
-        if fence == 0 {
-            continue;
-        }
         let since = PREEMPT_PENDING_US[node].load(Ordering::Acquire);
-        let timed_out = now_us.saturating_sub(since) >= PREEMPT_MAX_WAIT_US;
-        if node_has_work_in_flight(node) && !timed_out {
-            pending = true;
-            continue;
-        }
+        let timed_out = match submit_fence::pending_preemption(
+            fence,
+            since,
+            fence != 0 && node_has_work_in_flight(node),
+            now_us,
+        ) {
+            PendingPreemption::Nothing => continue,
+            PendingPreemption::Wait => {
+                pending = true;
+                continue;
+            }
+            PendingPreemption::Report { timed_out } => timed_out,
+        };
         if PREEMPT_PENDING_FENCE[node]
             .compare_exchange(fence, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
