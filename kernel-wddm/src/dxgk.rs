@@ -2062,6 +2062,11 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 crate::hw_exec::AMPERE.store(true, Ordering::Relaxed);
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
                                 let seg_base = gsp.ga10x.vram_segment_base();
+                                let heap = gsp.ga10x.vram_heap_base();
+                                if heap != 0 && seg_base > heap {
+                                    crate::hw_exec::KMD_VRAM_BASE.store(heap, Ordering::Relaxed);
+                                    crate::hw_exec::KMD_VRAM_SIZE.store(seg_base - heap, Ordering::Relaxed);
+                                }
                                 unsafe {
                                     ga10x_bar1_physical(
                                         &mut ctx.bar0_map,
@@ -3722,6 +3727,9 @@ unsafe fn ga10x_bar1_physical(bar0: &mut MappedBar0, bar1_phys: u64, bar1_size: 
     bar0.write32(pramin, saved);
     bar0.write32(0x1700, win_old);
     let ok = via_pramin == 0x6a10_b1a1 && via_bar1 == 0x6a10_b1a2;
+    if ok {
+        crate::hw_exec::BAR1_PHYS.store(bar1_phys, Ordering::Relaxed);
+    }
     if !ok && old & 0x8000_0000 != 0 {
         bar0.write32(0x1704, old);
     }

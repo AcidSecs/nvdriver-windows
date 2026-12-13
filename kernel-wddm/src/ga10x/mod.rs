@@ -301,8 +301,17 @@ unsafe fn run_once(pci: *mut c_void) -> Result<*mut gsp::Ga10xGsp, i32> {
 }
 
 impl Ga10xLive {
-    /// Where WDDM's VRAM segment may start: GSP-RM's free client heap (the largest unprotected FB region past its
-    /// reserved part), rounded up to 2 MiB. 0 when GSP-RM is down or reported nothing.
+    /// Start of GSP-RM's free client heap (the largest unprotected FB region past its reserved part). 0 when GSP-RM
+    /// is down or reported nothing.
+    pub fn vram_heap_base(&self) -> u64 {
+        if self.gsp.is_null() {
+            return 0;
+        }
+        unsafe { &*self.gsp }.static_gmc.heap_base
+    }
+
+    /// Where WDDM's VRAM segment may start: [`Self::vram_heap_base`] rounded up to 2 MiB (the gap below it is the
+    /// KMD's own VRAM). 0 when GSP-RM is down or reported nothing.
     pub fn vram_segment_base(&self) -> u64 {
         if self.gsp.is_null() {
             return 0;

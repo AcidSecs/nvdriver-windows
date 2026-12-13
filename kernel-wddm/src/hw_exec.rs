@@ -480,6 +480,25 @@ pub struct HwChannel {
     pub patch_ctx_dma: Option<DmaAllocation>,
     pub num_siblings: u8,
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
+    /// engine-selftest, GA10x copy channels: CPU address of a USERD page in VRAM (BAR1 mapping), else 0.
+    pub userd_io: usize,
+}
+
+/// BAR1's CPU physical address once BAR1 is a 1:1 window onto VRAM (GA10x after `ga10x_bar1_physical`), else 0.
+pub static BAR1_PHYS: AtomicU64 = AtomicU64::new(0);
+/// GA10x: VRAM the KMD may use for itself (base, size): the free heap below WDDM's segment 0, from GSP-RM's heap
+/// start up to the segment base (rounded up to 2 MiB). 0 when there is none.
+pub static KMD_VRAM_BASE: AtomicU64 = AtomicU64::new(0);
+pub static KMD_VRAM_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// USERD base for CPU access: the VRAM page's BAR1 mapping when the channel has one, else its sysmem page.
+#[inline]
+fn userd_base(io: usize, sysmem: *mut u8) -> *mut u8 {
+    if io != 0 {
+        io as *mut u8
+    } else {
+        sysmem
+    }
 }
 
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
@@ -1878,20 +1897,55 @@ impl HwExecManager {
         write_mem_desc(&mut self.rpc_buf, 0x98, instance_dma.phys_addr(), 0x1000);
         write_mem_desc(&mut self.rpc_buf, 0xb0, userd_dma.phys_addr(), 0x200);
         write_mem_desc(&mut self.rpc_buf, 0xc8, instance_dma.phys_addr(), 0x200);
-        // Experiment (engine-selftest builds): copy channels get their instance block in video memory, as on
-        // Linux. Fixed spot at 8 GiB, one page per channel slot: WDDM only manages the first 256 MiB.
+        // Experiment (engine-selftest builds): copy channels get their instance block and USERD in video memory, as
+        // nouveau does on GSP-RM: two pages per channel slot in the KMD's own VRAM below WDDM's segment 0, USERD
+        // reached by the CPU through BAR1 (physical mode). Without that VRAM, the old fixed spot at 8 GiB.
+        let mut userd_io = 0usize;
         if cfg!(feature = "engine-selftest") && is_ampere() && engine_type != ENGINE_GR0 {
-            let pa = 0x2_0000_0000u64 + (ch_idx as u64) * 0x1000;
-            vram_zero_page(bar0, pa);
-            for off in [0x98usize, 0xc8] {
-                let size = if off == 0x98 { 0x1000u64 } else { 0x200 };
+            let (kb, ks) = (
+                KMD_VRAM_BASE.load(Ordering::Relaxed),
+                KMD_VRAM_SIZE.load(Ordering::Relaxed),
+            );
+            let bar1 = BAR1_PHYS.load(Ordering::Relaxed);
+            let slot = (ch_idx as u64 + 1) * 0x2000;
+            let (inst_pa, userd_pa) = if kb != 0 && ks >= slot && bar1 != 0 {
+                let p = kb + ch_idx as u64 * 0x2000;
+                (p, Some(p + 0x1000))
+            } else {
+                (0x2_0000_0000u64 + (ch_idx as u64) * 0x1000, None)
+            };
+            vram_zero_page(bar0, inst_pa);
+            let mut descs = [(0x98usize, inst_pa, 0x1000u64), (0xc8, inst_pa, 0x200), (0xb0, 0, 0)];
+            if let Some(u) = userd_pa {
+                vram_zero_page(bar0, u);
+                let io = unsafe {
+                    crate::nt::MmMapIoSpaceEx(
+                        bar1 + u,
+                        0x1000,
+                        crate::nt::PAGE_READWRITE | crate::nt::PAGE_NOCACHE,
+                    )
+                };
+                if !io.is_null() {
+                    userd_io = io as usize;
+                    descs[2] = (0xb0, u, 0x200);
+                }
+            }
+            for (off, pa, size) in descs {
+                if size == 0 {
+                    continue;
+                }
                 self.rpc_buf[off..off + 8].copy_from_slice(&pa.to_le_bytes());
                 self.rpc_buf[off + 8..off + 16].copy_from_slice(&size.to_le_bytes());
                 self.rpc_buf[off + 16..off + 20].copy_from_slice(&2u32.to_le_bytes()); // ADDR_FBMEM
-                self.rpc_buf[off + 20..off + 24].copy_from_slice(&1u32.to_le_bytes());
-                // UNCACHED
+                self.rpc_buf[off + 20..off + 24].copy_from_slice(&1u32.to_le_bytes()); // UNCACHED
             }
-            klog::record(b"HwVinst", pa, u64::from(engine_type), ch_idx as u64, 0);
+            klog::record(
+                b"HwVinst",
+                inst_pa,
+                u64::from(engine_type),
+                ch_idx as u64,
+                userd_pa.unwrap_or(0) | (userd_io != 0) as u64,
+            );
         }
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
         // internalFlags = PRIVILEGE_KERNEL(2) | ERROR_NOTIFIER_NONE(1<<2) | ECC_NONE(1<<4) = 0x16
@@ -2184,6 +2238,7 @@ impl HwExecManager {
         ch.pending_sib_mask.store(0, Ordering::Release);
         ch.instance_dma = Some(instance_dma);
         ch.userd_dma = Some(userd_dma);
+        ch.userd_io = userd_io;
         ch.mthdbuf_dma = Some(mthdbuf_dma);
         ch.err_notif_dma = Some(err_notif_dma);
         ch.gpfifo_dma = Some(gpfifo_dma);
@@ -2374,7 +2429,15 @@ impl HwExecManager {
         }
         if cfg!(feature = "engine-selftest") {
             // the instance block is in VRAM under this feature: 0x000..0x2ff through PRAMIN (`CeVin`)
-            let pa = 0x2_0000_0000u64 + ch_idx as u64 * 0x1000;
+            let (kb, ks) = (
+                KMD_VRAM_BASE.load(Ordering::Relaxed),
+                KMD_VRAM_SIZE.load(Ordering::Relaxed),
+            );
+            let pa = if kb != 0 && ks >= (ch_idx as u64 + 1) * 0x2000 && BAR1_PHYS.load(Ordering::Relaxed) != 0 {
+                kb + ch_idx as u64 * 0x2000
+            } else {
+                0x2_0000_0000u64 + ch_idx as u64 * 0x1000
+            };
             let mut w = [0u32; 0xc0];
             let old = bar0.read32(0x1700);
             bar0.write32(0x1700, (pa >> 16) as u32);
@@ -2741,7 +2804,7 @@ impl HwExecManager {
         // Publish USERD.GPPut (+0x8c) and ring GB202 BAR0 doorbell (0x00BB_0090).
         unsafe {
             ptr::write_volatile(
-                userd.as_mut_ptr().add(USERD_GP_PUT as usize).cast::<u32>(),
+                userd_base(ch.userd_io, userd.as_mut_ptr()).add(USERD_GP_PUT as usize).cast::<u32>(),
                 put,
             );
         }
@@ -2763,10 +2826,10 @@ impl HwExecManager {
             cur_sem = unsafe { ptr::read_volatile(sem_ptr) };
         }
         let gp_get =
-            unsafe { ptr::read_volatile(userd.as_ptr().add(USERD_GP_GET as usize).cast::<u32>()) };
+            unsafe { ptr::read_volatile(userd_base(ch.userd_io, userd.as_mut_ptr()).add(USERD_GP_GET as usize).cast::<u32>()) };
         let gp_put_rd =
-            unsafe { ptr::read_volatile(userd.as_ptr().add(USERD_GP_PUT as usize).cast::<u32>()) };
-        let pb_get = unsafe { ptr::read_volatile(userd.as_ptr().add(0x44).cast::<u32>()) };
+            unsafe { ptr::read_volatile(userd_base(ch.userd_io, userd.as_mut_ptr()).add(USERD_GP_PUT as usize).cast::<u32>()) };
+        let pb_get = unsafe { ptr::read_volatile(userd_base(ch.userd_io, userd.as_mut_ptr()).add(0x44).cast::<u32>()) };
         let elapsed = now_us().saturating_sub(start);
         if cur_sem < target {
             klog::record(
@@ -2937,7 +3000,7 @@ impl HwExecManager {
             fence(Ordering::SeqCst);
             unsafe {
                 ptr::write_volatile(
-                    userd.as_mut_ptr().add(USERD_GP_PUT as usize).cast::<u32>(),
+                    userd_base(ch.userd_io, userd.as_mut_ptr()).add(USERD_GP_PUT as usize).cast::<u32>(),
                     put,
                 );
             }
@@ -3196,6 +3259,10 @@ impl HwExecManager {
                     }
                 }
                 self.channels[i].instance_dma.take();
+                if self.channels[i].userd_io != 0 {
+                    unsafe { crate::nt::MmUnmapIoSpace(self.channels[i].userd_io as _, 0x1000) };
+                    self.channels[i].userd_io = 0;
+                }
                 self.channels[i].userd_dma.take();
                 self.channels[i].mthdbuf_dma.take();
                 self.channels[i].err_notif_dma.take();
@@ -3384,7 +3451,7 @@ impl HwExecManager {
         let ch = &self.channels[ch_idx];
         if let Some(ref userd) = ch.userd_dma {
             let rd = |off: u64| unsafe {
-                ptr::read_volatile(userd.as_ptr().add(off as usize).cast::<u32>())
+                ptr::read_volatile(userd_base(ch.userd_io, userd.as_ptr() as *mut u8).add(off as usize).cast::<u32>())
             };
             klog::record(
                 b"HgUserd",
