@@ -230,6 +230,20 @@ fn pte_pa(e: u64, ap: u64) -> u64 {
     entry_pa(e, ap)
 }
 
+/// Zeroes one 4 KiB page of video memory through the BAR0 window (`NV_PBUS_BAR0_WINDOW` 0x1700, 64 KiB steps,
+/// seen at BAR0 0x70_0000), restoring the window after.
+fn vram_zero_page(bar0: &mut MappedBar0, pa: u64) {
+    let old = bar0.read32(0x1700);
+    bar0.write32(0x1700, (pa >> 16) as u32);
+    let _ = bar0.read32(0x1700);
+    let base = 0x0070_0000 + (pa & 0xffff) as u32;
+    for i in 0..0x400u32 {
+        bar0.write32(base + i * 4, 0);
+    }
+    let _ = bar0.read32(base);
+    bar0.write32(0x1700, old);
+}
+
 /// GA10x (not GA100) classes: upstream nvdriver `chip_arch.rs` `PrimaryClasses` (Ampere, impl != 0).
 const CLASS_AMPERE_CHANNEL_GPFIFO_A: u32 = 0xc56f;
 const CLASS_AMPERE_COMPUTE_B: u32 = 0xc7c0;
@@ -1742,7 +1756,12 @@ impl HwExecManager {
 
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
-        let engine_type = if node_ordinal == 1 || node_ordinal == 2 {
+        let engine_type = if (node_ordinal == 1 || node_ordinal == 2)
+            && cfg!(feature = "engine-selftest")
+            && is_ampere()
+        {
+            ENGINE_COPY0 + 1 + node_ordinal
+        } else if node_ordinal == 1 || node_ordinal == 2 {
             ENGINE_COPY0
         } else {
             ENGINE_GR0
@@ -1789,6 +1808,21 @@ impl HwExecManager {
         write_mem_desc(&mut self.rpc_buf, 0x98, instance_dma.phys_addr(), 0x1000);
         write_mem_desc(&mut self.rpc_buf, 0xb0, userd_dma.phys_addr(), 0x200);
         write_mem_desc(&mut self.rpc_buf, 0xc8, instance_dma.phys_addr(), 0x200);
+        // Experiment (engine-selftest builds): copy channels get their instance block in video memory, as on
+        // Linux. Fixed spot at 8 GiB, one page per channel slot: WDDM only manages the first 256 MiB.
+        if cfg!(feature = "engine-selftest") && is_ampere() && engine_type != ENGINE_GR0 {
+            let pa = 0x2_0000_0000u64 + (ch_idx as u64) * 0x1000;
+            vram_zero_page(bar0, pa);
+            for off in [0x98usize, 0xc8] {
+                let size = if off == 0x98 { 0x1000u64 } else { 0x200 };
+                self.rpc_buf[off..off + 8].copy_from_slice(&pa.to_le_bytes());
+                self.rpc_buf[off + 8..off + 16].copy_from_slice(&size.to_le_bytes());
+                self.rpc_buf[off + 16..off + 20].copy_from_slice(&2u32.to_le_bytes()); // ADDR_FBMEM
+                self.rpc_buf[off + 20..off + 24].copy_from_slice(&1u32.to_le_bytes());
+                // UNCACHED
+            }
+            klog::record(b"HwVinst", pa, u64::from(engine_type), ch_idx as u64, 0);
+        }
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
         // internalFlags = PRIVILEGE_KERNEL(2) | ERROR_NOTIFIER_NONE(1<<2) | ECC_NONE(1<<4) = 0x16
         self.rpc_buf[0xfc..0x100].copy_from_slice(&0x16u32.to_le_bytes());
@@ -2251,6 +2285,87 @@ impl HwExecManager {
         }
     }
 
+    /// Copy engine: 16 bytes copied inside the semaphore page, first by physical address (`HwCeCp` 0), then by
+    /// GPU virtual address (1). No semaphore, no flush. Returns whether both arrived.
+    #[inline(never)]
+    unsafe fn ce_copy_tests(
+        &mut self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        engine_type: u32,
+    ) -> bool {
+        const PB_OFF: usize = 0xF80;
+        const SRC: usize = 0x200;
+        for t in 0..2u32 {
+            let dst = 0x300 + 0x40 * t as usize;
+            let ch = &mut self.channels[ch_idx];
+            let (Some(pb), Some(sem)) = (ch.fence_pb_dma.as_mut(), ch.sem_dma.as_mut()) else {
+                return false;
+            };
+            let base = if t == 0 { sem.phys_addr() } else { ch.sem_va };
+            let page = sem.as_mut_ptr();
+            for k in 0..4 {
+                unsafe {
+                    ptr::write_volatile(
+                        page.add(SRC + 4 * k).cast::<u32>(),
+                        0xc0de_0000 | (t << 8) | k as u32,
+                    );
+                    ptr::write_volatile(page.add(dst + 4 * k).cast::<u32>(), 0);
+                }
+            }
+            let (src_va, dst_va) = (base + SRC as u64, base + dst as u64);
+            // 0x260/0x264: SRC/DST_PHYS_MODE (1 = coherent system memory); 0x400..0x40c: OFFSET_IN/OUT;
+            // 0x418: LINE_LENGTH_IN; 0x300: LAUNCH_DMA = NON_PIPELINED | SRC/DST PITCH (| SRC/DST PHYSICAL).
+            let launch = 2 | 1 << 7 | 1 << 8 | if t == 0 { 1 << 12 | 1 << 13 } else { 0 };
+            let words = [
+                0x2002_8098,
+                1,
+                1,
+                0x2004_8100,
+                (src_va >> 32) as u32,
+                src_va as u32,
+                (dst_va >> 32) as u32,
+                dst_va as u32,
+                0x2001_8106,
+                16,
+                0x2001_80c0,
+                launch,
+            ];
+            let pb_ptr = unsafe { pb.as_mut_ptr().add(PB_OFF).cast::<u32>() };
+            for (k, &w) in words.iter().enumerate() {
+                unsafe { ptr::write_volatile(pb_ptr.add(k), w) };
+            }
+            fence(Ordering::SeqCst);
+            let Ok(gp) = GpEntry::encode(
+                HostFormat::Hopper { segment_base: 0 },
+                ch.fence_pb_va + PB_OFF as u64,
+                (words.len() * 4) as u32,
+                false,
+            ) else {
+                return false;
+            };
+            let fence_id = 0x55b0 + t;
+            let (sv, gg, _) =
+                unsafe { self.submit_and_wait(bar0, ch_idx, &[gp.0], fence_id, 100_000) };
+            let Some(sem) = self.channels[ch_idx].sem_dma.as_ref() else {
+                return false;
+            };
+            let rd = |o: usize| unsafe { ptr::read_volatile(sem.as_ptr().add(o).cast::<u32>()) };
+            let ok = (0..4).all(|k| rd(dst + 4 * k) == rd(SRC + 4 * k));
+            klog::record(
+                b"HwCeCp",
+                u64::from(engine_type) << 32 | u64::from(t),
+                u64::from(rd(dst)) | u64::from(rd(dst + 12)) << 32,
+                sv,
+                u64::from(gg) | u64::from(ok) << 32,
+            );
+            if sv != u64::from(fence_id) || !ok {
+                return false;
+            }
+        }
+        true
+    }
+
     /// GA10x: work that reaches the engine itself (the `0x55aa` self-test only uses the host): a semaphore
     /// release by the copy engine (no flush, then with a flush), or by compute and 3D on a GR channel.
     /// Logs `HwEngT` (variant, value read back, fence, GP_GET) and stops at the first one that does not finish.
@@ -2275,6 +2390,10 @@ impl HwExecManager {
         let target = self.channels[ch_idx].sem_va + SEM_OFF as u64;
         if !gr {
             self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
+        }
+        if !gr && !unsafe { self.ce_copy_tests(bar0, ch_idx, engine_type) } {
+            self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
+            return;
         }
         // (first header, control word): the report semaphore's D word on GR, LAUNCH_DMA on a copy engine.
         let tests: &[(u32, u32)] = if gr {
