@@ -6,8 +6,9 @@
 //   5 cs:      compute shader (HLSL compiled at run time by d3dcompiler_47, cs_5_0) writes i*3+7, DIRECT queue
 //   6 cs-c:    the same shader on the COMPUTE queue
 //   7 bench:   copy queue / direct queue VRAM copy bandwidth (best of 5, 256 MiB) and dispatch round trip
+//   "slow": sleep 200 ms after every fence wait (tells work that finishes late from work that never runs)
 // Every wait has a 5 s timeout; a timeout is reported as HANG and the rest is skipped.
-// Build (x64 Native Tools): cl /O2 /EHsc /std:c++17 d3d12_probe.cpp d3d12.lib dxgi.lib d3dcompiler.lib
+// Build (x64 Native Tools): cl /O2 /EHsc /std:c++17 d3d12_probe.cpp d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib gdi32.lib
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -35,6 +36,7 @@
 
 static ID3D12Device* g_dev = nullptr;
 static int g_fail = 0;
+static bool g_slow = false;  // "slow": sleep 200 ms after each fence wait (finds early completion)
 
 struct Q {
     ID3D12CommandQueue* q = nullptr;
@@ -84,6 +86,9 @@ static double run(Q& q, DWORD timeout_ms = 5000) {
             return -1;
         }
     }
+    if (g_slow) {
+        Sleep(200);
+    }
     auto t1 = std::chrono::high_resolution_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -124,16 +129,25 @@ static void uav_barrier(ID3D12GraphicsCommandList* l, ID3D12Resource* r) {
     l->ResourceBarrier(1, &br);
 }
 
-// Counts words in readback buffer `rb` (n words) that differ from want(i).
+// Equal, allowing +-1 per byte: unorm conversion of 0.5 may give 0x7f or 0x80.
+static bool near_eq(uint32_t a, uint32_t b) {
+    for (int s = 0; s < 32; s += 8) {
+        int d = (int)((a >> s) & 0xff) - (int)((b >> s) & 0xff);
+        if (d < -1 || d > 1) return false;
+    }
+    return true;
+}
+
+// Counts words in readback buffer `rb` (n words) that differ from want(i) (by more than 1 per byte if `tol`).
 template <class F>
-static size_t check_rb(ID3D12Resource* rb, size_t n, F want, uint32_t* first = nullptr) {
+static size_t check_rb(ID3D12Resource* rb, size_t n, F want, uint32_t* first = nullptr, bool tol = false) {
     void* p = nullptr;
     D3D12_RANGE rr = {0, n * 4};
     CHK(rb->Map(0, &rr, &p));
     const uint32_t* w = (const uint32_t*)p;
     size_t bad = 0;
     for (size_t i = 0; i < n; i++)
-        if (w[i] != want(i)) bad++;
+        if (tol ? !near_eq(w[i], want(i)) : w[i] != want(i)) bad++;
     if (first) {
         first[0] = w[0];
         first[1] = w[1];
@@ -157,6 +171,7 @@ static const char* kCs =
 
 int main(int argc, char** argv) {
     bool bench = argc > 1 && !strcmp(argv[1], "bench");
+    g_slow = argc > 1 && !strcmp(argv[1], "slow");
     IDXGIFactory4* fac = nullptr;
     CHK(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)));
     IDXGIAdapter1* ad = nullptr;
@@ -337,7 +352,7 @@ int main(int argc, char** argv) {
         if (ms < 0) return 3;
         // row pitch 2048 = W*4, so the footprint is dense
         size_t n = (size_t)W * H;
-        result("rtv", check_rb(rb, n, [](size_t) { return 0xff8000ffu; }, f), n, ms, f);
+        result("rtv", check_rb(rb, n, [](size_t) { return 0xff8000ffu; }, f, true), n, ms, f);
     }
 
     // 5 + 6: compute shader, direct and compute queues.
