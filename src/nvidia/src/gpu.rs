@@ -3,6 +3,7 @@
 
 pub mod ada_tensor_unlock;
 pub mod chip_arch;
+pub mod clk_pmumon;
 pub mod display;
 pub mod fan_cooler;
 pub mod fsp;

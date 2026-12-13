@@ -121,7 +121,9 @@ impl Drop for GspLockGuard<'_> {
         self.lock.store(0, Ordering::Release);
     }
 }
-use crate::gsp_session::GspRuntimeSession;
+use crate::gsp_session::{
+    GspRuntimeSession, PERF_BOOST_CMD_BOOST_TO_MAX, PERF_BOOST_CUDA, PERF_BOOST_DURATION_INFINITE,
+};
 use crate::hw_exec::HwExecManager;
 use crate::klog;
 use crate::nt::{
@@ -3590,6 +3592,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let timer_res = unsafe { crate::nt::ExSetTimerResolution(POLLER_TIMER_RES_100NS, 1) };
     klog::record(b"PollTmr", u64::from(timer_res), 0, 0, 0);
     let mut stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let mut boost_done = false;
+    let mut clk = ClkLogState::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
         if !ctx.hw_exec.is_null() {
@@ -3765,6 +3769,10 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 stat_t0_us = flush_now_us;
             }
         }
+        if !boost_done {
+            boost_done = unsafe { boost_clocks_once(ctx) };
+        }
+        unsafe { clk_tick(ctx, any_pending, &mut clk) };
         // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
         // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
         if any_pending {
@@ -4411,9 +4419,106 @@ pub static TDR_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static TDR_LAST_HUNG: AtomicU32 = AtomicU32::new(0);
 pub static TDR_LAST_REBUILT: AtomicU32 = AtomicU32::new(0);
 
+/// Status of the startup clock boost, reported by "BoostSum": a = 1 once requested, d = NV status.
+static BOOST_REQUESTED: AtomicU32 = AtomicU32::new(0);
+static BOOST_STATUS: AtomicU32 = AtomicU32::new(0);
+
+/// Requests the highest P-state from GSP-RM until cleared (`request_perf_boost`), once, from the
+/// completion poller (PASSIVE_LEVEL system thread) as soon as GSP-RM is ready. Returns `true`
+/// when done (or when there is no GSP session), `false` to retry on the next iteration.
+///
+/// The boost is never cleared. Measured on RTX 5090 (GSP-RM 620.67.01, USB4 eGPU, llama.cpp
+/// gemma3 4B Q4_K_M): with it, pp512 ~21.9k t/s and tg128 ~181 t/s at ~280 W under load and
+/// ~68 W idle in P0. Variants that were tried and rejected: a timed boost (5 s, renewed) stays
+/// at low clocks (~32 t/s); clearing at idle and boosting again on work never reaches full
+/// clocks again (~35 to 58 t/s); a PFM vPstate request to lower idle power caps GPCCLK at the
+/// 2407 MHz rated boost clock or lower.
+///
+/// Klog "BoostOn": a = NV status, b = 1 if the control reached GSP-RM.
+unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
+    if ctx.gsp_session.is_null() {
+        return true;
+    }
+    let Some(_g) = GspLockGuard::acquire_timeout(&ctx.gsp_lock, 200) else {
+        return false;
+    };
+    let gsp = unsafe { &mut *ctx.gsp_session };
+    if !gsp.ready {
+        return false;
+    }
+    let (sent, status) = match gsp.request_perf_boost(
+        &mut ctx.bar0_map,
+        PERF_BOOST_CMD_BOOST_TO_MAX | PERF_BOOST_CUDA,
+        PERF_BOOST_DURATION_INFINITE,
+    ) {
+        Ok(s) => (1u64, s.0),
+        Err(e) => (0u64, e.0),
+    };
+    BOOST_STATUS.store(status, Ordering::Release);
+    BOOST_REQUESTED.store(1, Ordering::Release);
+    klog::record(b"BoostOn", u64::from(status), sent, 0, 0);
+    true
+}
+
+/// Timing of the "Clk" klog line.
+#[derive(Default)]
+struct ClkLogState {
+    /// Last time a sample was logged.
+    last_us: u64,
+    /// Last time the poller saw work in flight.
+    busy_us: u64,
+}
+
+/// Logs the real clocks from the PMU sampler (`clk_sample_latest`): every second while the GPU
+/// is busy and for 10 s after, every 30 s when idle.
+///
+/// Klog "Clk": a = programmed GPC MHz, b = DRAM MHz, c = active GPC MHz,
+/// d = P-state mask (`0x1` = P0 ... `0x100` = P8) << 16 | NVD MHz; a domain the firmware does not
+/// sample reads `0xffff`. "ClkErr": a = NV status of the sample control.
+unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogState) {
+    use nv_win_core::gpu::clk_pmumon::ClkSample;
+    if ctx.gsp_session.is_null() {
+        return;
+    }
+    let now = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    if busy {
+        st.busy_us = now;
+    }
+    let active = st.busy_us != 0 && now.saturating_sub(st.busy_us) < 10_000_000;
+    let period = if active { 1_000_000 } else { 30_000_000 };
+    if st.last_us != 0 && now.saturating_sub(st.last_us) < period {
+        return;
+    }
+    let Some(_g) = GspLockGuard::acquire_timeout(&ctx.gsp_lock, 200) else {
+        return;
+    };
+    let gsp = unsafe { &mut *ctx.gsp_session };
+    if !gsp.ready {
+        return;
+    }
+    st.last_us = now;
+    let sample = match gsp.clk_sample_latest(&mut ctx.bar0_map) {
+        Ok(s) => s,
+        Err(e) => {
+            klog::record(b"ClkErr", u64::from(e.0), 0, 0, 0);
+            return;
+        }
+    };
+    let ps = gsp.current_pstate_mask(&mut ctx.bar0_map);
+    let mhz = |khz: u32| u64::from(ClkSample::mhz(khz).unwrap_or(0xffff));
+    klog::record(
+        b"Clk",
+        mhz(sample.gpc_khz),
+        mhz(sample.dram_khz),
+        mhz(sample.active_gpc_khz),
+        (u64::from(ps) << 16) | (mhz(sample.nvd_khz) & 0xffff),
+    );
+}
+
 /// Appends one-line status summaries to the klog (called right before a live read):
 /// "TdrSum": a = resets since load, b = channels stuck at the last reset, c = channels rebuilt.
 /// "FillSum": a = VIRTUAL_FILL requests, b = MiB requested, c = MiB filled, d = MiB skipped.
+/// "BoostSum": a = 1 once the startup clock boost was requested, d = its NV status.
 pub fn log_status_summary() {
     klog::record(
         b"TdrSum",
@@ -4424,6 +4529,13 @@ pub fn log_status_summary() {
     );
     let f = crate::paging_fill::fill_totals();
     klog::record(b"FillSum", f.0, f.1 >> 20, f.2 >> 20, f.3 >> 20);
+    klog::record(
+        b"BoostSum",
+        u64::from(BOOST_REQUESTED.load(Ordering::Acquire)),
+        0,
+        0,
+        u64::from(BOOST_STATUS.load(Ordering::Acquire)),
+    );
 }
 
 /// Maps the CPU physical address of a WDDM root page table to the GPU-side key used for
