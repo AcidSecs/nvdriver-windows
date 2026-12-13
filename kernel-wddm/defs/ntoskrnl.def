@@ -4,6 +4,7 @@ EXPORTS
     ExAllocatePool2
     ExFreePoolWithTag
     IoAllocateIrp
+    ExSetTimerResolution
     IoBuildDeviceIoControlRequest
     IoCreateDevice
     IoCreateSymbolicLink

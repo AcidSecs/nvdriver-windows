@@ -3,6 +3,7 @@
 
 pub mod ada_tensor_unlock;
 pub mod chip_arch;
+pub mod clk_pmumon;
 pub mod display;
 pub mod fan_cooler;
 pub mod fsp;
@@ -21,6 +22,7 @@ pub mod pci_cfg;
 pub mod pre_gsp;
 pub mod rc_watchdog;
 pub mod rtd3_pm;
+pub mod submit_fence;
 pub mod sync_timeline;
 pub mod video_falcon;
 
