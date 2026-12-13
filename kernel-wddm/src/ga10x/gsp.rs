@@ -4935,6 +4935,7 @@ impl Ga10xGsp {
     /// words of every LibOS log buffer, and the first 32 entry words of LOGINIT, LOGROOT and LOGKRNL.
     #[inline(never)]
     fn dump_gmc(&mut self) {
+        self.save_logs_gmc(b'f');
         self.error(
             b"gmc: GSP mailbox0, mailbox1, DEBUGINFO (CrashCat WFL0), RISC-V CPUCTL\0",
             u64::from(self.frd(GSP, 0x040)),
@@ -5003,6 +5004,20 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
+            }
+        }
+    }
+
+    /// Writes every LibOS log buffer whole to `\\SystemRoot\\Temp\\nvwin_libos_<tag><index>.bin`: the kernel log
+    /// keeps only a few words of each, and a crash report is at the end. `tag` is `f` (failed) or `u` (came up).
+    #[inline(never)]
+    fn save_logs_gmc(&mut self, tag: u8) {
+        for (i, &(_, bytes)) in LOGS_GMC.iter().enumerate() {
+            let Ok(mut b) = Bytes::zeroed(bytes as usize) else {
+                return;
+            };
+            if self.logs[i].live && self.logs[i].read(&mut self.dma, 0, b.get()).is_ok() {
+                super::save_libos_log(tag, i as u8, b.get());
             }
         }
     }
@@ -5310,6 +5325,7 @@ impl Ga10xGsp {
             s.bar2_pde_base,
             u64::from(s.internal_client) << 32 | u64::from(s.internal_device),
         );
+        self.save_logs_gmc(b'u');
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };

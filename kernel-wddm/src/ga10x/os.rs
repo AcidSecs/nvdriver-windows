@@ -310,7 +310,14 @@ struct Radix3 {
     tables: [Option<DmaAllocation>; MAX_TABLE_PAGES],
 }
 
+/// Test switch (`C:\\Windows\\Temp\\nvwin_ga10x_dma32`, read once per boot attempt by `boot_live`): keep every
+/// GA10x DMA page below 4 GiB. The only 620.85.02 GSP_INIT that answered had all its pages there.
+pub static DMA32: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn alloc_dma(bytes: usize) -> Option<DmaAllocation> {
+    if DMA32.load(core::sync::atomic::Ordering::Relaxed) {
+        return unsafe { DmaAllocation::alloc_coherent(bytes, 0xffff_ffff) };
+    }
     unsafe {
         DmaAllocation::alloc_coherent(bytes, 0xffff_ffff_ffff)
             .or_else(|| DmaAllocation::alloc_coherent(bytes, DEFAULT_DMA_MAX_PHYS))

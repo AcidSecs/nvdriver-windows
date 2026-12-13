@@ -86,6 +86,23 @@ pub unsafe fn boot_live(
     let pci = (o as *mut Ga10xOs).cast::<c_void>();
     // GSP-RM 620.85.02 first (the RM API generation the rest of this driver speaks, over the
     // GMCAPI queues); 580.178.04 (verified on GA106) as the fallback.
+    let dma32 = file_exists(b"\\SystemRoot\\Temp\\nvwin_ga10x_dma32");
+    os::DMA32.store(dma32, core::sync::atomic::Ordering::Relaxed);
+    klog::record(b"G10dma32", u64::from(dma32), 0, 0, 0);
+    if file_exists(b"\\SystemRoot\\Temp\\nvwin_ga10x_prime580") {
+        // Experiment: a complete 580 boot and unload before 620.
+        nv_rs_core::profile::select(None);
+        let p = unsafe { run_once(pci) }.map(|gsp| {
+            unsafe {
+                Ga10xLive {
+                    gsp,
+                    os: core::ptr::null_mut(),
+                }
+                .shutdown()
+            };
+        });
+        klog::record(b"G10prime", p.err().map_or(0, |e| e as u64), 0, 0, 0);
+    }
     let mut r = gmc_profile_index().map_or(Err(gsp::EOPNOTSUPP), |i| {
         nv_rs_core::profile::select(Some(i));
         klog::record(b"G10gmc", i as u64, 0, 0, 0);
@@ -277,6 +294,80 @@ const fn utf16z<const N: usize>(s: &[u8]) -> [u16; N] {
         i += 1;
     }
     o
+}
+
+/// Opens or creates `path` (`\\SystemRoot\\...`); `None` when that fails.
+fn zw_open(path: &[u8], access: u32, disposition: u32) -> Option<crate::nt::Handle> {
+    use crate::nt::{
+        Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwCreateFile,
+        FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE, FILE_SHARE_READ,
+        FILE_SYNCHRONOUS_IO_NONALERT, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
+    };
+    let wide: [u16; 64] = utf16z(path);
+    let mut ustr = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut ustr, wide.as_ptr()) };
+    let mut oa = ObjectAttributes {
+        length: core::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &mut ustr,
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        security_descriptor: core::ptr::null_mut(),
+        security_quality_of_service: core::ptr::null_mut(),
+    };
+    let mut handle: Handle = core::ptr::null_mut();
+    let mut iosb = IoStatusBlock::default();
+    let st = unsafe {
+        ZwCreateFile(
+            &mut handle,
+            access,
+            &mut oa,
+            &mut iosb,
+            core::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            disposition,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    (st >= 0 && !handle.is_null()).then_some(handle)
+}
+
+fn file_exists(path: &[u8]) -> bool {
+    const FILE_OPEN: u32 = 1;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    zw_open(path, GENERIC_READ, FILE_OPEN)
+        .map(|h| unsafe { crate::nt::ZwClose(h) })
+        .is_some()
+}
+
+/// One whole LibOS log buffer to `\\SystemRoot\\Temp\\nvwin_libos_<tag><index>.bin`.
+fn save_libos_log(tag: u8, index: u8, bytes: &[u8]) {
+    use crate::nt::{IoStatusBlock, ZwClose, ZwWriteFile, FILE_OVERWRITE_IF, GENERIC_WRITE};
+    let mut path = *b"\\SystemRoot\\Temp\\nvwin_libos_xx.bin";
+    let n = path.len();
+    path[n - 6] = tag;
+    path[n - 5] = b'0' + index;
+    let Some(h) = zw_open(&path, GENERIC_WRITE, FILE_OVERWRITE_IF) else {
+        return;
+    };
+    let mut iosb = IoStatusBlock::default();
+    let offset = 0i64;
+    unsafe {
+        let _ = ZwWriteFile(
+            h,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &mut iosb,
+            bytes.as_ptr().cast_mut().cast(),
+            bytes.len() as u32,
+            &offset,
+            core::ptr::null(),
+        );
+        ZwClose(h);
+    }
 }
 
 /// Crash guard for `ga10x-admit` test builds: creates `\SystemRoot\Temp\nvwin_ga10x_admit.lock`
