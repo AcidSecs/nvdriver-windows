@@ -12,6 +12,7 @@ use crate::nt::{
     STATUS_NOT_SUPPORTED_RAW, STATUS_PENDING,
 };
 use nv_win_abi::wddm::PciResourceBar;
+use nv_win_core::gpu::pci_cfg;
 use nv_win_core::gpu::MmioAccess;
 
 /// Uncached BAR0 MMIO mapping owned by `WddmAdapterContext`.
@@ -151,9 +152,6 @@ type DxgkCbReadDeviceSpaceFn =
 type DxgkCbWriteDeviceSpaceFn =
     unsafe extern "system" fn(Handle, u32, Pvoid, u32, u32, *mut u32) -> NtStatusRaw;
 
-/// PCI Command register bit 1: Memory Space Enable (MMIO BAR decoding).
-pub const PCI_COMMAND_MEMORY_SPACE: u16 = 0x0002;
-
 /// Writes the 16-bit PCI Command register (config `+0x04`) through dxgkrnl's
 /// `DxgkCbWriteDeviceSpace`. Only the Command half is written so the Status register's
 /// RW1C error bits are never touched. Returns the NTSTATUS of the write.
@@ -252,23 +250,13 @@ pub unsafe fn read_pci_cfg_snapshot(
     };
     snap.command_status = unsafe { read_cfg_u32(read_fn, device_handle, 0x04) }.unwrap_or(u32::MAX);
 
-    // Walk the standard capability list (Status bit 4 = Capabilities List present).
-    if snap.command_status != u32::MAX && (snap.command_status & (1 << 20)) != 0 {
-        let mut ptr = unsafe { read_cfg_u32(read_fn, device_handle, 0x34) }.unwrap_or(0) & 0xfc;
-        let mut guard = 0u32;
-        while ptr >= 0x40 && guard < 48 {
-            let Some(hdr) = (unsafe { read_cfg_u32(read_fn, device_handle, ptr) }) else {
-                break;
-            };
-            if (hdr & 0xff) == 0x01 {
-                snap.pm_cap_offset = ptr;
-                snap.pmcsr =
-                    unsafe { read_cfg_u32(read_fn, device_handle, ptr + 4) }.unwrap_or(u32::MAX);
-                break;
-            }
-            ptr = (hdr >> 8) & 0xfc;
-            guard += 1;
-        }
+    // Find the Power Management capability (the walk and its limits are in `nv-win-core`).
+    let pm = pci_cfg::find_capability(snap.command_status, pci_cfg::PCI_CAP_ID_PM, |off| unsafe {
+        read_cfg_u32(read_fn, device_handle, off)
+    });
+    if let Some(off) = pm {
+        snap.pm_cap_offset = off;
+        snap.pmcsr = unsafe { read_cfg_u32(read_fn, device_handle, off + 4) }.unwrap_or(u32::MAX);
     }
     Some(snap)
 }

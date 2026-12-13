@@ -49,7 +49,7 @@ use crate::nt::{
 };
 use crate::pci::{
     extract_all_bars_from_cm_resource_list, read_pci_cfg_snapshot, try_function_level_reset,
-    write_pci_command, MappedBar0, PciCfgSnapshot, PCI_COMMAND_MEMORY_SPACE,
+    write_pci_command, MappedBar0, PciCfgSnapshot,
 };
 use crate::sync::SpinLock;
 use core::ffi::c_void;
@@ -65,6 +65,7 @@ use nv_win_abi::NtStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::chip_arch::NV_PMC_BOOT_0;
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
+use nv_win_core::gpu::pci_cfg;
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::gpu::ProbedIdentity;
@@ -1672,14 +1673,10 @@ fn ensure_memory_decode(ctx: &WddmAdapterContext, snap: Option<PciCfgSnapshot>) 
     let Some(s) = snap else {
         return;
     };
-    if s.command_status == u32::MAX {
+    let Some(new_cmd) = pci_cfg::memory_decode_fix(s.command_status) else {
         return;
-    }
+    };
     let old_cmd = (s.command_status & 0xffff) as u16;
-    if (old_cmd & PCI_COMMAND_MEMORY_SPACE) != 0 {
-        return;
-    }
-    let new_cmd = old_cmd | PCI_COMMAND_MEMORY_SPACE;
     let st = unsafe {
         write_pci_command(
             ctx.dxgk_interface.dxgk_cb_write_device_space,
