@@ -8,7 +8,7 @@ use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
     hook_major_functions, set_active_adapter_ctx,
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -73,7 +73,7 @@ use nv_win_core::mmu::{
 };
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
+    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4_at,
     fill_umdriver_private_with_vram, RmServer,
 };
 use nv_win_core::wddm_state::{WddmAllocationDesc, WddmState};
@@ -2323,7 +2323,7 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address(
     NtStatus::from_nv_status(ctx.display.flip_primary(
         arg.vid_pn_source_id,
         arg.primary_segment,
-        arg.primary_address,
+        seg_to_gpu_pa(arg.primary_segment, arg.primary_address),
         1,
         Some(&mut ctx.bar0_map),
     ))
@@ -2641,20 +2641,27 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         let stride =
                             u64::from_le_bytes(out[0x20..0x28].try_into().unwrap()) as usize;
                         if !desc_ptr.is_null() && stride >= 0x58 {
+                            // GA10x: segment 0 starts at GSP-RM's free heap, not in the VRAM it reserves below it.
+                            let vram_base = unsafe { ctx.gsp_session.as_ref() }
+                                .filter(|g| g.ga10x.is_up())
+                                .map_or(0, |g| g.ga10x.vram_segment_base());
+                            VRAM_SEG_BASE.store(vram_base, Ordering::Relaxed);
                             let s0 = unsafe { core::slice::from_raw_parts_mut(desc_ptr, stride) };
-                            let _ = fill_segment_descriptor4(
+                            let _ = fill_segment_descriptor4_at(
                                 0,
                                 ctx.adapter.bar1.physical_address,
                                 ctx.adapter.bar1.size,
+                                vram_base,
                                 s0,
                             );
                             let s1 = unsafe {
                                 core::slice::from_raw_parts_mut(desc_ptr.add(stride), stride)
                             };
-                            let _ = fill_segment_descriptor4(
+                            let _ = fill_segment_descriptor4_at(
                                 1,
                                 ctx.adapter.bar1.physical_address,
                                 ctx.adapter.bar1.size,
+                                0,
                                 s1,
                             );
                             for (tag, sd) in [(b"G10seg0".as_slice(), &*s0), (b"G10seg1".as_slice(), &*s1)] {
@@ -3662,6 +3669,20 @@ unsafe fn stop_hw_completion_poller(ctx: &mut WddmAdapterContext) {
     ctx.poller_thread = core::ptr::null_mut();
 }
 
+/// Where WDDM's VRAM segment (segment id 1) starts in VRAM, as reported in `QuerySegment`. VidMm hands the driver
+/// addresses relative to the segment (measured: the first video PTEs are 0x0, 0x1000, ...), so every segment-1
+/// address gets this added before it reaches the GPU. 0 except on GA10x, where GSP-RM reserves the VRAM below it.
+static VRAM_SEG_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// GPU physical address of a segment-relative address in segment `segment_id`.
+fn seg_to_gpu_pa(segment_id: u32, offset: u64) -> u64 {
+    if segment_id == 1 {
+        offset + VRAM_SEG_BASE.load(Ordering::Relaxed)
+    } else {
+        offset
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSetRootPageTable,
@@ -3682,11 +3703,12 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     } else {
         Aperture::SystemCoherent
     };
+    let root_pa = seg_to_gpu_pa(arg.segment_id, arg.segment_offset);
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.set_root_page_table(
             ctx_h,
-            arg.segment_offset,
+            root_pa,
             ap,
             Some(&mut ctx.bar0_map),
         );
@@ -3695,12 +3717,12 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         b"SetRootPT",
         u64::from(ctx_h),
         u64::from(arg.segment_id),
-        arg.segment_offset,
+        root_pa,
         u64::from(arg.num_entries),
     );
     // At PASSIVE_LEVEL (outside state_lock): bind Blackwell PD4->PD3->WDDM PD2 into live GSP-RM
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
-    if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && arg.segment_offset != 0 {
+    if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && root_pa != 0 {
         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let hw = unsafe { &mut *ctx.hw_exec };
         let gsp = unsafe { &mut *ctx.gsp_session };
@@ -3711,7 +3733,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             return;
         }
         if let Some(va_idx) =
-            unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, ap) }
+            unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, root_pa, ap) }
         {
             if ctx_h != 0 && node_ord < 4 {
                 let _ = unsafe {
@@ -4045,8 +4067,22 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     } else {
                         Aperture::SystemCoherent
                     };
-                    let pa = src.page_address << 12;
+                    let pa = seg_to_gpu_pa(seg, src.page_address << 12);
                     let idx = start + i;
+                    // the first video-memory PTEs VidMm hands over: shows whether its addresses include segment 0's
+                    // BaseAddress (GA10x moves it past GSP-RM's reserved VRAM).
+                    if valid && seg == 1 {
+                        static VID_PTE_LOGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                        if VID_PTE_LOGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                            klog::record(
+                                b"VidPte",
+                                pa,
+                                u64::from(upd.page_table_level),
+                                idx as u64,
+                                src.page_address << 12,
+                            );
+                        }
+                    }
                     match upd.page_table_level {
                         0 if idx < 512 => {
                             let val = if valid {

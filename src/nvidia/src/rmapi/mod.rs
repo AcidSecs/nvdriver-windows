@@ -1864,6 +1864,19 @@ pub fn fill_segment_descriptor4(
     bar1_size: u64,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    fill_segment_descriptor4_at(seg_index, bar1_phys, bar1_size, 0, out)
+}
+
+/// [`fill_segment_descriptor4`] with segment 0 starting at VRAM offset `vram_base` (GPU physical `BaseAddress`,
+/// CPU address `bar1_phys + vram_base`, size shortened by `vram_base`): keeps WDDM out of VRAM that GSP-RM
+/// reserves below its free heap (GA106: 0..0x031c_ffff). `vram_base` must be below the segment size.
+pub fn fill_segment_descriptor4_at(
+    seg_index: u32,
+    bar1_phys: u64,
+    bar1_size: u64,
+    vram_base: u64,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() < 0x58 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -1883,11 +1896,15 @@ pub fn fill_segment_descriptor4(
             } else {
                 0x1000_0000
             };
+            if vram_base >= sz {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            let cpu = if bar1_phys != 0 { bar1_phys + vram_base } else { 0 };
             out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
-            out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
-            out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
+            out[0x08..0x10].copy_from_slice(&vram_base.to_le_bytes());
+            out[0x10..0x18].copy_from_slice(&(sz - vram_base).to_le_bytes());
             out[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
-            out[0x28..0x30].copy_from_slice(&bar1_phys.to_le_bytes());
+            out[0x28..0x30].copy_from_slice(&cpu.to_le_bytes());
         }
         1 => {
             // Aperture (0x1) | CacheCoherent (0x10) | NonLocalBudgetGroup (0x100000).
