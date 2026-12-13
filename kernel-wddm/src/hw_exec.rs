@@ -2585,6 +2585,7 @@ impl HwExecManager {
     ) -> bool {
         const PB_OFF: usize = 0xF80;
         const SRC: usize = 0x200;
+        const CE_SEM: usize = 0x180;
         let vram = 0x2_0000_8000u64 + (ch_idx as u64) * 0x1000;
         let pramin = |bar0: &mut MappedBar0, o: u64, w: Option<u32>| -> u32 {
             let old = bar0.read32(0x1700);
@@ -2643,8 +2644,17 @@ impl HwExecManager {
             let target = if in_vram { 0 } else { 1 };
             // FLUSH_ENABLE (bit 2): without it the written lines can stay in the GPU L2 after the launch.
             let flush = if flush_on { 1 << 2 } else { 0 };
-            let launch = 2 | flush | 1 << 7 | 1 << 8 | if phys { 1 << 12 | 1 << 13 } else { 0 };
+            let launch = 2 | flush | 1 << 3 | 1 << 7 | 1 << 8 | if phys { 1 << 12 | 1 << 13 } else { 0 };
+            // CE's own semaphore (clc7b5 SET_SEMAPHORE_A/B/PAYLOAD 0x240..0x248, LAUNCH_DMA SEMAPHORE_TYPE 4:3 =
+            // RELEASE_ONE_WORD), into the semaphore page at CE_SEM (by VA): set to 0 first, read in `HwCeSm`.
+            let ce_sem = ch.sem_va + CE_SEM as u64;
+            let ce_want = 0x5e5e_0000 | t;
+            unsafe { ptr::write_volatile(page.add(CE_SEM).cast::<u32>(), 0) };
             let words = [
+                0x2003_8090,
+                (ce_sem >> 32) as u32,
+                ce_sem as u32,
+                ce_want,
                 0x2002_8098,
                 target,
                 target,
@@ -2697,6 +2707,11 @@ impl HwExecManager {
                     break;
                 }
             }
+            let ce_got = self.channels[ch_idx]
+                .sem_dma
+                .as_ref()
+                .map_or(0, |m| unsafe { ptr::read_volatile(m.as_ptr().add(CE_SEM).cast::<u32>()) });
+            klog::record(b"HwCeSm", u64::from(t), u64::from(ce_want), u64::from(ce_got), 0);
             klog::record(
                 b"HwCeCp",
                 u64::from(engine_type) << 32 | u64::from(t),
@@ -2757,12 +2772,7 @@ impl HwExecManager {
         if !gr {
             self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
         }
-        if !gr && !unsafe { self.ce_copy_tests(bar0, ch_idx, engine_type) } {
-            self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
-            log_fifo_state(bar0);
-            gsp.drain_events_to_klog(bar0);
-            return;
-        }
+        // Copy engine: the semaphore-only launches below come first (`HwEngT`), the copy bisect after them.
         // (first header, control word): the report semaphore's D word on GR, LAUNCH_DMA on a copy engine.
         let tests: &[(u32, u32)] = if gr {
             &[(0x2004_26c0, 0x1000_0000), (0x2004_06c0, 0x1000_0000)]
@@ -2861,6 +2871,11 @@ impl HwExecManager {
                 }
                 return;
             }
+        }
+        if !gr && !unsafe { self.ce_copy_tests(bar0, ch_idx, engine_type) } {
+            self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
+            log_fifo_state(bar0);
+            gsp.drain_events_to_klog(bar0);
         }
     }
 
