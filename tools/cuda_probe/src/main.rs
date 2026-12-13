@@ -187,7 +187,7 @@ LOOP:
         let mut o = [0u64; 3];
         cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (o.as_mut_ptr().cast(), p, 24));
         println!("sm clock: {} cycles in {} ns = {:.0} MHz", o[1], o[0], o[1] as f64 * 1e3 / o[0].max(1) as f64);
-        bench(dll, func);
+        bench(dll, func, clk);
         // Warm now: the same measurement again.
         cq!(
             dll,
@@ -209,7 +209,7 @@ LOOP:
 
 /// Timed runs, GPU time from CUDA events (each figure the best of 5 runs): kernel launch latency, a VRAM-writing
 /// kernel, memset, device-to-device copy, and host<->device copies from pageable and pinned host memory.
-fn bench(dll: *mut c_void, func: *mut c_void) {
+fn bench(dll: *mut c_void, func: *mut c_void, clk: *mut c_void) {
     const BYTES: usize = 16 << 20;
     const W: u32 = (BYTES / 4) as u32;
     let null = core::ptr::null_mut::<c_void>();
@@ -251,10 +251,25 @@ fn bench(dll: *mut c_void, func: *mut c_void) {
             );
         }
     };
-    // Best GPU time (ms) of 5 runs of `body`.
+    // Warm-up before every sample: ~25 ms of the clock kernel, so each figure is taken at boost clocks.
+    let mut scratch = 0u64;
+    cq!(dll, c"cuMemAlloc_v2", (*mut u64, usize), (&mut scratch, 4096));
+    let warm = || {
+        let (mut o, mut it) = (scratch, 40_000_000u32);
+        let mut cp: [*mut c_void; 2] = [(&mut o as *mut u64).cast(), (&mut it as *mut u32).cast()];
+        cq!(
+            dll,
+            c"cuLaunchKernel",
+            (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void),
+            (clk, 1, 1, 1, 1, 1, 1, 0, core::ptr::null_mut(), cp.as_mut_ptr(), core::ptr::null_mut())
+        );
+        cq!(dll, c"cuCtxSynchronize", (), ());
+    };
+    // Best GPU time (ms) of 5 runs of `body`, each right after a warm-up.
     let timed = |body: &dyn Fn()| {
         let mut best = f32::MAX;
         for _ in 0..5 {
+            warm();
             cq!(dll, c"cuEventRecord", (*mut c_void, *mut c_void), (e0, core::ptr::null_mut()));
             body();
             cq!(dll, c"cuEventRecord", (*mut c_void, *mut c_void), (e1, core::ptr::null_mut()));
@@ -266,7 +281,7 @@ fn bench(dll: *mut c_void, func: *mut c_void) {
         best
     };
     let gbs = |bytes: usize, ms: f32| bytes as f64 / (f64::from(ms) * 1e-3) / 1e9;
-    println!("--- bench (best of 5, GPU time from events)");
+    println!("--- bench (best of 5, each after a warm-up, GPU time from events)");
     // Launch latency: 1000 launches of a kernel with nothing to do (n = 0), GPU time and CPU wall time.
     let t = std::time::Instant::now();
     let ms = timed(&|| launch(1000, 0, a));
@@ -292,6 +307,7 @@ fn bench(dll: *mut c_void, func: *mut c_void) {
     let ok = unsafe { core::slice::from_raw_parts(pinned.cast::<u32>(), BYTES / 4) }.iter().all(|&w| w == 0x1234_5678);
     println!("bench data check: {}", if ok { "ok" } else { "WRONG" });
     cq!(dll, c"cuMemFreeHost", (*mut c_void), (pinned));
+    cq!(dll, c"cuMemFree_v2", (u64), (scratch));
     cq!(dll, c"cuMemFree_v2", (u64), (a));
     cq!(dll, c"cuMemFree_v2", (u64), (b));
     drop(pageable);

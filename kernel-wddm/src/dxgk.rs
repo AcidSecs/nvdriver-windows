@@ -2650,8 +2650,21 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 let desc_ptr = u64::from_le_bytes(out[0x08..0x10].try_into().unwrap()) as *mut u8;
                 let in_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
                 klog::record_u64x2(b"Seg4Arg", desc_ptr as u64, in_stride);
+                // GA10x: VRAM past the BAR1 window becomes segment 3 (not CPU-visible), so the whole heap is usable.
+                let seg3 = unsafe { ctx.gsp_session.as_ref() }
+                    .filter(|g| g.ga10x.is_up())
+                    .and_then(|g| {
+                        ga10x_seg3_range(
+                            g.ga10x.vram_segment_base(),
+                            g.ga10x.vram_heap_limit(),
+                            ctx.adapter.bar1.size,
+                        )
+                    });
                 match fill_query_segment4_header(out) {
                     Ok(()) => {
+                        if seg3.is_some() {
+                            out[0x00..0x04].copy_from_slice(&3u32.to_le_bytes());
+                        }
                         let stride =
                             u64::from_le_bytes(out[0x20..0x28].try_into().unwrap()) as usize;
                         if !desc_ptr.is_null() && stride >= 0x58 {
@@ -2678,6 +2691,18 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 0,
                                 s1,
                             );
+                            if let Some((b3, n3)) = seg3 {
+                                let s2 = unsafe {
+                                    core::slice::from_raw_parts_mut(desc_ptr.add(2 * stride), stride)
+                                };
+                                s2.fill(0);
+                                // LocalBudgetGroup (0x80000) only: VRAM the CPU cannot reach through BAR1.
+                                s2[0x00..0x04].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+                                s2[0x08..0x10].copy_from_slice(&b3.to_le_bytes());
+                                s2[0x10..0x18].copy_from_slice(&n3.to_le_bytes());
+                                VRAM_SEG3_BASE.store(b3, Ordering::Relaxed);
+                                klog::record(b"G10seg2", 0x0008_0000, n3, b3, 0);
+                            }
                             for (tag, sd) in [(b"G10seg0".as_slice(), &*s0), (b"G10seg1".as_slice(), &*s1)] {
                                 klog::record(
                                     tag,
@@ -3133,6 +3158,14 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             info.supported_write_segment_set = 2;
             info.eviction_segment_set = 0;
             info.flags = if existing_sysmem { 0x14 } else { 0x05 }; // Cached | ExistingSysMem vs CpuVisible | Cached
+        } else if !is_nvdx && VRAM_SEG3_BASE.load(Ordering::Relaxed) != 0 {
+            // CUDA video memory on GA10x: segment 3 first (VRAM past the BAR1 window, no CPU access; CUDA moves
+            // data with its copy engines), segment 1 when segment 3 is full.
+            info.preferred_segment = 3;
+            info.supported_read_segment_set = 0b101;
+            info.supported_write_segment_set = 0b101;
+            info.eviction_segment_set = 0;
+            info.flags = 0;
         } else {
             // Segment 1 = local BAR1 VRAM (`CpuVisible | LocalBudgetGroup`).
             info.preferred_segment = 1;
@@ -3747,12 +3780,29 @@ unsafe fn ga10x_bar1_physical(bar0: &mut MappedBar0, bar1_phys: u64, bar1_size: 
 /// address gets this added before it reaches the GPU. 0 except on GA10x, where GSP-RM reserves the VRAM below it.
 static VRAM_SEG_BASE: AtomicU64 = AtomicU64::new(0);
 
+/// Where segment 3 (GA10x VRAM past the BAR1 window, not CPU-visible) starts in VRAM; 0 when there is none.
+static VRAM_SEG3_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// True for the segments that are video memory (1, and 3 on GA10x).
+fn is_vram_segment(segment_id: u32) -> bool {
+    segment_id == 1 || (segment_id == 3 && VRAM_SEG3_BASE.load(Ordering::Relaxed) != 0)
+}
+
+/// GA10x segment 3: `(base, size)` from the end of the CPU-visible segment (`bar1_size`, at least `seg1_base`) to
+/// the end of GSP-RM's client heap (`heap_limit` inclusive), both on 2 MiB. None when that leaves under 64 MiB.
+fn ga10x_seg3_range(seg1_base: u64, heap_limit: u64, bar1_size: u64) -> Option<(u64, u64)> {
+    const M2: u64 = 0x20_0000;
+    let base = (bar1_size.max(seg1_base) + M2 - 1) & !(M2 - 1);
+    let end = heap_limit.checked_add(1)? & !(M2 - 1);
+    (heap_limit != 0 && end > base && end - base >= 64 << 20).then(|| (base, end - base))
+}
+
 /// GPU physical address of a segment-relative address in segment `segment_id`.
 fn seg_to_gpu_pa(segment_id: u32, offset: u64) -> u64 {
-    if segment_id == 1 {
-        offset + VRAM_SEG_BASE.load(Ordering::Relaxed)
-    } else {
-        offset
+    match segment_id {
+        1 => offset + VRAM_SEG_BASE.load(Ordering::Relaxed),
+        3 => offset + VRAM_SEG3_BASE.load(Ordering::Relaxed),
+        _ => offset,
     }
 }
 
@@ -3771,7 +3821,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
         (cw.handle, cw.node_ordinal)
     };
-    let ap = if arg.segment_id == 1 {
+    let ap = if is_vram_segment(arg.segment_id) {
         Aperture::Video
     } else {
         Aperture::SystemCoherent
@@ -4134,11 +4184,11 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     let valid = (src.flags & 1) != 0 && (src.flags & 2) == 0;
                     // GA10x: system memory is never cached in the GPU L2 (VOL), as nouveau maps host memory: CPU writes
                     // do not reach L2 lines, so a reused push buffer ran stale bytes and the copy engines hung (13 Dec).
-                    let cached = ((src.flags >> 5) & 0x1f) == 1
+                    let cached = is_vram_segment(((src.flags >> 5) & 0x1f) as u32)
                         || ((src.flags & 4) != 0 && !crate::hw_exec::is_ampere());
                     let ro = (src.flags & 8) != 0;
                     let seg = ((src.flags >> 5) & 0x1f) as u32;
-                    let ap = if seg == 1 {
+                    let ap = if is_vram_segment(seg) {
                         Aperture::Video
                     } else {
                         Aperture::SystemCoherent
@@ -4147,7 +4197,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     let idx = start + i;
                     // the first video-memory PTEs VidMm hands over: shows whether its addresses include segment 0's
                     // BaseAddress (GA10x moves it past GSP-RM's reserved VRAM).
-                    if valid && seg == 1 {
+                    if valid && is_vram_segment(seg) {
                         static VID_PTE_LOGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
                         if VID_PTE_LOGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
                             klog::record(
