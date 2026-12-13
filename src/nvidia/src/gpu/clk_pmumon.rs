@@ -19,6 +19,8 @@
 //! `0xffff_ffff`. The DRAM value follows the nvidia-smi convention (14 001 000 kHz is reported by
 //! nvidia-smi as 14001 MHz on an RTX 5090).
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 /// Size of the fixed sample-buffer header (`super`).
 pub const HEADER_SIZE: usize = 24;
 /// Size of one sample.
@@ -90,6 +92,46 @@ pub fn latest_sample(params: &[u8]) -> Option<ClkSample> {
         nvd_khz: read_u32(params, base + 0x10),
         active_gpc_khz: read_u32(params, base + 0x14),
     })
+}
+
+/// Latest clocks published by the kernel driver (see [`publish`]), in kHz; 0 = not known.
+///
+/// The clocks reported to NVML / nvidia-smi (`KMTQAITYPE_UMDRIVERPRIVATE` +0xa8) are read from here
+/// instead of a fixed rated value, so a query never costs a GSP-RM call. There is one set per driver instance (the last adapter that
+/// published wins), which is enough for a single NVIDIA GPU.
+static LIVE_GR_KHZ: AtomicU32 = AtomicU32::new(0);
+static LIVE_MEM_KHZ: AtomicU32 = AtomicU32::new(0);
+static LIVE_VIDEO_KHZ: AtomicU32 = AtomicU32::new(0);
+
+/// Graphics, memory and video clock in kHz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReportedClocks {
+    pub gr_khz: u32,
+    pub mem_khz: u32,
+    pub video_khz: u32,
+}
+
+/// Stores `s` as the latest live clocks. A domain the firmware does not sample (or reports as 0)
+/// is cleared, so readers fall back to their rated value for it.
+pub fn publish(s: &ClkSample) {
+    let v = |khz: u32| if khz == NOT_SAMPLED { 0 } else { khz };
+    LIVE_GR_KHZ.store(v(s.gpc_khz), Ordering::Relaxed);
+    LIVE_MEM_KHZ.store(v(s.dram_khz), Ordering::Relaxed);
+    LIVE_VIDEO_KHZ.store(v(s.nvd_khz), Ordering::Relaxed);
+}
+
+/// Returns the clocks to report: the live value per domain when one has been published,
+/// otherwise the caller's `rated` value.
+pub fn reported(rated: ReportedClocks) -> ReportedClocks {
+    let pick = |live: &AtomicU32, rated: u32| match live.load(Ordering::Relaxed) {
+        0 => rated,
+        v => v,
+    };
+    ReportedClocks {
+        gr_khz: pick(&LIVE_GR_KHZ, rated.gr_khz),
+        mem_khz: pick(&LIVE_MEM_KHZ, rated.mem_khz),
+        video_khz: pick(&LIVE_VIDEO_KHZ, rated.video_khz),
+    }
 }
 
 fn read_u32(b: &[u8], off: usize) -> u32 {
@@ -184,5 +226,32 @@ mod tests {
     fn unsampled_domains_have_no_mhz_value() {
         assert_eq!(ClkSample::mhz(NOT_SAMPLED), None);
         assert_eq!(ClkSample::mhz(13_801_000), Some(13_801));
+    }
+
+    // The only test that touches the global live clocks, so parallel tests do not race on them
+    // (it expects nothing to have been published before it runs).
+    #[test]
+    fn live_clocks_override_rated_values_per_domain() {
+        let rated = ReportedClocks {
+            gr_khz: 2_407_000,
+            mem_khz: 14_001_000,
+            video_khz: 1_950_000,
+        };
+        assert_eq!(reported(rated), rated);
+        publish(&ClkSample {
+            timestamp: 1,
+            gpc_khz: 2_940_000,
+            dram_khz: 13_801_000,
+            nvd_khz: NOT_SAMPLED,
+            active_gpc_khz: 2_970_000,
+        });
+        assert_eq!(
+            reported(rated),
+            ReportedClocks {
+                gr_khz: 2_940_000,
+                mem_khz: 13_801_000,
+                video_khz: 1_950_000,
+            }
+        );
     }
 }

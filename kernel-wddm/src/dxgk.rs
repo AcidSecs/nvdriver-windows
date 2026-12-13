@@ -4460,23 +4460,27 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
     true
 }
 
-/// Timing of the "Clk" klog line.
+/// Timing of the clock sampler and its "Clk" klog line.
 #[derive(Default)]
 struct ClkLogState {
-    /// Last time a sample was logged.
+    /// Last time a sample was taken.
     last_us: u64,
+    /// Last time a sample was logged.
+    logged_us: u64,
     /// Last time the poller saw work in flight.
     busy_us: u64,
 }
 
-/// Logs the real clocks from the PMU sampler (`clk_sample_latest`): every second while the GPU
-/// is busy and for 10 s after, every 30 s when idle.
+/// Samples the real clocks from the PMU (`clk_sample_latest`) every second while the GPU is busy
+/// and for 10 s after, every 5 s when idle, and publishes them (`clk_pmumon::publish`) for the
+/// clocks reported to NVML / nvidia-smi, so a query never waits for GSP-RM. Every sample is
+/// logged while active, one every 30 s when idle.
 ///
 /// Klog "Clk": a = programmed GPC MHz, b = DRAM MHz, c = active GPC MHz,
 /// d = P-state mask (`0x1` = P0 ... `0x100` = P8) << 16 | NVD MHz; a domain the firmware does not
 /// sample reads `0xffff`. "ClkErr": a = NV status of the sample control.
 unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogState) {
-    use nv_win_core::gpu::clk_pmumon::ClkSample;
+    use nv_win_core::gpu::clk_pmumon::{self, ClkSample};
     if ctx.gsp_session.is_null() {
         return;
     }
@@ -4485,7 +4489,7 @@ unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogStat
         st.busy_us = now;
     }
     let active = st.busy_us != 0 && now.saturating_sub(st.busy_us) < 10_000_000;
-    let period = if active { 1_000_000 } else { 30_000_000 };
+    let period = if active { 1_000_000 } else { 5_000_000 };
     if st.last_us != 0 && now.saturating_sub(st.last_us) < period {
         return;
     }
@@ -4504,6 +4508,11 @@ unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogStat
             return;
         }
     };
+    clk_pmumon::publish(&sample);
+    if !active && st.logged_us != 0 && now.saturating_sub(st.logged_us) < 30_000_000 {
+        return;
+    }
+    st.logged_us = now;
     let ps = gsp.current_pstate_mask(&mut ctx.bar0_map);
     let mhz = |khz: u32| u64::from(ClkSample::mhz(khz).unwrap_or(0xffff));
     klog::record(
