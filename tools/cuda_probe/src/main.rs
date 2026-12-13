@@ -29,6 +29,18 @@ macro_rules! cu {
     }};
 }
 
+/// Like `cu!` without printing (for timed loops); exits on an error.
+macro_rules! cq {
+    ($dll:expr, $name:literal, ($($t:ty),*), ($($a:expr),*)) => {{
+        let f: unsafe extern "system" fn($($t),*) -> i32 = unsafe { core::mem::transmute(sym($dll, $name)) };
+        let r = unsafe { f($($a),*) };
+        if r != 0 {
+            println!("{} = {r}", $name.to_string_lossy());
+            std::process::exit(1);
+        }
+    }};
+}
+
 fn check(r: i32) {
     if r != 0 {
         println!("FAILED with CUresult {r}");
@@ -95,6 +107,33 @@ fn main() {
 DONE:
     ret;
 }
+.visible .entry clk(.param .u64 out, .param .u32 iters)
+{
+    .reg .b32 %i<3>;
+    .reg .b64 %t<8>;
+    .reg .f32 %f<3>;
+    .reg .pred %q;
+    ld.param.u64 %t1, [out];
+    ld.param.u32 %i1, [iters];
+    cvta.to.global.u64 %t1, %t1;
+    mov.u64 %t2, %globaltimer;
+    mov.u64 %t3, %clock64;
+    mov.f32 %f1, 0f3F800000;
+    mov.u32 %i2, 0;
+LOOP:
+    fma.rn.f32 %f1, %f1, 0f3F7FFFFF, 0f3A000000;
+    add.u32 %i2, %i2, 1;
+    setp.lt.u32 %q, %i2, %i1;
+    @%q bra LOOP;
+    mov.u64 %t4, %globaltimer;
+    mov.u64 %t5, %clock64;
+    sub.u64 %t6, %t4, %t2;
+    sub.u64 %t7, %t5, %t3;
+    st.global.u64 [%t1], %t6;
+    st.global.u64 [%t1+8], %t7;
+    st.global.f32 [%t1+16], %f1;
+    ret;
+}
 ";
     let mut module: *mut c_void = core::ptr::null_mut();
     // CU_JIT_ERROR_LOG_BUFFER (5) and its size (6), CU_JIT_INFO_LOG_BUFFER (3) and its size (4).
@@ -132,10 +171,128 @@ DONE:
     check(cu!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (back.as_mut_ptr().cast(), p, WORDS * 4)));
     let kbad = back.iter().enumerate().filter(|&(i, &w)| w != (i as u32).wrapping_mul(3).wrapping_add(7)).count();
     println!("kernel readback: {kbad} wrong words of {WORDS} (first words {:x} {:x} {:x})", back[0], back[1], back[WORDS - 1]);
+    if bad + kbad == 0 && std::env::args().any(|a| a == "bench") {
+        // SM clock: one thread runs a dependent loop, %clock64 cycles over %globaltimer ns.
+        let mut clk: *mut c_void = core::ptr::null_mut();
+        check(cu!(dll, c"cuModuleGetFunction", (*mut *mut c_void, *mut c_void, *const c_char), (&mut clk, module, c"clk".as_ptr())));
+        let (mut out_p, mut iters) = (p, 20_000_000u32);
+        let mut cp: [*mut c_void; 2] = [(&mut out_p as *mut u64).cast(), (&mut iters as *mut u32).cast()];
+        cq!(
+            dll,
+            c"cuLaunchKernel",
+            (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void),
+            (clk, 1, 1, 1, 1, 1, 1, 0, core::ptr::null_mut(), cp.as_mut_ptr(), core::ptr::null_mut())
+        );
+        cq!(dll, c"cuCtxSynchronize", (), ());
+        let mut o = [0u64; 3];
+        cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (o.as_mut_ptr().cast(), p, 24));
+        println!("sm clock: {} cycles in {} ns = {:.0} MHz", o[1], o[0], o[1] as f64 * 1e3 / o[0].max(1) as f64);
+        bench(dll, func);
+        // Warm now: the same measurement again.
+        cq!(
+            dll,
+            c"cuLaunchKernel",
+            (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void),
+            (clk, 1, 1, 1, 1, 1, 1, 0, core::ptr::null_mut(), cp.as_mut_ptr(), core::ptr::null_mut())
+        );
+        cq!(dll, c"cuCtxSynchronize", (), ());
+        cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (o.as_mut_ptr().cast(), p, 24));
+        println!("sm clock warm: {} cycles in {} ns = {:.0} MHz", o[1], o[0], o[1] as f64 * 1e3 / o[0].max(1) as f64);
+    }
     check(cu!(dll, c"cuModuleUnload", (*mut c_void), (module)));
     let bad = bad + kbad;
     check(cu!(dll, c"cuMemFree_v2", (u64), (p)));
     check(cu!(dll, c"cuCtxDestroy_v2", (*mut c_void), (ctx)));
     println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
     std::process::exit(if bad == 0 { 0 } else { 4 });
+}
+
+/// Timed runs, GPU time from CUDA events (each figure the best of 5 runs): kernel launch latency, a VRAM-writing
+/// kernel, memset, device-to-device copy, and host<->device copies from pageable and pinned host memory.
+fn bench(dll: *mut c_void, func: *mut c_void) {
+    const BYTES: usize = 16 << 20;
+    const W: u32 = (BYTES / 4) as u32;
+    let null = core::ptr::null_mut::<c_void>();
+    // Largest single device allocation (halving from 8 GiB), and free/total as CUDA sees them.
+    let (mut free, mut total) = (0usize, 0usize);
+    cq!(dll, c"cuMemGetInfo_v2", (*mut usize, *mut usize), (&mut free, &mut total));
+    let mut big = 8usize << 30;
+    let alloc: unsafe extern "system" fn(*mut u64, usize) -> i32 = unsafe { core::mem::transmute(sym(dll, c"cuMemAlloc_v2")) };
+    let free_fn: unsafe extern "system" fn(u64) -> i32 = unsafe { core::mem::transmute(sym(dll, c"cuMemFree_v2")) };
+    while big >= 1 << 20 {
+        let mut q = 0u64;
+        let r = unsafe { alloc(&mut q, big) };
+        if r == 0 {
+            unsafe { free_fn(q) };
+            break;
+        }
+        big /= 2;
+    }
+    println!("memory: free {} MiB, total {} MiB, largest allocation {} MiB", free >> 20, total >> 20, big >> 20);
+    let (mut a, mut b) = (0u64, 0u64);
+    cq!(dll, c"cuMemAlloc_v2", (*mut u64, usize), (&mut a, BYTES));
+    cq!(dll, c"cuMemAlloc_v2", (*mut u64, usize), (&mut b, BYTES));
+    let (mut e0, mut e1) = (null, null);
+    cq!(dll, c"cuEventCreate", (*mut *mut c_void, u32), (&mut e0, 0));
+    cq!(dll, c"cuEventCreate", (*mut *mut c_void, u32), (&mut e1, 0));
+    let mut pageable = vec![0x11u8; BYTES];
+    let mut pinned = null;
+    cq!(dll, c"cuMemAllocHost_v2", (*mut *mut c_void, usize), (&mut pinned, BYTES));
+    unsafe { core::ptr::write_bytes(pinned.cast::<u8>(), 0x22, BYTES) };
+    let launch = |n: u32, words: u32, ptr: u64| {
+        let (mut pp, mut nn) = (ptr, words);
+        let mut params: [*mut c_void; 2] = [(&mut pp as *mut u64).cast(), (&mut nn as *mut u32).cast()];
+        for _ in 0..n {
+            cq!(
+                dll,
+                c"cuLaunchKernel",
+                (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void),
+                (func, words.div_ceil(256).max(1), 1, 1, 256, 1, 1, 0, core::ptr::null_mut(), params.as_mut_ptr(), core::ptr::null_mut())
+            );
+        }
+    };
+    // Best GPU time (ms) of 5 runs of `body`.
+    let timed = |body: &dyn Fn()| {
+        let mut best = f32::MAX;
+        for _ in 0..5 {
+            cq!(dll, c"cuEventRecord", (*mut c_void, *mut c_void), (e0, core::ptr::null_mut()));
+            body();
+            cq!(dll, c"cuEventRecord", (*mut c_void, *mut c_void), (e1, core::ptr::null_mut()));
+            cq!(dll, c"cuEventSynchronize", (*mut c_void), (e1));
+            let mut ms = 0f32;
+            cq!(dll, c"cuEventElapsedTime", (*mut f32, *mut c_void, *mut c_void), (&mut ms, e0, e1));
+            best = best.min(ms);
+        }
+        best
+    };
+    let gbs = |bytes: usize, ms: f32| bytes as f64 / (f64::from(ms) * 1e-3) / 1e9;
+    println!("--- bench (best of 5, GPU time from events)");
+    // Launch latency: 1000 launches of a kernel with nothing to do (n = 0), GPU time and CPU wall time.
+    let t = std::time::Instant::now();
+    let ms = timed(&|| launch(1000, 0, a));
+    println!("launch: {:.2} us a kernel (GPU), {:.2} us a kernel (CPU wall, 5 x 1000 incl. sync)", ms, t.elapsed().as_secs_f64() * 1e6 / 5000.0);
+    let ms = timed(&|| launch(1, W, a));
+    println!("kernel write 16 MiB: {ms:.3} ms = {:.1} GB/s", gbs(BYTES, ms));
+    let ms = timed(&|| cq!(dll, c"cuMemsetD32_v2", (u64, u32, usize), (a, 0x1234_5678, BYTES / 4)));
+    println!("memsetD32 16 MiB: {ms:.3} ms = {:.1} GB/s", gbs(BYTES, ms));
+    let ms = timed(&|| cq!(dll, c"cuMemcpyDtoD_v2", (u64, u64, usize), (b, a, BYTES)));
+    println!("copy DtoD 16 MiB: {ms:.3} ms = {:.1} GB/s (read + write {:.1} GB/s)", gbs(BYTES, ms), gbs(2 * BYTES, ms));
+    let pg = pageable.as_mut_ptr().cast::<c_void>();
+    let ms = timed(&|| cq!(dll, c"cuMemcpyHtoD_v2", (u64, *const c_void, usize), (a, pg, BYTES)));
+    println!("copy HtoD pageable 16 MiB: {ms:.3} ms = {:.2} GB/s", gbs(BYTES, ms));
+    let ms = timed(&|| cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (pg, a, BYTES)));
+    println!("copy DtoH pageable 16 MiB: {ms:.3} ms = {:.2} GB/s", gbs(BYTES, ms));
+    let ms = timed(&|| cq!(dll, c"cuMemcpyHtoD_v2", (u64, *const c_void, usize), (a, pinned, BYTES)));
+    println!("copy HtoD pinned 16 MiB: {ms:.3} ms = {:.2} GB/s", gbs(BYTES, ms));
+    let ms = timed(&|| cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (pinned, a, BYTES)));
+    println!("copy DtoH pinned 16 MiB: {ms:.3} ms = {:.2} GB/s", gbs(BYTES, ms));
+    // Data check: memset on the device, one pinned copy back, every word compared.
+    cq!(dll, c"cuMemsetD32_v2", (u64, u32, usize), (a, 0x1234_5678, BYTES / 4));
+    cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (pinned, a, BYTES));
+    let ok = unsafe { core::slice::from_raw_parts(pinned.cast::<u32>(), BYTES / 4) }.iter().all(|&w| w == 0x1234_5678);
+    println!("bench data check: {}", if ok { "ok" } else { "WRONG" });
+    cq!(dll, c"cuMemFreeHost", (*mut c_void), (pinned));
+    cq!(dll, c"cuMemFree_v2", (u64), (a));
+    cq!(dll, c"cuMemFree_v2", (u64), (b));
+    drop(pageable);
 }
