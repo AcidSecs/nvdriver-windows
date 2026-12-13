@@ -3026,6 +3026,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_device(h_device: Pvoid) -> NtStatusRa
     let w = unsafe { &*h_device.cast::<WddmDeviceWrapper>() };
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_device(w.handle);
     }
     unsafe { ExFreePoolWithTag(h_device, NVWIN_POOL_TAG) };
@@ -3663,9 +3664,19 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             ctx.d3d_q_head
                 .store(head.wrapping_add(1), Ordering::Release);
         }
-        // Poll every 100 us while work is in flight, 1 ms when idle.
-        let interval: i64 = if any_pending { -1_000 } else { -10_000 };
-        unsafe { KeDelayExecutionThread(0, 0, &interval) };
+        // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
+        // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
+        if any_pending {
+            let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(500);
+            while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
+                && ctx.poller_stop.load(Ordering::Acquire) == 0
+            {
+                core::hint::spin_loop();
+            }
+        } else {
+            let interval: i64 = -10_000;
+            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+        }
     }
     unsafe { PsTerminateSystemThread(0) };
 }
@@ -4457,7 +4468,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer;
     // notify completion at DIRQL so paging node fences never stall.
-    unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+    if fence_id != 0 {
+        unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+    }
     NtStatus::SUCCESS.raw()
 }
 
