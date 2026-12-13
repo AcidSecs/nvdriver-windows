@@ -2006,6 +2006,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                     ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
                                 }
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
+                                crate::ga10x::log_temp(&ctx.bar0_map, 0);
+                                unsafe { crate::ga10x::monitor_start(&ctx.bar0_map) };
                                 unsafe { klog::flush_to_file() };
                             }
                             Ok(mut l) => {
@@ -3877,7 +3879,9 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         let _ = ctx.wddm_state.destroy_context(handle);
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
-    let is_va = (arg.flags & 0x4) != 0;
+    // The system paging context sets SystemContext (bit 0) and VirtualAddressing (bit 2) on WDDM 2.7;
+    // it still needs a DMA buffer and allocation list (upstream PR #56).
+    let is_user_va = (arg.flags & 0x4) != 0 && (arg.flags & 0x1) == 0;
     unsafe {
         let w = raw.cast::<WddmContextWrapper>();
         (*w).adapter = dev.adapter;
@@ -3900,10 +3904,10 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             }
         }
         arg.context_info = DxgkContextInfo {
-            dma_buffer_size: if is_va { 0 } else { 0x10000 },
+            dma_buffer_size: if is_user_va { 0 } else { 0x10000 },
             dma_buffer_segment_set: 0,
             dma_buffer_private_data_size: 0x4000,
-            allocation_list_size: if is_va { 0 } else { 0x200 },
+            allocation_list_size: if is_user_va { 0 } else { 0x200 },
             patch_location_list_size: 0,
             reserved: 0,
             caps: 1, // NoPatchingRequired

@@ -1787,8 +1787,10 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
     }
     // +0x00: NbSegment = 2 (Segment 1 = local VRAM BAR1; Segment 2 = coherent SysMem Aperture)
     out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-    // +0x10: PagingBufferSegmentId = 0 (implicit system memory)
-    out[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+    // +0x10: PagingBufferSegmentId = 2 (coherent SysMem aperture segment). 0 makes VIDMM build the paging
+    // buffer with no allocation object, and dxgmms2 InitPagingProcessVaSpace dereferences it (0x7E on Server
+    // 2022 20348 and Windows 10 19044; same fix as upstream PR #56).
+    out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
     // +0x14: PagingBufferSize = 64 KiB
     out[0x14..0x18].copy_from_slice(&0x1_0000u32.to_le_bytes());
     // +0x18: PagingBufferPrivateDataSize = 0
@@ -3136,6 +3138,10 @@ mod tests {
         let mut seg_hdr = [0u8; 0x28];
         fill_query_segment4_header(&mut seg_hdr).unwrap();
         assert_eq!(u32::from_le_bytes(seg_hdr[0..4].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(seg_hdr[0x10..0x14].try_into().unwrap()),
+            2
+        );
         assert_eq!(
             u64::from_le_bytes(seg_hdr[0x20..0x28].try_into().unwrap()),
             0x58

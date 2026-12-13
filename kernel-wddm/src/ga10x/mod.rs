@@ -46,6 +46,7 @@ pub unsafe fn boot_live(
     read_space: Option<DeviceSpaceFn>,
     write_space: Option<DeviceSpaceFn>,
 ) -> Result<Ga10xLive, i32> {
+    log_temp(bar0, 2);
     let o = os::nv_rs_clock_store_alloc_typed::<Ga10xOs>();
     let Some(o) = o else { return Err(gsp::ENOMEM) };
     o.bar0 = bar0.base_ptr();
@@ -217,6 +218,7 @@ impl Ga10xLive {
     /// # Safety
     /// Called once, at PASSIVE_LEVEL, with no RPC in flight.
     pub unsafe fn shutdown(&mut self) {
+        unsafe { monitor_stop() };
         let this = core::mem::replace(self, Self::NONE);
         let Some(mut g) = (unsafe { gsp::Heap::from_raw(this.gsp) }) else {
             return;
@@ -416,3 +418,101 @@ pub fn admit_marker_claim() -> bool {
     unsafe { ZwClose(handle) };
     true
 }
+
+// ---- GA10x bring-up monitor: GPU temperature + periodic log flush ----------------------------
+
+/// `NV_THERM_TEMP1_SENSOR_TSENSE(0)`: valid when bit 30 is set; bits 16:3 hold signed 1/32 degC
+/// (Linux nvdriver `thermal_power.rs` `decode_tsense_turing`, from 580.178.04 `_nv059300rm`).
+const THERM_TSENSE0: usize = 0x2_0460;
+
+static MON_BAR0: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static MON_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MON_THREAD: core::sync::atomic::AtomicPtr<c_void> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Decodes a raw TSENSE word to hundredths of a degree C, `None` when the sensor is not valid.
+pub const fn tsense_centi_c(raw: u32) -> Option<i64> {
+    if raw & 0x4000_0000 == 0 || raw == u32::MAX {
+        return None;
+    }
+    let fixed = (((raw << 15) as i32) >> 18) as i64; // 1/32 degC
+    Some(fixed * 100 / 32)
+}
+
+/// Reads and logs the GPU temperature once (`G10temp`: raw, centi-degC or -1).
+pub fn log_temp(bar0: &MappedBar0, tag: u64) {
+    let base = bar0.base_ptr();
+    if base.is_null() {
+        return;
+    }
+    let raw = unsafe { core::ptr::read_volatile(base.add(THERM_TSENSE0).cast::<u32>()) };
+    klog::record(b"G10temp", u64::from(raw), tsense_centi_c(raw).map_or(u64::MAX, |c| c as u64), tag, 0);
+}
+
+unsafe extern "system" fn monitor_thread(_ctx: *mut c_void) {
+    use core::sync::atomic::Ordering;
+    let mut tick: u32 = 0;
+    while !MON_STOP.load(Ordering::Acquire) {
+        if tick % 20 == 0 {
+            let base = MON_BAR0.load(Ordering::Acquire);
+            if !base.is_null() {
+                let raw = unsafe { core::ptr::read_volatile(base.add(THERM_TSENSE0).cast::<u32>()) };
+                let c = tsense_centi_c(raw);
+                klog::record(b"G10temp", u64::from(raw), c.map_or(u64::MAX, |c| c as u64), 1, 0);
+                unsafe { klog::flush_to_file() };
+            }
+        }
+        tick = tick.wrapping_add(1);
+        let interval: i64 = -5_000_000; // 500 ms
+        unsafe { crate::nt::KeDelayExecutionThread(0, 0, &interval) };
+    }
+    unsafe { crate::nt::PsTerminateSystemThread(0) };
+}
+
+/// Starts the monitor (temperature + log flush every 10 s) on `bar0`. Idempotent.
+pub unsafe fn monitor_start(bar0: &MappedBar0) {
+    use core::sync::atomic::Ordering;
+    use crate::nt::{Handle, ObReferenceObjectByHandle, PsCreateSystemThread, ZwClose};
+    if !MON_THREAD.load(Ordering::Acquire).is_null() || bar0.base_ptr().is_null() {
+        return;
+    }
+    MON_STOP.store(false, Ordering::Release);
+    MON_BAR0.store(bar0.base_ptr(), Ordering::Release);
+    let mut th: Handle = core::ptr::null_mut();
+    let st = unsafe {
+        PsCreateSystemThread(&mut th, 0x001F_03FF, core::ptr::null_mut(), core::ptr::null_mut(),
+            core::ptr::null_mut(), monitor_thread, core::ptr::null_mut())
+    };
+    if st < 0 || th.is_null() {
+        MON_BAR0.store(core::ptr::null_mut(), Ordering::Release);
+        klog::record(b"G10mon", 0, st as u32 as u64, 0, 0);
+        return;
+    }
+    let mut obj: *mut c_void = core::ptr::null_mut();
+    let rst = unsafe {
+        ObReferenceObjectByHandle(th, 0x0010_0000, core::ptr::null_mut(), 0, &mut obj, core::ptr::null_mut())
+    };
+    let _ = unsafe { ZwClose(th) };
+    if rst >= 0 && !obj.is_null() {
+        MON_THREAD.store(obj, Ordering::Release);
+    } else {
+        // Cannot wait for it later: stop it now and give it time to leave.
+        MON_STOP.store(true, Ordering::Release);
+        MON_BAR0.store(core::ptr::null_mut(), Ordering::Release);
+        let wait: i64 = -20_000_000;
+        unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait) };
+    }
+    klog::record(b"G10mon", 1, rst as u32 as u64, 0, 0);
+}
+
+/// Stops the monitor and waits for its thread. Must run before BAR0 is unmapped (PASSIVE_LEVEL).
+pub unsafe fn monitor_stop() {
+    use core::sync::atomic::Ordering;
+    let t = MON_THREAD.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    MON_STOP.store(true, Ordering::Release);
+    if !t.is_null() {
+        let _ = unsafe { crate::nt::KeWaitForSingleObject(t, 0, 0, 0, core::ptr::null()) };
+        unsafe { crate::nt::ObfDereferenceObject(t) };
+    }
+    MON_BAR0.store(core::ptr::null_mut(), Ordering::Release);
+}
+
