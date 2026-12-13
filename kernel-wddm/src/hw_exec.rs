@@ -3234,6 +3234,37 @@ impl HwExecManager {
         restore(bar0);
     }
 
+    /// Marks WDDM fence `fence` submitted and notified on the paging context's channel (paging buffers complete
+    /// synchronously in SubmitCommandVirtual; the poller must not report them).
+    pub fn paging_fence_done(&self, ctx_handle: u32, fence: u32) {
+        if let Some(i) = self.find_channel(ctx_handle) {
+            let ch = &self.channels[i];
+            ch.submitted_fence.store(fence, Ordering::Release);
+            ch.notified_fence.store(fence, Ordering::Release);
+        }
+    }
+
+    /// Runs `len` bytes of a WDDM paging buffer at `va` (paging process address space) on the paging context's
+    /// copy channel and waits up to 2 s for it (TLB invalidated first: the page tables were written by the CPU).
+    /// Returns whether its fence came back. `PgRun`: context, va, len, fence | done << 63.
+    #[inline(never)]
+    pub unsafe fn run_paging(&mut self, bar0: &mut MappedBar0, ctx_handle: u32, va: u64, len: u32) -> bool {
+        static PAGING_FENCE: AtomicU32 = AtomicU32::new(0x0100_0000);
+        let Some(ch) = self.find_channel(ctx_handle) else {
+            klog::record(b"PgNoCh", u64::from(ctx_handle), va, u64::from(len), 0);
+            return false;
+        };
+        let Ok(gp) = GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, va, len, false) else {
+            return false;
+        };
+        flush_tlb_gb202(bar0);
+        let f = PAGING_FENCE.fetch_add(1, Ordering::AcqRel) + 1;
+        let (sv, _, _) = unsafe { self.submit_and_wait(bar0, ch, &[gp.0], f, 2_000_000) };
+        let done = sv >= u64::from(f);
+        klog::record(b"PgRun", u64::from(ctx_handle), va, u64::from(len), u64::from(f) | u64::from(done) << 63);
+        done
+    }
+
     /// Finds the active `HwChannel` index for `context_handle`.
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
         for i in 0..MAX_HW_CHANNELS {

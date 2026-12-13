@@ -4083,6 +4083,10 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     // The system paging context sets SystemContext (bit 0) and VirtualAddressing (bit 2) on WDDM 2.7;
     // it still needs a DMA buffer and allocation list (upstream PR #56).
     let is_user_va = (arg.flags & 0x4) != 0 && (arg.flags & 0x1) == 0;
+    if (arg.flags & 0x1) != 0 {
+        // The system paging context: paging buffers with no hContext run on its channel.
+        PAGING_CTX.store(handle, Ordering::Relaxed);
+    }
     unsafe {
         let w = raw.cast::<WddmContextWrapper>();
         (*w).adapter = dev.adapter;
@@ -4155,6 +4159,101 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     NtStatus::SUCCESS.raw()
 }
 
+/// The system paging context's handle (its channel runs paging buffers submitted with no hContext).
+static PAGING_CTX: AtomicU32 = AtomicU32::new(0);
+
+/// Copy-engine methods per paging operation: at most this many chunks of 1 GiB.
+const PG_CHUNK: u64 = 1 << 30;
+const PG_MAX_CHUNKS: usize = 16;
+const PG_MAX_WORDS: usize = PG_MAX_CHUNKS * 12;
+/// AMPERE_DMA_COPY_B LAUNCH_DMA: NON_PIPELINED (2) | FLUSH (bit 2) | SRC/DST PITCH (bits 7, 8), virtual addresses.
+const PG_LAUNCH: u32 = 2 | 1 << 2 | 1 << 7 | 1 << 8;
+
+/// TRANSFER_VIRTUAL as copy-engine methods (subchannel 4): per 1 GiB chunk OFFSET_IN/OUT (0x400..0x40c),
+/// LINE_LENGTH_IN (0x418), LAUNCH_DMA (0x300). Returns the word count (0 for size 0 or over 16 GiB).
+fn paging_copy_methods(w: &mut [u32; PG_MAX_WORDS], src: u64, dst: u64, size: u64) -> usize {
+    if size == 0 || size > PG_CHUNK * PG_MAX_CHUNKS as u64 {
+        return 0;
+    }
+    let mut n = 0;
+    let mut off = 0u64;
+    while off < size {
+        let len = (size - off).min(PG_CHUNK);
+        let (s, d) = (src + off, dst + off);
+        for v in [
+            0x2004_8100,
+            (s >> 32) as u32,
+            s as u32,
+            (d >> 32) as u32,
+            d as u32,
+            0x2001_8106,
+            len as u32,
+            0x2001_80c0,
+            PG_LAUNCH,
+        ] {
+            w[n] = v;
+            n += 1;
+        }
+        off += len;
+    }
+    n
+}
+
+/// FILL_VIRTUAL as copy-engine methods: remap with every destination component CONST_A (SET_REMAP_CONST_A 0x700 =
+/// pattern, SET_REMAP_COMPONENTS 0x708 = DST_X CONST_A | COMPONENT_SIZE FOUR | one component), LINE_LENGTH_IN in
+/// 4-byte components, LAUNCH_DMA | REMAP_ENABLE (bit 10). The size is rounded down to 4 bytes.
+fn paging_fill_methods(w: &mut [u32; PG_MAX_WORDS], dst: u64, size: u64, pattern: u32) -> usize {
+    let size = size & !3;
+    if size == 0 || size > PG_CHUNK * PG_MAX_CHUNKS as u64 {
+        return 0;
+    }
+    let mut n = 0;
+    for v in [0x2002_81c0, pattern, 0, 0x2001_81c2, 4 | 3 << 16] {
+        w[n] = v;
+        n += 1;
+    }
+    let mut off = 0u64;
+    while off < size {
+        let len = (size - off).min(PG_CHUNK);
+        let d = dst + off;
+        for v in [
+            0x2004_8100,
+            (d >> 32) as u32,
+            d as u32,
+            (d >> 32) as u32,
+            d as u32,
+            0x2001_8106,
+            (len / 4) as u32,
+            0x2001_80c0,
+            PG_LAUNCH | 1 << 10,
+        ] {
+            w[n] = v;
+            n += 1;
+        }
+        off += len;
+    }
+    n
+}
+
+/// Appends `words` to the paging buffer and advances `pDmaBuffer` (the paging context's SubmitCommandVirtual runs
+/// them). STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER when they do not fit (VidMm submits and calls again).
+unsafe fn paging_emit(arg: &mut DxgkArgBuildPagingBuffer, words: &[u32]) -> Result<(), NtStatusRaw> {
+    if words.is_empty() || arg.p_dma_buffer.is_null() {
+        return Ok(());
+    }
+    let bytes = words.len() * 4;
+    if (arg.dma_size as usize) < bytes {
+        return Err(0xC01E_0001u32 as NtStatusRaw);
+    }
+    let p = arg.p_dma_buffer.cast::<u32>();
+    for (i, &v) in words.iter().enumerate() {
+        unsafe { core::ptr::write_volatile(p.add(i), v) };
+    }
+    arg.p_dma_buffer = unsafe { arg.p_dma_buffer.cast::<u8>().add(bytes).cast() };
+    arg.dma_size -= bytes as u32;
+    Ok(())
+}
+
 unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     miniport_device_context: Pvoid,
     args: Pvoid,
@@ -4163,7 +4262,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let arg = unsafe { &*args.cast::<DxgkArgBuildPagingBuffer>() };
+    let arg = unsafe { &mut *args.cast::<DxgkArgBuildPagingBuffer>() };
     match arg.operation {
         11 => {
             // DXGK_OPERATION_UPDATE_PAGE_TABLE: write native Blackwell Ver3 PDEs/dual-PDE0s/PTEs.
@@ -4289,13 +4388,13 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
         }
         9 => {
             let fv = unsafe { &*(arg.payload.as_ptr().cast::<DxgkBuildPagingFillVirtual>()) };
-            let _ = (
-                b"PgFill",
-                fv.destination_virtual_address,
-                fv.fill_size_in_bytes,
-                u64::from(fv.fill_pattern),
-                0,
-            );
+            let (dst, size, pat) = (fv.destination_virtual_address, fv.fill_size_in_bytes, fv.fill_pattern);
+            klog::record(b"PgFill", dst, size, u64::from(pat), u64::from(arg.dma_size));
+            let mut w = [0u32; PG_MAX_WORDS];
+            let n = paging_fill_methods(&mut w, dst, size, pat);
+            if let Err(st) = unsafe { paging_emit(arg, &w[..n]) } {
+                return st;
+            }
         }
         8 => {
             let tv = unsafe {
@@ -4304,13 +4403,14 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     .as_ptr()
                     .cast::<DxgkBuildPagingTransferVirtual>())
             };
-            klog::record(
-                b"PgXfer",
-                tv.source_virtual_address,
-                tv.destination_virtual_address,
-                tv.transfer_size_in_bytes,
-                u64::from(tv.transfer_direction),
-            );
+            let (src, dst, size) =
+                (tv.source_virtual_address, tv.destination_virtual_address, tv.transfer_size_in_bytes);
+            klog::record(b"PgXfer", src, dst, size, u64::from(tv.transfer_direction) | u64::from(arg.dma_size) << 32);
+            let mut w = [0u32; PG_MAX_WORDS];
+            let n = paging_copy_methods(&mut w, src, dst, size);
+            if let Err(st) = unsafe { paging_emit(arg, &w[..n]) } {
+                return st;
+            }
         }
         _ => {
             let _ = (
@@ -4380,6 +4480,28 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let eng_ord = arg.engine_ordinal;
     if (node_ord as usize) < 8 {
         LAST_SUBMITTED_NODE_FENCE[node_ord as usize].fetch_max(fence_id, Ordering::AcqRel);
+    }
+    // The paging context: its DMA buffer holds the copy-engine methods BuildPagingBuffer wrote for TRANSFER/FILL
+    // (page table updates were already done by the CPU there). Run it on the paging channel and wait.
+    if ch != 0
+        && ch == PAGING_CTX.load(Ordering::Relaxed)
+        && arg.dma_buffer_size != 0
+        && arg.dma_buffer_virtual_address != 0
+        && !ctx.hw_exec.is_null()
+    {
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let _ = unsafe { hw.run_paging(&mut ctx.bar0_map, ch, arg.dma_buffer_virtual_address, arg.dma_buffer_size) };
+    }
+    if ch != 0 && ch == PAGING_CTX.load(Ordering::Relaxed) {
+        // Done synchronously above: never hand paging work to the async path (its semaphore now holds paging
+        // fences), and keep the channel's fence counters level so the poller reports nothing for it.
+        if !ctx.hw_exec.is_null() {
+            unsafe { (*ctx.hw_exec).paging_fence_done(ch, fence_id) };
+        }
+        if fence_id != 0 {
+            unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+        }
+        return NtStatus::SUCCESS.raw();
     }
 
     // Decode pre-encoded 64-bit Blackwell GPFIFO entries from nvcuda64.dll's NVDA private data.

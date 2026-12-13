@@ -199,6 +199,10 @@ LOOP:
         cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (o.as_mut_ptr().cast(), p, 24));
         println!("sm clock warm: {} cycles in {} ns = {:.0} MHz", o[1], o[0], o[1] as f64 * 1e3 / o[0].max(1) as f64);
     }
+    let ebad = if bad + kbad == 0 && std::env::args().any(|a| a == "evict") { evict(dll) } else { 0 };
+    let ebad = ebad + if bad + kbad == 0 && std::env::args().any(|a| a == "hold") { hold(dll, false) } else { 0 };
+    let ebad = ebad + if bad + kbad == 0 && std::env::args().any(|a| a == "hog") { hold(dll, true) } else { 0 };
+    let kbad = kbad + ebad;
     check(cu!(dll, c"cuModuleUnload", (*mut c_void), (module)));
     let bad = bad + kbad;
     check(cu!(dll, c"cuMemFree_v2", (u64), (p)));
@@ -311,4 +315,95 @@ fn bench(dll: *mut c_void, func: *mut c_void, clk: *mut c_void) {
     cq!(dll, c"cuMemFree_v2", (u64), (a));
     cq!(dll, c"cuMemFree_v2", (u64), (b));
     drop(pageable);
+}
+
+/// More video memory than the GPU has: three 4.5 GiB buffers (13.5 GiB against ~11 GiB free), each memset to its
+/// own value in two rounds, so Windows must move buffers out to system memory and back (paging TRANSFER/FILL).
+/// Then 4 MiB slices at the start, 1/3, 2/3 and end of each buffer are read back and checked. Returns wrong words.
+fn evict(dll: *mut c_void) -> usize {
+    const N: usize = 3;
+    const BYTES: usize = 4608 << 20;
+    const SLICE: usize = 4 << 20;
+    println!("--- evict: {N} x {} MiB", BYTES >> 20);
+    let t = std::time::Instant::now();
+    let mut bufs = [0u64; N];
+    for (k, b) in bufs.iter_mut().enumerate() {
+        let alloc: unsafe extern "system" fn(*mut u64, usize) -> i32 = unsafe { core::mem::transmute(sym(dll, c"cuMemAlloc_v2")) };
+        let r = unsafe { alloc(b, BYTES) };
+        println!("alloc {k}: {r} at 0x{:x}", *b);
+        if r != 0 {
+            return 1;
+        }
+    }
+    for round in 0..2u32 {
+        for (k, &b) in bufs.iter().enumerate() {
+            let v = 0xa000_0000 | round << 8 | k as u32;
+            check(cu!(dll, c"cuMemsetD32_v2", (u64, u32, usize), (b, v, BYTES / 4)));
+            check(cu!(dll, c"cuCtxSynchronize", (), ()));
+        }
+    }
+    let mut wrong = 0usize;
+    let mut back = vec![0u32; SLICE / 4];
+    for (k, &b) in bufs.iter().enumerate() {
+        let want = 0xa000_0100 | k as u32;
+        for off in [0, BYTES / 3 & !0xfff, 2 * BYTES / 3 & !0xfff, BYTES - SLICE] {
+            check(cu!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (back.as_mut_ptr().cast(), b + off as u64, SLICE)));
+            let w = back.iter().filter(|&&x| x != want).count();
+            println!("buffer {k} @ {} MiB: {w} wrong (first {:x})", off >> 20, back[0]);
+            wrong += w;
+        }
+    }
+    for &b in &bufs {
+        cq!(dll, c"cuMemFree_v2", (u64), (b));
+    }
+    println!("evict: {wrong} wrong words, {:.1} s", t.elapsed().as_secs_f64());
+    wrong
+}
+
+/// Two-process eviction test. `hold`: two 3.5 GiB buffers memset to their own values, prints `ready`, waits for
+/// `C:\nvd\go` (up to 180 s; meanwhile a `hog` process takes 7 GiB, so Windows must page these out to system
+/// memory), then checks 4 MiB slices of each (paged back in). `hog`: the same allocations and memsets, 3 s, free.
+fn hold(dll: *mut c_void, hog: bool) -> usize {
+    const BYTES: usize = 3584 << 20;
+    const SLICE: usize = 4 << 20;
+    let tag = if hog { 0xb000_0000u32 } else { 0xa000_0000 };
+    let mut bufs = [0u64; 2];
+    for (k, b) in bufs.iter_mut().enumerate() {
+        let alloc: unsafe extern "system" fn(*mut u64, usize) -> i32 = unsafe { core::mem::transmute(sym(dll, c"cuMemAlloc_v2")) };
+        let r = unsafe { alloc(b, BYTES) };
+        println!("{} alloc {k}: {r}", if hog { "hog" } else { "hold" });
+        if r != 0 {
+            return 1;
+        }
+        check(cu!(dll, c"cuMemsetD32_v2", (u64, u32, usize), (*b, tag | k as u32, BYTES / 4)));
+    }
+    check(cu!(dll, c"cuCtxSynchronize", (), ()));
+    if hog {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        for &b in &bufs {
+            cq!(dll, c"cuMemFree_v2", (u64), (b));
+        }
+        println!("hog done");
+        return 0;
+    }
+    println!("ready");
+    let t = std::time::Instant::now();
+    while !std::path::Path::new("C:\\nvd\\go").exists() && t.elapsed().as_secs() < 180 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let mut wrong = 0usize;
+    let mut back = vec![0u32; SLICE / 4];
+    for (k, &b) in bufs.iter().enumerate() {
+        for off in [0, BYTES / 3 & !0xfff, 2 * BYTES / 3 & !0xfff, BYTES - SLICE] {
+            check(cu!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (back.as_mut_ptr().cast(), b + off as u64, SLICE)));
+            let w = back.iter().filter(|&&x| x != (tag | k as u32)).count();
+            println!("hold buffer {k} @ {} MiB: {w} wrong (first {:x})", off >> 20, back[0]);
+            wrong += w;
+        }
+    }
+    for &b in &bufs {
+        cq!(dll, c"cuMemFree_v2", (u64), (b));
+    }
+    println!("hold: {wrong} wrong words");
+    wrong
 }
