@@ -71,7 +71,7 @@ use nv_win_core::mmu::{
 };
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
+    fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4,
     fill_umdriver_private, RmServer,
 };
 use nv_win_core::wddm_state::{WddmAllocationDesc, WddmState};
@@ -2553,8 +2553,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                match fill_page_table_level_desc(level_index, out) {
-                    Ok(()) => NtStatus::SUCCESS.raw(),
+                match fill_page_table_level_desc_ex(level_index, LEAF_PAGE_TABLES_IN_VRAM, out) {
+                    Ok(()) => {
+                        let seg = u32::from_le_bytes(out[4..8].try_into().unwrap());
+                        klog::record(b"PtSeg", u64::from(level_index), u64::from(seg), 0, 0);
+                        NtStatus::SUCCESS.raw()
+                    }
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
             }
@@ -4260,6 +4264,12 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     NtStatus::SUCCESS.raw()
 }
+
+/// Place the two lowest GPU page-table levels (leaf `PT_4K` and dual `PD0`) in the CPU-visible
+/// VRAM segment instead of host memory (see `fill_page_table_level_desc_ex`). On a USB4/TB eGPU
+/// every GMMU TLB miss otherwise reads them across the link. Set to `false` to restore the
+/// previous all-host-memory layout. Klog "PtSeg": a = level, b = segment id reported.
+const LEAF_PAGE_TABLES_IN_VRAM: bool = true;
 
 /// How long `DxgkDdiSubmitCommandVirtual` busy-waits for its own work to finish before
 /// returning. Was 200 us: the DDI then blocked dxgkrnl's submission thread for up to 200 us per
