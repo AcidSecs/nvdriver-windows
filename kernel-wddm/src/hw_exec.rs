@@ -319,6 +319,18 @@ fn find_rl_chan(bar0: &mut MappedBar0, ce: u32, chid: u32) -> Option<(u64, u32, 
     None
 }
 
+/// Writes 8 bytes of video memory through the BAR0 window (0x1700), restoring the window after.
+fn vram_write64(bar0: &mut MappedBar0, pa: u64, v: u64) {
+    let old = bar0.read32(0x1700);
+    bar0.write32(0x1700, (pa >> 16) as u32);
+    let _ = bar0.read32(0x1700);
+    let at = 0x0070_0000 + (pa & 0xffff) as u32;
+    bar0.write32(at, v as u32);
+    bar0.write32(at + 4, (v >> 32) as u32);
+    let _ = bar0.read32(at);
+    bar0.write32(0x1700, old);
+}
+
 /// Reads 8 bytes of video memory through the BAR0 window (0x1700), restoring the window after.
 fn vram_read64(bar0: &mut MappedBar0, pa: u64) -> u64 {
     let old = bar0.read32(0x1700);
@@ -493,6 +505,10 @@ const CLASS_AMPERE_CHANNEL_GPFIFO_A: u32 = 0xc56f;
 /// engine-selftest experiment: the copy test channel passes no instance/RAMFC/USERD memory to GSP-RM. Off: GSP-RM
 /// refuses that (NV_ERR_INVALID_ARGUMENT, 13 Dec); on GSP a client channel's memory must come from the client.
 const RM_OWNED_COPY_CHANNEL: bool = false;
+/// engine-selftest experiment: the copy test channel gets its own GSP-RM address space whose page-table tree
+/// (root, PD2, PD1, PD0, PT: five pages at KMD VRAM + 0x20000) is in video memory, covering only the KMD window.
+/// Off: works (host runs through it, 13 Dec) but the copy engine still blocks, so page-table placement is not it.
+const VRAM_PT_COPY_CHANNEL: bool = false;
 const CLASS_AMPERE_COMPUTE_B: u32 = 0xc7c0;
 const CLASS_AMPERE_B: u32 = 0xc797;
 const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
@@ -1954,6 +1970,70 @@ impl HwExecManager {
         Some(idx)
     }
 
+    /// GA10x experiment: builds a Ver2 page-table tree in the KMD's own VRAM that maps only the KMD window
+    /// (`KMD_VA_BASE`, PD2[3] -> PD1[511] -> PD0[255] -> PT, the PT a copy of `vaspaces[va_idx]`'s KMD PT, so the
+    /// data pages stay where they are), and a new externally owned `FERMI_VASPACE_A` bound to its root with
+    /// SET_PAGE_DIRECTORY aperture VIDMEM. `HwVramPt`: vaspace handle, alloc status, bind status, root pa.
+    #[inline(never)]
+    unsafe fn vram_tree_vaspace(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        va_idx: usize,
+    ) -> Option<u32> {
+        let (kb, ks) = (KMD_VRAM_BASE.load(Ordering::Relaxed), KMD_VRAM_SIZE.load(Ordering::Relaxed));
+        if kb == 0 || ks < 0x2_5000 {
+            return None;
+        }
+        let root = kb + 0x2_0000;
+        let (pd2, pd1, pd0, pt) = (root + 0x1000, root + 0x2000, root + 0x3000, root + 0x4000);
+        for p in [root, pd2, pd1, pd0, pt] {
+            vram_zero_page(bar0, p);
+        }
+        vram_write64(bar0, root, mmu_pde(pd2, Aperture::Video, false).ok()?);
+        vram_write64(bar0, pd2 + KMD_PD2_INDEX as u64 * 8, mmu_pde(pd1, Aperture::Video, false).ok()?);
+        vram_write64(bar0, pd1 + KMD_PD1_INDEX as u64 * 8, mmu_pde(pd0, Aperture::Video, false).ok()?);
+        let [lo, hi] = mmu_dual_pde0(None, Some((pt, Aperture::Video, false))).ok()?;
+        vram_write64(bar0, pd0 + KMD_PD0_INDEX as u64 * 16, lo);
+        vram_write64(bar0, pd0 + KMD_PD0_INDEX as u64 * 16 + 8, hi);
+        let src = self.vaspaces[va_idx].kmd_pt_dma.as_ref()?.as_ptr().cast::<u64>();
+        let mut mapped = 0u64;
+        for i in 0..512u64 {
+            let e = unsafe { ptr::read_volatile(src.add(i as usize)) };
+            if e != 0 {
+                vram_write64(bar0, pt + i * 8, e);
+                mapped += 1;
+            }
+        }
+        let client = gsp.static_info.internal_client;
+        let device = gsp.static_info.internal_device;
+        let va_h = self.alloc_rm_handle();
+        zero_slice(&mut self.rpc_buf[..0x38]);
+        self.rpc_buf[0x04..0x08].copy_from_slice(&0x08u32.to_le_bytes()); // IS_EXTERNALLY_OWNED
+        self.rpc_buf[0x20..0x24].copy_from_slice(&0x1_0000u32.to_le_bytes()); // big pages 64 KiB
+        let r_al = gsp.forward_rm_alloc_live(bar0, client, device, va_h, CLASS_FERMI_VASPACE_A, &mut self.rpc_buf[..0x38]);
+        let st_al = match r_al {
+            Ok(s) => s.0,
+            Err(e) => e.0,
+        };
+        let mut st_pd = u32::MAX;
+        if matches!(r_al, Ok(NvStatus::OK)) {
+            zero_slice(&mut self.rpc_buf[..0x20]);
+            self.rpc_buf[0x00..0x08].copy_from_slice(&root.to_le_bytes());
+            self.rpc_buf[0x08..0x0c].copy_from_slice(&4u32.to_le_bytes());
+            // flags = APERTURE_VIDMEM(0) | ALL_CHANNELS(8) | IGNORE_CHANNEL_BUSY(0x10)
+            self.rpc_buf[0x0c..0x10].copy_from_slice(&0x18u32.to_le_bytes());
+            self.rpc_buf[0x10..0x14].copy_from_slice(&va_h.to_le_bytes());
+            let r = gsp.forward_rm_control_obj_live(bar0, client, device, CTRL_DMA_SET_PAGE_DIRECTORY, &mut self.rpc_buf[..0x20]);
+            st_pd = match r {
+                Ok(s) => s.0,
+                Err(e) => e.0,
+            };
+        }
+        klog::record(b"HwVramPt", u64::from(va_h), u64::from(st_al), u64::from(st_pd), root | mapped << 48);
+        (st_al == 0 && st_pd == 0).then_some(va_h)
+    }
+
     /// Ensures WDDM context `context_handle` (`node_ordinal`) has a live scheduled Blackwell hardware channel.
     #[inline(never)]
     pub unsafe fn ensure_channel_live(
@@ -2036,6 +2116,12 @@ impl HwExecManager {
             ENGINE_GR0
         };
 
+        let mut va_h = va_h;
+        if VRAM_PT_COPY_CHANNEL && cfg!(feature = "engine-selftest") && is_ampere() && engine_type != ENGINE_GR0 {
+            if let Some(h) = unsafe { self.vram_tree_vaspace(gsp, bar0, va_idx) } {
+                va_h = h;
+            }
+        }
         // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B).
         let tsg_h = self.alloc_rm_handle();
         zero_slice(&mut self.rpc_buf[..0x20]);
