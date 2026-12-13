@@ -3768,12 +3768,13 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // At PASSIVE_LEVEL (outside state_lock): bind Blackwell PD4->PD3->WDDM PD2 into live GSP-RM
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
     if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && arg.segment_offset != 0 {
+        let root_host_pa = root_host_pa_for(ctx, arg.segment_offset, ap);
         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let hw = unsafe { &mut *ctx.hw_exec };
         let gsp = unsafe { &mut *ctx.gsp_session };
-        if let Some(va_idx) =
-            unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, ap) }
-        {
+        if let Some(va_idx) = unsafe {
+            hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, ap, root_host_pa)
+        } {
             if ctx_h != 0 && node_ord < 4 {
                 let _ = unsafe {
                     hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, va_idx)
@@ -4164,8 +4165,13 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     i += 1;
                 }
                 if upd.page_table_level == 3 && !ctx.hw_exec.is_null() {
-                    let pd2_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
-                    unsafe { (*ctx.hw_exec).patch_wddm_pd2(pd2_pa, pt_cpu) };
+                    // The root may live in host memory or in VRAM (seen through BAR1). Key the
+                    // address space by the same GPU-side address `SetRootPageTable` reports: the
+                    // host physical address, or the framebuffer offset (= segment offset, since
+                    // BAR1 runs in physical mode at base 0) for a VRAM root.
+                    let host_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
+                    let (key, ap) = root_key_from_host_pa(ctx, host_pa);
+                    unsafe { (*ctx.hw_exec).patch_wddm_pd2(key, host_pa, ap, pt_cpu) };
                 }
                 core::sync::atomic::fence(Ordering::SeqCst);
                 if count > 0 {
@@ -4266,6 +4272,27 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         mark_submit_returned(node_ord, fence_id);
     }
     NtStatus::SUCCESS.raw()
+}
+
+/// Maps the CPU physical address of a WDDM root page table to the GPU-side key used for
+/// `HwVaSpace` lookup: `(host_pa, SystemCoherent)` for host memory, or `(fb_offset, Video)` when
+/// `host_pa` falls inside BAR1 (VRAM root; BAR1 is in physical mode at base 0).
+fn root_key_from_host_pa(ctx: &WddmAdapterContext, host_pa: u64) -> (u64, Aperture) {
+    if ctx.bar1_pa != 0 && host_pa >= ctx.bar1_pa && host_pa - ctx.bar1_pa < ctx.bar1_size {
+        (host_pa - ctx.bar1_pa, Aperture::Video)
+    } else {
+        (host_pa, Aperture::SystemCoherent)
+    }
+}
+
+/// Inverse of [`root_key_from_host_pa`]: CPU physical address of a root given its GPU-side
+/// address and aperture.
+fn root_host_pa_for(ctx: &WddmAdapterContext, gpu_pa: u64, ap: Aperture) -> u64 {
+    if ap == Aperture::Video {
+        ctx.bar1_pa.saturating_add(gpu_pa)
+    } else {
+        gpu_pa
+    }
 }
 
 /// Place the two lowest GPU page-table levels (leaf `PT_4K` and dual `PD0`) in the CPU-visible
