@@ -2184,7 +2184,7 @@ impl HwExecManager {
                     sib.sem_cpu_va.store(0, Ordering::Release);
                 }
                 let ep = self.poller_epoch.load(Ordering::Acquire);
-                let wait_dl = now_us().saturating_add(20_000);
+                let wait_dl = now_us().saturating_add(100_000);
                 while self.poller_epoch.load(Ordering::Acquire).wrapping_sub(ep) < 2
                     && now_us() < wait_dl
                 {

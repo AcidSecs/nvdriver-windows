@@ -2787,6 +2787,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_device(h_device: Pvoid) -> NtStatusRa
     let w = unsafe { &*h_device.cast::<WddmDeviceWrapper>() };
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_device(w.handle);
     }
     unsafe { ExFreePoolWithTag(h_device, NVWIN_POOL_TAG) };
@@ -3355,38 +3356,6 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                                 u64::from(s1_sub),
                                 u64::from(s1_cur),
                             );
-                            // Walk live 6-level Ver3 page table for faulting VA 0x0000_0002_0282_7000
-                            // (PD4[0]->PD3[0]->PD2[0]->PD1[16]->PD0[20]->PT[39])!
-                            let rd_phys_u64 = |pa: u64, qidx: usize| -> u64 {
-                                if pa == 0 || (pa & 0xfff) != 0 {
-                                    return 0xdead_0000;
-                                }
-                                let p = unsafe {
-                                    crate::nt::MmMapIoSpaceEx(pa, 0x1000, crate::nt::PAGE_READWRITE)
-                                };
-                                if p.is_null() {
-                                    return 0xdead_0001;
-                                }
-                                let v =
-                                    unsafe { core::ptr::read_volatile(p.cast::<u64>().add(qidx)) };
-                                unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
-                                v
-                            };
-                            let va_i = ch.vaspace_idx;
-                            if va_i < hw.vaspaces.len() {
-                                let pd2_pa = hw.vaspaces[va_i].root_pd2_pa;
-                                let pd2_0 = rd_phys_u64(pd2_pa, 0);
-                                let pd1_pa = pd2_0 & 0x000f_ffff_ffff_f000;
-                                let pd1_16 = rd_phys_u64(pd1_pa, 16);
-                                let pd0_pa = pd1_16 & 0x000f_ffff_ffff_f000;
-                                let pd0_20_lo = rd_phys_u64(pd0_pa, 20 * 2);
-                                let pd0_20_hi = rd_phys_u64(pd0_pa, 20 * 2 + 1);
-                                let pt_pa = pd0_20_hi & 0x000f_ffff_ffff_f000;
-                                let pt_39 = rd_phys_u64(pt_pa, 39);
-                                klog::record_u64x2(b"Wlk0", pd2_pa, pd2_0);
-                                klog::record_u64x2(b"Wlk1", pd1_16, pd0_20_hi);
-                                klog::record_u64x2(b"Wlk2", pd0_20_lo, pt_39);
-                            }
                         }
                     }
                 }
@@ -3438,9 +3407,19 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             ctx.d3d_q_head
                 .store(head.wrapping_add(1), Ordering::Release);
         }
-        // Poll every 100 us while work is in flight, 1 ms when idle.
-        let interval: i64 = if any_pending { -1_000 } else { -10_000 };
-        unsafe { KeDelayExecutionThread(0, 0, &interval) };
+        // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
+        // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
+        if any_pending {
+            let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(500);
+            while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
+                && ctx.poller_stop.load(Ordering::Acquire) == 0
+            {
+                core::hint::spin_loop();
+            }
+        } else {
+            let interval: i64 = -10_000;
+            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+        }
     }
     unsafe { PsTerminateSystemThread(0) };
 }
@@ -4016,7 +3995,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer;
     // notify completion at DIRQL so paging node fences never stall.
-    unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+    if fence_id != 0 {
+        unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+    }
     NtStatus::SUCCESS.raw()
 }
 
