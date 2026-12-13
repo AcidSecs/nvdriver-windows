@@ -3,13 +3,13 @@
 use crate::klog;
 use crate::nt::{
     CmResourceList, DeviceBusSpecificResetInfo, DeviceObject, DeviceResetInterfaceStandardV2,
-    FunctionLevelDeviceResetParameters, IoAllocateIrp, IoFreeIrp, IoStackLocationQueryInterface,
-    IofCallDriver, Irp, KEvent, KeInitializeEvent, KeSetEvent, KeWaitForSingleObject,
-    MmMapIoSpaceEx, MmUnmapIoSpace, NtStatusRaw, Pvoid, CM_RESOURCE_TYPE_MEMORY,
-    CM_RESOURCE_TYPE_MEMORY_LARGE, GUID_DEVICE_RESET_INTERFACE_STANDARD, IRP_MJ_PNP,
-    IRP_MN_QUERY_INTERFACE, PAGE_NOCACHE, PAGE_READWRITE, SL_INVOKE_ON_CANCEL, SL_INVOKE_ON_ERROR,
-    SL_INVOKE_ON_SUCCESS, STATUS_MORE_PROCESSING_REQUIRED, STATUS_NOT_SUPPORTED_RAW,
-    STATUS_PENDING,
+    FunctionLevelDeviceResetParameters, Handle, IoAllocateIrp, IoFreeIrp,
+    IoStackLocationQueryInterface, IofCallDriver, Irp, KEvent, KeInitializeEvent, KeSetEvent,
+    KeWaitForSingleObject, MmMapIoSpaceEx, MmUnmapIoSpace, NtStatusRaw, Pvoid,
+    CM_RESOURCE_TYPE_MEMORY, CM_RESOURCE_TYPE_MEMORY_LARGE, GUID_DEVICE_RESET_INTERFACE_STANDARD,
+    IRP_MJ_PNP, IRP_MN_QUERY_INTERFACE, PAGE_NOCACHE, PAGE_READWRITE, SL_INVOKE_ON_CANCEL,
+    SL_INVOKE_ON_ERROR, SL_INVOKE_ON_SUCCESS, STATUS_MORE_PROCESSING_REQUIRED,
+    STATUS_NOT_SUPPORTED_RAW, STATUS_PENDING,
 };
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_core::gpu::MmioAccess;
@@ -135,6 +135,98 @@ pub unsafe fn extract_all_bars_from_cm_resource_list(
     }
 
     (bar0, bar1, bar2)
+}
+
+/// `DXGK_WHICHSPACE_CONFIG` (`dispmprt.h`): PCI configuration space selector for
+/// `DxgkCbReadDeviceSpace`.
+const DXGK_WHICHSPACE_CONFIG: u32 = 0;
+
+/// `DXGKCB_READ_DEVICE_SPACE` (`dispmprt.h`):
+/// `(DeviceHandle, DataType, Buffer, Offset, Length, *BytesRead) -> NTSTATUS`.
+type DxgkCbReadDeviceSpaceFn =
+    unsafe extern "system" fn(Handle, u32, Pvoid, u32, u32, *mut u32) -> NtStatusRaw;
+
+/// Minimal PCI configuration-space snapshot used to explain an all-ones BAR0 probe.
+#[derive(Clone, Copy, Default)]
+pub struct PciCfgSnapshot {
+    /// Config `+0x00`: Vendor ID (low 16) / Device ID (high 16).
+    pub vendor_device: u32,
+    /// Config `+0x04`: Command (low 16) / Status (high 16). Bit 1 = Memory Space Enable,
+    /// bit 2 = Bus Master Enable.
+    pub command_status: u32,
+    /// Offset of the PCI Power Management capability (`ID 0x01`), `0` if not found.
+    pub pm_cap_offset: u32,
+    /// PM capability `+0x04`: PMCSR. Bits 1:0 = current D-state (`0` = D0, `3` = D3hot).
+    pub pmcsr: u32,
+}
+
+#[inline(never)]
+unsafe fn read_cfg_u32(
+    read_fn: DxgkCbReadDeviceSpaceFn,
+    device_handle: Handle,
+    offset: u32,
+) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut bytes_read: u32 = 0;
+    let st = unsafe {
+        read_fn(
+            device_handle,
+            DXGK_WHICHSPACE_CONFIG,
+            (&mut value as *mut u32).cast(),
+            offset,
+            4,
+            &mut bytes_read,
+        )
+    };
+    if st < 0 || bytes_read != 4 {
+        return None;
+    }
+    Some(value)
+}
+
+/// Reads Vendor/Device, Command/Status and the PM capability's PMCSR through dxgkrnl's
+/// sanctioned `DxgkCbReadDeviceSpace`. Returns `None` when the callback is unavailable or the
+/// first config read fails.
+///
+/// # Safety
+/// `read_device_space` must be the `DxgkCbReadDeviceSpace` pointer from the
+/// `DXGKRNL_INTERFACE` received in `DxgkDdiStartDevice` (or null), and the caller must be at
+/// `PASSIVE_LEVEL`.
+#[inline(never)]
+pub unsafe fn read_pci_cfg_snapshot(
+    read_device_space: Pvoid,
+    device_handle: Handle,
+) -> Option<PciCfgSnapshot> {
+    if read_device_space.is_null() {
+        return None;
+    }
+    let read_fn: DxgkCbReadDeviceSpaceFn = unsafe { core::mem::transmute(read_device_space) };
+
+    let mut snap = PciCfgSnapshot {
+        vendor_device: unsafe { read_cfg_u32(read_fn, device_handle, 0x00) }?,
+        ..PciCfgSnapshot::default()
+    };
+    snap.command_status = unsafe { read_cfg_u32(read_fn, device_handle, 0x04) }.unwrap_or(u32::MAX);
+
+    // Walk the standard capability list (Status bit 4 = Capabilities List present).
+    if snap.command_status != u32::MAX && (snap.command_status & (1 << 20)) != 0 {
+        let mut ptr = unsafe { read_cfg_u32(read_fn, device_handle, 0x34) }.unwrap_or(0) & 0xfc;
+        let mut guard = 0u32;
+        while ptr >= 0x40 && guard < 48 {
+            let Some(hdr) = (unsafe { read_cfg_u32(read_fn, device_handle, ptr) }) else {
+                break;
+            };
+            if (hdr & 0xff) == 0x01 {
+                snap.pm_cap_offset = ptr;
+                snap.pmcsr =
+                    unsafe { read_cfg_u32(read_fn, device_handle, ptr + 4) }.unwrap_or(u32::MAX);
+                break;
+            }
+            ptr = (hdr >> 8) & 0xfc;
+            guard += 1;
+        }
+    }
+    Some(snap)
 }
 
 unsafe extern "system" fn sync_query_iface_completion(
