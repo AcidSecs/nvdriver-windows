@@ -2061,6 +2061,15 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 // GA10x: Ver2 page tables, Ampere classes and TLB invalidate from here on.
                                 crate::hw_exec::AMPERE.store(true, Ordering::Relaxed);
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
+                                let seg_base = gsp.ga10x.vram_segment_base();
+                                unsafe {
+                                    ga10x_bar1_physical(
+                                        &mut ctx.bar0_map,
+                                        ctx.adapter.bar1.physical_address,
+                                        ctx.adapter.bar1.size,
+                                        seg_base,
+                                    )
+                                };
                                 crate::ga10x::log_temp(&ctx.bar0_map, 0);
                                 unsafe { crate::ga10x::monitor_start(&ctx.bar0_map) };
                                 unsafe { klog::flush_to_file() };
@@ -3667,6 +3676,62 @@ unsafe fn stop_hw_completion_poller(ctx: &mut WddmAdapterContext) {
     let _ = unsafe { KeWaitForSingleObject(ctx.poller_thread, 0, 0, 0, core::ptr::null()) };
     unsafe { ObfDereferenceObject(ctx.poller_thread) };
     ctx.poller_thread = core::ptr::null_mut();
+}
+
+/// GA10x: GSP-RM leaves BAR1 in virtual mode (`NV_PBUS_BAR1_BLOCK` 0x1704 = MODE_VIRTUAL | its own BAR1 instance),
+/// with nothing mapped where WDDM's segment 0 sits, so CPU access to VRAM allocations went nowhere (a BAR1 test
+/// write read back 0). Segment 0 is described as a 1:1 BAR1 window (CPU address = BAR1 + VRAM offset), so BAR1 is
+/// switched to MODE_PHYSICAL (BAR1 offset = VRAM offset), then checked both ways against PRAMIN at the start of the
+/// segment (free heap, never RM's reserved VRAM). If the check fails the old mode is put back. Logs `G10bar1m`
+/// (old 0x1704, new 0x1704, word read through PRAMIN after a BAR1 write, word read through BAR1 after a PRAMIN write).
+#[inline(never)]
+unsafe fn ga10x_bar1_physical(bar0: &mut MappedBar0, bar1_phys: u64, bar1_size: u64, seg_base: u64) {
+    let old = bar0.read32(0x1704);
+    if bar1_phys == 0 || seg_base == 0 || seg_base + 0x1000 > bar1_size {
+        klog::record(b"G10bar1m", u64::from(old), u64::MAX, seg_base, bar1_size);
+        return;
+    }
+    if old & 0x8000_0000 != 0 {
+        bar0.write32(0x1704, 0);
+    }
+    let new = bar0.read32(0x1704);
+    // PRAMIN window onto the test word (VRAM `seg_base`)
+    let win_old = bar0.read32(0x1700);
+    bar0.write32(0x1700, (seg_base >> 16) as u32);
+    let _ = bar0.read32(0x1700);
+    let pramin = 0x0070_0000 + (seg_base & 0xffff) as u32;
+    let saved = bar0.read32(pramin);
+    let (mut via_pramin, mut via_bar1) = (0u32, 0u32);
+    let p = unsafe {
+        crate::nt::MmMapIoSpaceEx(
+            bar1_phys + seg_base,
+            0x1000,
+            crate::nt::PAGE_READWRITE | crate::nt::PAGE_NOCACHE,
+        )
+    };
+    if !p.is_null() {
+        let u = p.cast::<u32>();
+        unsafe { core::ptr::write_volatile(u, 0x6a10_b1a1) };
+        let _ = unsafe { core::ptr::read_volatile(u) };
+        via_pramin = bar0.read32(pramin);
+        bar0.write32(pramin, 0x6a10_b1a2);
+        let _ = bar0.read32(pramin);
+        via_bar1 = unsafe { core::ptr::read_volatile(u) };
+        unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
+    }
+    bar0.write32(pramin, saved);
+    bar0.write32(0x1700, win_old);
+    let ok = via_pramin == 0x6a10_b1a1 && via_bar1 == 0x6a10_b1a2;
+    if !ok && old & 0x8000_0000 != 0 {
+        bar0.write32(0x1704, old);
+    }
+    klog::record(
+        b"G10bar1m",
+        u64::from(old),
+        u64::from(bar0.read32(0x1704)) | u64::from(new) << 32,
+        u64::from(via_pramin),
+        u64::from(via_bar1) | u64::from(ok) << 32,
+    );
 }
 
 /// Where WDDM's VRAM segment (segment id 1) starts in VRAM, as reported in `QuerySegment`. VidMm hands the driver
