@@ -246,6 +246,29 @@ fn vram_zero_page(bar0: &mut MappedBar0, pa: u64) {
     bar0.write32(0x1700, old);
 }
 
+/// GA10x engine clock/power gating snapshot (`tag`): NV_PMC_ENABLE 0x200 and
+/// NV_PMC_DEVICE_ENABLE 0x600 (ga102 dev_pmc.h), then the 32 engine gate-control words at 0x20200 + 4 i
+/// (NV_THERM_GATE_CTRL in nouveau gk104 therm: ENG_CLK 1:0 run/auto/stop, BLK_CLK 3:2, ENG_PWR 5:4, filters
+/// 15:8), six words a line from 0x20200 + 24 a. With `topo`, also the raw device-info table (0x22800, `GtTop`).
+#[inline(never)]
+pub fn log_gate_state(bar0: &MappedBar0, tag: &[u8], topo: bool) {
+    // six words a line after the first: (first << 32 | second) pairs
+    let line = |tag: &[u8], a: u64, base: u32, n: u32| {
+        let w = |k: u32| if k < n { u64::from(bar0.read32(base + k * 4)) } else { 0 };
+        klog::record(tag, a, w(0) << 32 | w(1), w(2) << 32 | w(3), w(4) << 32 | w(5));
+    };
+    klog::record(tag, 0xff, u64::from(bar0.read32(0x200)), u64::from(bar0.read32(0x600)), 0);
+    for l in 0..6u32 {
+        line(tag, u64::from(l), 0x0002_0200 + l * 24, if l == 5 { 2 } else { 6 });
+    }
+    if topo {
+        let rows = (bar0.read32(0x0002_24fc) >> 20).min(64);
+        for r in (0..rows).step_by(6) {
+            line(b"GtTop", u64::from(r), 0x0002_2800 + r * 4, (rows - r).min(6));
+        }
+    }
+}
+
 /// Reads 8 bytes of video memory through the BAR0 window (0x1700), restoring the window after.
 fn vram_read64(bar0: &mut MappedBar0, pa: u64) -> u64 {
     let old = bar0.read32(0x1700);
@@ -2773,6 +2796,27 @@ impl HwExecManager {
             self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
         }
         // Copy engine: the semaphore-only launches below come first (`HwEngT`), the copy bisect after them.
+        // Engine gating forced off for the copy-engine tests: ENG_CLK 1:0 and BLK_CLK 3:2 = RUN (0) in the 11
+        // gate-control words GA10x has (0x20200 + 4 i), restored when the tests end (`GtForce`: read back).
+        let mut gate_saved = [0u32; 11];
+        if !gr {
+            log_gate_state(bar0, b"GtPre", true);
+            for (i, v) in gate_saved.iter_mut().enumerate() {
+                let o = 0x0002_0200 + i as u32 * 4;
+                *v = bar0.read32(o);
+                if *v != 0xbadf_5040 {
+                    bar0.write32(o, *v & !0xf);
+                }
+            }
+            log_gate_state(bar0, b"GtForce", false);
+        }
+        let restore = |bar0: &mut MappedBar0| {
+            for (i, &v) in gate_saved.iter().enumerate() {
+                if !gr && v != 0xbadf_5040 {
+                    bar0.write32(0x0002_0200 + i as u32 * 4, v);
+                }
+            }
+        };
         // (first header, control word): the report semaphore's D word on GR, LAUNCH_DMA on a copy engine.
         let tests: &[(u32, u32)] = if gr {
             &[(0x2004_26c0, 0x1000_0000), (0x2004_06c0, 0x1000_0000)]
@@ -2826,6 +2870,7 @@ impl HwExecManager {
             );
             if sv != u64::from(fence_id) || got != want {
                 if !gr {
+                    log_gate_state(bar0, b"GtHung", false);
                     self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
                 }
                 // The copy engines GSP-RM has and what each can do (`CE_GET_ALL_CAPS`).
@@ -2869,6 +2914,7 @@ impl HwExecManager {
                         0,
                     );
                 }
+                restore(bar0);
                 return;
             }
         }
@@ -2877,6 +2923,7 @@ impl HwExecManager {
             log_fifo_state(bar0);
             gsp.drain_events_to_klog(bar0);
         }
+        restore(bar0);
     }
 
     /// Finds the active `HwChannel` index for `context_handle`.
