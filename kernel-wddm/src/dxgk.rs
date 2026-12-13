@@ -4185,13 +4185,15 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
         9 => {
+            // DXGK_OPERATION_VIRTUAL_FILL: not executed (diagnostic log only).
+            // Klog "PgFill": a = dest GPU VA, b = size, c = pattern, d = hAllocation.
             let fv = unsafe { &*(arg.payload.as_ptr().cast::<DxgkBuildPagingFillVirtual>()) };
-            let _ = (
+            klog::record(
                 b"PgFill",
                 fv.destination_virtual_address,
                 fv.fill_size_in_bytes,
                 u64::from(fv.fill_pattern),
-                0,
+                fv.h_allocation as u64,
             );
         }
         8 => {
@@ -4210,7 +4212,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             );
         }
         _ => {
-            let _ = (
+            // Any other paging operation is not executed. Klog "BuildPg": a = operation.
+            klog::record(
                 b"BuildPg",
                 u64::from(arg.operation),
                 u64::from(arg.dma_size),
