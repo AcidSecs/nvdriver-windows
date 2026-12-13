@@ -26,6 +26,8 @@ overflow-checks = true
 strip = "none"
 
 [features]
+# GA10x debug: each new channel also runs work on its engine; a copy engine that does not answer sticks the channel.
+engine-selftest = []
 # Test builds only: admit GA10x (RTX 30) adapters once GSP-RM is up. The WDDM memory and
 # channel paths are not ported to Ampere yet, so default builds keep refusing them.
 ga10x-admit = []

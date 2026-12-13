@@ -24,8 +24,9 @@ use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
-    encode_dual_pde0_v2, encode_dual_pde0_v3, encode_pde_v2, encode_pde_v3, encode_pte_v2_with_kind,
-    encode_pte_v3_with_kind, Aperture, Protection, Pte, K4, V2_PDE_INVALID, V3_PDE_INVALID,
+    encode_dual_pde0_v2, encode_dual_pde0_v3, encode_pde_v2, encode_pde_v3,
+    encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Protection, Pte, K4,
+    V2_PDE_INVALID, V3_PDE_INVALID,
 };
 
 pub const MAX_HW_VASPACES: usize = 16;
@@ -98,6 +99,10 @@ const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
 const CTRL_GR_CTXSW_ZCULL_BIND: u32 = 0x2080_1207;
 const CTRL_GPU_EVICT_CTX: u32 = 0x2080_012c;
 const CTRL_TSG_GPFIFO_SCHEDULE: u32 = 0xa06c_0101;
+/// `NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS` (0x58 B).
+const CTRL_TSG_PROMOTE_METHOD_BUFFERS: u32 = 0xa06c_010a;
+/// `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (u32).
+const CTRL_CE_GET_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
 const CTRL_CHAN_GPFIFO_SCHEDULE: u32 = 0xa06f_0103;
 const CTRL_CHAN_STOP_CHANNEL: u32 = 0xa06f_0112;
 const CTRL_CHAN_GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
@@ -205,6 +210,26 @@ pub fn mmu_pde_invalid() -> u64 {
     }
 }
 
+/// Physical address in a PDE (aperture `ap`: 1 video, 2/3 system) in the adapter's format.
+fn entry_pa(e: u64, ap: u64) -> u64 {
+    if is_ampere() {
+        ((e >> 8)
+            & if ap >= 2 {
+                0x3fff_ffff_ffff
+            } else {
+                0x01ff_ffff
+            })
+            << 12
+    } else {
+        e & 0x000f_ffff_ffff_f000
+    }
+}
+
+/// Physical address in a PTE (aperture `ap`: 0 video, 2/3 system); the Ver2 address field is the same as a PDE's.
+fn pte_pa(e: u64, ap: u64) -> u64 {
+    entry_pa(e, ap)
+}
+
 /// GA10x (not GA100) classes: upstream nvdriver `chip_arch.rs` `PrimaryClasses` (Ampere, impl != 0).
 const CLASS_AMPERE_CHANNEL_GPFIFO_A: u32 = 0xc56f;
 const CLASS_AMPERE_COMPUTE_B: u32 = 0xc7c0;
@@ -212,16 +237,32 @@ const CLASS_AMPERE_B: u32 = 0xc797;
 const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
 
 fn class_channel() -> u32 {
-    if is_ampere() { CLASS_AMPERE_CHANNEL_GPFIFO_A } else { CLASS_BLACKWELL_CHANNEL_GPFIFO_B }
+    if is_ampere() {
+        CLASS_AMPERE_CHANNEL_GPFIFO_A
+    } else {
+        CLASS_BLACKWELL_CHANNEL_GPFIFO_B
+    }
 }
 fn class_compute() -> u32 {
-    if is_ampere() { CLASS_AMPERE_COMPUTE_B } else { CLASS_BLACKWELL_COMPUTE_B }
+    if is_ampere() {
+        CLASS_AMPERE_COMPUTE_B
+    } else {
+        CLASS_BLACKWELL_COMPUTE_B
+    }
 }
 fn class_3d() -> u32 {
-    if is_ampere() { CLASS_AMPERE_B } else { CLASS_BLACKWELL_B }
+    if is_ampere() {
+        CLASS_AMPERE_B
+    } else {
+        CLASS_BLACKWELL_B
+    }
 }
 fn class_copy() -> u32 {
-    if is_ampere() { CLASS_AMPERE_DMA_COPY_B } else { CLASS_BLACKWELL_DMA_COPY_B }
+    if is_ampere() {
+        CLASS_AMPERE_DMA_COPY_B
+    } else {
+        CLASS_BLACKWELL_DMA_COPY_B
+    }
 }
 
 /// GA10x TLB invalidate (upstream nvdriver `ga10x_gsp.rs` `VfTlbInvalidate::AllPdbs`): wait idle, write
@@ -870,7 +911,13 @@ impl HwExecManager {
         );
         let cid = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
         let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
-        klog::record(b"GoldCh", code(r_ch), u64::from(cid), u64::from(vas_h), inst.phys_addr());
+        klog::record(
+            b"GoldCh",
+            code(r_ch),
+            u64::from(cid),
+            u64::from(vas_h),
+            inst.phys_addr(),
+        );
 
         let mut bufs = (None, None, 0u64, 0u64);
         // A transport error leaves open whether GSP-RM has the channel; only a refusal says it has not.
@@ -881,7 +928,8 @@ impl HwExecManager {
             };
             if bufs.2 != 0 && self.gr_global.promote_status == 0 {
                 let gr_h = self.alloc_rm_handle();
-                let r_3d = gsp.forward_rm_alloc_live(bar0, client, chan_h, gr_h, class_3d(), &mut []);
+                let r_3d =
+                    gsp.forward_rm_alloc_live(bar0, client, chan_h, gr_h, class_3d(), &mut []);
                 klog::record(b"Gold3D", code(r_3d), u64::from(class_3d()), bufs.2, bufs.3);
                 self.gr_global.golden_done = matches!(r_3d, Ok(NvStatus::OK));
             }
@@ -1679,8 +1727,7 @@ impl HwExecManager {
         let rpd2 = self.vaspaces[va_idx].root_pd2_pa;
         if rpd2 != 0 {
             if let Some(ref kmd_pd1) = self.vaspaces[va_idx].kmd_pd1_dma {
-                if let Ok(pde) = mmu_pde(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false)
-                {
+                if let Ok(pde) = mmu_pde(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false) {
                     let rp = unsafe {
                         crate::nt::MmMapIoSpaceEx(rpd2, 0x1000, crate::nt::PAGE_READWRITE)
                     };
@@ -1727,6 +1774,9 @@ impl HwExecManager {
         );
         if !matches!(res_tsg, Ok(NvStatus::OK)) {
             return None;
+        }
+        if is_ampere() {
+            self.promote_method_buffers(gsp, bar0, tsg_h, &mthdbuf_dma);
         }
 
         // 2. Allocate Channel (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, 0x178 B) under TSG.
@@ -1892,7 +1942,7 @@ impl HwExecManager {
             zero_slice(&mut self.rpc_buf[..0x08]);
             // NVB0B5_ALLOCATION_PARAMETERS: version=1, engineType=COPY0(9)
             self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-            self.rpc_buf[0x04..0x08].copy_from_slice(&ENGINE_COPY0.to_le_bytes());
+            self.rpc_buf[0x04..0x08].copy_from_slice(&engine_type.to_le_bytes());
             let r_ce = gsp.forward_rm_alloc_live(
                 bar0,
                 client,
@@ -2079,6 +2129,10 @@ impl HwExecManager {
                 el,
                 u64::from(self.channels[ch_idx].gp_put),
             );
+            // Opt-in: a copy engine that does not answer leaves its channel stuck.
+            if cfg!(feature = "engine-selftest") && is_ampere() && sv == 0x55aa {
+                unsafe { self.engine_self_test(gsp, bar0, ch_idx, engine_type) };
+            }
             gsp.drain_events_to_klog(bar0);
             // Reset sem_dma back to 0 so user fence_id=1 waits properly, and publish sem_cpu_va for async poller.
             if let Some(ref mut sem) = self.channels[ch_idx].sem_dma {
@@ -2109,6 +2163,217 @@ impl HwExecManager {
             Some(ch_idx)
         } else {
             None
+        }
+    }
+
+    /// GA10x: gives a channel group its two copy-engine fault method buffers (one per runqueue), as NVIDIA's
+    /// kernel side does right after the group's alloc. `mem` outlives the group.
+    #[inline(never)]
+    fn promote_method_buffers(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        tsg: u32,
+        mem: &DmaAllocation,
+    ) {
+        const BYTES: usize = 0x1_0000;
+        let (c, sd) = (
+            gsp.static_info.internal_client,
+            gsp.static_info.internal_subdevice,
+        );
+        let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |v| v.0));
+        let p = &mut self.rpc_buf;
+        zero_slice(&mut p[..0x58]);
+        let r_size = gsp.forward_rm_control_obj_live(
+            bar0,
+            c,
+            sd,
+            CTRL_CE_GET_METHOD_BUFFER_SIZE,
+            &mut p[..4],
+        );
+        let size = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        let step = (size as usize + 0xfff) & !0xfff;
+        if !matches!(r_size, Ok(NvStatus::OK)) || size == 0 || step * 2 > BYTES {
+            klog::record(b"HwMthd", code(r_size), u64::from(size), u64::MAX, 0);
+            return;
+        }
+        zero_slice(&mut p[..0x58]);
+        for i in 0..2 {
+            let o = 32 * i;
+            let pa = mem.phys_addr() + (i * step) as u64;
+            p[o..o + 8].copy_from_slice(&pa.to_le_bytes());
+            p[o + 8..o + 16].copy_from_slice(&u64::from(size).to_le_bytes());
+            p[o + 16..o + 24].copy_from_slice(&1u64.to_le_bytes());
+            p[o + 24..o + 28].copy_from_slice(&ADDR_SYSMEM.to_le_bytes());
+        }
+        p[0x50..0x54].copy_from_slice(&2u32.to_le_bytes());
+        let r = gsp.forward_rm_control_obj_live(
+            bar0,
+            c,
+            tsg,
+            CTRL_TSG_PROMOTE_METHOD_BUFFERS,
+            &mut p[..0x58],
+        );
+        klog::record(
+            b"HwMthd",
+            code(r_size),
+            u64::from(size),
+            code(r),
+            mem.phys_addr(),
+        );
+    }
+
+    /// Logs the copy engines' shared registers, one logical engine's and the channel's instance block (0x200..0x2c0), eight words a line.
+    #[inline(never)]
+    fn log_ce_regs(&self, bar0: &MappedBar0, ch_idx: usize, lce: u32) {
+        let line = |tag: &[u8], w: &dyn Fn(u32) -> u32| {
+            let q = |i: u32| u64::from(w(i + 1)) << 32 | u64::from(w(i));
+            klog::record(tag, q(0), q(2), q(4), q(6));
+        };
+        for r in 0..4u32 {
+            line(b"CeTop", &|i| bar0.read32(0x0010_4000 + r * 0x20 + i * 4));
+        }
+        for r in 0..4u32 {
+            line(b"CeLce", &|i| {
+                bar0.read32(0x0010_4400 + lce * 0x80 + r * 0x20 + i * 4)
+            });
+        }
+        if let Some(ref m) = self.channels[ch_idx].instance_dma {
+            for r in 0..6u32 {
+                line(b"CeInst", &|i| unsafe {
+                    ptr::read_volatile(
+                        m.as_ptr()
+                            .add((0x200 + r * 0x20 + i * 4) as usize)
+                            .cast::<u32>(),
+                    )
+                });
+            }
+        }
+    }
+
+    /// GA10x: work that reaches the engine itself (the `0x55aa` self-test only uses the host): a semaphore
+    /// release by the copy engine (no flush, then with a flush), or by compute and 3D on a GR channel.
+    /// Logs `HwEngT` (variant, value read back, fence, GP_GET) and stops at the first one that does not finish.
+    #[inline(never)]
+    unsafe fn engine_self_test(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        engine_type: u32,
+    ) {
+        const PB_OFF: usize = 0xF80;
+        const SEM_OFF: usize = 0x100;
+        let gr = engine_type == ENGINE_GR0;
+        klog::record(
+            b"HwEngR",
+            u64::from(engine_type),
+            u64::from(bar0.read32(0x0010_0c10)),
+            u64::from(bar0.read32(0x0010_0c40)),
+            0,
+        );
+        let target = self.channels[ch_idx].sem_va + SEM_OFF as u64;
+        if !gr {
+            self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
+        }
+        // (first header, control word): the report semaphore's D word on GR, LAUNCH_DMA on a copy engine.
+        let tests: &[(u32, u32)] = if gr {
+            &[(0x2004_26c0, 0x1000_0000), (0x2004_06c0, 0x1000_0000)]
+        } else {
+            &[
+                (0x2003_8090, 0x08),
+                (0x2003_8090, 0x0c),
+                (0x2003_8090, 0x4c),
+            ]
+        };
+        for (i, &(hdr, ctl)) in tests.iter().enumerate() {
+            let want = 0x600d_0001 + i as u32;
+            let mut words = [hdr, (target >> 32) as u32, target as u32, want, ctl, 0];
+            let n = if gr {
+                5
+            } else {
+                words[4] = 0x2001_80c0;
+                words[5] = ctl;
+                6
+            };
+            let ch = &mut self.channels[ch_idx];
+            let (Some(pb), Some(sem)) = (ch.fence_pb_dma.as_mut(), ch.sem_dma.as_mut()) else {
+                return;
+            };
+            let pb_ptr = unsafe { pb.as_mut_ptr().add(PB_OFF).cast::<u32>() };
+            let sem_ptr = unsafe { sem.as_mut_ptr().add(SEM_OFF).cast::<u32>() };
+            unsafe { ptr::write_volatile(sem_ptr, 0) };
+            for (k, &w) in words[..n].iter().enumerate() {
+                unsafe { ptr::write_volatile(pb_ptr.add(k), w) };
+            }
+            fence(Ordering::SeqCst);
+            let pb_va = ch.fence_pb_va + PB_OFF as u64;
+            let Ok(gp) = GpEntry::encode(
+                HostFormat::Hopper { segment_base: 0 },
+                pb_va,
+                (n * 4) as u32,
+                false,
+            ) else {
+                return;
+            };
+            let fence_id = 0x55ab + i as u32;
+            let (sv, gg, _) =
+                unsafe { self.submit_and_wait(bar0, ch_idx, &[gp.0], fence_id, 100_000) };
+            let got = unsafe { ptr::read_volatile(sem_ptr) };
+            klog::record(
+                b"HwEngT",
+                u64::from(engine_type) << 32 | u64::from(ctl),
+                u64::from(got),
+                sv,
+                u64::from(gg),
+            );
+            if sv != u64::from(fence_id) || got != want {
+                if !gr {
+                    self.log_ce_regs(bar0, ch_idx, engine_type - ENGINE_COPY0);
+                }
+                // The copy engines GSP-RM has and what each can do (`CE_GET_ALL_CAPS`).
+                zero_slice(&mut self.rpc_buf[..0x88]);
+                let (c, sd) = (
+                    gsp.static_info.internal_client,
+                    gsp.static_info.internal_subdevice,
+                );
+                let r = gsp.forward_rm_control_obj_live(
+                    bar0,
+                    c,
+                    sd,
+                    0x2080_2a0a,
+                    &mut self.rpc_buf[..0x88],
+                );
+                let q = |o: usize| u64::from_le_bytes(self.rpc_buf[o..o + 8].try_into().unwrap());
+                klog::record(
+                    b"HwCeCap",
+                    r.map_or(u64::MAX, |v| u64::from(v.0)),
+                    q(0),
+                    q(8),
+                    q(0x80),
+                );
+                // Physical copy engines behind COPY0..4 (`CE_GET_CE_PCE_MASK`).
+                for e in ENGINE_COPY0..ENGINE_COPY0 + 5 {
+                    self.rpc_buf[..4].copy_from_slice(&e.to_le_bytes());
+                    zero_slice(&mut self.rpc_buf[4..8]);
+                    let r = gsp.forward_rm_control_obj_live(
+                        bar0,
+                        c,
+                        sd,
+                        0x2080_2a02,
+                        &mut self.rpc_buf[..8],
+                    );
+                    let m = u32::from_le_bytes(self.rpc_buf[4..8].try_into().unwrap());
+                    klog::record(
+                        b"HwPce",
+                        u64::from(e),
+                        r.map_or_else(|x| u64::from(x.0) | 1 << 32, |v| u64::from(v.0)),
+                        u64::from(m),
+                        0,
+                    );
+                }
+                return;
+            }
         }
     }
 
@@ -2748,46 +3013,178 @@ impl HwExecManager {
         let pd2_idx = ((va >> 38) & 0x1ff) as usize;
         let e2 = unsafe { Self::read_phys_u64(pd2_pa, pd2_idx) };
         let ap2 = (e2 >> 1) & 3;
-        let pd1_pa = host_pa(e2 & 0x000f_ffff_ffff_f000, ap2)?;
+        let pd1_pa = host_pa(entry_pa(e2, ap2), ap2)?;
 
         let pd1_idx = ((va >> 29) & 0x1ff) as usize;
         let e1 = unsafe { Self::read_phys_u64(pd1_pa, pd1_idx) };
         let ap1 = (e1 >> 1) & 3;
-        let pd0_pa = host_pa(e1 & 0x000f_ffff_ffff_f000, ap1)?;
+        let pd0_pa = host_pa(entry_pa(e1, ap1), ap1)?;
 
         let pd0_idx = ((va >> 21) & 0xff) as usize;
         let lo = unsafe { Self::read_phys_u64(pd0_pa, pd0_idx * 2) };
         let hi = unsafe { Self::read_phys_u64(pd0_pa, pd0_idx * 2 + 1) };
         if (lo & 1) != 0 {
             let ap = (lo >> 1) & 3;
-            let pa = (lo & 0x000f_ffff_ffe0_0000) | (va & 0x1f_ffff);
+            let pa = (pte_pa(lo, ap) & !0x1f_ffffu64) | (va & 0x1f_ffff);
             return Some((pa, ap));
         }
         let hi_ap = (hi >> 1) & 3;
         if hi_ap != 0 {
-            if let Some(pt_pa) = host_pa(hi & 0x000f_ffff_ffff_f000, hi_ap) {
+            if let Some(pt_pa) = host_pa(entry_pa(hi, hi_ap), hi_ap) {
                 let pte_idx = ((va >> 12) & 0x1ff) as usize;
                 let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
                 if (pte & 1) != 0 {
                     let ap = (pte >> 1) & 3;
-                    let pa = (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff);
+                    let pa = pte_pa(pte, ap) | (va & 0xfff);
                     return Some((pa, ap));
                 }
             }
         }
         let lo_ap = (lo >> 1) & 3;
         if lo_ap != 0 {
-            if let Some(pt_pa) = host_pa(lo & 0x000f_ffff_ffff_f000, lo_ap) {
+            if let Some(pt_pa) = host_pa(entry_pa(lo, lo_ap), lo_ap) {
                 let pte_idx = ((va >> 16) & 0x1f) as usize;
                 let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
                 if (pte & 1) != 0 {
                     let ap = (pte >> 1) & 3;
-                    let pa = (pte & 0x000f_ffff_ffff_0000) | (va & 0xffff);
+                    let pa = (pte_pa(pte, ap) & !0xffffu64) | (va & 0xffff);
                     return Some((pa, ap));
                 }
             }
         }
         None
+    }
+
+    /// Logs the raw entries on the way to `va`: PD2/PD1, the dual PD0 entry, then the 4 KiB PTE.
+    #[inline(never)]
+    unsafe fn log_walk_raw(&self, ch_idx: usize, va: u64, bar1_pa: u64, bar1_size: u64) {
+        let va_i = self.channels[ch_idx].vaspace_idx;
+        if va_i >= self.vaspaces.len() {
+            return;
+        }
+        let table = |e: u64| -> u64 {
+            let ap = (e >> 1) & 3;
+            match ap {
+                2 | 3 => entry_pa(e, ap),
+                1 if bar1_pa != 0 && entry_pa(e, ap) < bar1_size => bar1_pa + entry_pa(e, ap),
+                _ => 0,
+            }
+        };
+        let rd = |t: u64, i: u64| unsafe { Self::read_phys_u64(t, i as usize) };
+        let e2 = rd(self.vaspaces[va_i].root_pd2_pa, (va >> 38) & 0x1ff);
+        let e1 = rd(table(e2), (va >> 29) & 0x1ff);
+        let pd0 = table(e1);
+        let (lo, hi) = (
+            rd(pd0, ((va >> 21) & 0xff) * 2),
+            rd(pd0, ((va >> 21) & 0xff) * 2 + 1),
+        );
+        let pte = rd(table(hi), (va >> 12) & 0x1ff);
+        klog::record(b"HgRaw0", va, e2, e1, 0);
+        klog::record(b"HgRaw1", lo, hi, pte, 0);
+    }
+
+    /// Logs what a hung channel was given: its GP pointers, the page-table walk of the first GP entry and the
+    /// first words of that pushbuffer (GA10x: also the MMU fault registers). PASSIVE_LEVEL.
+    #[inline(never)]
+    pub unsafe fn log_hang(
+        &self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        bar1_pa: u64,
+        bar1_size: u64,
+    ) {
+        let ch = &self.channels[ch_idx];
+        if let Some(ref userd) = ch.userd_dma {
+            let rd = |off: u64| unsafe {
+                ptr::read_volatile(userd.as_ptr().add(off as usize).cast::<u32>())
+            };
+            klog::record(
+                b"HgUserd",
+                u64::from(rd(USERD_GP_GET)),
+                u64::from(rd(USERD_GP_PUT)),
+                u64::from(ch.gp_put),
+                u64::from(ch.node_ordinal),
+            );
+        }
+        let gp = ch.stall_gp0.load(Ordering::Acquire);
+        let va = gp & 0x0000_00ff_ffff_fffc;
+        if va == 0 {
+            return;
+        }
+        let Some((pa, ap)) = (unsafe { self.walk_va_to_pa(ch_idx, va, bar1_pa, bar1_size) }) else {
+            klog::record(b"HgWalk", va, u64::MAX, u64::MAX, 0);
+            return;
+        };
+        klog::record(b"HgWalk", va, pa, ap, gp >> 42);
+        let mut w = [0u32; 12];
+        if ap >= 2 {
+            let p = unsafe {
+                crate::nt::MmMapIoSpaceEx(pa & !0xfffu64, 0x1000, crate::nt::PAGE_READWRITE)
+            };
+            if p.is_null() {
+                return;
+            }
+            let base = unsafe { p.cast::<u8>().add((pa & 0xfff) as usize).cast::<u32>() };
+            for (i, d) in w.iter_mut().enumerate() {
+                if (pa & 0xfff) as usize + i * 4 < 0x1000 {
+                    *d = unsafe { ptr::read_volatile(base.add(i)) };
+                }
+            }
+            unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
+        } else if ap == 0 && is_ampere() {
+            // Video memory through the BAR0 window (`NV_PBUS_BAR0_WINDOW`, 64 KiB steps, at 0x70_0000).
+            let old = bar0.read32(0x1700);
+            bar0.write32(0x1700, (pa >> 16) as u32);
+            let _ = bar0.read32(0x1700);
+            for (i, d) in w.iter_mut().enumerate() {
+                *d = bar0.read32(0x0070_0000 + (pa & 0xffff) as u32 + i as u32 * 4);
+            }
+            bar0.write32(0x1700, old);
+        }
+        // A copy pushbuffer that starts with SET_SEMAPHORE_A/B (method 0x240): walk its target too.
+        if w[0] & 0x1fff_1fff == 0x0003_0090 {
+            unsafe {
+                self.log_walk_raw(
+                    ch_idx,
+                    (u64::from(w[1]) << 32) | u64::from(w[2]),
+                    bar1_pa,
+                    bar1_size,
+                )
+            };
+        }
+        if is_ampere() {
+            // `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_{ADDR,INST,INFO,STATUS}` (read only).
+            let mut f = [0u32; 6];
+            for (i, d) in f.iter_mut().enumerate() {
+                *d = bar0.read32(0x00b8_3080 + i as u32 * 4);
+            }
+            klog::record(
+                b"HgFlt0",
+                u64::from(f[0]),
+                u64::from(f[1]),
+                u64::from(f[2]),
+                u64::from(f[3]),
+            );
+            klog::record(b"HgFlt1", u64::from(f[4]), u64::from(f[5]), 0, 0);
+            // Fault buffers 0 (non-replayable) and 1 (replayable): GET, PUT.
+            klog::record(
+                b"HgFbuf",
+                u64::from(bar0.read32(0x00b8_3008)),
+                u64::from(bar0.read32(0x00b8_300c)),
+                u64::from(bar0.read32(0x00b8_3028)),
+                u64::from(bar0.read32(0x00b8_302c)),
+            );
+        }
+        for (k, c) in w.chunks(4).enumerate() {
+            let tag: &[u8] = [b"HgPb0", b"HgPb1", b"HgPb2"][k];
+            klog::record(
+                tag,
+                u64::from(c[0]),
+                u64::from(c[1]),
+                u64::from(c[2]),
+                u64::from(c[3]),
+            );
+        }
     }
 
     /// Reads up to 256 pre-encoded 64-bit Blackwell GPFIFO entries from GPU VA `gp_va`

@@ -29,6 +29,12 @@ impl<'a> GspLockGuard<'a> {
         }
         Self { lock }
     }
+
+    pub(crate) fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
+        lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self { lock })
+    }
 }
 impl Drop for GspLockGuard<'_> {
     fn drop(&mut self) {
@@ -3449,7 +3455,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             let hw = unsafe { &*ctx.hw_exec };
             hw.poller_epoch.fetch_add(1, Ordering::AcqRel);
             let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-            for ch in hw.channels.iter() {
+            for (ch_idx, ch) in hw.channels.iter().enumerate() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                 if sem_va == 0 {
                     continue;
@@ -3542,37 +3548,15 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                                 u64::from(s1_sub),
                                 u64::from(s1_cur),
                             );
-                            // Walk live 6-level Ver3 page table for faulting VA 0x0000_0002_0282_7000
-                            // (PD4[0]->PD3[0]->PD2[0]->PD1[16]->PD0[20]->PT[39])!
-                            let rd_phys_u64 = |pa: u64, qidx: usize| -> u64 {
-                                if pa == 0 || (pa & 0xfff) != 0 {
-                                    return 0xdead_0000;
-                                }
-                                let p = unsafe {
-                                    crate::nt::MmMapIoSpaceEx(pa, 0x1000, crate::nt::PAGE_READWRITE)
-                                };
-                                if p.is_null() {
-                                    return 0xdead_0001;
-                                }
-                                let v =
-                                    unsafe { core::ptr::read_volatile(p.cast::<u64>().add(qidx)) };
-                                unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
-                                v
+                            unsafe {
+                                hw.log_hang(&mut ctx.bar0_map, ch_idx, ctx.bar1_pa, ctx.bar1_size)
                             };
-                            let va_i = ch.vaspace_idx;
-                            if va_i < hw.vaspaces.len() {
-                                let pd2_pa = hw.vaspaces[va_i].root_pd2_pa;
-                                let pd2_0 = rd_phys_u64(pd2_pa, 0);
-                                let pd1_pa = pd2_0 & 0x000f_ffff_ffff_f000;
-                                let pd1_16 = rd_phys_u64(pd1_pa, 16);
-                                let pd0_pa = pd1_16 & 0x000f_ffff_ffff_f000;
-                                let pd0_20_lo = rd_phys_u64(pd0_pa, 20 * 2);
-                                let pd0_20_hi = rd_phys_u64(pd0_pa, 20 * 2 + 1);
-                                let pt_pa = pd0_20_hi & 0x000f_ffff_ffff_f000;
-                                let pt_39 = rd_phys_u64(pt_pa, 39);
-                                klog::record_u64x2(b"Wlk0", pd2_pa, pd2_0);
-                                klog::record_u64x2(b"Wlk1", pd1_16, pd0_20_hi);
-                                klog::record_u64x2(b"Wlk2", pd0_20_lo, pt_39);
+                            // Only try the lock: channel teardown holds it while waiting for this thread.
+                            if !ctx.gsp_session.is_null() {
+                                if let Some(_g) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
+                                    unsafe { &mut *ctx.gsp_session }
+                                        .drain_events_to_klog(&mut ctx.bar0_map);
+                                }
                             }
                         }
                     }
