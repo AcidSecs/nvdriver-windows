@@ -246,6 +246,60 @@ fn vram_zero_page(bar0: &mut MappedBar0, pa: u64) {
     bar0.write32(0x1700, old);
 }
 
+/// Reads 8 bytes of video memory through the BAR0 window (0x1700), restoring the window after.
+fn vram_read64(bar0: &mut MappedBar0, pa: u64) -> u64 {
+    let old = bar0.read32(0x1700);
+    bar0.write32(0x1700, (pa >> 16) as u32);
+    let _ = bar0.read32(0x1700);
+    let at = 0x0070_0000 + (pa & 0xffff) as u32;
+    let v = u64::from(bar0.read32(at)) | u64::from(bar0.read32(at + 4)) << 32;
+    bar0.write32(0x1700, old);
+    v
+}
+
+/// Walks BAR2's GMMU Ver2 page tables for `va` (`B2walk`): NV_PBUS_BAR2_BLOCK 0x1714 (MODE 31, TARGET 29:28,
+/// PTR 27:0 << 12) gives the instance block, its 0x200 the page directory (TARGET 1:0, VER2 10, BIG 64K 11,
+/// address 63:12). Ver2, 49-bit VA (`mmu.rs`): PD3 48:47, PD2 46:38, PD1 37:29 (8 B entries), PD0 28:21 (16 B:
+/// big then small), PT 20:16 (64 KiB) or 20:12 (4 KiB). PDE: APERTURE 2:1 (1 = VID), address 53:8 = pa >> 12;
+/// PTE: VALID 0, APERTURE 2:1 (0 = VID, 2/3 = SYS), address 53:8. One line per level: level, entry pa, entry, va.
+/// Stops at the first entry outside video memory (system memory is not readable here).
+#[inline(never)]
+pub fn log_bar2_walk(bar0: &mut MappedBar0, va: u64) {
+    let blk = bar0.read32(0x1714);
+    let inst = u64::from(blk & 0x0fff_ffff) << 12;
+    let pdb = vram_read64(bar0, inst + 0x200);
+    klog::record(b"B2walk", 0xb, u64::from(blk), pdb, va);
+    if blk & 0x3000_0000 != 0 || pdb & 3 != 0 {
+        return;
+    }
+    let mut table = pdb & 0xffff_ffff_ffff_f000;
+    let levels: [(u32, u64, u64); 4] = [(3, 47, 0x3), (2, 38, 0x1ff), (1, 29, 0x1ff), (0, 21, 0xff)];
+    for (lvl, shift, mask) in levels {
+        let idx = (va >> shift) & mask;
+        let size = if lvl == 0 { 16 } else { 8 };
+        let at = table + idx * size;
+        let e = vram_read64(bar0, at);
+        let e2 = if lvl == 0 { vram_read64(bar0, at + 8) } else { 0 };
+        klog::record(b"B2walk", u64::from(lvl), at, e, e2);
+        let (pde, big) = if lvl == 0 {
+            // small 4 KiB table first, then the big 64 KiB one
+            if (e2 >> 1) & 3 != 0 { (e2, false) } else { (e, true) }
+        } else {
+            (e, false)
+        };
+        if (pde >> 1) & 3 != 1 {
+            return;
+        }
+        table = ((pde >> 8) & 0x3f_ffff_ffff_ffff) << 12;
+        if lvl == 0 {
+            let (s, m) = if big { (16, 0x1f) } else { (12, 0x1ff) };
+            let at = table + ((va >> s) & m) * 8;
+            let pte = vram_read64(bar0, at);
+            klog::record(b"B2walk", if big { 0x64 } else { 0x4 }, at, pte, ((pte >> 8) & 0x3f_ffff_ffff_ffff) << 12);
+        }
+    }
+}
+
 /// GA10x: logs host state for a hang, register layout from nouveau `ga100` (`top`, `fifo`): for GR and each copy
 /// engine in the device info (0x22800), its runlist's engine status (`HgEng`: type << 8 | instance, runlist base,
 /// ENGINE_STATUS +0x200 + 0x40 e, +0x224 + 0x40 e, runlist interrupts +0x100); then each PBDMA that has an
@@ -286,6 +340,40 @@ pub fn log_fifo_state(bar0: &MappedBar0) {
                     | u64::from(bar0.read32(rl + 0x224 + eng * 0x40)),
                 u64::from(bar0.read32(rl + 0x100)),
             );
+            if ty == 0x13 {
+                // ga100 dev_runlist.ref: the scheduler side of a suspended PBDMA. `HgRl`: SCHED_DISABLE 0x94 <<
+                // 32 | PREEMPT 0x98, INFO 0x108 << 32 | INTR_BAD_TSG 0x174, SUBMIT 0x88 << 32 | SUBMIT_INFO 0x8c.
+                // `HgRl2`: ENGINE_STATUS1 << 32 | STATUS_DEBUG (0x204/0x228 + 0x40 e), STATUS_INST << 32 |
+                // NEXT_INST (0x210/0x218), CTXSW_TIMEOUT_CONFIG 0x220 << 32 | CHANNEL_CONFIG 0x004.
+                // `HgChr`: channel RAM (CHANNEL_CONFIG & ~0xf) of channels 0..7, two per word.
+                let r = |o: u32| u64::from(bar0.read32(rl + o));
+                let e = eng * 0x40;
+                klog::record(
+                    b"HgRl",
+                    u64::from(ty << 8 | inst),
+                    r(0x94) << 32 | r(0x98),
+                    r(0x108) << 32 | r(0x174),
+                    r(0x88) << 32 | r(0x8c),
+                );
+                klog::record(
+                    b"HgRl2",
+                    r(0x204 + e) << 32 | r(0x228 + e),
+                    r(0x210 + e) << 32 | r(0x218 + e),
+                    r(0x220 + e) << 32 | r(0x004),
+                    r(0x000) << 32 | r(0x008),
+                );
+                let ch = bar0.read32(rl + 0x004) & 0xffff_fff0;
+                if ch != 0 && ch != 0xbadf_5040 & 0xffff_fff0 {
+                    let c = |i: u32| u64::from(bar0.read32(ch + i * 4));
+                    klog::record(
+                        b"HgChr",
+                        u64::from(ch),
+                        c(0) << 32 | c(1),
+                        c(2) << 32 | c(3),
+                        c(4) << 32 | c(5),
+                    );
+                }
+            }
         }
         (n, ty, rl, eng) = (0, u32::MAX, 0, 0);
     }
@@ -1849,7 +1937,8 @@ impl HwExecManager {
             && cfg!(feature = "engine-selftest")
             && is_ampere()
         {
-            ENGINE_COPY0 + 1 + node_ordinal
+            // COPY2 (LCE2, the engine GSP-RM's own channel uses) for both copy nodes in this test build
+            ENGINE_COPY0 + 2
         } else if node_ordinal == 1 || node_ordinal == 2 {
             ENGINE_COPY0
         } else {
@@ -2449,6 +2538,8 @@ impl HwExecManager {
             for r in 0..24u32 {
                 line(b"CeVin", &|i| w[(r * 8 + i) as usize]);
             }
+            // ENG_METHOD_BUFFER_ADDR (0x220/0x224): a BAR2 virtual address (dev_ram.ref)
+            log_bar2_walk(bar0, u64::from(w[0x89]) << 32 | u64::from(w[0x88]));
         }
         if let Some(ref m) = self.channels[ch_idx].instance_dma {
             for r in 0..6u32 {
@@ -2463,11 +2554,13 @@ impl HwExecManager {
         }
     }
 
-    /// Copy engine bisect, each test its own submission (`HwCeCp` t): 0 and 1 VRAM to VRAM by physical address (filled
-    /// and read back through PRAMIN, which goes through the L2: no flush needed), 2 system memory by physical address
-    /// with FLUSH_ENABLE, all with a fence without RELEASE_WFI (does the host get past the launch?), then 3 system
-    /// memory by GPU virtual address with FLUSH_ENABLE and the normal fence. Each copy is polled for up to 500 ms. Logged per test: engine << 32 | t, dst words 0 and 3, fence value, GP_GET | copied << 32.
-    /// Returns whether all copied.
+    /// Copy engine bisect, each test its own submission (`HwCeCp` t), table `T`: VRAM to VRAM by physical address
+    /// twice (filled and read back through PRAMIN, which goes through the L2), VRAM with FLUSH_ENABLE, system memory
+    /// by physical address without and with FLUSH_ENABLE (all with a fence without RELEASE_WFI: does the host get
+    /// past the launch?), then system memory by GPU virtual address with FLUSH_ENABLE and the normal fence. Each copy
+    /// is polled for up to 500 ms. Logged per test: engine << 32 | t, dst words 0 and 3, fence value,
+    /// GP_GET | copied << 32. If a fence never comes, the doorbell is rung again (`HwKick`) and the FIFO state is
+    /// logged. Returns whether all copied.
     #[inline(never)]
     unsafe fn ce_copy_tests(
         &mut self,
@@ -2491,23 +2584,35 @@ impl HwExecManager {
             v
         };
         let mut all = true;
-        for t in 0..4u32 {
+        // (video memory, FLUSH_ENABLE, physical): VRAM twice, VRAM + flush, sysmem, sysmem + flush, then by VA + flush
+        const T: [(bool, bool, bool); 6] = [
+            (true, false, true),
+            (true, false, true),
+            (true, true, true),
+            (false, false, true),
+            (false, true, true),
+            (false, true, false),
+        ];
+        for t in 0..T.len() as u32 {
+            let (in_vram, flush_on, phys) = T[t as usize];
             let dst = 0x300 + 0x40 * t as usize;
             let ch = &mut self.channels[ch_idx];
             let (Some(pb), Some(sem)) = (ch.fence_pb_dma.as_mut(), ch.sem_dma.as_mut()) else {
                 return false;
             };
-            let base = match t {
-                0 | 1 => vram,
-                3 => ch.sem_va,
-                _ => sem.phys_addr(),
+            let base = if in_vram {
+                vram
+            } else if phys {
+                sem.phys_addr()
+            } else {
+                ch.sem_va
             };
             let page = sem.as_mut_ptr();
 
 
             for k in 0..4u32 {
                 let v = 0xc0de_0000 | (t << 8) | k;
-                if t < 2 {
+                if in_vram {
                     pramin(bar0, SRC as u64 + 4 * u64::from(k), Some(v));
                     pramin(bar0, dst as u64 + 4 * u64::from(k), Some(0));
                 } else {
@@ -2520,10 +2625,10 @@ impl HwExecManager {
             let (src_va, dst_va) = (base + SRC as u64, base + dst as u64);
             // 0x260/0x264: SRC/DST_PHYS_MODE (0 = local FB, 1 = coherent system memory); 0x400..0x40c: OFFSET_IN/OUT;
             // 0x418: LINE_LENGTH_IN; 0x300: LAUNCH_DMA = NON_PIPELINED | SRC/DST PITCH (| SRC/DST PHYSICAL).
-            let target = if t < 2 { 0 } else { 1 };
+            let target = if in_vram { 0 } else { 1 };
             // FLUSH_ENABLE (bit 2): without it the written lines can stay in the GPU L2 after the launch.
-            let flush = if t < 2 { 0 } else { 1 << 2 };
-            let launch = 2 | flush | 1 << 7 | 1 << 8 | if t != 3 { 1 << 12 | 1 << 13 } else { 0 };
+            let flush = if flush_on { 1 << 2 } else { 0 };
+            let launch = 2 | flush | 1 << 7 | 1 << 8 | if phys { 1 << 12 | 1 << 13 } else { 0 };
             let words = [
                 0x2002_8098,
                 target,
@@ -2552,7 +2657,7 @@ impl HwExecManager {
                 return false;
             };
             let fence_id = 0x55b0 + t;
-            self.fence_no_wfi = t < 3;
+            self.fence_no_wfi = phys;
             let (sv, gg, _) =
                 unsafe { self.submit_and_wait(bar0, ch_idx, &[gp.0], fence_id, 100_000) };
             self.fence_no_wfi = false;
@@ -2561,7 +2666,7 @@ impl HwExecManager {
             let (mut d0, mut d3, mut ok) = (0u32, 0u32, false);
             while now_us().saturating_sub(start) < 500_000 {
                 let rd = |bar0: &mut MappedBar0, o: usize| -> u32 {
-                    if t < 2 {
+                    if in_vram {
                         pramin(bar0, o as u64, None)
                     } else {
                         let Some(sem) = self.channels[ch_idx].sem_dma.as_ref() else {
@@ -2586,6 +2691,26 @@ impl HwExecManager {
             );
             all &= ok;
             if sv != u64::from(fence_id) {
+                // Parked with the fence unexecuted: ring the doorbell again and wait 200 ms (`HwKick`: fence
+                // before, after, channel RAM word of this channel, PBDMA-visible GP_GET). If this finishes the
+                // fence, the "work pending" notification was lost, not the work.
+                let tok = self.channels[ch_idx].work_submit_token;
+                let rd_sem = |s: &Self| -> u64 {
+                    s.channels[ch_idx]
+                        .sem_dma
+                        .as_ref()
+                        .map_or(0, |m| unsafe { ptr::read_volatile(m.as_ptr().cast::<u64>()) })
+                };
+                let before = rd_sem(self);
+                bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, tok);
+                let start = now_us();
+                let mut after = before;
+                while after < u64::from(fence_id) && now_us().saturating_sub(start) < 200_000 {
+                    sleep_100us();
+                    after = rd_sem(self);
+                }
+                klog::record(b"HwKick", u64::from(tok), before, after, now_us().saturating_sub(start));
+                log_fifo_state(bar0);
                 return false;
             }
         }
