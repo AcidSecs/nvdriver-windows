@@ -3110,7 +3110,15 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         (*w).handle = handle;
         (*args).h_kmd_process = raw;
     }
-    klog::record(b"CreateProc", u64::from(handle), 0, 0, 0);
+    let flags = unsafe { (*args).flags };
+    crate::paging_fill::note_process_created(raw as usize, flags);
+    klog::record(
+        b"CreateProc",
+        u64::from(handle),
+        0,
+        u64::from(flags),
+        raw as u64,
+    );
     NtStatus::SUCCESS.raw()
 }
 
@@ -3123,6 +3131,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_process(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let w = unsafe { &*h_kmd_process.cast::<WddmProcessWrapper>() };
+    crate::paging_fill::note_process_destroyed(h_kmd_process as usize);
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_process(w.handle);
@@ -4164,6 +4173,18 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     }
                     i += 1;
                 }
+                if upd.page_table_level == 0 {
+                    // Shadow paging-process PTEs so VIRTUAL_FILL can find the VRAM behind them.
+                    let _ = unsafe {
+                        crate::paging_fill::note_leaf_update(
+                            upd.h_process as usize,
+                            upd.first_pte_virtual_address,
+                            upd.p_page_table_entries,
+                            count,
+                            repeat,
+                        )
+                    };
+                }
                 if upd.page_table_level == 3 && !ctx.hw_exec.is_null() {
                     // The root may live in host memory or in VRAM (seen through BAR1). Key the
                     // address space by the same GPU-side address `SetRootPageTable` reports: the
@@ -4191,16 +4212,36 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
         9 => {
-            // DXGK_OPERATION_VIRTUAL_FILL: not executed (diagnostic log only).
-            // Klog "PgFill": a = dest GPU VA, b = size, c = pattern, d = hAllocation.
+            // DXGK_OPERATION_VIRTUAL_FILL: write the pattern into the VRAM behind the paging-process
+            // VA range (see `paging_fill`). Klog "PgFill": a = dest GPU VA, b = size,
+            // c = bytes filled, d = pattern. "PgFillX" (only if anything was skipped):
+            // a = dest VA, b = bytes not mapped in the shadow, c = bytes in system memory.
             let fv = unsafe { &*(arg.payload.as_ptr().cast::<DxgkBuildPagingFillVirtual>()) };
+            let r = unsafe {
+                crate::paging_fill::exec_virtual_fill(
+                    ctx.bar1_pa,
+                    ctx.bar1_size,
+                    fv.destination_virtual_address,
+                    fv.fill_size_in_bytes,
+                    fv.fill_pattern,
+                )
+            };
             klog::record(
                 b"PgFill",
                 fv.destination_virtual_address,
                 fv.fill_size_in_bytes,
+                r.filled,
                 u64::from(fv.fill_pattern),
-                fv.h_allocation as u64,
             );
+            if r.unmapped != 0 || r.sysmem != 0 {
+                klog::record(
+                    b"PgFillX",
+                    fv.destination_virtual_address,
+                    r.unmapped,
+                    r.sysmem,
+                    0,
+                );
+            }
         }
         8 => {
             let tv = unsafe {
@@ -4959,7 +5000,16 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     reset_pending_preemptions();
-    klog::record(b"TdrRst", 0, 0, 0, 0);
+    // Find the contexts whose work is really stuck on the GPU before the loop below overwrites
+    // their completion semaphores.
+    let mut hung = [(0u32, 0u32, 0usize); crate::hw_exec::MAX_HW_CHANNELS];
+    let n_hung = if ctx.hw_exec.is_null() {
+        0
+    } else {
+        unsafe { (*ctx.hw_exec).collect_hung_channels(&mut hung) }
+    };
+    // Klog "TdrRst": a = number of channels with work stuck on the GPU.
+    klog::record(b"TdrRst", n_hung as u64, 0, 0, 0);
     if !ctx.hw_exec.is_null() {
         let hw = unsafe { &*ctx.hw_exec };
         for ch in hw.channels.iter() {
@@ -4975,6 +5025,31 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
                 unsafe { notify_dma_completed_sync(ctx, sub, ch.node_ordinal, eng) };
             }
         }
+    }
+    // Reporting the fences done is not enough: the GPU would keep running (or stay stuck on) the
+    // hung work, so the next submission to that context hangs again or the system freezes.
+    // Tear the stuck channels down in GSP-RM and give their contexts fresh ones.
+    // DxgkDdiResetFromTimeout runs at PASSIVE_LEVEL, which GSP RPCs require; check anyway.
+    if n_hung > 0
+        && !ctx.hw_exec.is_null()
+        && !ctx.gsp_session.is_null()
+        && unsafe { crate::nt::KeGetCurrentIrql() } == 0
+    {
+        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        for &(ctx_h, node, va_idx) in &hung[..n_hung] {
+            let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
+            // Klog "TdrRebld": a = context, b = node, c = 1 if a fresh channel is ready.
+            klog::record(
+                b"TdrRebld",
+                u64::from(ctx_h),
+                u64::from(node),
+                u64::from(ok),
+                va_idx as u64,
+            );
+        }
+        gsp.drain_events_to_klog(&mut ctx.bar0_map);
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()

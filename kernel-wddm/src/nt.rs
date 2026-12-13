@@ -19,6 +19,7 @@ pub const DISPATCH_LEVEL: Kirql = 2;
 pub const POOL_FLAG_NON_PAGED: u64 = 0x0000_0000_0000_0040;
 pub const PAGE_READWRITE: u32 = 0x04;
 pub const PAGE_NOCACHE: u32 = 0x200;
+pub const PAGE_WRITECOMBINE: u32 = 0x400;
 
 /// Windows `MEMORY_CACHING_TYPE` enum values for `MmAllocateContiguousMemorySpecifyCache`.
 pub const MM_NON_CACHED: u32 = 0;

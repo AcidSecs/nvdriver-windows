@@ -1809,6 +1809,67 @@ impl HwExecManager {
     }
 
     /// Finds the active `HwChannel` index for `context_handle`.
+    /// Lists channels (primary or GR0 sibling) whose GPU-written completion semaphore is behind
+    /// the last fence submitted to them: the work that is actually stuck on the GPU at TDR time.
+    /// Fills `out` with `(context_handle, node_ordinal, vaspace_idx)` and returns how many.
+    /// Must be called before anything overwrites the semaphores.
+    pub fn collect_hung_channels(&self, out: &mut [(u32, u32, usize)]) -> usize {
+        let lags = |sub: u32, sem_va: u64| -> bool {
+            if sub == 0 || sem_va == 0 {
+                return false;
+            }
+            let done = unsafe { ptr::read_volatile(sem_va as *const u32) };
+            (sub.wrapping_sub(done) as i32) > 0
+        };
+        let mut n = 0usize;
+        for ch in &self.channels {
+            if n >= out.len() {
+                break;
+            }
+            if !ch.in_use || !ch.ready {
+                continue;
+            }
+            let mut hung = lags(
+                ch.submitted_fence.load(Ordering::Acquire),
+                ch.sem_cpu_va.load(Ordering::Acquire),
+            );
+            for sib in &ch.siblings {
+                hung |= lags(
+                    sib.submitted_fence.load(Ordering::Acquire),
+                    sib.sem_cpu_va.load(Ordering::Acquire),
+                );
+            }
+            if hung {
+                out[n] = (ch.context_handle, ch.node_ordinal, ch.vaspace_idx);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Real recovery for one hung context: stop, evict and free its GSP-RM channel(s) (the same
+    /// teardown as `DxgkDdiDestroyContext`: disable -> preempt/idle -> evict GR context -> free,
+    /// mirroring the Linux driver's RC order), then build a fresh channel for the same WDDM
+    /// context in the same address space so the context can keep submitting after the reset.
+    /// Returns whether a new channel is ready.
+    ///
+    /// # Safety
+    ///
+    /// Must run at PASSIVE_LEVEL with the GSP lock held; `bar0` must map the live adapter, and
+    /// `context_handle` / `va_idx` must name a context and address space of this executor.
+    pub unsafe fn rebuild_channel(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        context_handle: u32,
+        node_ordinal: u32,
+        va_idx: usize,
+    ) -> bool {
+        unsafe { self.destroy_channel(Some(&mut *gsp), bar0, context_handle) };
+        unsafe { self.ensure_channel_live(gsp, bar0, context_handle, node_ordinal, va_idx) }
+            .is_some()
+    }
+
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use
