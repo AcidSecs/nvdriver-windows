@@ -3415,6 +3415,31 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             info.eviction_segment_set = 0;
             info.flags = 0x1; // CpuVisible
         }
+        {
+            // `AllocI` (first 256 per load): magic<<32|sub_magic, private size<<32|seg_pref,
+            // size, preferred segment<<32|flags | is_nvdx<<16.
+            static ALLOCI_LOGGED: AtomicU32 = AtomicU32::new(0);
+            if ALLOCI_LOGGED.fetch_add(1, Ordering::Relaxed) < 256 {
+                let (mg, sm) = if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x10 {
+                    let pd = info.p_private_driver_data.cast::<u8>();
+                    unsafe {
+                        (
+                            core::ptr::read_unaligned(pd.cast::<u32>()),
+                            core::ptr::read_unaligned(pd.add(0x0c).cast::<u32>()),
+                        )
+                    }
+                } else {
+                    (0, 0)
+                };
+                klog::record(
+                    b"AllocI",
+                    u64::from(mg) << 32 | u64::from(sm),
+                    u64::from(info.private_driver_data_size) << 32 | u64::from(seg_pref),
+                    alloc_size,
+                    u64::from(info.preferred_segment) << 32 | u64::from(info.flags) | u64::from(is_nvdx) << 16,
+                );
+            }
+        }
         info.physical_adapter_index = 0;
         info.h_allocation = raw;
         info.allocation_priority = 0x7800_0000; // D3DDDI_ALLOCATIONPRIORITY_NORMAL
@@ -4140,6 +4165,29 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 } else {
                     true
                 };
+                let sem_pa = crate::hw_exec::HwExecManager::take_d3d_sem_check();
+                if sem_pa != 0 {
+                    // Diagnostic `D3dSemV`: semaphore PA, value before, value after, us waited (max 2 ms)
+                    // for the CE release of a node-2 D3D submission.
+                    let m = unsafe {
+                        crate::nt::MmMapIoSpaceEx(sem_pa & !0xfff, 0x1000, crate::nt::PAGE_READWRITE)
+                    }
+                    .cast::<u8>();
+                    if !m.is_null() {
+                        let p = unsafe { m.add((sem_pa & 0xfff) as usize) }.cast::<u32>();
+                        let t0 = crate::nt::qpc_us();
+                        let v0 = unsafe { core::ptr::read_volatile(p) };
+                        let mut v = v0;
+                        while crate::nt::qpc_us().saturating_sub(t0) < 2000 {
+                            v = unsafe { core::ptr::read_volatile(p) };
+                            if v != v0 {
+                                break;
+                            }
+                        }
+                        klog::record(b"D3dSemV", sem_pa, u64::from(v0), u64::from(v), crate::nt::qpc_us() - t0);
+                        unsafe { crate::nt::MmUnmapIoSpace(m.cast(), 0x1000) };
+                    }
+                }
                 if done_now {
                     STAT_N_D3D.fetch_add(1, Ordering::Relaxed);
                     unsafe {

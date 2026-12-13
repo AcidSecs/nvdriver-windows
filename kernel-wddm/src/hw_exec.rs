@@ -757,6 +757,8 @@ fn zero_slice(buf: &mut [u8]) {
     }
 }
 
+static D3D_SEM_CHECK: AtomicU64 = AtomicU64::new(0);
+
 #[inline]
 fn now_us() -> u64 {
     crate::nt::qpc_us()
@@ -4227,6 +4229,11 @@ impl HwExecManager {
     /// Reads D3D12 GPFIFO entries from GPU memory and submits them in-order to the channel.
     /// Must be called at PASSIVE_LEVEL.
     #[inline(never)]
+    /// Diagnostic: host PA of the semaphore a node-2 D3D submission releases (0 = none pending).
+    pub fn take_d3d_sem_check() -> u64 {
+        D3D_SEM_CHECK.swap(0, Ordering::AcqRel)
+    }
+
     pub unsafe fn submit_d3d_async(
         &mut self,
         bar0: &mut MappedBar0,
@@ -4268,6 +4275,69 @@ impl HwExecManager {
                     u64::from(gp_count) << 32 | n as u64,
                     pa,
                 );
+                // `D3dPb` (node 2 = D3D12 copy queue): first 32 dwords of each pushbuffer segment
+                // (entry decoded as VA[31:2] | VA[39:32] << 32, length dwords at bit 42).
+                if self.channels[ch_idx].node_ordinal == 2 {
+                    for k in 0..n.min(4) {
+                        let e = self.d3d_gp_scratch[k];
+                        let va = (e & 0xffff_fffc) | ((e >> 32) & 0xff) << 32;
+                        let len_dw = (e >> 42) & 0x1f_ffff;
+                        klog::record(b"D3dGp", e, va, len_dw, k as u64);
+                        let Some((pa, ap)) =
+                            (unsafe { self.walk_va_to_pa(ch_idx, va & !0xfff, bar1_pa, bar1_size) })
+                        else {
+                            continue;
+                        };
+                        let hpa = match ap {
+                            2 | 3 => pa & !0xfff,
+                            0 | 1 if bar1_pa != 0 && pa < bar1_size => (bar1_pa + pa) & !0xfff,
+                            _ => 0,
+                        };
+                        if hpa == 0 || (va & 0xfff) + 128 > 0x1000 {
+                            continue;
+                        }
+                        let m = unsafe { crate::nt::MmMapIoSpaceEx(hpa, 0x1000, crate::nt::PAGE_READWRITE) }
+                            .cast::<u8>();
+                        if m.is_null() {
+                            continue;
+                        }
+                        let q = unsafe { m.add((va & 0xfff) as usize) }.cast::<u64>();
+                        for r in 0..4usize {
+                            let rd = |i: usize| unsafe { ptr::read_volatile(q.add(r * 4 + i)) };
+                            klog::record(b"D3dPb", rd(0), rd(1), rd(2), rd(3));
+                        }
+                        // First CE semaphore release (0x20048090 = 4 x SET_SEMAPHORE_A.. on subch 4):
+                        // remember its host PA so the poller can check the GPU wrote it (`D3dSemV`).
+                        let dw = q.cast::<u32>();
+                        let mut i = 0usize;
+                        while i + 3 < len_dw.min(32) as usize {
+                            if unsafe { ptr::read_volatile(dw.add(i)) } == 0x2004_8090 {
+                                let sva = u64::from(unsafe { ptr::read_volatile(dw.add(i + 1)) }) << 32
+                                    | u64::from(unsafe { ptr::read_volatile(dw.add(i + 2)) });
+                                let want = unsafe { ptr::read_volatile(dw.add(i + 3)) };
+                                let w = unsafe { self.walk_va_to_pa(ch_idx, sva & !0xfff, bar1_pa, bar1_size) };
+                                let spa = match w {
+                                    Some((pa, 2 | 3)) => (pa & !0xfff) | (sva & 0xfff),
+                                    Some((pa, 0 | 1)) if bar1_pa != 0 && pa < bar1_size => {
+                                        ((bar1_pa + pa) & !0xfff) | (sva & 0xfff)
+                                    }
+                                    _ => 0,
+                                };
+                                klog::record(
+                                    b"D3dSem",
+                                    sva,
+                                    w.map(|(pa, ap)| pa | u64::from(ap) << 60).unwrap_or(u64::MAX),
+                                    u64::from(want),
+                                    spa,
+                                );
+                                D3D_SEM_CHECK.store(spa, Ordering::Release);
+                                break;
+                            }
+                            i += 1;
+                        }
+                        unsafe { crate::nt::MmUnmapIoSpace(m.cast(), 0x1000) };
+                    }
+                }
             }
         }
         if ((self.channels[ch_idx].node_ordinal == 3 && n >= 1)
