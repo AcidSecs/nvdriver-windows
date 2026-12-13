@@ -381,6 +381,65 @@ pub fn encode_dual_pde0_v3(
     Ok([lo, hi])
 }
 
+/// Invalid GMMU Ver2 (Pascal..Ada) PDE: `APERTURE = INVALID` (bits 2:1 = 0).
+pub const V2_PDE_INVALID: u64 = 0;
+
+/// Encodes a GMMU Ver2 single Page Directory Entry (`PDE3`/`PDE2`/`PDE1`, 8 B) pointing to 4 KiB-aligned
+/// `child_pa`, as `single_pde_pascal` (580.178.04 `uvm_pascal_mmu.c`, `gp100/dev_mmu.h` `NV_MMU_VER2_PDE_*`):
+/// - bit `0`: `IS_PTE = 0`
+/// - bits `2:1`: `APERTURE` (`1=VID, 2=SYS_COH, 3=SYS_NCOH`)
+/// - bit `3`: `VOL`
+/// - bits `32:8` (video, `ADDRESS_VID`) or `53:8` (system, `ADDRESS_SYS`): `child_pa >> 12`
+pub fn encode_pde_v2(child_pa: u64, aperture: Aperture, volatile: bool) -> Result<u64, Error> {
+    if child_pa & 0xfff != 0 {
+        return Err(Error::Alignment);
+    }
+    let (ap, addr) = match aperture {
+        Aperture::Video => {
+            if child_pa >> 12 > 0x01ff_ffff {
+                return Err(Error::AddressWidth);
+            }
+            (1u64, (child_pa >> 12) << 8)
+        }
+        Aperture::SystemCoherent | Aperture::SystemNonCoherent => {
+            if child_pa >> 12 > 0x3fff_ffff_ffff {
+                return Err(Error::AddressWidth);
+            }
+            let ap = if aperture == Aperture::SystemCoherent { 2u64 } else { 3u64 };
+            (ap, (child_pa >> 12) << 8)
+        }
+        Aperture::Peer(_) => return Err(Error::InvalidAperture),
+    };
+    Ok(addr | (ap << 1) | ((volatile as u64) << 3))
+}
+
+/// Encodes a GMMU Ver2 16-byte dual `PDE0` (`[lo = BIG 64K, hi = SMALL 4K]`). Only the small half is
+/// supported (`small_half_pde_pascal`: the upper 64 bits use the single-PDE layout); `big` must be `None`.
+pub fn encode_dual_pde0_v2(
+    big: Option<(u64, Aperture, bool)>,
+    small: Option<(u64, Aperture, bool)>,
+) -> Result<[u64; 2], Error> {
+    if big.is_some() {
+        return Err(Error::UnsupportedFlags);
+    }
+    let hi = match small {
+        Some((pa, ap, vol)) => encode_pde_v2(pa, ap, vol)?,
+        None => V2_PDE_INVALID,
+    };
+    Ok([V2_PDE_INVALID, hi])
+}
+
+/// Encodes a GMMU Ver2 (Ampere) 4 KiB leaf PTE with explicit 8-bit `kind` in bits 63:56
+/// (`0x00 = PITCH`, `0x06 = GENERIC_MEMORY` on Ampere). Ver2 has no access-counter bit, so it is ignored.
+pub fn encode_pte_v2_with_kind(p: Pte, kind: u8) -> Result<u64, Error> {
+    let p = Pte {
+        access_counters_disabled: false,
+        ..p
+    };
+    let base = encode_pte(Architecture::Ampere, p, K4)?;
+    Ok((base & !(0xffu64 << 56)) | (u64::from(kind) << 56))
+}
+
 /// Computes the 5-level Blackwell/Hopper (`Ver3`, 57-bit VA) page-table indices
 /// `(pd4, pd3, pd2, pd1, pd0, pte_4k)` for `gpu_va`.
 pub const fn v3_va_indices(gpu_va: u64) -> [u16; 6] {
@@ -508,6 +567,48 @@ impl VaSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_encoders_match_linux_pascal_layout() {
+        // make_single_pde(0x1234_5000, sys) = (0x12345 << 8) | SYS_COH (2 << 1) | VOL (1 << 3)
+        assert_eq!(
+            encode_pde_v2(0x1234_5000, Aperture::SystemCoherent, true),
+            Ok((0x12345 << 8) | (2 << 1) | (1 << 3))
+        );
+        assert_eq!(
+            encode_pde_v2(0x2_f6a0_0000, Aperture::Video, false),
+            Ok((0x2f6a00 << 8) | (1 << 1))
+        );
+        assert_eq!(encode_pde_v2(0x1234_5800, Aperture::Video, false), Err(Error::Alignment));
+        assert_eq!(
+            encode_dual_pde0_v2(None, Some((0x4_b000_0000, Aperture::SystemCoherent, false))),
+            Ok([V2_PDE_INVALID, (0x4b0000 << 8) | (2 << 1)])
+        );
+        // make_pte_4k_kind(pa, sys, ReadWriteAtomic, cached, 0x06): VALID | SYS_COH | addr | kind 0x06
+        let p = Pte {
+            address: 0x4_b39d_d000,
+            aperture: Aperture::SystemCoherent,
+            protection: Protection::ReadWriteAtomic,
+            cached: true,
+            access_counters_disabled: true,
+        };
+        assert_eq!(
+            encode_pte_v2_with_kind(p, 6),
+            Ok(1 | (2 << 1) | (0x4b39dd << 8) | (6u64 << 56))
+        );
+        // VRAM, read-only, uncached: VOL (3), READ_ONLY (6), ATOMIC_DISABLE (7), kind PITCH 0
+        let v = Pte {
+            address: 0x2_0000_0000,
+            aperture: Aperture::Video,
+            protection: Protection::ReadOnly,
+            cached: false,
+            access_counters_disabled: false,
+        };
+        assert_eq!(
+            encode_pte_v2_with_kind(v, 0),
+            Ok(1 | (1 << 3) | (1 << 6) | (1 << 7) | (0x200000 << 8))
+        );
+    }
 
     #[test]
     fn gmmu_v1_v2_v3_pte_roundtrip_and_v3_vaspace_map() {

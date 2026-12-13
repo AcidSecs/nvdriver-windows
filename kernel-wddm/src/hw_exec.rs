@@ -24,8 +24,8 @@ use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
-    encode_dual_pde0_v3, encode_pde_v3, encode_pte_v3_with_kind, Aperture, Protection, Pte, K4,
-    V3_PDE_INVALID,
+    encode_dual_pde0_v2, encode_dual_pde0_v3, encode_pde_v2, encode_pde_v3, encode_pte_v2_with_kind,
+    encode_pte_v3_with_kind, Aperture, Protection, Pte, K4, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 
 pub const MAX_HW_VASPACES: usize = 16;
@@ -94,6 +94,10 @@ const BAR0_L2_SYSMEM_INVALIDATE_COMPLETED: u32 = 0x00b8_0f14;
 /// + GPU L2 sysmem cache invalidation so newly updated PTEs/PDEs and user-mode pushbuffers are immediately coherent.
 #[inline(never)]
 pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
+    if is_ampere() {
+        flush_tlb_ga10x(bar0);
+        return;
+    }
     fence(Ordering::SeqCst);
     let mut attempt = 0u32;
     while attempt < 2 {
@@ -132,6 +136,93 @@ pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
         core::hint::spin_loop();
         spins += 1;
     }
+    fence(Ordering::SeqCst);
+}
+
+/// GA10x (Ampere) adapter: GMMU Ver2 page tables, Ampere classes and the GA10x TLB invalidate. Set once when
+/// a GA10x GSP-RM session is admitted (before any context exists); false = Blackwell GB202 (the default).
+pub static AMPERE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub fn is_ampere() -> bool {
+    AMPERE.load(Ordering::Relaxed)
+}
+
+/// Single PDE in the adapter's format (Ver2 on GA10x, Ver3 on GB202).
+pub fn mmu_pde(pa: u64, ap: Aperture, volatile: bool) -> Result<u64, nv_win_core::mmu::Error> {
+    if is_ampere() {
+        encode_pde_v2(pa, ap, volatile)
+    } else {
+        encode_pde_v3(pa, ap, volatile)
+    }
+}
+
+/// Dual PDE0 in the adapter's format.
+pub fn mmu_dual_pde0(
+    big: Option<(u64, Aperture, bool)>,
+    small: Option<(u64, Aperture, bool)>,
+) -> Result<[u64; 2], nv_win_core::mmu::Error> {
+    if is_ampere() {
+        encode_dual_pde0_v2(big, small)
+    } else {
+        encode_dual_pde0_v3(big, small)
+    }
+}
+
+/// 4 KiB PTE with `kind` in the adapter's format (GENERIC_MEMORY is 6 on both).
+pub fn mmu_pte_kind(p: Pte, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
+    if is_ampere() {
+        encode_pte_v2_with_kind(p, kind)
+    } else {
+        encode_pte_v3_with_kind(p, kind)
+    }
+}
+
+/// Invalid PDE value in the adapter's format.
+#[inline]
+pub fn mmu_pde_invalid() -> u64 {
+    if is_ampere() {
+        V2_PDE_INVALID
+    } else {
+        V3_PDE_INVALID
+    }
+}
+
+/// GA10x (not GA100) classes: upstream nvdriver `chip_arch.rs` `PrimaryClasses` (Ampere, impl != 0).
+const CLASS_AMPERE_CHANNEL_GPFIFO_A: u32 = 0xc56f;
+const CLASS_AMPERE_COMPUTE_B: u32 = 0xc7c0;
+const CLASS_AMPERE_B: u32 = 0xc797;
+const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
+
+fn class_channel() -> u32 {
+    if is_ampere() { CLASS_AMPERE_CHANNEL_GPFIFO_A } else { CLASS_BLACKWELL_CHANNEL_GPFIFO_B }
+}
+fn class_compute() -> u32 {
+    if is_ampere() { CLASS_AMPERE_COMPUTE_B } else { CLASS_BLACKWELL_COMPUTE_B }
+}
+fn class_3d() -> u32 {
+    if is_ampere() { CLASS_AMPERE_B } else { CLASS_BLACKWELL_B }
+}
+fn class_copy() -> u32 {
+    if is_ampere() { CLASS_AMPERE_DMA_COPY_B } else { CLASS_BLACKWELL_DMA_COPY_B }
+}
+
+/// GA10x TLB invalidate (upstream nvdriver `ga10x_gsp.rs` `VfTlbInvalidate::AllPdbs`): wait idle, write
+/// `TRIGGER | ALL_PDB | ALL_VA` (0x8000_0003) to `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE`, wait idle. No GB202
+/// L2 sysmem step.
+#[inline(never)]
+fn flush_tlb_ga10x(bar0: &mut MappedBar0) {
+    fence(Ordering::SeqCst);
+    let wait = |bar0: &mut MappedBar0| {
+        let mut spins = 0u32;
+        while (bar0.read32(BAR0_MMU_INVALIDATE) & 0x8000_0000) != 0 && spins < 100_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    };
+    wait(bar0);
+    bar0.write32(BAR0_MMU_INVALIDATE, 0x8000_0003);
+    wait(bar0);
     fence(Ordering::SeqCst);
 }
 
@@ -266,7 +357,7 @@ fn fill_invalid_pdes_4k(dma: &mut DmaAllocation, dual: bool) {
     let count = dma.size() / 8;
     let mut i = 0usize;
     while i < count {
-        unsafe { ptr::write_volatile(ptr.add(i), V3_PDE_INVALID) };
+        unsafe { ptr::write_volatile(ptr.add(i), mmu_pde_invalid()) };
         i += 1;
     }
     let _ = dual;
@@ -367,17 +458,17 @@ impl HwExecManager {
         fill_invalid_pdes_4k(&mut kmd_pd0, true);
 
         // Wire PD4[0] -> PD3
-        if let Ok(pde4) = encode_pde_v3(pd3.phys_addr(), Aperture::SystemCoherent, false) {
+        if let Ok(pde4) = mmu_pde(pd3.phys_addr(), Aperture::SystemCoherent, false) {
             unsafe { ptr::write_volatile(pd4.as_mut_ptr().cast::<u64>(), pde4) };
         }
         // Wire KMD_PD1[511] -> KMD_PD0
-        if let Ok(pde1) = encode_pde_v3(kmd_pd0.phys_addr(), Aperture::SystemCoherent, false) {
+        if let Ok(pde1) = mmu_pde(kmd_pd0.phys_addr(), Aperture::SystemCoherent, false) {
             unsafe {
                 ptr::write_volatile(kmd_pd1.as_mut_ptr().cast::<u64>().add(KMD_PD1_INDEX), pde1);
             }
         }
         // Wire KMD_PD0[255] -> KMD_PT (SMALL 4K half)
-        if let Ok([lo, hi]) = encode_dual_pde0_v3(
+        if let Ok([lo, hi]) = mmu_dual_pde0(
             None,
             Some((kmd_pt.phys_addr(), Aperture::SystemCoherent, false)),
         ) {
@@ -414,7 +505,7 @@ impl HwExecManager {
             return;
         };
         if let Some(ref kmd_pd1) = self.vaspaces[idx].kmd_pd1_dma {
-            if let Ok(pde) = encode_pde_v3(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false) {
+            if let Ok(pde) = mmu_pde(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false) {
                 unsafe {
                     ptr::write_volatile(pd2_cpu.cast::<u64>().add(KMD_PD2_INDEX), pde);
                 }
@@ -434,7 +525,7 @@ impl HwExecManager {
         let mut i = 0usize;
         while i < num_pages && start_idx + i < 512 {
             let pa = phys_base + (i as u64) * K4;
-            if let Ok(pte) = encode_pte_v3_with_kind(
+            if let Ok(pte) = mmu_pte_kind(
                 Pte {
                     address: pa,
                     aperture: Aperture::SystemCoherent,
@@ -479,7 +570,7 @@ impl HwExecManager {
                 let pt_pa = pt.phys_addr();
                 if let Some(ref mut pd0) = self.vaspaces[va_idx].kmd_pd0_dma {
                     if let Ok([lo, hi]) =
-                        encode_dual_pde0_v3(None, Some((pt_pa, Aperture::SystemCoherent, false)))
+                        mmu_dual_pde0(None, Some((pt_pa, Aperture::SystemCoherent, false)))
                     {
                         unsafe {
                             let dst = pd0.as_mut_ptr().cast::<u64>().add(pd0_idx * 2);
@@ -492,7 +583,7 @@ impl HwExecManager {
             }
             let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
             if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {
-                if let Ok(pte) = encode_pte_v3_with_kind(
+                if let Ok(pte) = mmu_pte_kind(
                     Pte {
                         address: phys_base + (p as u64) * K4,
                         aperture: Aperture::SystemCoherent,
@@ -932,7 +1023,7 @@ impl HwExecManager {
                 client,
                 tsg_h,
                 chan_h,
-                CLASS_BLACKWELL_CHANNEL_GPFIFO_B,
+                class_channel(),
                 &mut self.rpc_buf[..0x178],
             );
             if !matches!(r_ch, Ok(NvStatus::OK)) {
@@ -951,7 +1042,7 @@ impl HwExecManager {
                     client,
                     chan_h,
                     h_cmp,
-                    CLASS_BLACKWELL_COMPUTE_B,
+                    class_compute(),
                     &mut self.rpc_buf[..0x10]
                 ),
                 Ok(NvStatus::OK)
@@ -968,7 +1059,7 @@ impl HwExecManager {
                     client,
                     chan_h,
                     h_3d,
-                    CLASS_BLACKWELL_B,
+                    class_3d(),
                     &mut self.rpc_buf[..0x10]
                 ),
                 Ok(NvStatus::OK)
@@ -1067,10 +1158,10 @@ impl HwExecManager {
                         nw += 2;
                     };
                     if sib.gr3d_handle != 0 {
-                        push_set_obj(0, CLASS_BLACKWELL_B);
+                        push_set_obj(0, class_3d());
                     }
                     if sib.compute_handle != 0 {
-                        push_set_obj(1, CLASS_BLACKWELL_COMPUTE_B);
+                        push_set_obj(1, class_compute());
                     }
                     if sib.twod_handle != 0 {
                         push_set_obj(3, CLASS_FERMI_TWOD_A);
@@ -1243,7 +1334,7 @@ impl HwExecManager {
         let idx = unsafe { self.get_or_create_vaspace(root_pd2_pa)? };
         // Always refresh PD3[0] -> WDDM's root PD2
         if let Some(ref mut pd3) = self.vaspaces[idx].pd3_dma {
-            if let Ok(pde3) = encode_pde_v3(root_pd2_pa, root_ap, false) {
+            if let Ok(pde3) = mmu_pde(root_pd2_pa, root_ap, false) {
                 unsafe { ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3) };
                 fence(Ordering::SeqCst);
             }
@@ -1289,13 +1380,19 @@ impl HwExecManager {
 
         // 2. Bind PD4 PA via NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY (0x0080_1813).
         if !self.vaspaces[idx].pd_bound {
-            let pd4_pa = self.vaspaces[idx].pd4_dma.as_ref()?.phys_addr();
+            // Root: Ver3 PD4 (2 entries, VA 56) on GB202; Ver2 PDE3 (4 entries, VA 48:47) on GA10x, which is
+            // the PD3 page here (its entry 0 covers VA 0..2^47 in both formats and points at WDDM's PD2).
+            let (pd4_pa, root_entries) = if is_ampere() {
+                (self.vaspaces[idx].pd3_dma.as_ref()?.phys_addr(), 4u32)
+            } else {
+                (self.vaspaces[idx].pd4_dma.as_ref()?.phys_addr(), 2u32)
+            };
             let va_h = self.vaspaces[idx].gsp_vaspace_handle;
             zero_slice(&mut self.rpc_buf[..0x20]);
-            // +0x00 physAddress = pd4_pa
+            // +0x00 physAddress = root PA
             self.rpc_buf[0x00..0x08].copy_from_slice(&pd4_pa.to_le_bytes());
-            // +0x08 numEntries = 2 (Ver3 PD4)
-            self.rpc_buf[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes());
+            // +0x08 numEntries = root entries
+            self.rpc_buf[0x08..0x0c].copy_from_slice(&root_entries.to_le_bytes());
             // +0x0c flags = SYSMEM_COH(1) | ALL_CHANNELS(8) | IGNORE_CHANNEL_BUSY(0x10)
             self.rpc_buf[0x0c..0x10].copy_from_slice(&0x19u32.to_le_bytes());
             // +0x10 hVASpace = va_h
@@ -1374,7 +1471,7 @@ impl HwExecManager {
         let rpd2 = self.vaspaces[va_idx].root_pd2_pa;
         if rpd2 != 0 {
             if let Some(ref kmd_pd1) = self.vaspaces[va_idx].kmd_pd1_dma {
-                if let Ok(pde) = encode_pde_v3(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false)
+                if let Ok(pde) = mmu_pde(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false)
                 {
                     let rp = unsafe {
                         crate::nt::MmMapIoSpaceEx(rpd2, 0x1000, crate::nt::PAGE_READWRITE)
@@ -1443,7 +1540,7 @@ impl HwExecManager {
             client,
             tsg_h,
             chan_h,
-            CLASS_BLACKWELL_CHANNEL_GPFIFO_B,
+            class_channel(),
             &mut self.rpc_buf[..0x178],
         );
         let st_ch = match res_ch {
@@ -1484,7 +1581,7 @@ impl HwExecManager {
                 client,
                 chan_h,
                 h_cmp,
-                CLASS_BLACKWELL_COMPUTE_B,
+                class_compute(),
                 &mut self.rpc_buf[..0x10],
             );
             let s_cmp = match r_cmp {
@@ -1504,7 +1601,7 @@ impl HwExecManager {
                 client,
                 chan_h,
                 h_3d,
-                CLASS_BLACKWELL_B,
+                class_3d(),
                 &mut self.rpc_buf[..0x10],
             );
             let s_3d = match r_3d {
@@ -1576,7 +1673,7 @@ impl HwExecManager {
                 client,
                 chan_h,
                 h_ce,
-                CLASS_BLACKWELL_DMA_COPY_B,
+                class_copy(),
                 &mut self.rpc_buf[..0x08],
             );
             let s_ce = match r_ce {
@@ -1718,10 +1815,10 @@ impl HwExecManager {
                     nw += 2;
                 };
                 if self.channels[ch_idx].gr3d_handle != 0 {
-                    push_set_obj(0, CLASS_BLACKWELL_B);
+                    push_set_obj(0, class_3d());
                 }
                 if self.channels[ch_idx].compute_handle != 0 {
-                    push_set_obj(1, CLASS_BLACKWELL_COMPUTE_B);
+                    push_set_obj(1, class_compute());
                 }
                 if self.channels[ch_idx].i2m_handle != 0 {
                     push_set_obj(2, CLASS_KEPLER_INLINE_TO_MEMORY_B);
@@ -1730,7 +1827,7 @@ impl HwExecManager {
                     push_set_obj(3, CLASS_FERMI_TWOD_A);
                 }
                 if self.channels[ch_idx].copy_handle != 0 {
-                    push_set_obj(4, CLASS_BLACKWELL_DMA_COPY_B);
+                    push_set_obj(4, class_copy());
                 }
                 if nw > 0 {
                     fence(Ordering::SeqCst);

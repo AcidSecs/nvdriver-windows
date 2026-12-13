@@ -63,8 +63,7 @@ use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
-    encode_dual_pde0_v3, encode_pde_v3, encode_pte_v3_with_kind, Aperture, Protection, Pte,
-    V3_PDE_INVALID,
+    Aperture, Protection, Pte,
 };
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
@@ -2005,6 +2004,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 if gsp.static_info.fb_length != 0 {
                                     ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
                                 }
+                                // GA10x: Ver2 page tables, Ampere classes and TLB invalidate from here on.
+                                crate::hw_exec::AMPERE.store(true, Ordering::Relaxed);
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
                                 crate::ga10x::log_temp(&ctx.bar0_map, 0);
                                 unsafe { crate::ga10x::monitor_start(&ctx.bar0_map) };
@@ -3994,7 +3995,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     match upd.page_table_level {
                         0 if idx < 512 => {
                             let val = if valid {
-                                encode_pte_v3_with_kind(
+                                crate::hw_exec::mmu_pte_kind(
                                     Pte {
                                         address: pa,
                                         aperture: ap,
@@ -4018,10 +4019,10 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                         }
                         1 if idx < 256 => {
                             let [lo, hi] = if valid {
-                                encode_dual_pde0_v3(None, Some((pa, ap, !cached)))
-                                    .unwrap_or([V3_PDE_INVALID, V3_PDE_INVALID])
+                                crate::hw_exec::mmu_dual_pde0(None, Some((pa, ap, !cached)))
+                                    .unwrap_or([crate::hw_exec::mmu_pde_invalid(); 2])
                             } else {
-                                [V3_PDE_INVALID, V3_PDE_INVALID]
+                                [crate::hw_exec::mmu_pde_invalid(); 2]
                             };
                             unsafe {
                                 let dst = pt_cpu.cast::<u64>().add(idx * 2);
@@ -4036,9 +4037,9 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 continue;
                             }
                             let val = if valid {
-                                encode_pde_v3(pa, ap, !cached).unwrap_or(V3_PDE_INVALID)
+                                crate::hw_exec::mmu_pde(pa, ap, !cached).unwrap_or(crate::hw_exec::mmu_pde_invalid())
                             } else {
-                                V3_PDE_INVALID
+                                crate::hw_exec::mmu_pde_invalid()
                             };
                             unsafe {
                                 core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
