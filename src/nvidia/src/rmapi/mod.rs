@@ -1281,7 +1281,9 @@ pub fn fill_umdriver_private_with_vram(
                         0x1e04u32
                     }
                 }
-                crate::gpu::chip_arch::ArchFamily::Ampere => 0x2204u32,
+                crate::gpu::chip_arch::ArchFamily::Ampere => {
+                    u32::from(controls::chip_specs(identity).pci_device_id)
+                }
                 crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
                 crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
                 _ => 0x2b85u32,
@@ -1593,8 +1595,8 @@ pub fn fill_umdriver_private_with_vram(
                 0xa0bc, 0xc4b0,
             ],
             Some(crate::gpu::chip_arch::ArchFamily::Ampere) => &[
-                0xc7c0, 0xc797, 0xc6b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080, 0xa0bc,
-                0xc6b0,
+                0xc7c0, 0xc797, 0xc7b5, 0xc6b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
+                0xa0bc, 0xc6b0,
             ],
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
                 &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
@@ -3612,6 +3614,31 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn ga106_rtx3060_umdriver_private_is_not_gb202() {
+        let (boot0, boot42) = (0x1760_00a1u32, (0x176 << 20) | (0xa << 16) | (0x1 << 12));
+        let ga106 = ProbedIdentity {
+            boot0,
+            boot42,
+            boot_id: BootId::decode(boot0, boot42),
+            arch_family: ArchFamily::Ampere,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        assert_eq!(ga106.boot_id.implementation, 6);
+        let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private_with_vram(Some(ga106), 1, 0x0100, 12u64 << 30, &mut umd).unwrap();
+        let rd = |o: usize| u32::from_le_bytes(umd[o..o + 4].try_into().unwrap());
+        assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_DEV_ID), 0x2504);
+        assert_eq!(rd(0xb99c), 0xc7c0); // AMPERE_COMPUTE_B leads the class list
+        assert_eq!(rd(0x022f), 28); // SMs
+        assert_eq!(rd(0x024f), 0x0806); // SM architecture 8.6
+        assert_eq!(rd(0x1893), 0x7002); // shader ISA
+        for (i, &b) in b"NVIDIA GeForce RTX 3060\0".iter().enumerate() {
+            assert_eq!(umd[0xccf8 + i * 2], b);
+        }
     }
 
     #[test]

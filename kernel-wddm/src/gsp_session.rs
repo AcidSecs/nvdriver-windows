@@ -2209,6 +2209,10 @@ impl GspRuntimeSession {
         if !self.ready {
             return;
         }
+        if self.ga10x.is_up() {
+            let _ = self.ga10x.drain_events();
+            return;
+        }
         let mut n = 0u32;
         while n < 128 && self.msgq_used(bar0) > 0 {
             match self.recv_msg_620(bar0, 1_000) {

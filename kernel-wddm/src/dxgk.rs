@@ -3720,6 +3720,12 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let hw = unsafe { &mut *ctx.hw_exec };
         let gsp = unsafe { &mut *ctx.gsp_session };
+        // GA10x: the golden GR context comes before the first GR channel; without it no GR channel is built.
+        let gr_node = ctx_h != 0 && (node_ord == 0 || node_ord == 3);
+        if gr_node && !unsafe { hw.ensure_golden_ctx(gsp, &mut ctx.bar0_map) } {
+            klog::record(b"GoldNone", u64::from(ctx_h), u64::from(node_ord), 0, 0);
+            return;
+        }
         if let Some(va_idx) =
             unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, ap) }
         {

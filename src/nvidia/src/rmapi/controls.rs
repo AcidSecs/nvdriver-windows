@@ -279,6 +279,29 @@ pub(crate) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 ram_type: 14, // HBM2E
             }
         }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
+            // GA106 (GeForce RTX 3060 10de:2504: cc 8.6, 3 GPCs, 14 TPCs, 28 SMs, 192-bit GDDR6)
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3060\0",
+                short_name: b"GA106\0",
+                pci_device_id: 0x2504,
+                vram_mb: 12 * 1024,
+                bus_width_bits: 192,
+                sm_count: 28,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                cc_minor: 6,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gpc_count: 3,
+                tpc_per_gpc: 5,
+                sm_per_tpc: 2,
+                fbp_count: 3,
+                l2_cache_mb: 3,
+                ram_type: 16, // GDDR6
+            }
+        }
         ArchFamily::Ampere => ChipSpecs {
             name: b"NVIDIA GeForce RTX 3090\0",
             short_name: b"GA102\0",
@@ -584,7 +607,7 @@ fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> 
         0xc5c0, // TURING_COMPUTE_A
         0xc4b0, // NVC4B0_VIDEO_DECODER
     ];
-    const AMPERE_CLASSES: [u32; 13] = [
+    const AMPERE_CLASSES: [u32; 14] = [
         0x0080, // NV01_DEVICE_0
         0x2080, // NV20_SUBDEVICE_0
         0x90f1, // FERMI_VASPACE_A
@@ -596,6 +619,7 @@ fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> 
         0xc56f, // AMPERE_CHANNEL_GPFIFO_A
         0xc797, // AMPERE_B (3D)
         0xc6b5, // AMPERE_DMA_COPY_A
+        0xc7b5, // AMPERE_DMA_COPY_B
         0xc7c0, // AMPERE_COMPUTE_B
         0xc6b0, // NVC6B0_VIDEO_DECODER
     ];

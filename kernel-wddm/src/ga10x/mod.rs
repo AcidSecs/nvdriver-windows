@@ -207,6 +207,14 @@ impl Ga10xLive {
         unsafe { &mut *self.gsp }.rpc_inplace(function, buf, tx_len)
     }
 
+    /// Handles the events GSP-RM has queued (Xid text, RC, MMU fault go to the klog as `G10t` / `G10ERR`).
+    pub fn drain_events(&mut self) -> usize {
+        if self.gsp.is_null() {
+            return 0;
+        }
+        unsafe { &mut *self.gsp }.drain_events()
+    }
+
     /// Whether GSP-RM uses the 6xx (GMCAPI) queues.
     pub fn is_gmc(&self) -> bool {
         !self.gsp.is_null() && unsafe { &*self.gsp }.is_gmc()
