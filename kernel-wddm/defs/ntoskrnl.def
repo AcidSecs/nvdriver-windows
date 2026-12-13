@@ -22,6 +22,7 @@ EXPORTS
     KeGetCurrentIrql
     KeInitializeEvent
     KeInitializeSpinLock
+    KeQueryPerformanceCounter
     KeQueryUnbiasedInterruptTime
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel

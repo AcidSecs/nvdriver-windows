@@ -40,7 +40,7 @@ impl<'a> GspLockGuard<'a> {
 
     #[inline]
     fn now_us() -> u64 {
-        unsafe { KeQueryUnbiasedInterruptTime() / 10 }
+        crate::nt::qpc_us()
     }
 
     /// One wait step: sleep ~100 us at PASSIVE/APC level, short stall if (wrongly) elevated.
@@ -3720,7 +3720,7 @@ fn defer_dma_completed(fence_id: u32, node_ordinal: u32, engine_ordinal: u32) {
     if node >= DEFERRED_DONE_FENCE.len() {
         return;
     }
-    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let now_us = crate::nt::qpc_us();
     DEFERRED_DONE_ENG[node].store(engine_ordinal, Ordering::Release);
     DEFERRED_DONE_US[node].store(now_us, Ordering::Release);
     raise_node_watermark(&DEFERRED_DONE_FENCE[node], fence_id);
@@ -3781,7 +3781,7 @@ static STAT_N_D3D: AtomicU32 = AtomicU32::new(0);
 static STAT_N_DEF: AtomicU32 = AtomicU32::new(0);
 
 fn stat_ddi_done(t0_us: u64) {
-    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let now_us = crate::nt::qpc_us();
     let dt = now_us.saturating_sub(t0_us).min(u64::from(u32::MAX)) as u32;
     STAT_SUBMITS.fetch_add(1, Ordering::Relaxed);
     STAT_DDI_US_SUM.fetch_add(dt, Ordering::Relaxed);
@@ -3823,7 +3823,7 @@ fn mark_submit_returned(node_ordinal: u32, fence_id: u32) {
         return;
     }
     // Timestamp first: a reader that sees the new fence also sees this (or a newer) time.
-    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let now_us = crate::nt::qpc_us();
     RETURNED_US[node].store(now_us, Ordering::Release);
     raise_node_watermark(&RETURNED_FENCE[node], fence_id);
 }
@@ -3977,7 +3977,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     klog::record(b"PollTmr", u64::from(timer_res), 0, 0, 0);
     // Sleeping while work is in flight is only cheap with a tick of 1 ms or less (see below).
     let fine_tick = submit_fence::poller_can_sleep(timer_res);
-    let mut stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let mut stat_t0_us = crate::nt::qpc_us();
     let mut boost_done = false;
     let mut clk = ClkLogState::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
@@ -3985,7 +3985,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         if !ctx.hw_exec.is_null() {
             let hw = unsafe { &*ctx.hw_exec };
             hw.poller_epoch.fetch_add(1, Ordering::AcqRel);
-            let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+            let now_us = crate::nt::qpc_us();
             for (ch_idx, ch) in hw.channels.iter().enumerate() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                 if sem_va == 0 {
@@ -4110,7 +4110,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
             let item = ctx.d3d_q[(head & 63) as usize];
             any_pending = true;
-            let poll_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+            let poll_now_us = crate::nt::qpc_us();
             if poll_now_us.saturating_sub(item.enqueued_us) < 100
                 || reportable_fence(item.node_ord, item.fence_id, poll_now_us) != item.fence_id
             {
@@ -4151,7 +4151,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 .store(head.wrapping_add(1), Ordering::Release);
         }
         {
-            let flush_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+            let flush_now_us = crate::nt::qpc_us();
             if unsafe { flush_deferred_completions(ctx, flush_now_us) } {
                 any_pending = true;
             }
@@ -4182,8 +4182,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 let interval: i64 = -1_000;
                 unsafe { KeDelayExecutionThread(0, 0, &interval) };
             } else {
-                let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(500);
-                while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
+                let spin_dl = crate::nt::qpc_us().saturating_add(50);
+                while crate::nt::qpc_us() < spin_dl
                     && ctx.poller_stop.load(Ordering::Acquire) == 0
                 {
                     core::hint::spin_loop();
@@ -5020,7 +5020,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    let stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let stat_t0_us = crate::nt::qpc_us();
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
@@ -5122,7 +5122,7 @@ unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogStat
     if ctx.gsp_session.is_null() {
         return;
     }
-    let now = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let now = crate::nt::qpc_us();
     if busy {
         st.busy_us = now;
     }
@@ -5228,7 +5228,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    let stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let stat_t0_us = crate::nt::qpc_us();
     let ch = if arg.h_context.is_null() {
         0
     } else {
@@ -5380,7 +5380,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 gp_count: d3d_gp_count,
                 sub_gp_count: d3d_sub_gp_count,
                 sub_gp_va: d3d_sub_gp_va,
-                enqueued_us: unsafe { KeQueryUnbiasedInterruptTime() / 10 },
+                enqueued_us: crate::nt::qpc_us(),
             };
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
@@ -5497,7 +5497,7 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
     let node = node_ord as usize;
     let poller_live = !ctx.hw_exec.is_null() && !ctx.poller_thread.is_null();
     if node < PREEMPT_PENDING_FENCE.len() && poller_live && node_has_work_in_flight(node) {
-        let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+        let now_us = crate::nt::qpc_us();
         PREEMPT_PENDING_ENG[node].store(eng_ord, Ordering::Release);
         PREEMPT_PENDING_US[node].store(now_us, Ordering::Release);
         PREEMPT_PENDING_FENCE[node].store(fence, Ordering::Release);

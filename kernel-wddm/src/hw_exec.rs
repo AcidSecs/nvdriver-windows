@@ -759,7 +759,7 @@ fn zero_slice(buf: &mut [u8]) {
 
 #[inline]
 fn now_us() -> u64 {
-    unsafe { KeQueryUnbiasedInterruptTime() / 10 }
+    crate::nt::qpc_us()
 }
 
 #[inline(never)]

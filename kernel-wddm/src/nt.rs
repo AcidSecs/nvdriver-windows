@@ -595,3 +595,20 @@ unsafe extern "system" {
     pub fn KeStallExecutionProcessor(microseconds: u32);
     pub fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64;
 }
+
+/// Microseconds from the performance counter. `KeQueryUnbiasedInterruptTime` only advances once per
+/// clock tick (15.6 ms by default, 0.5 ms raised), so "at least N us old" checks built on it wait a
+/// whole tick; this does not.
+#[inline]
+pub fn qpc_us() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static FREQ: AtomicU64 = AtomicU64::new(0);
+    let mut f = FREQ.load(Ordering::Relaxed);
+    let mut freq: i64 = 0;
+    let c = unsafe { KeQueryPerformanceCounter(&mut freq) } as u64;
+    if f == 0 {
+        f = (freq as u64).max(1);
+        FREQ.store(f, Ordering::Relaxed);
+    }
+    ((c as u128) * 1_000_000 / (f as u128)) as u64
+}
