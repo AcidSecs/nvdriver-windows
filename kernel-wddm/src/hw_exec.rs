@@ -2135,13 +2135,15 @@ impl HwExecManager {
 
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
-        let engine_type = if (node_ordinal == 1 || node_ordinal == 2)
+        // Node 4 = second Copy node (D3D12 copy queues, UMD engine type 0x18).
+        let copy_node = node_ordinal == 1 || node_ordinal == 2 || node_ordinal == 4;
+        let engine_type = if copy_node
             && cfg!(feature = "engine-selftest")
             && is_ampere()
         {
             // COPY2 (LCE2, the engine GSP-RM's own channel uses) for both copy nodes in this test build
             ENGINE_COPY0 + 2
-        } else if node_ordinal == 1 || node_ordinal == 2 {
+        } else if copy_node {
             ENGINE_COPY0
         } else {
             ENGINE_GR0

@@ -1529,10 +1529,10 @@ pub fn fill_umdriver_private_with_vram(
         }
         // Engine/node table parsed by `nvdxgdmal64.dll` (`0x1800036b0`) and checked by
         // `nvcuda64.dll` (`0x1804c0f00`) during `cuCtxCreate_v2`:
-        // `+0x77ff`: node_count (2: node 0 = 3D/Compute `1 -> 0x1000`, node 1 = Copy `0x0b -> 0x2000`)
+        // `+0x77ff`: node_count (5 parsed: 3D 1, Copy 0x0b, Paging 0x0c, Compute 0x17, Copy 0x18; table index = engine type)
         // `+0x7327 + i * 0x28`: +0x00 engine_type, +0x08 hw_queue_supported (0 = WDDM 2.0 virtual context)
         if out.len() >= 0x7803 {
-            out[0x77ff..0x7803].copy_from_slice(&4u32.to_le_bytes());
+            out[0x77ff..0x7803].copy_from_slice(&5u32.to_le_bytes());
             // Node 0: 3D / Graphics / Compute (engine_type = 1 -> 0x1000, +0x04 enabled = 1)
             out[0x7327..0x732b].copy_from_slice(&1u32.to_le_bytes());
             out[0x732b..0x732f].copy_from_slice(&1u32.to_le_bytes());
@@ -1553,8 +1553,9 @@ pub fn fill_umdriver_private_with_vram(
             out[0x73a3..0x73a7].copy_from_slice(&1u32.to_le_bytes());
             out[0x73a7..0x73ab].copy_from_slice(&0u32.to_le_bytes());
             out[0x73ab..0x73af].copy_from_slice(&0u32.to_le_bytes());
-            // Node 4: Video Decode / NVDEC0 (engine_type = 0x02, +0x04 enabled = 1)
-            out[0x73c7..0x73cb].copy_from_slice(&0x02u32.to_le_bytes());
+            // Node 4: second Copy (engine_type = 0x18, +0x04 enabled = 1)
+            // D3D12 picks a copy queue's node from engine type 0x18 (then 0x16): node 4 = second Copy.
+            out[0x73c7..0x73cb].copy_from_slice(&0x18u32.to_le_bytes());
             out[0x73cb..0x73cf].copy_from_slice(&1u32.to_le_bytes());
             out[0x73cf..0x73d3].copy_from_slice(&0u32.to_le_bytes());
             out[0x73d3..0x73d7].copy_from_slice(&0u32.to_le_bytes());
@@ -1798,7 +1799,9 @@ pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvSta
         1 => (5, b"Copy"),
         2 => (5, b"Paging"),
         3 => (7, b"Compute"),
-        4 => (2, b"VideoDecode"),
+        // Node 4: second Copy node for D3D12 copy queues (the UMD wants engine type 0x18 for
+        // them). Replaces VideoDecode, which had no engine behind it.
+        4 => (5, b"Copy"),
         5 => (3, b"VideoEncode"),
         _ => (7, b"Compute"),
     };
@@ -1843,8 +1846,8 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x044..0x048].copy_from_slice(&0x0000_0062u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
     out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
-    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 6 (3D, Copy, Paging, Compute, VideoDecode, VideoEncode)
-    out[0x04C..0x050].copy_from_slice(&4u32.to_le_bytes());
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 5 (3D, Copy, Paging, Compute, Copy for D3D12 copy queues)
+    out[0x04C..0x050].copy_from_slice(&5u32.to_le_bytes());
     // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
     out[0x150..0x154].copy_from_slice(&0x2600u32.to_le_bytes());
     if out.len() >= 0x218 {
@@ -3239,7 +3242,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
-            4
+            5
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),

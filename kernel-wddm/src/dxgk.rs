@@ -2850,7 +2850,16 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 match fill_driver_caps_baseline(out) {
-                    Ok(()) => NtStatus::SUCCESS.raw(),
+                    Ok(()) => {
+                        klog::record(
+                            b"DrvCaps",
+                            out.len() as u64,
+                            u64::from(u32::from_le_bytes(out[0x4c..0x50].try_into().unwrap())),
+                            u64::from(u32::from_le_bytes(out[0x48..0x4c].try_into().unwrap())),
+                            u64::from(u32::from_le_bytes(out[0x150..0x154].try_into().unwrap())),
+                        );
+                        NtStatus::SUCCESS.raw()
+                    }
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
             }
@@ -3007,8 +3016,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 let dev_handle = ctx.dxgk_interface.device_handle as u64;
                 klog::record_u64x2(b"PhysAdpH", in_handle, dev_handle);
                 out.fill(0);
-                // +0x00: NumExecutionNodes = 3, +0x02: PagingNodeIndex = 2
-                out[0x00..0x02].copy_from_slice(&4u16.to_le_bytes());
+                // +0x00: NumExecutionNodes = 5 (must match DRIVERCAPS NbAsymetricProcessingNodes),
+                // +0x02: PagingNodeIndex = 2
+                out[0x00..0x02].copy_from_slice(&5u16.to_le_bytes());
                 out[0x02..0x04].copy_from_slice(&2u16.to_le_bytes());
                 // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
                 out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
@@ -3410,8 +3420,10 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         } else {
             // Segment 1 = local BAR1 VRAM (`CpuVisible | LocalBudgetGroup`).
             info.preferred_segment = 1;
-            info.supported_read_segment_set = 1;
-            info.supported_write_segment_set = 1;
+            // Segment 2 allowed too: dxgkrnl fails D3DKMTLock2 (STATUS_INVALID_PARAMETER) on allocations
+            // that can only live in segment 1, and the D3D12 UMD locks its VRAM|SysMem (pref 3) buffers.
+            info.supported_read_segment_set = 0b11;
+            info.supported_write_segment_set = 0b11;
             info.eviction_segment_set = 0;
             info.flags = 0x1; // CpuVisible
         }
@@ -4435,7 +4447,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         if let Some(va_idx) =
             unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, root_pa, ap, root_host_pa) }
         {
-            if ctx_h != 0 && node_ord < 4 {
+            if ctx_h != 0 && node_ord < 5 {
                 let _ = unsafe {
                     hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, va_idx)
                 };
@@ -4718,6 +4730,9 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         0,
         0,
     );
+    // DxgkDdiDestroyContext runs at PASSIVE_LEVEL: write the klog ring out so each context teardown
+    // (D3D device destruction, failed queue creation) is visible in the file.
+    unsafe { klog::flush_to_file() };
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
         if !ctx.hw_exec.is_null() {
