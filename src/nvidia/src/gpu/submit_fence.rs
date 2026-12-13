@@ -19,6 +19,19 @@ pub const RETURNED_GRACE_US: u64 = 50;
 /// letting the TDR timer fire.
 pub const PREEMPT_MAX_WAIT_US: u64 = 500_000;
 
+/// Largest granted clock tick (100 ns units, 1 ms) at which the completion poller sleeps one tick
+/// instead of spinning while work is in flight.
+pub const POLLER_FINE_TICK_MAX_100NS: u32 = 10_000;
+
+/// True when the clock tick granted by `ExSetTimerResolution` (100 ns units, 0 = not granted) is
+/// fine enough for the poller to sleep instead of spin. Spinning keeps one CPU core busy (the spin
+/// deadline only advances once per tick); a sleep costs at most one tick of completion latency,
+/// which is only acceptable at 1 ms or less, not at the default 15.6 ms.
+#[inline]
+pub fn poller_can_sleep(granted_tick_100ns: u32) -> bool {
+    granted_tick_100ns != 0 && granted_tick_100ns <= POLLER_FINE_TICK_MAX_100NS
+}
+
 /// True when fence `a` comes after fence `b` (wrap-around aware). Equal fences are not "after".
 #[inline]
 pub fn fence_after(a: u32, b: u32) -> bool {
@@ -130,6 +143,16 @@ pub fn pending_preemption(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The poller sleeps one tick instead of spinning, but only when the granted tick is fine.
+    #[test]
+    fn poller_sleeps_only_with_a_fine_clock_tick() {
+        assert!(poller_can_sleep(5_000)); // 0.5 ms, what the poller requests
+        assert!(poller_can_sleep(POLLER_FINE_TICK_MAX_100NS)); // 1 ms
+        assert!(!poller_can_sleep(POLLER_FINE_TICK_MAX_100NS + 1));
+        assert!(!poller_can_sleep(156_250)); // default 15.625 ms tick
+        assert!(!poller_can_sleep(0)); // not granted
+    }
 
     #[test]
     fn fence_order_wraps_around() {

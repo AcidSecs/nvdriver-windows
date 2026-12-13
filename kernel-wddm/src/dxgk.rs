@@ -3485,6 +3485,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     // ~31 ms/token = two ticks). Request a 0.5 ms tick for as long as the poller runs.
     let timer_res = unsafe { crate::nt::ExSetTimerResolution(POLLER_TIMER_RES_100NS, 1) };
     klog::record(b"PollTmr", u64::from(timer_res), 0, 0, 0);
+    // Sleeping while work is in flight is only cheap with a tick of 1 ms or less (see below).
+    let fine_tick = submit_fence::poller_can_sleep(timer_res);
     let mut stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
@@ -3664,11 +3666,22 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
         // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
         if any_pending {
-            let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(500);
-            while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
-                && ctx.poller_stop.load(Ordering::Acquire) == 0
-            {
-                core::hint::spin_loop();
+            // With the fine tick requested above in effect, sleep one tick instead: that costs at
+            // most ~0.5 ms of completion latency. Measured on RTX 5090 (USB4 eGPU), llama.cpp
+            // gemma3 4B: same speed as spinning (pp512 ~21.5k, tg128 181.5 t/s) while process
+            // System drops from one full core to 0-6% during token generation. (The spin never
+            // lasted 50 us: KeQueryUnbiasedInterruptTime only advances once per clock tick, so
+            // each spin ran until the next tick.) Without the fine tick, keep the bounded spin.
+            if fine_tick {
+                let interval: i64 = -1_000;
+                unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            } else {
+                let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(500);
+                while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
+                    && ctx.poller_stop.load(Ordering::Acquire) == 0
+                {
+                    core::hint::spin_loop();
+                }
             }
         } else {
             let interval: i64 = -10_000;
