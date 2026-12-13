@@ -108,6 +108,29 @@ pub unsafe fn note_leaf_update(
     n
 }
 
+static FILL_COUNT: AtomicU64 = AtomicU64::new(0);
+static FILL_REQ: AtomicU64 = AtomicU64::new(0);
+static FILL_DONE: AtomicU64 = AtomicU64::new(0);
+static FILL_SKIP: AtomicU64 = AtomicU64::new(0);
+
+/// Accumulates fill statistics (replaces a klog line per fill).
+pub fn note_fill_result(requested: u64, r: &FillResult) {
+    FILL_COUNT.fetch_add(1, Ordering::Relaxed);
+    FILL_REQ.fetch_add(requested, Ordering::Relaxed);
+    FILL_DONE.fetch_add(r.filled, Ordering::Relaxed);
+    FILL_SKIP.fetch_add(r.unmapped + r.sysmem, Ordering::Relaxed);
+}
+
+/// `(fills, bytes requested, bytes filled, bytes skipped)` since the driver loaded.
+pub fn fill_totals() -> (u64, u64, u64, u64) {
+    (
+        FILL_COUNT.load(Ordering::Relaxed),
+        FILL_REQ.load(Ordering::Relaxed),
+        FILL_DONE.load(Ordering::Relaxed),
+        FILL_SKIP.load(Ordering::Relaxed),
+    )
+}
+
 /// Result of [`exec_virtual_fill`].
 #[derive(Clone, Copy, Default)]
 pub struct FillResult {

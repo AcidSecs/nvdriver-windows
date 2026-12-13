@@ -4226,13 +4226,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     fv.fill_pattern,
                 )
             };
-            klog::record(
-                b"PgFill",
-                fv.destination_virtual_address,
-                fv.fill_size_in_bytes,
-                r.filled,
-                u64::from(fv.fill_pattern),
-            );
+            crate::paging_fill::note_fill_result(fv.fill_size_in_bytes, &r);
             if r.unmapped != 0 || r.sysmem != 0 {
                 klog::record(
                     b"PgFillX",
@@ -4260,13 +4254,17 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
         }
         _ => {
             // Any other paging operation is not executed. Klog "BuildPg": a = operation.
-            klog::record(
-                b"BuildPg",
-                u64::from(arg.operation),
-                u64::from(arg.dma_size),
-                0,
-                0,
-            );
+            // DISCARD_CONTENT (2) needs no work and arrives hundreds of times per process, so it
+            // is not logged (it used to push everything else out of the 16 KiB ring).
+            if arg.operation != 2 {
+                klog::record(
+                    b"BuildPg",
+                    u64::from(arg.operation),
+                    u64::from(arg.dma_size),
+                    0,
+                    0,
+                );
+            }
         }
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -4313,6 +4311,28 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         mark_submit_returned(node_ord, fence_id);
     }
     NtStatus::SUCCESS.raw()
+}
+
+/// Adapter resets (`DxgkDdiResetFromTimeout`) since the driver loaded, and what the last one did.
+/// Reported by [`log_status_summary`] at the end of every live klog read, so it can never scroll
+/// out of the ring.
+pub static TDR_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static TDR_LAST_HUNG: AtomicU32 = AtomicU32::new(0);
+pub static TDR_LAST_REBUILT: AtomicU32 = AtomicU32::new(0);
+
+/// Appends one-line status summaries to the klog (called right before a live read):
+/// "TdrSum": a = resets since load, b = channels stuck at the last reset, c = channels rebuilt.
+/// "FillSum": a = VIRTUAL_FILL requests, b = MiB requested, c = MiB filled, d = MiB skipped.
+pub fn log_status_summary() {
+    klog::record(
+        b"TdrSum",
+        u64::from(TDR_COUNT.load(Ordering::Acquire)),
+        u64::from(TDR_LAST_HUNG.load(Ordering::Acquire)),
+        u64::from(TDR_LAST_REBUILT.load(Ordering::Acquire)),
+        0,
+    );
+    let f = crate::paging_fill::fill_totals();
+    klog::record(b"FillSum", f.0, f.1 >> 20, f.2 >> 20, f.3 >> 20);
 }
 
 /// Maps the CPU physical address of a WDDM root page table to the GPU-side key used for
@@ -5010,6 +5030,9 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     };
     // Klog "TdrRst": a = number of channels with work stuck on the GPU.
     klog::record(b"TdrRst", n_hung as u64, 0, 0, 0);
+    TDR_COUNT.fetch_add(1, Ordering::AcqRel);
+    TDR_LAST_HUNG.store(n_hung as u32, Ordering::Release);
+    TDR_LAST_REBUILT.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
         let hw = unsafe { &*ctx.hw_exec };
         for ch in hw.channels.iter() {
@@ -5040,6 +5063,9 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         let gsp = unsafe { &mut *ctx.gsp_session };
         for &(ctx_h, node, va_idx) in &hung[..n_hung] {
             let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
+            if ok {
+                TDR_LAST_REBUILT.fetch_add(1, Ordering::AcqRel);
+            }
             // Klog "TdrRebld": a = context, b = node, c = 1 if a fresh channel is ready.
             klog::record(
                 b"TdrRebld",
