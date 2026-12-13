@@ -2663,6 +2663,38 @@ impl HwExecManager {
             }
             // ENG_METHOD_BUFFER_ADDR (0x220/0x224): a BAR2 virtual address (dev_ram.ref)
             log_bar2_walk(bar0, u64::from(w[0x89]) << 32 | u64::from(w[0x88]));
+            // Our instance block against GSP-RM's own channel on the same copy runlist (chid 0), both found
+            // through the runlist entries: `InPair` (ours, GSP's, entries), then each 32-bit word of 0x000..0xfff
+            // that differs (`InDif`: offset, ours, GSP's), at most 96 lines.
+            let our_chid = self.channels[ch_idx].work_submit_token & 0xfff;
+            let ours = find_rl_chan(bar0, lce, our_chid);
+            let gsps = find_rl_chan(bar0, lce, 0);
+            klog::record(
+                b"InPair",
+                ours.map_or(u64::MAX, |e| e.0 | u64::from(e.1)),
+                gsps.map_or(u64::MAX, |e| e.0 | u64::from(e.1)),
+                ours.map_or(u64::MAX, |e| e.2 | u64::from(e.3)),
+                gsps.map_or(u64::MAX, |e| e.2 | u64::from(e.3)),
+            );
+            if let (Some(o), Some(g)) = (ours, gsps) {
+                if o.1 == 0 && g.1 == 0 {
+                    let (mut n, mut total) = (0u64, 0u64);
+                    for off in (0..0x1000u64).step_by(8) {
+                        let (a, b) = (vram_read64(bar0, o.0 + off), vram_read64(bar0, g.0 + off));
+                        for h in 0..2u64 {
+                            let (x, y) = ((a >> (32 * h)) as u32, (b >> (32 * h)) as u32);
+                            if x != y {
+                                total += 1;
+                                if n < 96 {
+                                    klog::record(b"InDif", off + 4 * h, u64::from(x), u64::from(y), 0);
+                                    n += 1;
+                                }
+                            }
+                        }
+                    }
+                    klog::record(b"InDifN", total, n, 0, 0);
+                }
+            }
         }
         if let Some(ref m) = self.channels[ch_idx].instance_dma {
             for r in 0..6u32 {
