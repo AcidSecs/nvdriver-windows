@@ -3433,7 +3433,16 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         info.size = alloc_size as usize;
         info.pitch_aligned_size = 0;
         info.hinted_bank = 0;
-        if sysmem_only {
+        if (arg.flags & 0x04) != 0 {
+            // Cross-adapter: system memory, 64 KiB alignment and size granularity.
+            info.alignment = 0x10000;
+            info.size = ((alloc_size + 0xffff) & !0xffff) as usize;
+            info.preferred_segment = 2;
+            info.supported_read_segment_set = 2;
+            info.supported_write_segment_set = 2;
+            info.eviction_segment_set = 0;
+            info.flags = 0x0100_0005; // CrossAdapter (bit 24) | Cached | CpuVisible
+        } else if sysmem_only {
             // Segment 2 = coherent SysMem Aperture (upgraded to implicit system memory Segment 0
             // by VidMm under WDDM 2.0 GpuMmuSupported), pinning user-mode pSystemMem via
             // ExistingSysMem (0x10) | Cached (0x4).
@@ -3554,6 +3563,9 @@ unsafe extern "system" fn dxgk_ddi_describe_allocation(
     if arg.width == 0 {
         arg.width = 1;
         arg.height = 1;
+    }
+    if arg.format == 0 {
+        arg.format = 21; // D3DDDIFMT_A8R8G8B8
     }
     NtStatus::SUCCESS.raw()
 }

@@ -14,7 +14,7 @@ use crate::mmu::{self, Aperture, Architecture, VaSpace, K4};
 use nv_win_abi::NvStatus;
 
 pub const MAX_WDDM_DEVICES: usize = 64;
-pub const MAX_WDDM_ALLOCATIONS: usize = 1024;
+pub const MAX_WDDM_ALLOCATIONS: usize = 8192;
 pub const MAX_WDDM_CONTEXTS: usize = 128;
 pub const MAX_WDDM_PROCESSES: usize = 64;
 pub const MAX_WDDM_HW_QUEUES: usize = 64;
