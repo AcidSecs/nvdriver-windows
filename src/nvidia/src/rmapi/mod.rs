@@ -1753,7 +1753,7 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // +0x040: SchedulingCaps (MultiEngineAware|PreemptionAware|NoDmaPatching|CancelCommandAware = 0x1d)
     out[0x040..0x044].copy_from_slice(&0x1du32.to_le_bytes());
     // +0x044: MemoryManagementCaps (DedicatedPagingEngine bit 1 | VirtualAddressingSupported bit 5 | GpuMmuSupported bit 6 = 0x62)
-    out[0x044..0x048].copy_from_slice(&0x0000_0062u32.to_le_bytes());
+    out[0x044..0x048].copy_from_slice(&0x0000_0066u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
     out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
     // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 6 (3D, Copy, Paging, Compute, VideoDecode, VideoEncode)
@@ -3122,7 +3122,7 @@ mod tests {
         fill_driver_caps_baseline(&mut caps_raw).unwrap();
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
-            0x62
+            0x66
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),

@@ -2907,26 +2907,40 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             (*w)._pad = 0;
             (*w).size = alloc_size;
         }
-        info.alignment = 0x1000;
-        info.size = alloc_size as usize;
-        info.pitch_aligned_size = 0;
-        info.hinted_bank = 0;
-        if sysmem_only {
-            // Segment 2 = coherent SysMem Aperture (upgraded to implicit system memory Segment 0
-            // by VidMm under WDDM 2.0 GpuMmuSupported), pinning user-mode pSystemMem via
-            // ExistingSysMem (0x10) | Cached (0x4).
+        let is_cross_adapter = (arg.flags & 0x04) != 0;
+        if is_cross_adapter {
+            let ca_size = (alloc_size + 0xffff) & !0xffff;
+            info.alignment = 0x10000;
+            info.size = ca_size as usize;
+            info.pitch_aligned_size = 0;
+            info.hinted_bank = 0;
             info.preferred_segment = 2;
-            info.supported_read_segment_set = 2; // bit 1 = Segment 2
+            info.supported_read_segment_set = 2;
             info.supported_write_segment_set = 2;
             info.eviction_segment_set = 0;
-            info.flags = if existing_sysmem { 0x14 } else { 0x05 }; // Cached | ExistingSysMem vs CpuVisible | Cached
+            info.flags = 0x0100_0005; // CrossAdapter (bit 24) | Cached | CpuVisible
         } else {
-            // Segment 1 = local BAR1 VRAM (`CpuVisible | LocalBudgetGroup`).
-            info.preferred_segment = 1;
-            info.supported_read_segment_set = 1;
-            info.supported_write_segment_set = 1;
-            info.eviction_segment_set = 0;
-            info.flags = 0x1; // CpuVisible
+            info.alignment = 0x1000;
+            info.size = alloc_size as usize;
+            info.pitch_aligned_size = 0;
+            info.hinted_bank = 0;
+            if sysmem_only {
+                // Segment 2 = coherent SysMem Aperture (upgraded to implicit system memory Segment 0
+                // by VidMm under WDDM 2.0 GpuMmuSupported), pinning user-mode pSystemMem via
+                // ExistingSysMem (0x10) | Cached (0x4).
+                info.preferred_segment = 2;
+                info.supported_read_segment_set = 2; // bit 1 = Segment 2
+                info.supported_write_segment_set = 2;
+                info.eviction_segment_set = 0;
+                info.flags = if existing_sysmem { 0x14 } else { 0x05 }; // Cached | ExistingSysMem vs CpuVisible | Cached
+            } else {
+                // Segment 1 = local BAR1 VRAM (`CpuVisible | LocalBudgetGroup`).
+                info.preferred_segment = 1;
+                info.supported_read_segment_set = 1;
+                info.supported_write_segment_set = 1;
+                info.eviction_segment_set = 0;
+                info.flags = 0x1; // CpuVisible
+            }
         }
         info.physical_adapter_index = 0;
         info.h_allocation = raw;
@@ -2985,6 +2999,9 @@ unsafe extern "system" fn dxgk_ddi_describe_allocation(
     if arg.width == 0 {
         arg.width = 1;
         arg.height = 1;
+    }
+    if arg.format == 0 {
+        arg.format = 21; // D3DDDIFMT_A8R8G8B8
     }
     NtStatus::SUCCESS.raw()
 }
@@ -3168,6 +3185,10 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         if node < 8 {
             let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
             s.data.node_ordinal = prev;
+            let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
+            if sub_max != 0 {
+                LAST_NOTIFIED_NODE_FENCE[node].fetch_max(sub_max, Ordering::AcqRel);
+            }
         }
     }
     let iface = unsafe { &*s.dxgk_interface };
@@ -4177,7 +4198,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     }
     // Fast path: notify completion immediately if hardware already finished within 200 us;
     // otherwise the background completion poller notifies DIRQL as soon as sem_dma advances.
-    if completed_now {
+    if completed_now && fence_id != 0 {
         unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
     }
     NtStatus::SUCCESS.raw()
@@ -4243,6 +4264,17 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
     } else {
         0
     };
+    if !ctx.hw_exec.is_null() {
+        let hw = unsafe { &*ctx.hw_exec };
+        for ch in &hw.channels {
+            if ch.in_use && ch.node_ordinal == node_ord {
+                let sub = ch.submitted_fence.load(Ordering::Acquire);
+                if sub != 0 {
+                    ch.notified_fence.fetch_max(sub, Ordering::AcqRel);
+                }
+            }
+        }
+    }
     let st = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.preempt_command(fence)
