@@ -8,6 +8,7 @@
 //   7 bench:   copy queue / direct queue VRAM copy bandwidth (best of 5, 256 MiB) and dispatch round trip
 //   "d3d11":   D3D11 at the highest feature level: rtv clear, compute shader, VRAM copy bandwidth
 //   "tdr":     hang the GPU with a looping compute shader and report the device removal (TDR test)
+//   "oversub": D3D11 buffers past the VRAM size, each filled and checked (VidMm eviction and restore)
 //   "slow": sleep 200 ms after every fence wait (tells work that finishes late from work that never runs)
 // Every wait has a 5 s timeout; a timeout is reported as HANG and the rest is skipped.
 // Build (x64 Native Tools): cl /O2 /EHsc /std:c++17 d3d12_probe.cpp d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib gdi32.lib
@@ -368,6 +369,82 @@ static int run_tdr(IDXGIAdapter1* nv) {
     return (rr == (HRESULT)0x887a0006 || rr == (HRESULT)0x887a0007) ? 0 : 1;
 }
 
+// "oversub [n]": n D3D11 buffers of 256 MiB (default 64 = 16 GiB, more than the VRAM), each cleared to its own
+// value on the GPU, then each checked (first, middle and last MiB) in creation order: VidMm has to evict
+// buffers to system memory and bring them back with their contents.
+static int run_oversub(IDXGIAdapter1* nv, int n) {
+    const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_0};
+    ID3D11Device* d = nullptr;
+    ID3D11DeviceContext* c = nullptr;
+    if (FAILED(D3D11CreateDevice(nv, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, want, 1, D3D11_SDK_VERSION, &d, nullptr, &c)))
+        return 2;
+    const UINT SZ = 256u << 20, MB = 1u << 20;
+    std::vector<ID3D11Buffer*> bufs;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < n; i++) {
+        D3D11_BUFFER_DESC bd = {SZ, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                                D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+        ID3D11Buffer* b = nullptr;
+        HRESULT hr = d->CreateBuffer(&bd, nullptr, &b);
+        if (FAILED(hr)) {
+            printf("oversub: CreateBuffer %d = 0x%08lx (stopping at %d MiB)\n", i, (unsigned long)hr, i * 256);
+            break;
+        }
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+        ud.Format = DXGI_FORMAT_R32_TYPELESS;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = SZ / 4;
+        ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+        ID3D11UnorderedAccessView* uav = nullptr;
+        if (FAILED(d->CreateUnorderedAccessView(b, &ud, &uav))) return 2;
+        const UINT v[4] = {0xa5000000u | (UINT)i, 0, 0, 0};
+        c->ClearUnorderedAccessViewUint(uav, v);
+        uav->Release();
+        bufs.push_back(b);
+        if ((i & 7) == 7) c->Flush();
+    }
+    D3D11_BUFFER_DESC sd = {3 * MB, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    ID3D11Buffer* st = nullptr;
+    if (FAILED(d->CreateBuffer(&sd, nullptr, &st))) return 2;
+    double fill_s = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+    size_t bad_bufs = 0;
+    for (size_t i = 0; i < bufs.size(); i++) {
+        const UINT offs[3] = {0, SZ / 2, SZ - MB};
+        for (int k = 0; k < 3; k++) {
+            D3D11_BOX box = {offs[k], 0, 0, offs[k] + MB, 1, 1};
+            c->CopySubresourceRegion(st, 0, k * MB, 0, 0, bufs[i], 0, &box);
+        }
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        HRESULT hr = c->Map(st, 0, D3D11_MAP_READ, 0, &m);
+        if (FAILED(hr)) {
+            printf("oversub: Map %zu = 0x%08lx removed 0x%08lx\n", i, (unsigned long)hr,
+                   (unsigned long)d->GetDeviceRemovedReason());
+            return 1;
+        }
+        const uint32_t* p = (const uint32_t*)m.pData;
+        size_t bad = 0;
+        for (UINT j = 0; j < 3 * MB / 4; j++) bad += p[j] != (0xa5000000u | (UINT)i);
+        if (bad) {
+            if (bad_bufs < 8) printf("oversub: buffer %zu: %zu wrong (first %08x)\n", i, bad, p[0]);
+            bad_bufs++;
+        }
+        c->Unmap(st, 0);
+    }
+    double all_s = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+    DXGI_QUERY_VIDEO_MEMORY_INFO li = {}, nl = {};
+    IDXGIAdapter3* a3 = nullptr;
+    if (SUCCEEDED(nv->QueryInterface(IID_PPV_ARGS(&a3)))) {
+        a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &li);
+        a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nl);
+    }
+    printf("oversub: %zu x 256 MiB, fill %.1f s, total %.1f s, %zu buffers wrong; local usage %llu MiB of budget %llu,"
+           " non-local %llu MiB\n", bufs.size(), fill_s, all_s, bad_bufs, (unsigned long long)li.CurrentUsage >> 20,
+           (unsigned long long)li.Budget >> 20, (unsigned long long)nl.CurrentUsage >> 20);
+    printf("%s\n", bad_bufs || bufs.empty() ? "FAIL" : "PASS");
+    for (auto b : bufs) b->Release();
+    return bad_bufs ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     bool bench = argc > 1 && !strcmp(argv[1], "bench");
     g_slow = argc > 1 && !strcmp(argv[1], "slow");
@@ -390,6 +467,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "d3d11")) return run_d3d11(nv);
     if (argc > 1 && !strcmp(argv[1], "tdr")) return run_tdr(nv);
+    if (argc > 1 && !strcmp(argv[1], "oversub")) return run_oversub(nv, argc > 2 ? atoi(argv[2]) : 64);
     if (argc > 1 && !strcmp(argv[1], "dump")) {
         DXGI_ADAPTER_DESC1 d;
         nv->GetDesc1(&d);

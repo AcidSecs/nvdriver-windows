@@ -3390,7 +3390,8 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         //   0x01 / 0x03 = local VRAM (pSystemMem == NULL)
         //   0x02 / 0x40 = SysMem; NVDX with seg_pref==2 uses VidMm-backed SysMem (pSystemMem==NULL),
         //                 while CUDA / 0x40 uses ExistingSysMem (pSystemMem!=NULL).
-        let sysmem_only = seg_pref == 2 || (seg_pref & 0x40) != 0;
+        // D3D (NVDX) 0x41 = local VRAM with the 0x40 flag set (D3D11 default-usage buffers): VRAM, not SysMem.
+        let sysmem_only = seg_pref == 2 || ((seg_pref & 0x40) != 0 && !(is_nvdx && seg_pref & 1 != 0));
         let existing_sysmem = !is_nvdx && sysmem_only;
         let handle = {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -3441,6 +3442,17 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             info.supported_write_segment_set = 2;
             info.eviction_segment_set = 0;
             info.flags = if existing_sysmem { 0x14 } else { 0x05 }; // Cached | ExistingSysMem vs CpuVisible | Cached
+        } else if is_nvdx && (seg_pref & !0x40 == 1 || (seg_pref == 3 && alloc_size >= 0x100_0000)) && VRAM_SEG3_BASE.load(Ordering::Relaxed) != 0 {
+            // D3D video memory on GA10x: VRAM past the BAR1 window first for seg_pref 1 / 0x41 (D3D11 default
+            // buffers) and for VRAM|SysMem (seg_pref 3, D3D12 default heaps) of 16 MiB or more (smaller pref-3
+            // allocations include UMD buffers it locks: with those in segment 3 D3D12CreateDevice fails).
+            // Segment 1 is only the 256 MiB BAR1 window, so without this almost every D3D resource ended up in
+            // system memory (copies at PCIe speed). Segments 1 and 2 stay allowed for VidMm to move it to.
+            info.preferred_segment = 3;
+            info.supported_read_segment_set = 0b111;
+            info.supported_write_segment_set = 0b111;
+            info.eviction_segment_set = 0;
+            info.flags = 0;
         } else if !is_nvdx && VRAM_SEG3_BASE.load(Ordering::Relaxed) != 0 {
             // CUDA video memory on GA10x: segment 3 first (VRAM past the BAR1 window, no CPU access; CUDA moves
             // data with its copy engines), segment 1 when segment 3 is full.
@@ -3463,7 +3475,8 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             // `AllocI` (first 256 per load): magic<<32|sub_magic, private size<<32|seg_pref,
             // size, preferred segment<<32|flags | is_nvdx<<16.
             static ALLOCI_LOGGED: AtomicU32 = AtomicU32::new(0);
-            if ALLOCI_LOGGED.fetch_add(1, Ordering::Relaxed) < 256 {
+            static ALLOCB_LOGGED: AtomicU32 = AtomicU32::new(0);
+            if ALLOCI_LOGGED.fetch_add(1, Ordering::Relaxed) < 256 || (alloc_size >= 0x100_0000 && ALLOCB_LOGGED.fetch_add(1, Ordering::Relaxed) < 128) {
                 let (mg, sm) = if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x10 {
                     let pd = info.p_private_driver_data.cast::<u8>();
                     unsafe {
