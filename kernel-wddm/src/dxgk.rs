@@ -4540,8 +4540,10 @@ unsafe extern "system" fn dxgk_ddi_escape(
                         }
                     }
                     let res = {
-                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                        // Strict lock order: gsp_lock (PASSIVE) -> state_lock (DISPATCH) to prevent
+                        // AB-BA deadlock with dxgk_ddi_dpc_routine (which acquires state_lock at DPC).
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
                             unsafe {
@@ -4578,6 +4580,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
             }
         }
     }
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let (esc_id, esc_sub) = if buf.len() >= 0x30 {
         // NvlEscapeHeader: +0x00 sig, +0x04 ver, +0x08 size, +0x0c client_sig, +0x10 escape_id
@@ -4596,7 +4599,6 @@ unsafe extern "system" fn dxgk_ddi_escape(
         (0, 0)
     };
     let res = {
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
             unsafe {
