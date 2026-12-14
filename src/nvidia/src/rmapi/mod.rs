@@ -3,6 +3,7 @@
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
 pub mod controls;
+pub mod escape_table;
 pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;
@@ -1160,13 +1161,21 @@ impl RmServer {
             esc_id::RM_ALLOC_INLINE => self.handle_alloc_inline(payload)?,
             esc_id::RM_CONTROL_INLINE => self.handle_control_inline(identity, payload)?,
             esc_id::RM_SHARE => self.handle_share(payload)?,
-            _ => {
-                return match hdr.category() {
-                    EscapeCategory::Kmd | EscapeCategory::Common | EscapeCategory::Rm => {
-                        Err(NvStatus::NOT_SUPPORTED)
+            id => {
+                if let Some(desc) = escape_table::lookup_stock_escape(id) {
+                    if total_size < desc.min_size as usize {
+                        return Err(NvStatus::INVALID_ARGUMENT);
                     }
-                    EscapeCategory::Unknown(_) => Err(NvStatus::INVALID_ARGUMENT),
-                };
+                    // Registered stock nvlddmkm.sys escape (666-entry table 0x140e9dd38):
+                    // preserve caller-initialized input/output buffer and report success.
+                } else {
+                    return match hdr.category() {
+                        EscapeCategory::Kmd | EscapeCategory::Common | EscapeCategory::Rm => {
+                            Err(NvStatus::NOT_SUPPORTED)
+                        }
+                        EscapeCategory::Unknown(_) => Err(NvStatus::INVALID_ARGUMENT),
+                    };
+                }
             }
         }
         // Mark `NvlEscapeHeader+0x2c` = 1 (`NVL_ESC_STATUS_SUCCESS`) checked by `nvcuda64.dll`.
