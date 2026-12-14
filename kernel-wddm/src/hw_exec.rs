@@ -29,11 +29,14 @@ use nv_win_core::mmu::{
     V2_PDE_INVALID, V3_PDE_INVALID,
 };
 
-pub const MAX_HW_VASPACES: usize = 16;
-pub const MAX_HW_CHANNELS: usize = 16;
+pub const MAX_HW_VASPACES: usize = 32;
+/// Channel slots over all processes. A context without a slot gets no channel and its work is lost (`HwNoSlot`).
+pub const MAX_HW_CHANNELS: usize = 64;
+/// Channels in one address space: the KMD's GPU VA windows below hold 16 (`HwChannel::win`).
+const KMD_CH_WINDOWS: usize = 16;
 
 /// Private 2 MiB KMD GPU VA window inside 40-bit GPFIFO segment (`PD2[3] -> PD1[511] -> PD0[255]`).
-/// Covers `512` x `4 KiB` pages: 16 channels x 32 pages (`0x2_0000` B per channel).
+/// Covers `512` x `4 KiB` pages: 16 windows (`HwChannel::win`) x 32 pages (`0x2_0000` B per channel).
 pub const KMD_VA_BASE: u64 = 0x0000_00ff_ffe0_0000;
 /// Private 254 MiB KMD GR context buffer GPU VA window (`PD2[3] -> PD1[511] -> PD0[128..254]`):
 /// - `0x0000_00ff_f000_0000..0x0000_00ff_f800_0000` (128 MiB): GPU-global GR context buffers
@@ -649,6 +652,8 @@ pub struct HwChannel {
     pub context_handle: u32,
     pub node_ordinal: u32,
     pub vaspace_idx: usize,
+    /// Index of this channel's KMD GPU VA windows, unique among the channels of its address space.
+    pub win: usize,
     pub tsg_handle: u32,
     pub chan_handle: u32,
     pub compute_handle: u32,
@@ -1251,7 +1256,7 @@ impl HwExecManager {
         let mut owned = r_ch.is_err();
         if matches!(r_ch, Ok(NvStatus::OK)) {
             bufs = unsafe {
-                self.promote_gr_channel_ctx(gsp, bar0, va_idx, MAX_HW_CHANNELS - 1, chan_h, &inst)
+                self.promote_gr_channel_ctx(gsp, bar0, va_idx, KMD_CH_WINDOWS - 1, chan_h, &inst)
             };
             if bufs.2 != 0 && self.gr_global.promote_status == 0 {
                 let gr_h = self.alloc_rm_handle();
@@ -1303,7 +1308,7 @@ impl HwExecManager {
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
         va_idx: usize,
-        ch_idx: usize,
+        win: usize,
         chan_h: u32,
         instance_dma: &DmaAllocation,
     ) -> (Option<DmaAllocation>, Option<DmaAllocation>, u64, u64) {
@@ -1339,8 +1344,8 @@ impl HwExecManager {
             }
             g += 1;
         }
-        // Map per-channel MAIN + PATCH into fixed non-leaking 4 MiB slot for `ch_idx`.
-        let ch_gr_base = KMD_CH_GR_VA_BASE + (ch_idx as u64) * KMD_CH_GR_STRIDE;
+        // Map per-channel MAIN + PATCH into fixed non-leaking 4 MiB slot for window `win`.
+        let ch_gr_base = KMD_CH_GR_VA_BASE + (win as u64) * KMD_CH_GR_STRIDE;
         let Some(main_va) = (unsafe {
             self.map_gr_va_at(va_idx, ch_gr_base, main_dma.phys_addr(), main_dma.size())
         }) else {
@@ -1579,7 +1584,7 @@ impl HwExecManager {
                 break;
             };
             let base_va = KMD_SIB_VA_BASE
-                + (ch_idx as u64) * KMD_SIB_CH_STRIDE
+                + (self.channels[ch_idx].win as u64) * KMD_SIB_CH_STRIDE
                 + (s as u64) * KMD_SIB_SLOT_STRIDE;
             let gp_va = base_va;
             let fpb_va = base_va + 0x1_0000;
@@ -2094,7 +2099,26 @@ impl HwExecManager {
                 break;
             }
         }
+        // `HwSlots`: new peak of channel slots in use. `HwNoSlot`: none left, the context gets no channel.
+        {
+            static PEAK: AtomicU32 = AtomicU32::new(0);
+            let used = self.channels.iter().filter(|c| c.in_use).count() as u32 + 1;
+            if slot.is_none() {
+                klog::record(b"HwNoSlot", u64::from(context_handle), u64::from(node_ordinal), va_idx as u64, 0);
+            } else if PEAK.fetch_max(used, Ordering::Relaxed) < used {
+                klog::record(b"HwSlots", u64::from(used), u64::from(context_handle), u64::from(node_ordinal), va_idx as u64);
+            }
+        }
         let ch_idx = slot?;
+        // Lowest window no other channel of this address space uses.
+        let win = (0..KMD_CH_WINDOWS).find(|w| {
+            !self.channels.iter().any(|c| c.in_use && c.vaspace_idx == va_idx && c.win == *w)
+        });
+        let Some(win) = win else {
+            klog::record(b"HwNoWin", u64::from(context_handle), u64::from(node_ordinal), va_idx as u64, 0);
+            return None;
+        };
+        self.channels[ch_idx].win = win;
         let va_h = self.vaspaces[va_idx].gsp_vaspace_handle;
         if va_h == 0 {
             return None;
@@ -2109,7 +2133,7 @@ impl HwExecManager {
         let fence_pb_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let sem_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
 
-        let ch_va_base = KMD_VA_BASE + (ch_idx as u64) * 0x2_0000;
+        let ch_va_base = KMD_VA_BASE + (win as u64) * 0x2_0000;
         let gpfifo_va = ch_va_base;
         let fence_pb_va = ch_va_base + 0x1_0000;
         let sem_va = ch_va_base + 0x1_1000;
@@ -2303,7 +2327,7 @@ impl HwExecManager {
             // GA10x: the context buffers go to GSP-RM before the first GR object (upstream `gr_object_alloc`).
             if is_ampere() {
                 let (m_dma, p_dma, m_va, p_va) = unsafe {
-                    self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h, &instance_dma)
+                    self.promote_gr_channel_ctx(gsp, bar0, va_idx, win, chan_h, &instance_dma)
                 };
                 if m_va == 0 || self.gr_global.promote_status != 0 {
                     let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
@@ -2419,7 +2443,7 @@ impl HwExecManager {
             // Promote GR0 context buffers (GB202 bClientRmAllocatedCtxBuffer = NV_TRUE) before scheduling!
             if !is_ampere() {
                 let (m_dma, p_dma, m_va, p_va) = unsafe {
-                    self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h, &instance_dma)
+                    self.promote_gr_channel_ctx(gsp, bar0, va_idx, win, chan_h, &instance_dma)
                 };
                 main_ctx_dma = m_dma;
                 patch_ctx_dma = p_dma;
@@ -4288,6 +4312,12 @@ impl HwExecManager {
             sub_n = k;
         }
         let mut n = unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) };
+        // `D3dNoGp`: part of the GPFIFO list could not be read, so that work is lost (context, fence, list VA,
+        // wanted << 32 | read).
+        if (n as u32) < gp_count {
+            let want = u64::from(gp_count) << 32 | n as u64;
+            klog::record(b"D3dNoGp", u64::from(self.channels[ch_idx].context_handle), u64::from(fence_id), gp_va, want);
+        }
         // GA10x copy/compute queues: the submission's epilogue entry (fence releases) runs after the main list.
         if extra_gp != 0 && n > 0 && n < self.d3d_gp_scratch.len() {
             self.d3d_gp_scratch[n] = extra_gp;
@@ -4379,18 +4409,13 @@ impl HwExecManager {
             if let Some(ref mut fpb) = self.channels[ch_idx].fence_pb_dma {
                 let slot_off = 63usize * 64;
                 let pb = unsafe { fpb.as_mut_ptr().add(slot_off).cast::<u32>() };
-                unsafe {
-                    core::ptr::write_volatile(pb.add(0), 0x2003_20b9);
-                    core::ptr::write_volatile(pb.add(1), 0);
-                    core::ptr::write_volatile(pb.add(2), 0x0040_0000);
-                    core::ptr::write_volatile(pb.add(3), 170);
-                    core::ptr::write_volatile(pb.add(4), 0x2003_01e6);
-                    core::ptr::write_volatile(pb.add(5), 0);
-                    core::ptr::write_volatile(pb.add(6), 0x1000_0000);
-                    core::ptr::write_volatile(pb.add(7), 0x0000_0200);
+                // Compute (subch 1) SET_SHADER_LOCAL_MEMORY_NON_THROTTLED; 3D (subch 0) local memory.
+                const PRO: [u32; 8] = [0x2003_20b9, 0, 0x0040_0000, 170, 0x2003_01e6, 0, 0x1000_0000, 0x0000_0200];
+                for (i, w) in PRO.iter().enumerate() {
+                    unsafe { core::ptr::write_volatile(pb.add(i), *w) };
                 }
                 let pb_va = self.channels[ch_idx].fence_pb_va + (slot_off as u64);
-                // Node 4 (D3D12 compute queue) has no 3D on subch 0: only the compute half (16 B).
+                // Node 4 (D3D12 compute queue) has no 3D on subch 0: only the compute part.
                 let pro_len = if self.channels[ch_idx].node_ordinal == 4 { 16 } else { 32 };
                 if let Ok(gp_fix) =
                     GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, pro_len, false)

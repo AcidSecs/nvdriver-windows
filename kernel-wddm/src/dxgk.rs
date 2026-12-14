@@ -10,7 +10,7 @@ use crate::admin::{
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nv_win_core::gpu::submit_fence::{
-    self, fence_after, raise_watermark, DeferredCompletion, PendingPreemption,
+    self, fence_after, raise_watermark, NodeFifo, PendingPreemption,
 };
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -1894,7 +1894,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     for f in &LAST_SUBMITTED_NODE_FENCE {
         f.store(0, Ordering::Release);
     }
-    reset_deferred_completions();
+    reset_node_fifos();
     reset_returned_fences();
     reset_pending_preemptions();
     for f in &ctx.last_completed_fence {
@@ -3747,6 +3747,12 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         if node < 8 {
             let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
             s.data.node_ordinal = prev;
+            // dxgkrnl takes back everything after `prev` and submits it again under new fences: never report
+            // the old ones (upstream 35cf12b; only differs from `prev` when the preemption wait timed out).
+            let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
+            if sub_max != 0 {
+                LAST_NOTIFIED_NODE_FENCE[node].fetch_max(sub_max, Ordering::AcqRel);
+            }
         }
     }
     let iface = unsafe { &*s.dxgk_interface };
@@ -3788,24 +3794,27 @@ static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; 8] = [
 /// `DMA_COMPLETED` for that fence raised from inside the DDI names a fence the scheduler has
 /// not queued yet and risks BUGCHECK 0x119 Arg1=1. (The 0x119 crashes seen live on RTX 5090
 /// turned out to be the preemption path instead: Arg2 = reported fence, Arg3 = dxgkrnl's
-/// queue head, see `dxgk_ddi_preempt_command`.) The submit paths
-/// record the highest such fence per node here and `hw_completion_poller` reports it once the
-/// DDI has returned.
-static DEFERRED_DONE_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
-static DEFERRED_DONE_ENG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
-static DEFERRED_DONE_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// queue head, see `dxgk_ddi_preempt_command`.) The submit paths mark them done in the node's
+/// packet queue and `hw_completion_poller` reports them once the DDI has returned and every older
+/// packet of the node is done as well.
+static NODE_FIFO: [NodeFifo; 8] = [const { NodeFifo::new() }; 8];
 
-/// Records a completion observed inside a submit DDI; reported later by the poller.
-#[inline(never)]
-fn defer_dma_completed(fence_id: u32, node_ordinal: u32, engine_ordinal: u32) {
-    let node = node_ordinal as usize;
-    if node >= DEFERRED_DONE_FENCE.len() {
+/// First step of a submit DDI: the packet joins its node's queue, not on the GPU yet.
+fn track_submission(fence_id: u32, context: u32, node_ordinal: u32, engine_ordinal: u32) {
+    let Some(fifo) = NODE_FIFO.get(node_ordinal as usize) else {
         return;
+    };
+    if fence_id != 0 && !fifo.push(fence_id, context, engine_ordinal) {
+        // Untracked: the next reported fence covers it, finished or not.
+        klog::record(b"FenFull", u64::from(node_ordinal), u64::from(fence_id), u64::from(context), 0);
     }
-    let now_us = crate::nt::qpc_us();
-    DEFERRED_DONE_ENG[node].store(engine_ordinal, Ordering::Release);
-    DEFERRED_DONE_US[node].store(now_us, Ordering::Release);
-    raise_node_watermark(&DEFERRED_DONE_FENCE[node], fence_id);
+}
+
+/// Records the completion of exactly this packet; reported later by the poller.
+fn defer_dma_completed(fence_id: u32, node_ordinal: u32) {
+    if let Some(fifo) = NODE_FIFO.get(node_ordinal as usize) {
+        fifo.mark_done(fence_id);
+    }
 }
 
 /// Raises a per-node fence watermark to `fence_id` unless it is already at or after it.
@@ -3819,25 +3828,36 @@ fn raise_node_watermark(mark: &AtomicU32, fence_id: u32) {
     }
 }
 
-/// Poller side: reports deferred completions older than `submit_fence::DEFERRED_DONE_MIN_AGE_US`.
-/// Returns true while any deferred completion is still waiting to be reported.
-unsafe fn flush_deferred_completions(ctx: &WddmAdapterContext, now_us: u64) -> bool {
+/// Poller side: reports each node's finished packets in submission order.
+/// Returns true while any packet is still waiting to be reported.
+unsafe fn report_finished_packets(ctx: &WddmAdapterContext, now_us: u64) -> bool {
     let mut pending = false;
-    for node in 0..DEFERRED_DONE_FENCE.len() {
-        let fence = DEFERRED_DONE_FENCE[node].load(Ordering::Acquire);
+    for (node, fifo) in NODE_FIFO.iter().enumerate() {
+        if fifo.is_empty() {
+            continue;
+        }
         let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-        let stamp = DEFERRED_DONE_US[node].load(Ordering::Acquire);
-        let allowed = reportable_fence(node as u32, fence, now_us);
-        match submit_fence::deferred_completion(fence, stamp, prev, allowed, now_us) {
-            DeferredCompletion::Nothing => {}
-            DeferredCompletion::Wait => pending = true,
-            DeferredCompletion::Report { fence, more } => {
-                let eng = DEFERRED_DONE_ENG[node].load(Ordering::Acquire);
-                STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
-                unsafe { notify_dma_completed_sync(ctx, fence, node as u32, eng) };
-                pending |= more;
+        let limit = reportable_fence(
+            node as u32,
+            LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire),
+            now_us,
+        );
+        if let Some((fence, eng)) = fifo.drain(prev, limit) {
+            STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
+            unsafe { notify_dma_completed_sync(ctx, fence, node as u32, eng) };
+        }
+        // `FenHeld` (first 32): node, oldest unfinished fence, younger fence that is already done.
+        static HELD_LOGGED: AtomicU32 = AtomicU32::new(0);
+        static HELD_LAST: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+        if HELD_LOGGED.load(Ordering::Relaxed) < 32 {
+            if let Some((oldest, done)) = fifo.held_back() {
+                if HELD_LAST[node].swap(done, Ordering::Relaxed) != done {
+                    HELD_LOGGED.fetch_add(1, Ordering::Relaxed);
+                    klog::record(b"FenHeld", node as u64, u64::from(oldest), u64::from(done), 0);
+                }
             }
         }
+        pending |= !fifo.is_empty();
     }
     pending
 }
@@ -3988,10 +4008,9 @@ fn reset_pending_preemptions() {
     }
 }
 
-fn reset_deferred_completions() {
-    for node in 0..DEFERRED_DONE_FENCE.len() {
-        DEFERRED_DONE_FENCE[node].store(0, Ordering::Release);
-        DEFERRED_DONE_US[node].store(0, Ordering::Release);
+fn reset_node_fifos() {
+    for fifo in &NODE_FIFO {
+        fifo.reset();
     }
 }
 
@@ -4095,13 +4114,11 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         }
                         s += 1;
                     }
-                    // Never report a fence whose submit DDI has not returned yet.
-                    let gpu_done = if cur.wrapping_sub(sub) < 0x8000_0000 {
+                    let done = if cur.wrapping_sub(sub) < 0x8000_0000 {
                         sub
                     } else {
                         cur
                     };
-                    let done = reportable_fence(ch.node_ordinal, gpu_done, now_us);
                     if cur != not
                         && cur.wrapping_sub(not) < 0x8000_0000
                         && all_sibs_done
@@ -4115,9 +4132,11 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                             if done == sub {
                                 ch.stall_fence.store(0, Ordering::Release);
                             }
-                            let eng = ch.engine_ordinal.load(Ordering::Acquire);
                             STAT_N_CH.fetch_add(1, Ordering::Relaxed);
-                            unsafe { notify_dma_completed_sync(ctx, done, ch.node_ordinal, eng) };
+                            // Reported by `report_finished_packets`, in the node's submission order.
+                            if let Some(fifo) = NODE_FIFO.get(ch.node_ordinal as usize) {
+                                fifo.mark_context_done_to(ch.context_handle, done);
+                            }
                         }
                     } else {
                         let since = ch.pending_since_us.load(Ordering::Acquire);
@@ -4183,6 +4202,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 }
             }
         }
+        any_pending |= unsafe { report_finished_packets(ctx, crate::nt::qpc_us()) };
         // Drain any D3D12 submissions queued from DISPATCH_LEVEL and submit them to the GPU.
         while !ctx.hw_exec.is_null() {
             let head = ctx.d3d_q_head.load(Ordering::Acquire);
@@ -4205,6 +4225,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             if !already_aborted {
                 let hw = unsafe { &mut *ctx.hw_exec };
                 let done_now = if let Some(ch_idx) = hw.find_channel(item.ch) {
+                    if let Some(fifo) = NODE_FIFO.get(item.node_ord as usize) {
+                        fifo.mark_on_gpu(item.fence_id);
+                    }
                     unsafe {
                         hw.submit_d3d_async(
                             &mut ctx.bar0_map,
@@ -4221,6 +4244,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         )
                     }
                 } else {
+                    // No channel for this context: the work cannot run. `D3dNoCh`: context, node << 32 | fence.
+                    klog::record(b"D3dNoCh", u64::from(item.ch), u64::from(item.node_ord) << 32 | u64::from(item.fence_id), u64::from(item.gp_count), 0);
                     true
                 };
                 let sem_pa = crate::hw_exec::HwExecManager::take_d3d_sem_check();
@@ -4248,9 +4273,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 }
                 if done_now {
                     STAT_N_D3D.fetch_add(1, Ordering::Relaxed);
-                    unsafe {
-                        notify_dma_completed_sync(ctx, item.fence_id, item.node_ord, item.eng_ord)
-                    };
+                    defer_dma_completed(item.fence_id, item.node_ord);
                 }
             }
             ctx.d3d_q_head
@@ -4258,7 +4281,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         }
         {
             let flush_now_us = crate::nt::qpc_us();
-            if unsafe { flush_deferred_completions(ctx, flush_now_us) } {
+            if unsafe { report_finished_packets(ctx, flush_now_us) } {
                 any_pending = true;
             }
             if unsafe { flush_pending_preemptions(ctx, flush_now_us) } {
@@ -4789,6 +4812,9 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 Some(unsafe { &mut *ctx.gsp_session })
             };
             unsafe { (*ctx.hw_exec).destroy_channel(gsp_opt, &mut ctx.bar0_map, w.handle) };
+            for fifo in &NODE_FIFO {
+                fifo.mark_context_gone(w.handle);
+            }
         }
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_context(w.handle);
@@ -5136,6 +5162,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     if (node_ord as usize) < 8 {
         LAST_SUBMITTED_NODE_FENCE[node_ord as usize].fetch_max(fence_id, Ordering::AcqRel);
     }
+    track_submission(fence_id, 0, node_ord, eng_ord);
     klog::record(
         b"Submit",
         u64::from(fence_id),
@@ -5150,7 +5177,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer.
     // Report it after this DDI returns (see `defer_dma_completed`), never from inside it.
     if fence_id != 0 {
-        defer_dma_completed(fence_id, node_ord, eng_ord);
+        defer_dma_completed(fence_id, node_ord);
     }
     stat_ddi_done(stat_t0_us);
     if fence_id != 0 {
@@ -5349,6 +5376,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     if (node_ord as usize) < 8 {
         LAST_SUBMITTED_NODE_FENCE[node_ord as usize].fetch_max(fence_id, Ordering::AcqRel);
     }
+    track_submission(fence_id, ch, node_ord, eng_ord);
     // The paging context: its DMA buffer holds the copy-engine methods BuildPagingBuffer wrote for TRANSFER/FILL
     // (page table updates were already done by the CPU there). Run it on the paging channel and wait.
     let ga10x_paging = ch != 0 && ch == PAGING_CTX.load(Ordering::Relaxed) && crate::hw_exec::is_ampere();
@@ -5400,7 +5428,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             unsafe { (*ctx.hw_exec).paging_fence_done(ch, fence_id) };
         }
         if fence_id != 0 {
-            defer_dma_completed(fence_id, node_ord, eng_ord);
+            defer_dma_completed(fence_id, node_ord);
         }
         mark_submit_returned(node_ord, fence_id);
         return NtStatus::SUCCESS.raw();
@@ -5557,6 +5585,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
             completed_now = false;
+        } else {
+            // Work lost: no room for it.
+            klog::record(b"D3dQFull", u64::from(ch), u64::from(node_ord), u64::from(fence_id), 0);
         }
     } else if !ctx.hw_exec.is_null() {
         let hw = unsafe { &mut *ctx.hw_exec };
@@ -5564,6 +5595,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             let in_flight = hw.channels[ch_idx].submitted_fence.load(Ordering::Acquire)
                 > hw.channels[ch_idx].notified_fence.load(Ordering::Acquire);
             if gp_count > 0 || in_flight {
+                if let Some(fifo) = NODE_FIFO.get(node_ord as usize) {
+                    fifo.mark_on_gpu(fence_id);
+                }
                 completed_now = unsafe {
                     hw.submit_async(
                         &mut ctx.bar0_map,
@@ -5574,6 +5608,12 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         SUBMIT_FAST_SPIN_US,
                     )
                 };
+                if completed_now {
+                    // The channel is idle, so its earlier packets are done too.
+                    if let Some(fifo) = NODE_FIFO.get(node_ord as usize) {
+                        fifo.mark_context_done_to(ch, fence_id);
+                    }
+                }
             }
         } else {
             klog::record(
@@ -5594,7 +5634,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     // otherwise the background completion poller notifies DIRQL as soon as sem_dma advances.
     if completed_now {
         // Reported by `hw_completion_poller` once this DDI has returned.
-        defer_dma_completed(fence_id, node_ord, eng_ord);
+        defer_dma_completed(fence_id, node_ord);
     }
     stat_ddi_done(stat_t0_us);
     mark_submit_returned(node_ord, fence_id);
