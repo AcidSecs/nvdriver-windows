@@ -1655,6 +1655,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     for f in &LAST_SUBMITTED_NODE_FENCE {
         f.store(0, Ordering::Release);
     }
+    for f in &LAST_PREEMPTED_NODE_FENCE {
+        f.store(0, Ordering::Release);
+    }
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
@@ -2380,6 +2383,8 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
                     }
                     if last_fence > 0 {
                         LAST_NOTIFIED_NODE_FENCE[node as usize]
+                            .fetch_max(last_fence, Ordering::AcqRel);
+                        LAST_PREEMPTED_NODE_FENCE[node as usize]
                             .fetch_max(last_fence, Ordering::AcqRel);
                     }
                 }
@@ -3174,6 +3179,10 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
             if fence <= prev && prev.wrapping_sub(fence) < 0x8000_0000 {
                 return 0;
             }
+            let aborted = LAST_PREEMPTED_NODE_FENCE[node].load(Ordering::Acquire);
+            if fence <= aborted && aborted.wrapping_sub(fence) < 0x8000_0000 {
+                return 0;
+            }
             let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
             if sub_max != 0 && fence > sub_max && fence.wrapping_sub(sub_max) < 0x8000_0000 {
                 return 0;
@@ -3191,7 +3200,10 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
             s.data.node_ordinal = prev;
             let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
             if sub_max != 0 {
-                LAST_NOTIFIED_NODE_FENCE[node].fetch_max(sub_max, Ordering::AcqRel);
+                // Track preempted fences separately so stale poller/d3d_q completions are
+                // suppressed WITHOUT poisoning LAST_NOTIFIED_NODE_FENCE (which a subsequent
+                // PreemptCommand would otherwise report as completed -> BUGCHECK 0x119 Arg1=1).
+                LAST_PREEMPTED_NODE_FENCE[node].fetch_max(sub_max, Ordering::AcqRel);
             }
         }
     }
@@ -3229,6 +3241,17 @@ static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; 8] = [
     AtomicU32::new(0),
 ];
 
+static LAST_PREEMPTED_NODE_FENCE: [AtomicU32; 8] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
 #[inline(never)]
 unsafe fn notify_dma_completed_sync(
     ctx: &WddmAdapterContext,
@@ -3239,6 +3262,10 @@ unsafe fn notify_dma_completed_sync(
     if (node_ordinal as usize) < 8 {
         let prev = LAST_NOTIFIED_NODE_FENCE[node_ordinal as usize].load(Ordering::Acquire);
         if fence_id <= prev && prev.wrapping_sub(fence_id) < 0x8000_0000 {
+            return;
+        }
+        let aborted = LAST_PREEMPTED_NODE_FENCE[node_ordinal as usize].load(Ordering::Acquire);
+        if fence_id <= aborted && aborted.wrapping_sub(fence_id) < 0x8000_0000 {
             return;
         }
     }
@@ -3401,7 +3428,11 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
             let already_aborted = (item.node_ord as usize) < 8 && {
                 let prev = LAST_NOTIFIED_NODE_FENCE[item.node_ord as usize].load(Ordering::Acquire);
-                item.fence_id <= prev && prev.wrapping_sub(item.fence_id) < 0x8000_0000
+                let aborted =
+                    LAST_PREEMPTED_NODE_FENCE[item.node_ord as usize].load(Ordering::Acquire);
+                (item.fence_id <= prev && prev.wrapping_sub(item.fence_id) < 0x8000_0000)
+                    || (item.fence_id <= aborted
+                        && aborted.wrapping_sub(item.fence_id) < 0x8000_0000)
             };
             if !already_aborted {
                 let hw = unsafe { &mut *ctx.hw_exec };
@@ -4687,7 +4718,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
                 // Per WDK DxgkDdiResetFromTimeout: VidSch has already discarded in-flight packets,
                 // so never call DxgkCbNotifyInterrupt(DMA_COMPLETED) here (causes 0x119 Arg1=1).
                 if (ch.node_ordinal as usize) < 8 {
-                    LAST_NOTIFIED_NODE_FENCE[ch.node_ordinal as usize]
+                    LAST_PREEMPTED_NODE_FENCE[ch.node_ordinal as usize]
                         .fetch_max(sub, Ordering::AcqRel);
                 }
             }
