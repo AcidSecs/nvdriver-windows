@@ -290,8 +290,12 @@ struct WddmProcessWrapper {
 struct WddmAllocationWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
-    _pad: u32,
+    width: u32,
     size: u64,
+    height: u32,
+    format: u32,
+    pitch: u32,
+    _pad: u32,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hHwQueue` from `DxgkDdiCreateHwQueue`.
@@ -2993,8 +2997,39 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
 
     for info in infos.iter_mut() {
         let mut alloc_size: u64 = 0x1000;
+        let mut alloc_w: u32 = 0;
+        let mut alloc_h: u32 = 0;
+        let mut alloc_fmt: u32 = 0;
+        let mut alloc_pitch: u32 = 0;
         let mut seg_pref: u32 = 1; // 1=VRAM, 2=SysMem, 3=VRAM|SysMem
         let mut is_nvdx = false;
+        if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x40 {
+            let hdr = unsafe {
+                core::slice::from_raw_parts(info.p_private_driver_data.cast::<u8>(), 0x40)
+            };
+            let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            if magic == 0x5354_4441 {
+                // Standard allocation private data emitted by dxgk_ddi_get_standard_allocation_driver_data
+                let std_type = u32::from_le_bytes(hdr[0x04..0x08].try_into().unwrap());
+                alloc_w = u32::from_le_bytes(hdr[0x08..0x0c].try_into().unwrap());
+                alloc_h = u32::from_le_bytes(hdr[0x0c..0x10].try_into().unwrap());
+                alloc_fmt = u32::from_le_bytes(hdr[0x10..0x14].try_into().unwrap());
+                alloc_pitch = u32::from_le_bytes(hdr[0x14..0x18].try_into().unwrap());
+                let std_sz = u64::from_le_bytes(hdr[0x18..0x20].try_into().unwrap());
+                if std_sz != 0 {
+                    alloc_size = (std_sz + 0xfff) & !0xfff;
+                }
+                if std_type == 6 {
+                    // EXISTINGHEAP: SysMem aperture (stock 0x1418c8e20)
+                    seg_pref = 2;
+                    is_nvdx = true;
+                } else if std_type == 7 {
+                    // CROSSADAPTERRESOURCE: 64 KiB aligned CrossAdapter aperture
+                    seg_pref = 2;
+                    is_nvdx = true;
+                }
+            }
+        }
         if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x120 {
             let pdata = unsafe {
                 core::slice::from_raw_parts_mut(
@@ -3084,8 +3119,12 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             let w = raw.cast::<WddmAllocationWrapper>();
             (*w).adapter = adapter_ptr;
             (*w).handle = handle;
-            (*w)._pad = 0;
+            (*w).width = alloc_w;
             (*w).size = alloc_size;
+            (*w).height = alloc_h;
+            (*w).format = alloc_fmt;
+            (*w).pitch = alloc_pitch;
+            (*w)._pad = 0;
         }
         let is_cross_adapter =
             (arg.flags & 0x04) != 0 || (sysmem_only && !existing_sysmem && (arg.flags & 1) != 0);
@@ -3180,6 +3219,18 @@ unsafe extern "system" fn dxgk_ddi_describe_allocation(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let arg = unsafe { &mut *args.cast::<DxgkArgDescribeAllocation>() };
+    if !arg.h_allocation.is_null() {
+        let w = unsafe { &*arg.h_allocation.cast::<WddmAllocationWrapper>() };
+        if w.width != 0 {
+            arg.width = w.width;
+        }
+        if w.height != 0 {
+            arg.height = w.height;
+        }
+        if w.format != 0 {
+            arg.format = w.format;
+        }
+    }
     if arg.width == 0 {
         arg.width = 1;
         arg.height = 1;
@@ -3927,10 +3978,98 @@ unsafe extern "system" fn dxgk_ddi_get_standard_allocation_driver_data(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
-    if miniport_device_context.is_null() {
+    if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-
+    #[repr(C)]
+    struct GetStdAllocArgs {
+        std_type: u32,
+        _pad0: u32,
+        p_type_data: Pvoid,
+        p_alloc_priv: *mut u8,
+        alloc_priv_size: u32,
+        _pad1: u32,
+        p_res_priv: *mut u8,
+        res_priv_size: u32,
+        phys_adapter_idx: u32,
+    }
+    let a = unsafe { &mut *args.cast::<GetStdAllocArgs>() };
+    const STD_PRIV_SIZE: u32 = 64;
+    if a.p_alloc_priv.is_null() {
+        // Size-query pass (stock 0x1418c8dd0)
+        a.alloc_priv_size = STD_PRIV_SIZE;
+        a.res_priv_size = 0;
+        return NtStatus::SUCCESS.raw();
+    }
+    if a.alloc_priv_size < STD_PRIV_SIZE {
+        a.alloc_priv_size = STD_PRIV_SIZE;
+        return NtStatus::BUFFER_TOO_SMALL.raw();
+    }
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    let mut format: u32 = 21; // D3DDDIFMT_A8R8G8B8
+    let mut pitch: u32 = 0;
+    let mut size: u64 = 0x1000;
+    if !a.p_type_data.is_null() {
+        let d = a.p_type_data.cast::<u32>();
+        match a.std_type {
+            1 | 2 | 3 => {
+                // SHAREDPRIMARYSURFACE (1), SHADOWSURFACE (2), STAGINGSURFACE (3):
+                // +0x00 Width, +0x04 Height, +0x08 Format (for 1/2) or Pitch (for 3)
+                width = unsafe { *d.add(0) };
+                height = unsafe { *d.add(1) };
+                if a.std_type == 1 || a.std_type == 2 {
+                    format = unsafe { *d.add(2) };
+                    pitch = width.saturating_mul(4);
+                } else {
+                    pitch = unsafe { *d.add(2) };
+                    if pitch == 0 {
+                        pitch = width.saturating_mul(4);
+                    }
+                }
+                size = u64::from(pitch)
+                    .saturating_mul(u64::from(height))
+                    .max(0x1000);
+            }
+            5 => {
+                // GDISURFACE (5): +0x00 Width, +0x04 Height, +0x08 Pitch
+                width = unsafe { *d.add(0) };
+                height = unsafe { *d.add(1) };
+                pitch = unsafe { *d.add(2) };
+                if pitch == 0 {
+                    pitch = width.saturating_mul(4);
+                }
+                size = u64::from(pitch)
+                    .saturating_mul(u64::from(height))
+                    .max(0x1000);
+            }
+            6 => {
+                // EXISTINGHEAP (6, stock 0x1418c8e20): +0x00 SIZE_T Size
+                size = (unsafe { *a.p_type_data.cast::<u64>() }).max(0x1000);
+            }
+            7 => {
+                // CROSSADAPTERRESOURCE (7): +0x00 Width, +0x04 Height, +0x08 Pitch
+                width = unsafe { *d.add(0) };
+                height = unsafe { *d.add(1) };
+                pitch = width.saturating_mul(4);
+                size = u64::from(pitch)
+                    .saturating_mul(u64::from(height))
+                    .max(0x10000);
+            }
+            _ => {}
+        }
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(a.p_alloc_priv, STD_PRIV_SIZE as usize) };
+    out.fill(0);
+    out[0x00..0x04].copy_from_slice(&0x5354_4441u32.to_le_bytes()); // "STDA"
+    out[0x04..0x08].copy_from_slice(&a.std_type.to_le_bytes());
+    out[0x08..0x0c].copy_from_slice(&width.to_le_bytes());
+    out[0x0c..0x10].copy_from_slice(&height.to_le_bytes());
+    out[0x10..0x14].copy_from_slice(&format.to_le_bytes());
+    out[0x14..0x18].copy_from_slice(&pitch.to_le_bytes());
+    out[0x18..0x20].copy_from_slice(&size.to_le_bytes());
+    a.alloc_priv_size = STD_PRIV_SIZE;
+    a.res_priv_size = 0;
     NtStatus::SUCCESS.raw()
 }
 

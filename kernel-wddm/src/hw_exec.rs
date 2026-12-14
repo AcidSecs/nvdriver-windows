@@ -28,8 +28,8 @@ use nv_win_core::mmu::{
     V3_PDE_INVALID,
 };
 
-pub const MAX_HW_VASPACES: usize = 16;
-pub const MAX_HW_CHANNELS: usize = 16;
+pub const MAX_HW_VASPACES: usize = 64;
+pub const MAX_HW_CHANNELS: usize = 64;
 
 /// Private 2 MiB KMD GPU VA window inside 40-bit GPFIFO segment (`PD2[3] -> PD1[511] -> PD0[255]`).
 /// Covers `512` x `4 KiB` pages: 16 channels x 32 pages (`0x2_0000` B per channel).
