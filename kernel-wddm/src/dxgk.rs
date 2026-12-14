@@ -248,7 +248,7 @@ pub struct WddmAdapterContext {
     pub adapter_luid: u64,
     pub bar1_pa: u64,
     pub bar1_size: u64,
-    pub d3d_q: [PendingD3dSub; 64],
+    pub d3d_q: [PendingD3dSub; 256],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
     pub gsp_session: *mut GspRuntimeSession,
@@ -1618,7 +1618,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.bar0_map = MappedBar0::unmapped();
         c.bar1_pa = 0;
         c.bar1_size = 0;
-        c.d3d_q = [PendingD3dSub::zeroed(); 64];
+        c.d3d_q = [PendingD3dSub::zeroed(); 256];
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
         c.gsp_session = GspRuntimeSession::alloc_uninit();
@@ -3646,7 +3646,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             if head == tail {
                 break;
             }
-            let item = ctx.d3d_q[(head & 63) as usize];
+            let item = ctx.d3d_q[(head & 255) as usize];
             any_pending = true;
             let poll_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
             if poll_now_us.saturating_sub(item.enqueued_us) < 100 {
@@ -4538,8 +4538,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     pos += 8;
                 }
             }
-            if gp_count == 0 && (off == 0x180 || off == 0x354) {
-                // D3D12 nvwgf2umx.dll NVDA private data: GPU-resident GPFIFO array at pdata[0x20], count at pdata[0x18].
+            if gp_count == 0 && off >= 0x28 {
+                // Generalized NVDA private data (D3D11/D3D12/Vulkan/OpenGL, stock 0x140e38db6):
+                // GPU-resident GPFIFO array at pdata[0x20], count at pdata[0x18].
                 let h18 = if pdata.len() >= 0x1c {
                     u32::from_le_bytes(pdata[0x18..0x1c].try_into().unwrap())
                 } else {
@@ -4550,7 +4551,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 } else {
                     0
                 };
-                if h18 > 0 && h20 != 0 {
+                if h18 > 0 && h18 <= 4096 && h20 >= 0x10000 && (h20 & 7) == 0 {
                     d3d_gp_va = h20;
                     d3d_gp_count = h18;
                     if node_ord == 3 && pdata.len() >= 0x290 {
@@ -4601,8 +4602,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     if !ctx.hw_exec.is_null() && (d3d_gp_count > 0 || (gp_count == 0 && q_non_empty)) {
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
-        if tail.wrapping_sub(head) < 64 {
-            ctx.d3d_q[(tail & 63) as usize] = PendingD3dSub {
+        if tail.wrapping_sub(head) < 256 {
+            ctx.d3d_q[(tail & 255) as usize] = PendingD3dSub {
                 ch,
                 node_ord,
                 eng_ord,
@@ -5256,7 +5257,36 @@ unsafe extern "system" fn dxgk_ddi_system_display_write(
 ) {
 }
 
-unsafe extern "system" fn dxgk_ddi_cancel_command(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
+unsafe extern "system" fn dxgk_ddi_cancel_command(
+    miniport_device_context: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    #[repr(C)]
+    struct CancelCmdArgs {
+        h_context: Pvoid,
+        command_buffer: Pvoid,
+        command_buffer_size: u32,
+        node_ordinal: u32,
+        engine_ordinal: u32,
+    }
+    let a = unsafe { &*args.cast::<CancelCmdArgs>() };
+    let node = a.node_ordinal as usize;
+    if node < 8 {
+        let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
+        if sub_max != 0 {
+            LAST_PREEMPTED_NODE_FENCE[node].fetch_max(sub_max, Ordering::AcqRel);
+        }
+    }
+    klog::record(
+        b"Cancel",
+        u64::from(a.node_ordinal),
+        u64::from(a.engine_ordinal),
+        u64::from(a.command_buffer_size),
+        0,
+    );
     NtStatus::SUCCESS.raw()
 }
 
