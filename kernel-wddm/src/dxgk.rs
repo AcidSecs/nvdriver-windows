@@ -2934,12 +2934,15 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                 info.eviction_segment_set = 0;
                 info.flags = if existing_sysmem { 0x14 } else { 0x05 }; // Cached | ExistingSysMem vs CpuVisible | Cached
             } else {
-                // Segment 1 = local BAR1 VRAM (`CpuVisible | LocalBudgetGroup`).
+                // Segment 1 = local BAR1 VRAM (`LocalBudgetGroup`).
+                // Omit CpuVisible on Resource/CreateShared allocations so dxgkrnl accepts
+                // D3D11/D3D12 shared textures (D3D11_RESOURCE_MISC_SHARED / DWM / RDP).
+                let is_resource = (arg.flags & 1) != 0;
                 info.preferred_segment = 1;
                 info.supported_read_segment_set = 1;
                 info.supported_write_segment_set = 1;
                 info.eviction_segment_set = 0;
-                info.flags = 0x1; // CpuVisible
+                info.flags = if is_resource { 0x0 } else { 0x1 };
             }
         }
         info.physical_adapter_index = 0;
