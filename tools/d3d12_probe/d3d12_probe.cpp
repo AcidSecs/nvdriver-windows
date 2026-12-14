@@ -6,6 +6,7 @@
 //   5 cs:      compute shader (HLSL compiled at run time by d3dcompiler_47, cs_5_0) writes i*3+7, DIRECT queue
 //   6 cs-c:    the same shader on the COMPUTE queue
 //   7 bench:   copy queue / direct queue VRAM copy bandwidth (best of 5, 256 MiB) and dispatch round trip
+//   "d3d11":   D3D11 at the highest feature level: rtv clear, compute shader, VRAM copy bandwidth
 //   "slow": sleep 200 ms after every fence wait (tells work that finishes late from work that never runs)
 // Every wait has a 5 s timeout; a timeout is reported as HANG and the rest is skipped.
 // Build (x64 Native Tools): cl /O2 /EHsc /std:c++17 d3d12_probe.cpp d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib gdi32.lib
@@ -169,6 +170,144 @@ static const char* kCs =
     "RWStructuredBuffer<uint> o : register(u0);\n"
     "[numthreads(256,1,1)] void main(uint3 id : SV_DispatchThreadID) { o[id.x] = id.x * 3 + 7; }\n";
 
+// "d3d11": D3D11 device at the highest feature level the driver gives (explicit list: the default list stops at
+// 11_0), then ClearRenderTargetView + readback, the compute shader through a staging copy, and a VRAM copy.
+static int run_d3d11(IDXGIAdapter1* nv) {
+    const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1,
+                                      D3D_FEATURE_LEVEL_11_0};
+    ID3D11Device* d = nullptr;
+    ID3D11DeviceContext* c = nullptr;
+    D3D_FEATURE_LEVEL got = (D3D_FEATURE_LEVEL)0;
+    HRESULT hr = D3D11CreateDevice(nv, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, want, 4, D3D11_SDK_VERSION, &d, &got, &c);
+    printf("d3d11 device 0x%08lx: feature level %x\n", (unsigned long)hr, got);
+    if (FAILED(hr)) return 2;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 o2 = {};
+    d->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &o2, sizeof(o2));
+    printf("d3d11 options2: tiled %d typedUAV %d ROVs %d conservative %d\n", o2.TiledResourcesTier,
+           o2.TypedUAVLoadAdditionalFormats, o2.ROVsSupported, o2.ConservativeRasterizationTier);
+    fflush(stdout);
+    auto wait_idle = [&]() {
+        D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+        ID3D11Query* q = nullptr;
+        d->CreateQuery(&qd, &q);
+        c->End(q);
+        BOOL done = FALSE;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        while (c->GetData(q, &done, sizeof(done), 0) != S_OK || !done) {
+            if (std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count() > 5) {
+                printf("HANG d3d11 query, removed reason 0x%08lx\n", (unsigned long)d->GetDeviceRemovedReason());
+                fflush(stdout);
+                q->Release();
+                return false;
+            }
+        }
+        q->Release();
+        return true;
+    };
+    auto ms_since = [](std::chrono::high_resolution_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    };
+    // rtv: clear a 512x512 RGBA8 target, copy to staging, check every texel.
+    {
+        D3D11_TEXTURE2D_DESC td = {512, 512, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_RENDER_TARGET, 0, 0};
+        ID3D11Texture2D* t = nullptr;
+        ID3D11Texture2D* st = nullptr;
+        if (FAILED(d->CreateTexture2D(&td, nullptr, &t))) return 2;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(d->CreateTexture2D(&td, nullptr, &st))) return 2;
+        ID3D11RenderTargetView* rtv = nullptr;
+        if (FAILED(d->CreateRenderTargetView(t, nullptr, &rtv))) return 2;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        const float col[4] = {1.0f, 0.5f, 0.0f, 1.0f};
+        c->ClearRenderTargetView(rtv, col);
+        c->CopyResource(st, t);
+        if (!wait_idle()) return 3;
+        double ms = ms_since(t0);
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (FAILED(c->Map(st, 0, D3D11_MAP_READ, 0, &m))) return 2;
+        size_t bad = 0;
+        uint32_t f[3] = {0, 0, 0};
+        for (UINT y = 0; y < 512; y++) {
+            const uint32_t* row = (const uint32_t*)((const uint8_t*)m.pData + (size_t)y * m.RowPitch);
+            for (UINT x = 0; x < 512; x++) {
+                if (y == 0 && x < 2) f[x] = row[x];
+                if (y == 511 && x == 511) f[2] = row[x];
+                if (row[x] != 0xff0080ffu && row[x] != 0xff007fffu) bad++;
+            }
+        }
+        c->Unmap(st, 0);
+        result("d11-rtv", bad, 512 * 512, ms, f);
+        rtv->Release();
+        st->Release();
+        t->Release();
+    }
+    // cs: the compute shader into a 16 MiB structured buffer, copied to staging.
+    {
+        const UINT N = 4u << 20;
+        ID3DBlob* cs = nullptr;
+        ID3DBlob* err = nullptr;
+        if (FAILED(D3DCompile(kCs, strlen(kCs), "cs", nullptr, nullptr, "main", "cs_5_0", 0, 0, &cs, &err))) {
+            printf("FAIL d3d11 cs compile\n");
+            return 2;
+        }
+        ID3D11ComputeShader* sh = nullptr;
+        if (FAILED(d->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &sh))) return 2;
+        D3D11_BUFFER_DESC bd = {N * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+        ID3D11Buffer* b = nullptr;
+        if (FAILED(d->CreateBuffer(&bd, nullptr, &b))) return 2;
+        D3D11_BUFFER_DESC sd = {N * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        ID3D11Buffer* sb = nullptr;
+        if (FAILED(d->CreateBuffer(&sd, nullptr, &sb))) return 2;
+        ID3D11UnorderedAccessView* uav = nullptr;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+        ud.Format = DXGI_FORMAT_UNKNOWN;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = N;
+        if (FAILED(d->CreateUnorderedAccessView(b, &ud, &uav))) return 2;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        c->CSSetShader(sh, nullptr, 0);
+        c->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        c->Dispatch(N / 256, 1, 1);
+        c->CopyResource(sb, b);
+        if (!wait_idle()) return 3;
+        double ms = ms_since(t0);
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (FAILED(c->Map(sb, 0, D3D11_MAP_READ, 0, &m))) return 2;
+        const uint32_t* v = (const uint32_t*)m.pData;
+        size_t bad = 0;
+        for (UINT i = 0; i < N; i++) bad += v[i] != i * 3 + 7;
+        uint32_t f[3] = {v[0], v[1], v[N - 1]};
+        c->Unmap(sb, 0);
+        result("d11-cs", bad, N, ms, f);
+        // bench: VRAM -> VRAM copy of the 16 MiB buffer, 64 times.
+        ID3D11Buffer* b2 = nullptr;
+        bd.MiscFlags = 0;
+        bd.StructureByteStride = 0;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (SUCCEEDED(d->CreateBuffer(&bd, nullptr, &b2))) {
+            c->CopyResource(b2, b);
+            wait_idle();
+            t0 = std::chrono::high_resolution_clock::now();
+            for (int i = 0; i < 64; i++) c->CopyResource(i & 1 ? b : b2, i & 1 ? b2 : b);
+            if (wait_idle()) {
+                double t = ms_since(t0);
+                printf("bench d3d11 VRAM copy 64 x 16 MiB: %.2f ms = %.1f GB/s\n", t, 64.0 * N * 4 / t / 1e6);
+            }
+            b2->Release();
+        }
+        uav->Release();
+        sb->Release();
+        b->Release();
+        sh->Release();
+    }
+    printf("%s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
+    return g_fail ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     bool bench = argc > 1 && !strcmp(argv[1], "bench");
     g_slow = argc > 1 && !strcmp(argv[1], "slow");
@@ -189,6 +328,7 @@ int main(int argc, char** argv) {
         printf("FAIL no NVIDIA adapter\n");
         return 2;
     }
+    if (argc > 1 && !strcmp(argv[1], "d3d11")) return run_d3d11(nv);
     if (argc > 1 && !strcmp(argv[1], "dump")) {
         DXGI_ADAPTER_DESC1 d;
         nv->GetDesc1(&d);
