@@ -4564,14 +4564,29 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             klog::record(b"GoldNone", u64::from(ctx_h), u64::from(node_ord), 0, 0);
             return;
         }
-        if let Some(va_idx) =
-            unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, root_pa, ap, root_host_pa) }
-        {
-            if ctx_h != 0 && node_ord < 5 {
-                let _ = unsafe {
-                    hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, va_idx)
-                };
+        for attempt in 1..=3u64 {
+            let Some(va_idx) = (unsafe {
+                hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, root_pa, ap, root_host_pa)
+            }) else {
+                break;
+            };
+            if ctx_h == 0 || node_ord >= 5 {
+                break;
             }
+            let _ =
+                unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, va_idx) };
+            if !hw.self_test_failed {
+                break;
+            }
+            // GSP-RM has shut the channel down; work given to it would never finish. Build a new one.
+            unsafe { hw.destroy_channel(Some(&mut *gsp), &mut ctx.bar0_map, ctx_h) };
+            klog::record(
+                b"HwRetry",
+                u64::from(ctx_h),
+                u64::from(node_ord),
+                attempt,
+                0,
+            );
         }
     }
 }
@@ -5104,6 +5119,19 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     // BAR1 runs in physical mode at base 0) for a VRAM root.
                     let host_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
                     let (key, ap) = root_key_from_host_pa(ctx, host_pa);
+                    // Under the GSP lock: another thread may be binding an address space right now, and both
+                    // could take the same free `vaspaces` slot. "RootWait" (first 16): the lock was busy.
+                    static ROOT_WAITS: AtomicU32 = AtomicU32::new(0);
+                    let _gsp_guard = match GspLockGuard::try_acquire(&ctx.gsp_lock) {
+                        Some(g) => g,
+                        None => {
+                            let n = ROOT_WAITS.fetch_add(1, Ordering::Relaxed);
+                            if n < 16 || n.is_power_of_two() {
+                                klog::record(b"RootWait", key, u64::from(n) + 1, 0, 0);
+                            }
+                            GspLockGuard::acquire(&ctx.gsp_lock)
+                        }
+                    };
                     unsafe { (*ctx.hw_exec).patch_wddm_pd2(key, host_pa, ap, pt_cpu) };
                 }
                 core::sync::atomic::fence(Ordering::SeqCst);

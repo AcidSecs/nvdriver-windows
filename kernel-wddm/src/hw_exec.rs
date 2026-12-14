@@ -584,6 +584,9 @@ pub struct HwExecManager {
     pub rpc_buf: [u8; 0x1000],
     /// Off-stack scratch buffer for D3D12 GPU-resident GPFIFO entries.
     pub d3d_gp_scratch: [u64; 256],
+    /// The last [`Self::ensure_channel_live`] built a channel that did not finish its self-test: it must be
+    /// destroyed, never used.
+    pub self_test_failed: bool,
 }
 
 #[inline(never)]
@@ -1871,6 +1874,7 @@ impl HwExecManager {
         node_ordinal: u32,
         va_idx: usize,
     ) -> Option<usize> {
+        self.self_test_failed = false;
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
             return None;
         }
@@ -2405,6 +2409,10 @@ impl HwExecManager {
                 el,
                 u64::from(self.channels[ch_idx].gp_put),
             );
+            if sv != 0x55aa {
+                self.self_test_failed = true;
+                self.log_window_state(va_idx);
+            }
             gsp.drain_events_to_klog(bar0);
             // Reset sem_dma back to 0 so user fence_id=1 waits properly, and publish sem_cpu_va for async poller.
             if let Some(ref mut sem) = self.channels[ch_idx].sem_dma {
@@ -2436,6 +2444,29 @@ impl HwExecManager {
         } else {
             None
         }
+    }
+
+    /// After a failed channel self-test, `HwWinBad`: the KMD window's entry read back from the process's root
+    /// page table, the entry that should be there, the root's GPU address and its CPU physical address.
+    #[inline(never)]
+    fn log_window_state(&self, va_idx: usize) {
+        let va = &self.vaspaces[va_idx];
+        let want = va
+            .kmd_pd1_dma
+            .as_ref()
+            .and_then(|d| mmu_pde(d.phys_addr(), Aperture::SystemCoherent, is_ampere()).ok())
+            .unwrap_or(0);
+        let mut got = u64::MAX;
+        if va.root_host_pa != 0 {
+            let p = unsafe {
+                crate::nt::MmMapIoSpaceEx(va.root_host_pa, 0x1000, crate::nt::PAGE_READWRITE)
+            };
+            if !p.is_null() {
+                got = unsafe { ptr::read_volatile(p.cast::<u64>().add(KMD_PD2_INDEX)) };
+                unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
+            }
+        }
+        klog::record(b"HwWinBad", got, want, va.root_pd2_pa, va.root_host_pa);
     }
 
     /// GA10x: gives a channel group its two copy-engine fault method buffers (one per runqueue), as NVIDIA's
@@ -2599,9 +2630,19 @@ impl HwExecManager {
         node_ordinal: u32,
         va_idx: usize,
     ) -> bool {
+        if va_idx >= MAX_HW_VASPACES {
+            return false;
+        }
+        let va = &self.vaspaces[va_idx];
+        let (root, ap, host) = (va.root_pd2_pa, va.root_ap, va.root_host_pa);
         unsafe { self.destroy_channel(Some(&mut *gsp), bar0, context_handle) };
+        // Destroying an address space's last channel frees the address space too: bind it again.
+        let Some(va_idx) = (unsafe { self.bind_vaspace_live(gsp, bar0, root, ap, host) }) else {
+            return false;
+        };
         unsafe { self.ensure_channel_live(gsp, bar0, context_handle, node_ordinal, va_idx) }
             .is_some()
+            && !self.self_test_failed
     }
 
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
