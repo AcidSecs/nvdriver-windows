@@ -42,6 +42,7 @@ EXPORTS
     RtlInitUnicodeString
     ZwClose
     ZwCreateFile
+    ZwDeleteFile
     ZwQueryInformationFile
     ZwReadFile
     ZwWriteFile

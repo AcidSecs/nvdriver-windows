@@ -217,6 +217,24 @@ pub unsafe fn write_blob_to_file(path: &[u16], data: *const u8, len: usize) -> i
     wst
 }
 
+/// Saves the kernel log of GPU reset number `n` as `\SystemRoot\Temp\nvwin_klog_tdr<n mod 8>.txt`, where the
+/// periodic flush does not overwrite it (must be called at PASSIVE_LEVEL).
+#[inline(never)]
+pub unsafe fn save_reset_log(n: u32) {
+    if crate::sync::SpinLock::at_or_above_dpc() {
+        return;
+    }
+    const PATH: [u16; 37] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog_tdr0.txt\0");
+    let mut path = PATH;
+    path[31] = u16::from(b'0') + (n % 8) as u16;
+    let (data, len) = {
+        let _g = unsafe { KLOG_LOCK.lock_raise_to_dpc() };
+        let buf = unsafe { &*core::ptr::addr_of!(KLOG) };
+        (buf.data.as_ptr(), buf.total.min(KLOG_CAP))
+    };
+    let _ = unsafe { write_blob_to_file(&path, data, len) };
+}
+
 /// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog.txt` (must be called at PASSIVE_LEVEL).
 #[inline(never)]
 pub unsafe fn flush_to_file() {

@@ -435,10 +435,42 @@ fn save_libos_log(tag: u8, index: u8, bytes: &[u8]) {
     }
 }
 
-/// Crash guard for `ga10x-admit` test builds: creates `\SystemRoot\Temp\nvwin_ga10x_admit.lock`
-/// and returns `true` only if it did not exist. A test that crashes the guest leaves the file
-/// behind, so the next boot refuses the adapter instead of crashing again; the test harness
-/// deletes the file after a clean run.
+/// True when this build may bring the adapter up for WDDM: GA106 (the tested chip), or any GA10x in
+/// `ga10x-admit` test builds.
+pub fn admit_chip(implementation: u32) -> bool {
+    cfg!(feature = "ga10x-admit") || implementation == 6
+}
+
+static ADMIT_LOCK_PATH: [u16; 48] = utf16z(b"\\SystemRoot\\Temp\\nvwin_ga10x_admit.lock");
+
+/// Deletes the crash guard's lock file (PASSIVE_LEVEL). No-op in `ga10x-admit` test builds, where the test
+/// harness does that.
+fn admit_marker_clear() {
+    use crate::nt::{
+        ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwDeleteFile, OBJ_CASE_INSENSITIVE,
+        OBJ_KERNEL_HANDLE,
+    };
+    if cfg!(feature = "ga10x-admit") {
+        return;
+    }
+    let mut ustr = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut ustr, ADMIT_LOCK_PATH.as_ptr()) };
+    let mut oa = ObjectAttributes {
+        length: core::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &mut ustr,
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        security_descriptor: core::ptr::null_mut(),
+        security_quality_of_service: core::ptr::null_mut(),
+    };
+    let st = unsafe { ZwDeleteFile(&mut oa) };
+    klog::record(b"G10unlk", st as u32 as u64, 0, 0, 0);
+}
+
+/// Crash guard: creates `\SystemRoot\Temp\nvwin_ga10x_admit.lock` and returns `true` only if it did not
+/// exist. A start that crashes the system leaves the file behind, so the next start refuses the adapter
+/// instead of crashing again. The file goes away after 60 s of running, on a clean stop, and after one
+/// refused start (the start after that tries again); in `ga10x-admit` test builds only by hand.
 pub fn admit_marker_claim() -> bool {
     use crate::nt::{
         Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwClose,
@@ -446,9 +478,8 @@ pub fn admit_marker_claim() -> bool {
         GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
     };
     const FILE_CREATE: u32 = 2;
-    static PATH: [u16; 48] = utf16z(b"\\SystemRoot\\Temp\\nvwin_ga10x_admit.lock");
     let mut ustr = UnicodeString::empty();
-    unsafe { RtlInitUnicodeString(&mut ustr, PATH.as_ptr()) };
+    unsafe { RtlInitUnicodeString(&mut ustr, ADMIT_LOCK_PATH.as_ptr()) };
     let mut oa = ObjectAttributes {
         length: core::mem::size_of::<ObjectAttributes>() as u32,
         root_directory: core::ptr::null_mut(),
@@ -476,6 +507,7 @@ pub fn admit_marker_claim() -> bool {
     };
     klog::record(b"G10lock", st as u32 as u64, 0, 0, 0);
     if st < 0 || handle.is_null() {
+        admit_marker_clear();
         return false;
     }
     unsafe { ZwClose(handle) };
@@ -488,9 +520,11 @@ pub fn admit_marker_claim() -> bool {
 /// (Linux nvdriver `thermal_power.rs` `decode_tsense_turing`, from 580.178.04 `_nv059300rm`).
 const THERM_TSENSE0: usize = 0x2_0460;
 
-static MON_BAR0: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static MON_BAR0: core::sync::atomic::AtomicPtr<u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static MON_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static MON_THREAD: core::sync::atomic::AtomicPtr<c_void> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static MON_THREAD: core::sync::atomic::AtomicPtr<c_void> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// Decodes a raw TSENSE word to hundredths of a degree C, `None` when the sensor is not valid.
 pub const fn tsense_centi_c(raw: u32) -> Option<i64> {
@@ -508,7 +542,13 @@ pub fn log_temp(bar0: &MappedBar0, tag: u64) {
         return;
     }
     let raw = unsafe { core::ptr::read_volatile(base.add(THERM_TSENSE0).cast::<u32>()) };
-    klog::record(b"G10temp", u64::from(raw), tsense_centi_c(raw).map_or(u64::MAX, |c| c as u64), tag, 0);
+    klog::record(
+        b"G10temp",
+        u64::from(raw),
+        tsense_centi_c(raw).map_or(u64::MAX, |c| c as u64),
+        tag,
+        0,
+    );
 }
 
 unsafe extern "system" fn monitor_thread(_ctx: *mut c_void) {
@@ -518,11 +558,21 @@ unsafe extern "system" fn monitor_thread(_ctx: *mut c_void) {
         if tick % 20 == 0 {
             let base = MON_BAR0.load(Ordering::Acquire);
             if !base.is_null() {
-                let raw = unsafe { core::ptr::read_volatile(base.add(THERM_TSENSE0).cast::<u32>()) };
+                let raw =
+                    unsafe { core::ptr::read_volatile(base.add(THERM_TSENSE0).cast::<u32>()) };
                 let c = tsense_centi_c(raw);
-                klog::record(b"G10temp", u64::from(raw), c.map_or(u64::MAX, |c| c as u64), 1, 0);
+                klog::record(
+                    b"G10temp",
+                    u64::from(raw),
+                    c.map_or(u64::MAX, |c| c as u64),
+                    1,
+                    0,
+                );
                 unsafe { klog::flush_to_file() };
             }
+        }
+        if tick == 120 {
+            admit_marker_clear(); // 60 s up: this start did not crash
         }
         tick = tick.wrapping_add(1);
         let interval: i64 = -5_000_000; // 500 ms
@@ -533,8 +583,8 @@ unsafe extern "system" fn monitor_thread(_ctx: *mut c_void) {
 
 /// Starts the monitor (temperature + log flush every 10 s) on `bar0`. Idempotent.
 pub unsafe fn monitor_start(bar0: &MappedBar0) {
-    use core::sync::atomic::Ordering;
     use crate::nt::{Handle, ObReferenceObjectByHandle, PsCreateSystemThread, ZwClose};
+    use core::sync::atomic::Ordering;
     if !MON_THREAD.load(Ordering::Acquire).is_null() || bar0.base_ptr().is_null() {
         return;
     }
@@ -542,8 +592,15 @@ pub unsafe fn monitor_start(bar0: &MappedBar0) {
     MON_BAR0.store(bar0.base_ptr(), Ordering::Release);
     let mut th: Handle = core::ptr::null_mut();
     let st = unsafe {
-        PsCreateSystemThread(&mut th, 0x001F_03FF, core::ptr::null_mut(), core::ptr::null_mut(),
-            core::ptr::null_mut(), monitor_thread, core::ptr::null_mut())
+        PsCreateSystemThread(
+            &mut th,
+            0x001F_03FF,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            monitor_thread,
+            core::ptr::null_mut(),
+        )
     };
     if st < 0 || th.is_null() {
         MON_BAR0.store(core::ptr::null_mut(), Ordering::Release);
@@ -552,7 +609,14 @@ pub unsafe fn monitor_start(bar0: &MappedBar0) {
     }
     let mut obj: *mut c_void = core::ptr::null_mut();
     let rst = unsafe {
-        ObReferenceObjectByHandle(th, 0x0010_0000, core::ptr::null_mut(), 0, &mut obj, core::ptr::null_mut())
+        ObReferenceObjectByHandle(
+            th,
+            0x0010_0000,
+            core::ptr::null_mut(),
+            0,
+            &mut obj,
+            core::ptr::null_mut(),
+        )
     };
     let _ = unsafe { ZwClose(th) };
     if rst >= 0 && !obj.is_null() {
@@ -573,9 +637,9 @@ pub unsafe fn monitor_stop() {
     let t = MON_THREAD.swap(core::ptr::null_mut(), Ordering::AcqRel);
     MON_STOP.store(true, Ordering::Release);
     if !t.is_null() {
+        admit_marker_clear();
         let _ = unsafe { crate::nt::KeWaitForSingleObject(t, 0, 0, 0, core::ptr::null()) };
         unsafe { crate::nt::ObfDereferenceObject(t) };
     }
     MON_BAR0.store(core::ptr::null_mut(), Ordering::Release);
 }
-

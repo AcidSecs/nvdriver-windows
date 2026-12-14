@@ -1945,7 +1945,11 @@ pub fn fill_segment_descriptor4_at(
             if vram_base >= sz {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-            let cpu = if bar1_phys != 0 { bar1_phys + vram_base } else { 0 };
+            let cpu = if bar1_phys != 0 {
+                bar1_phys + vram_base
+            } else {
+                0
+            };
             out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
             out[0x08..0x10].copy_from_slice(&vram_base.to_le_bytes());
             out[0x10..0x18].copy_from_slice(&(sz - vram_base).to_le_bytes());

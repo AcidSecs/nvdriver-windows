@@ -18,10 +18,9 @@ pub const RETURNED_GRACE_US: u64 = 50;
 /// letting the TDR timer fire.
 pub const PREEMPT_MAX_WAIT_US: u64 = 500_000;
 
-/// Largest granted clock tick (100 ns units) at which the completion poller sleeps one tick
-/// instead of spinning while work is in flight. 0 = never sleep: on the GA106 VM a 0.5 ms sleep per
-/// poll cost CUDA launch throughput 3x (4.0 vs 12.7 us a kernel); was 10_000 (1 ms) in PR #68.
-pub const POLLER_FINE_TICK_MAX_100NS: u32 = 0;
+/// Largest granted clock tick (100 ns units, 1 ms) at which the completion poller sleeps one tick
+/// instead of spinning while work is in flight.
+pub const POLLER_FINE_TICK_MAX_100NS: u32 = 10_000;
 
 /// True when the clock tick granted by `ExSetTimerResolution` (100 ns units, 0 = not granted) is
 /// fine enough for the poller to sleep instead of spin. Spinning keeps one CPU core busy (the spin
@@ -103,6 +102,12 @@ pub struct NodeFifo {
     head: AtomicU32,
     tail: AtomicU32,
     slots: [FifoSlot; NODE_FIFO_LEN],
+}
+
+impl Default for NodeFifo {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NodeFifo {
@@ -205,7 +210,10 @@ impl NodeFifo {
             let s = &self.slots[head as usize % NODE_FIFO_LEN];
             let fence = s.fence.load(Ordering::Relaxed);
             if fence_after(fence, last_notified) {
-                if s.state.load(Ordering::Acquire) != SLOT_DONE || limit == 0 || fence_after(fence, limit) {
+                if s.state.load(Ordering::Acquire) != SLOT_DONE
+                    || limit == 0
+                    || fence_after(fence, limit)
+                {
                     break;
                 }
                 report = Some((fence, s.engine.load(Ordering::Relaxed)));
@@ -214,6 +222,19 @@ impl NodeFifo {
         }
         self.head.store(head, Ordering::Release);
         report
+    }
+
+    /// The oldest packet: (fence, context, state: 0 waiting, 1 on the GPU, 2 done).
+    pub fn front(&self) -> Option<(u32, u32, u32)> {
+        if self.is_empty() {
+            return None;
+        }
+        let s = &self.slots[self.head.load(Ordering::Acquire) as usize % NODE_FIFO_LEN];
+        Some((
+            s.fence.load(Ordering::Relaxed),
+            s.context.load(Ordering::Relaxed),
+            s.state.load(Ordering::Acquire),
+        ))
     }
 
     /// A finished packet behind an unfinished one: (unfinished head fence, finished fence).
@@ -265,11 +286,11 @@ pub fn pending_preemption(
 mod tests {
     use super::*;
 
-    /// The poller sleeps one tick instead of spinning only when the granted tick is at most
-    /// `POLLER_FINE_TICK_MAX_100NS` (0 = never: it spins while work is in flight).
+    /// The poller sleeps one tick instead of spinning, but only when the granted tick is fine.
     #[test]
     fn poller_sleeps_only_with_a_fine_clock_tick() {
-        assert!(!poller_can_sleep(5_000)); // 0.5 ms: still too coarse (3x CUDA launch cost on GA106)
+        assert!(poller_can_sleep(5_000)); // 0.5 ms, what the poller requests
+        assert!(poller_can_sleep(POLLER_FINE_TICK_MAX_100NS)); // 1 ms
         assert!(!poller_can_sleep(POLLER_FINE_TICK_MAX_100NS + 1));
         assert!(!poller_can_sleep(156_250)); // default 15.625 ms tick
         assert!(!poller_can_sleep(0)); // not granted
@@ -381,8 +402,10 @@ mod tests {
     #[test]
     fn fifo_keeps_waiting_packets() {
         let q = NodeFifo::new();
+        assert_eq!(q.front(), None);
         assert!(q.push(1, 0xA, 0) && q.push(2, 0xA, 0));
         q.mark_on_gpu(1);
+        assert_eq!(q.front(), Some((1, 0xA, 1)));
         q.mark_context_done_to(0xA, 2);
         assert_eq!(q.drain(0, 2), Some((1, 0)));
         assert_eq!(q.drain(1, 2), None);

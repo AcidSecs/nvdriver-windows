@@ -405,7 +405,11 @@ pub fn encode_pde_v2(child_pa: u64, aperture: Aperture, volatile: bool) -> Resul
             if child_pa >> 12 > 0x3fff_ffff_ffff {
                 return Err(Error::AddressWidth);
             }
-            let ap = if aperture == Aperture::SystemCoherent { 2u64 } else { 3u64 };
+            let ap = if aperture == Aperture::SystemCoherent {
+                2u64
+            } else {
+                3u64
+            };
             (ap, (child_pa >> 12) << 8)
         }
         Aperture::Peer(_) => return Err(Error::InvalidAperture),
@@ -579,7 +583,10 @@ mod tests {
             encode_pde_v2(0x2_f6a0_0000, Aperture::Video, false),
             Ok((0x2f6a00 << 8) | (1 << 1))
         );
-        assert_eq!(encode_pde_v2(0x1234_5800, Aperture::Video, false), Err(Error::Alignment));
+        assert_eq!(
+            encode_pde_v2(0x1234_5800, Aperture::Video, false),
+            Err(Error::Alignment)
+        );
         assert_eq!(
             encode_dual_pde0_v2(None, Some((0x4_b000_0000, Aperture::SystemCoherent, false))),
             Ok([V2_PDE_INVALID, (0x4b0000 << 8) | (2 << 1)])

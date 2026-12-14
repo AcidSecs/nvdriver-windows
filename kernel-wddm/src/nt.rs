@@ -487,6 +487,7 @@ unsafe extern "system" {
     ) -> NtStatusRaw;
 
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
+    pub fn ZwDeleteFile(object_attributes: *mut ObjectAttributes) -> NtStatusRaw;
 
     pub fn PsCreateSystemThread(
         thread_handle: *mut Handle,
