@@ -25,6 +25,7 @@ pub mod rtd3_pm;
 pub mod submit_fence;
 pub mod sync_timeline;
 pub mod video_falcon;
+pub mod vram_layout;
 
 use crate::hardware;
 use chip_arch::{ArchFamily, BootId, NV_PMC_BOOT_0, NV_PMC_BOOT_42};

@@ -348,6 +348,8 @@ pub struct WddmAdapterContext {
     pub adapter_luid: u64,
     pub bar1_pa: u64,
     pub bar1_size: u64,
+    /// Size of the local VRAM segment reported to VidMm (0 = not known yet: 30 GiB cap).
+    pub vram_segment_size: u64,
     pub d3d_q: [PendingD3dSub; 64],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
@@ -2189,6 +2191,30 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     ctx.rm_server.set_vram_total(probed_bytes);
                 }
             }
+            // VRAM segment: the unreserved frame buffer from address 0, as GSP-RM reports it.
+            // Klog "VramSeg" (MiB): a = segment size, b = region count, c = end of the first
+            // region, d = BAR1 size.
+            {
+                let regions: &[nv_win_core::gpu::gsp_rpc::FbRegion] = if gsp.ready {
+                    let n = (gsp.static_info.fb_region_count as usize)
+                        .min(gsp.static_info.fb_regions.len());
+                    &gsp.static_info.fb_regions[..n]
+                } else {
+                    &[]
+                };
+                ctx.vram_segment_size = nv_win_core::gpu::vram_layout::vram_segment_size(
+                    ctx.adapter.bar1.size,
+                    regions,
+                );
+                let first_end = regions.first().map_or(0, |r| r.limit.wrapping_add(1));
+                klog::record(
+                    b"VramSeg",
+                    ctx.vram_segment_size >> 20,
+                    regions.len() as u64,
+                    first_end >> 20,
+                    ctx.adapter.bar1.size >> 20,
+                );
+            }
             // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
             // (D3DKMTLock2 on Segment 1) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
             let b1_lo_before = ctx.bar0_map.read32(0x00b8_0f60);
@@ -2920,6 +2946,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 ctx.adapter.bar1.physical_address,
                                 ctx.adapter.bar1.size,
                                 vram_base,
+                                ctx.vram_segment_size,
                                 s0,
                             );
                             let s1 = unsafe {
@@ -2930,6 +2957,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 ctx.adapter.bar1.physical_address,
                                 ctx.adapter.bar1.size,
                                 0,
+                                ctx.vram_segment_size,
                                 s1,
                             );
                             if let Some((b3, n3)) = seg3 {
