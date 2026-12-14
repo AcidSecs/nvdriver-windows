@@ -1651,7 +1651,7 @@ pub fn fill_gpu_mmu_caps(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mmu = QueryGpuMmuCaps {
-        flags: 0x11, // ReadOnlyMemorySupported (bit 0) | CacheCoherentMemorySupported (bit 4)
+        flags: 0x1d, // ReadOnly (bit 0) | ZeroInPte (bit 2) | CacheCoherent (bit 3) | PageTableInSysMem (bit 4)
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
         va_bit_count: 47,
         leaf_page_table_size_64k: 0,
@@ -1746,12 +1746,12 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // +0x018: MaxPointerWidth / +0x01c: MaxPointerHeight / +0x020: PointerCaps (Monochrome|Color)
     out[0x018..0x01C].copy_from_slice(&64u32.to_le_bytes());
     out[0x01C..0x020].copy_from_slice(&64u32.to_le_bytes());
-    out[0x020..0x024].copy_from_slice(&0x3u32.to_le_bytes());
+    out[0x020..0x024].copy_from_slice(&0x7u32.to_le_bytes());
     // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (FlipOnVSyncMmIo bit 1 = 0x2)
     out[0x038..0x03C].copy_from_slice(&1u32.to_le_bytes());
     out[0x03C..0x040].copy_from_slice(&0x2u32.to_le_bytes());
     // +0x040: SchedulingCaps (matches stock nvlddmkm.sys 0x14195125d = 0x4f)
-    out[0x040..0x044].copy_from_slice(&0x1du32.to_le_bytes());
+    out[0x040..0x044].copy_from_slice(&0x4fu32.to_le_bytes());
     // +0x044: MemoryManagementCaps (OutOfOrderLock|DedicatedPaging|Paging|CrossAdapter|VA|GpuMmu|CrossAdapterTexture = 0x77)
     out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)

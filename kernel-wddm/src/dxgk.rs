@@ -2578,7 +2578,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
                 out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
                 // +0x10: Flags = GpuMmuSupported (0x2) | MovePagingSupported (0x4) | MultiEngineAware (0x8) = 0xE (stock 0x141952688)
-                out[0x10..0x14].copy_from_slice(&0x2u32.to_le_bytes());
+                out[0x10..0x14].copy_from_slice(&0x0eu32.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -2715,15 +2715,190 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::SUCCESS.raw()
             }
         }
+        Some(QueryAdapterInfoType::PowerComponentInfo) => NtStatus::INVALID_PARAMETER.raw(),
+        Some(QueryAdapterInfoType::HistoryBufferPrecision) => {
+            if q.output_data.is_null() || q.output_data_size < 4 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let count = (q.output_data_size as usize) / 4;
+                let out =
+                    unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u32>(), count) };
+                for slot in out.iter_mut() {
+                    *slot = 64; // 64-bit GPU PTIMER timestamp precision (stock 0x141954240)
+                }
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::SegmentMemoryState) => {
+            if q.output_data.is_null() || q.output_data_size < 0x10 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                // Stock 0x141955e90: zero unusable memory ranges.
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(
+            QueryAdapterInfoType::IntegratedDisplayDescriptor
+            | QueryAdapterInfoType::DisplayIdDescriptor
+            | QueryAdapterInfoType::IntegratedDisplayDescriptor2
+            | QueryAdapterInfoType::QueryTargetGammaCaps,
+        ) => NtStatus::NOT_SUPPORTED.raw(),
+        Some(QueryAdapterInfoType::UefiFramebufferRanges) => {
+            if q.output_data.is_null() || q.output_data_size < 4 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::FramebufferSaveSize) => {
+            if q.output_data.is_null() || q.output_data_size < 8 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                unsafe { *q.output_data.cast::<u64>() = 0 };
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(
+            QueryAdapterInfoType::HardwareReservedRanges
+            | QueryAdapterInfoType::HardwareReservedRanges2,
+        ) => {
+            if q.output_data.is_null() || q.output_data_size < 0x10 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::DeviceTypeCaps) => {
+            if q.output_data.is_null() || q.output_data_size < 4 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                unsafe { *q.output_data.cast::<u32>() = 0 };
+                NtStatus::SUCCESS.raw()
+            }
+        }
         Some(QueryAdapterInfoType::WddmDeviceCaps) => {
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                // Match DXGK_DRIVERCAPS.WDDMVersion (DXGKDDI_WDDMv2_4 = 0x2400).
+                // Match DXGK_DRIVERCAPS.WDDMVersion (DXGKDDI_WDDMv2_6 = 0x2600).
                 unsafe { *q.output_data.cast::<u32>() = 0x2600 };
                 NtStatus::SUCCESS.raw()
             }
         }
+        Some(
+            QueryAdapterInfoType::GpupCaps
+            | QueryAdapterInfoType::ScanoutCaps
+            | QueryAdapterInfoType::IommuCaps
+            | QueryAdapterInfoType::UserModeSubmissionCaps
+            | QueryAdapterInfoType::DirtyBitTrackingCaps,
+        ) => {
+            if q.output_data.is_null() || q.output_data_size == 0 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::PhysicalMemoryCaps) => {
+            if q.output_data.is_null() || q.output_data_size < 8 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                unsafe { *q.output_data.cast::<u64>() = (1u64 << 47) - 1 };
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::NativeFenceCaps) => {
+            if q.output_data.is_null() || q.output_data_size < 4 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                // Stock 0x141952cfc: MonitoredValueStride = 8 bytes.
+                out[0..4].copy_from_slice(&8u32.to_le_bytes());
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::DirtyBitTrackingSegmentCaps) => {
+            // Stock 0x141952cd3: STATUS_NOT_IMPLEMENTED when dirty bit tracking is disabled.
+            NtStatus::NOT_IMPLEMENTED.raw()
+        }
+        Some(QueryAdapterInfoType::QueryPagingBufferInfo) => {
+            if q.output_data.is_null() || q.output_data_size < 8 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                // Stock 0x141952d5f: PagingBufferSize = 0x10000, PrivateDataSize = 0x1190.
+                let out =
+                    unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u32>(), 2) };
+                out[0] = 0x10000;
+                out[1] = 0x1190;
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::QuerySegmentCount) => {
+            if q.output_data.is_null() || q.output_data_size < 2 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                // Stock 0x141952da9: 3 memory segments (VRAM, Aperture, SysMem).
+                unsafe { *q.output_data.cast::<u16>() = 3 };
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::QuerySegment5) => {
+            if q.output_data.is_null() || q.output_data_size == 0 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        q.output_data.cast::<u8>(),
+                        q.output_data_size as usize,
+                    )
+                };
+                out.fill(0);
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::QueryMmuCount) => {
+            if q.output_data.is_null() || q.output_data_size < 2 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                // Stock 0x141952f34: 0 auxiliary MMUs.
+                unsafe { *q.output_data.cast::<u16>() = 0 };
+                NtStatus::SUCCESS.raw()
+            }
+        }
+        Some(QueryAdapterInfoType::QueryMmus) => NtStatus::SUCCESS.raw(),
         _ => NtStatus::NOT_SUPPORTED.raw(),
     };
     if q.r#type != 24 && q.r#type != 25 {
