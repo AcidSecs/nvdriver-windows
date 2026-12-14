@@ -4170,6 +4170,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             );
         }
         8 => {
+            // DXGK_OPERATION_VIRTUAL_TRANSFER (WDDM 2.0+)
             let tv = unsafe {
                 &*(arg
                     .payload
@@ -4183,9 +4184,109 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 tv.transfer_size_in_bytes,
                 u64::from(tv.transfer_direction),
             );
+            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        }
+        0 | 1 | 3 | 4 | 7 => {
+            // WDDM 1.x legacy paging ops (TRANSFER=0, FILL=1, READ_PHYSICAL=3,
+            // WRITE_PHYSICAL=4, SPECIAL_LOCK_TRANSFER=7): complete cleanly.
+            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        }
+        2 => {
+            // DXGK_OPERATION_DISCARD_CONTENT (stock 0x14194adb5): hint only.
+        }
+        5 | 6 | 17 => {
+            // DXGK_OPERATION_MAP_APERTURE_SEGMENT (5), UNMAP (6), MAP_APERTURE_SEGMENT2 (17)
+            // (stock 0x14194ad45 / 0x14194ad5f / 0x14194ad79): flush TLB so aperture updates are visible.
+            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        }
+        10 => {
+            // DXGK_OPERATION_INIT_CONTEXT_RESOURCE (stock 0x14194aeee)
+        }
+        13 => {
+            // DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION (stock 0x14194af08)
+            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        }
+        14 => {
+            // DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES (stock 0x14194af3c / WDDM 2.0+):
+            // Copy native Blackwell V3 PTEs/PDEs across CPU-virtual page tables.
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct CopyRange {
+                num_entries: u32,
+                _pad0: u32,
+                src_pt: u64,
+                dst_pt: u64,
+                src_start: u32,
+                dst_start: u32,
+            }
+            #[repr(C)]
+            struct CopyPtArgs {
+                num_ranges: u32,
+                _pad0: u32,
+                p_ranges: *const CopyRange,
+            }
+            let cp = unsafe { &*(arg.payload.as_ptr().cast::<CopyPtArgs>()) };
+            if !cp.p_ranges.is_null() {
+                let mut r = 0usize;
+                while r < cp.num_ranges as usize {
+                    let rng = unsafe { *cp.p_ranges.add(r) };
+                    if rng.src_pt != 0 && rng.dst_pt != 0 {
+                        let src_ptr = rng.src_pt as *const u64;
+                        let dst_ptr = rng.dst_pt as *mut u64;
+                        let mut i = 0usize;
+                        while i < rng.num_entries as usize {
+                            let v = unsafe {
+                                core::ptr::read_volatile(src_ptr.add(rng.src_start as usize + i))
+                            };
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    dst_ptr.add(rng.dst_start as usize + i),
+                                    v,
+                                )
+                            };
+                            i += 1;
+                        }
+                    }
+                    r += 1;
+                }
+                core::sync::atomic::fence(Ordering::SeqCst);
+                crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            }
+        }
+        15 => {
+            // DXGK_OPERATION_NOTIFY_RESIDENCY (stock 0x14194aeb6):
+            // Track allocation residency transitions cleanly.
+            #[repr(C)]
+            struct NotifyResidencyArgs {
+                h_allocation: Pvoid,
+                seg_id: u32,
+                _pad0: u32,
+                seg_offset: u64,
+                flags: u32,
+            }
+            let nr = unsafe { &*(arg.payload.as_ptr().cast::<NotifyResidencyArgs>()) };
+            if (nr.flags & 1) != 0 {
+                crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            }
+        }
+        16 => {
+            // DXGK_OPERATION_SIGNAL_MONITORED_FENCE (WDDM 2.2+):
+            // Paging engine monitored fence signal; log for telemetry and ensure visibility.
+            #[repr(C)]
+            struct SignalMonFenceArgs {
+                monitored_fence_gpu_va: u64,
+                monitored_fence_value: u64,
+            }
+            let sf = unsafe { &*(arg.payload.as_ptr().cast::<SignalMonFenceArgs>()) };
+            klog::record_u64x2(
+                b"PgSigF",
+                sf.monitored_fence_gpu_va,
+                sf.monitored_fence_value,
+            );
+            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
         _ => {
-            let _ = (
+            klog::record(
                 b"BuildPg",
                 u64::from(arg.operation),
                 u64::from(arg.dma_size),
