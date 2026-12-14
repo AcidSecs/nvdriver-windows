@@ -887,13 +887,16 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_set_power_state:
         Option<unsafe extern "system" fn(Pvoid, u32, u32, u32) -> NtStatusRaw>,
     /// `+0x060` (slot 12): `DxgkDdiNotifyAcpiEvent`
-    pub _reserved_60: Pvoid,
+    pub dxgk_ddi_notify_acpi_event: Option<
+        unsafe extern "system" fn(Pvoid, u32, u32, Pvoid, Pvoid, u32, *mut u32) -> NtStatusRaw,
+    >,
     /// `+0x068` (slot 13): `DxgkDdiResetDevice` (non-paged)
     pub dxgk_ddi_reset_device: Option<unsafe extern "system" fn(Pvoid)>,
     /// `+0x070` (slot 14): `DxgkDdiUnload`
     pub dxgk_ddi_unload: Option<unsafe extern "system" fn()>,
     /// `+0x078..+0x080`: `QueryInterface`, `ControlEtwLogging` (2 slots)
-    pub _reserved_78_88: [Pvoid; 2],
+    pub dxgk_ddi_query_interface: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub dxgk_ddi_control_etw_logging: Option<unsafe extern "system" fn(u8, u32, u8)>,
     /// `+0x088` (slot 17): `DxgkDdiQueryAdapterInfo` (`0x141890db0`)
     pub dxgk_ddi_query_adapter_info:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgQueryAdapterInfo) -> NtStatusRaw>,
@@ -978,7 +981,7 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_get_scan_line:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgGetScanLine) -> NtStatusRaw>,
     /// `+0x178` (slot 47): `DxgkDdiStopCapture`
-    pub _reserved_178: Pvoid,
+    pub dxgk_ddi_stop_capture: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x180` (slot 48): `DxgkDdiControlInterrupt`
     pub dxgk_ddi_control_interrupt:
         Option<unsafe extern "system" fn(Pvoid, u32, u8) -> NtStatusRaw>,
@@ -1047,7 +1050,9 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_calibrate_gpu_clock:
         Option<unsafe extern "system" fn(Pvoid, u32, u32, Pvoid) -> NtStatusRaw>,
     /// `+0x2c0..+0x2c8`: `FormatHistoryBuffer`, `RenderGdi` (2 slots)
-    pub _reserved_2c0_2d0: [Pvoid; 2],
+    pub dxgk_ddi_format_history_buffer:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub _reserved_2c8: Pvoid,
     /// `+0x2d0` (slot 90): `DxgkDdiSubmitCommandVirtual` (non-paged)
     pub dxgk_ddi_submit_command_virtual:
         Option<unsafe extern "system" fn(Pvoid, *const DxgkArgSubmitCommandVirtual) -> NtStatusRaw>,
@@ -1075,13 +1080,22 @@ pub struct DriverInitializationData {
     /// `+0x330` (slot 102): `DxgkDdiSetStablePowerState` (mandatory in WDDM 2.0+)
     pub dxgk_ddi_set_stable_power_state: Option<unsafe extern "system" fn(Pvoid, Pvoid)>,
     /// `+0x338..+0x340`: `SetVideoProtectedRegion`, `CheckMultiPlaneOverlaySupport3` (2 slots)
-    pub _reserved_338_348: [Pvoid; 2],
+    pub dxgk_ddi_set_video_protected_region:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub dxgk_ddi_check_multi_plane_overlay_support3:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x348` (slot 105): `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3` (non-paged)
     pub dxgk_ddi_set_vid_pn_source_address_mpo3: Option<
         unsafe extern "system" fn(Pvoid, *mut DxgkArgSetVidPnSourceAddressMpo3) -> NtStatusRaw,
     >,
     /// `+0x350..+0x368`: WDDM 2.1 slots (4 slots)
-    pub _reserved_350_370: [Pvoid; 4],
+    pub dxgk_ddi_post_multi_plane_overlay_present:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub _reserved_358: Pvoid,
+    pub dxgk_ddi_create_periodic_frame_notification:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub dxgk_ddi_destroy_periodic_frame_notification:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x370` (slot 110): `DxgkDdiCreateHwContext`
     pub dxgk_ddi_create_hw_context: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x378` (slot 111): `DxgkDdiDestroyHwContext`
@@ -1125,7 +1139,14 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_exchange_pre_start_info:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x3f8..+0x478`: Remaining WDDM 2.2??????????????????2.4 slots (17 slots)
-    pub _reserved_3f8_480: [Pvoid; 17],
+    pub _reserved_3f8_450: [Pvoid; 11],
+    pub dxgk_ddi_collect_diagnostic_info:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub dxgk_ddi_get_multi_plane_overlay_caps:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub dxgk_ddi_get_post_composition_caps:
+        Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub _reserved_468_480: [Pvoid; 3],
     /// `+0x480` (slot 144): `DxgkDdiSignalMonitoredFence` (WDK `dispmprt.h`, non-paged)
     pub dxgk_ddi_signal_monitored_fence:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgSignalMonitoredFence) -> NtStatusRaw>,
@@ -1419,6 +1440,24 @@ impl DriverInitializationData {
             table.dxgk_ddi_signal_monitored_fence = Some(dxgk_ddi_signal_monitored_fence);
             table.dxgk_ddi_present_to_hw_queue = Some(dxgk_ddi_present_to_hw_queue);
             table.dxgk_ddi_control_interrupt3 = Some(dxgk_ddi_control_interrupt3);
+            table.dxgk_ddi_notify_acpi_event = Some(dxgk_ddi_notify_acpi_event);
+            table.dxgk_ddi_query_interface = Some(dxgk_ddi_query_interface);
+            table.dxgk_ddi_control_etw_logging = Some(dxgk_ddi_control_etw_logging);
+            table.dxgk_ddi_stop_capture = Some(dxgk_ddi_stop_capture);
+            table.dxgk_ddi_format_history_buffer = Some(dxgk_ddi_format_history_buffer);
+            table.dxgk_ddi_set_video_protected_region = Some(dxgk_ddi_set_video_protected_region);
+            table.dxgk_ddi_check_multi_plane_overlay_support3 =
+                Some(dxgk_ddi_check_multi_plane_overlay_support3);
+            table.dxgk_ddi_post_multi_plane_overlay_present =
+                Some(dxgk_ddi_post_multi_plane_overlay_present);
+            table.dxgk_ddi_create_periodic_frame_notification =
+                Some(dxgk_ddi_create_periodic_frame_notification);
+            table.dxgk_ddi_destroy_periodic_frame_notification =
+                Some(dxgk_ddi_destroy_periodic_frame_notification);
+            table.dxgk_ddi_collect_diagnostic_info = Some(dxgk_ddi_collect_diagnostic_info);
+            table.dxgk_ddi_get_multi_plane_overlay_caps =
+                Some(dxgk_ddi_get_multi_plane_overlay_caps);
+            table.dxgk_ddi_get_post_composition_caps = Some(dxgk_ddi_get_post_composition_caps);
         }
     }
 }
@@ -5497,3 +5536,115 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
 }
 
 unsafe extern "system" fn dxgk_ddi_set_stable_power_state(_adapter: Pvoid, _args: Pvoid) {}
+
+unsafe extern "system" fn dxgk_ddi_notify_acpi_event(
+    _adapter: Pvoid,
+    _event_type: u32,
+    _event: u32,
+    _argument: Pvoid,
+    _acpi_flags: Pvoid,
+    _size: u32,
+    out_flags: *mut u32,
+) -> NtStatusRaw {
+    if !out_flags.is_null() {
+        unsafe { *out_flags = 0 };
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_query_interface(
+    _adapter: Pvoid,
+    _query_interface: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::NOT_SUPPORTED.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_control_etw_logging(_enable: u8, _flags: u32, _level: u8) {}
+
+unsafe extern "system" fn dxgk_ddi_stop_capture(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_format_history_buffer(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_set_video_protected_region(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::NOT_SUPPORTED.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_check_multi_plane_overlay_support3(
+    _adapter: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe { *args.cast::<u8>().add(0x20).cast::<u32>() = 0 };
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_post_multi_plane_overlay_present(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_create_periodic_frame_notification(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::NOT_SUPPORTED.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_destroy_periodic_frame_notification(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_collect_diagnostic_info(
+    _adapter: Pvoid,
+    _args: Pvoid,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_get_multi_plane_overlay_caps(
+    _adapter: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let w = args.cast::<u32>();
+    unsafe {
+        *w.add(1) = 1;
+        *w.add(2) = 1;
+        *w.add(3) = 0;
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn dxgk_ddi_get_post_composition_caps(
+    _adapter: Pvoid,
+    args: Pvoid,
+) -> NtStatusRaw {
+    if args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let w = args.cast::<u32>();
+    unsafe {
+        *w.add(1) = 0x3f80_0000;
+        *w.add(2) = 0x3f80_0000;
+    }
+    NtStatus::SUCCESS.raw()
+}
