@@ -417,20 +417,58 @@ pub fn encode_pde_v2(child_pa: u64, aperture: Aperture, volatile: bool) -> Resul
     Ok(addr | (ap << 1) | ((volatile as u64) << 3))
 }
 
-/// Encodes a GMMU Ver2 16-byte dual `PDE0` (`[lo = BIG 64K, hi = SMALL 4K]`). Only the small half is
-/// supported (`small_half_pde_pascal`: the upper 64 bits use the single-PDE layout); `big` must be `None`.
+/// Encodes a GMMU Ver2 16-byte dual `PDE0` (`[lo = BIG 64K, hi = SMALL 4K]`, `gp100/dev_mmu.h`
+/// `NV_MMU_VER2_DUAL_PDE_*`). The upper 64 bits use the single-PDE layout. The big half has the aperture in
+/// bits `2:1`, `VOL` in bit `3` and the table address, in units of 256 B, from bit `4`. An absent half is
+/// invalid; with both present the GMMU uses the 4 KiB table where the 64 KiB PTE is zero.
 pub fn encode_dual_pde0_v2(
     big: Option<(u64, Aperture, bool)>,
     small: Option<(u64, Aperture, bool)>,
 ) -> Result<[u64; 2], Error> {
-    if big.is_some() {
-        return Err(Error::UnsupportedFlags);
-    }
+    let lo = match big {
+        Some((pa, ap, vol)) => {
+            if pa & 0xff != 0 {
+                return Err(Error::Alignment);
+            }
+            // ADDRESS_BIG_VID is bits 32:4, ADDRESS_BIG_SYS bits 53:4.
+            let (ap_bits, units) = match ap {
+                Aperture::Video => (1u64, 1u64 << 29),
+                Aperture::SystemCoherent => (2, 1 << 50),
+                Aperture::SystemNonCoherent => (3, 1 << 50),
+                Aperture::Peer(_) => return Err(Error::InvalidAperture),
+            };
+            if pa >> 8 >= units {
+                return Err(Error::AddressWidth);
+            }
+            ((pa >> 8) << 4) | (ap_bits << 1) | (u64::from(vol) << 3)
+        }
+        None => V2_PDE_INVALID,
+    };
     let hi = match small {
         Some((pa, ap, vol)) => encode_pde_v2(pa, ap, vol)?,
         None => V2_PDE_INVALID,
     };
-    Ok([V2_PDE_INVALID, hi])
+    Ok([lo, hi])
+}
+
+/// Entries in one WDDM leaf page table: 512 x 4 KiB pages or 32 x 64 KiB pages, both covering the
+/// 2 MiB of one `PDE0`.
+pub const fn wddm_leaf_entries(use_64k_pages: bool) -> usize {
+    if use_64k_pages {
+        32
+    } else {
+        512
+    }
+}
+
+/// Alignment and size granule of a new allocation: 64 KiB for one that may live in VRAM and is at
+/// least that big (VidMm maps it with 64 KiB pages only when both are multiples of 64 KiB), else 4 KiB.
+pub const fn wddm_allocation_alignment(size: u64, may_use_vram: bool) -> u64 {
+    if may_use_vram && size >= 0x1_0000 {
+        0x1_0000
+    } else {
+        0x1000
+    }
 }
 
 /// Encodes a GMMU Ver2 (Ampere) 4 KiB leaf PTE with explicit 8-bit `kind` in bits 63:56
@@ -571,6 +609,42 @@ impl VaSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ver2_dual_pde0_big_half() {
+        // Big table in VRAM: aperture 1, address >> 8 from bit 4; the small half is unchanged.
+        let small = Some((0x1234_5000, Aperture::Video, false));
+        let [lo, hi] =
+            encode_dual_pde0_v2(Some((0x0abc_d000, Aperture::Video, false)), small).unwrap();
+        assert_eq!(lo, (0x0abc_d000 >> 4) | (1 << 1));
+        assert_eq!(
+            hi,
+            encode_pde_v2(0x1234_5000, Aperture::Video, false).unwrap()
+        );
+        // Coherent system memory, volatile.
+        let sys = Some((0x4_b000_1000, Aperture::SystemCoherent, true));
+        assert_eq!(
+            encode_dual_pde0_v2(sys, None),
+            Ok([(0x4_b000_1000 >> 4) | (2 << 1) | (1 << 3), V2_PDE_INVALID])
+        );
+        assert_eq!(encode_dual_pde0_v2(None, None), Ok([V2_PDE_INVALID; 2]));
+        let odd = Some((0x80, Aperture::Video, false));
+        assert_eq!(encode_dual_pde0_v2(odd, None), Err(Error::Alignment));
+        let far = Some((1u64 << 37, Aperture::Video, false));
+        assert_eq!(encode_dual_pde0_v2(far, None), Err(Error::AddressWidth));
+    }
+
+    #[test]
+    fn wddm_64k_page_rules() {
+        // Both leaf tables span the 2 MiB of one PDE0.
+        assert_eq!(
+            wddm_leaf_entries(true) << 16,
+            wddm_leaf_entries(false) << 12
+        );
+        assert_eq!(wddm_allocation_alignment(0xffff, true), 0x1000);
+        assert_eq!(wddm_allocation_alignment(0x1_0000, true), 0x1_0000);
+        assert_eq!(wddm_allocation_alignment(0x1_0000, false), 0x1000);
+    }
 
     #[test]
     fn v2_encoders_match_linux_pascal_layout() {

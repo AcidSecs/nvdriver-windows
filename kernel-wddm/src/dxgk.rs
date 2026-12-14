@@ -162,7 +162,7 @@ use nv_win_core::gpu::pci_cfg;
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::gpu::ProbedIdentity;
-use nv_win_core::mmu::{Aperture, Protection, Pte};
+use nv_win_core::mmu::{wddm_allocation_alignment, wddm_leaf_entries, Aperture, Protection, Pte};
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4_at,
@@ -2951,6 +2951,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 ctx.vram_segment_size,
                                 s0,
                             );
+                            if crate::hw_exec::is_ampere() {
+                                s0[1] |= 0x08; // Use64KBPages (0x800)
+                            }
                             let s1 = unsafe {
                                 core::slice::from_raw_parts_mut(desc_ptr.add(stride), stride)
                             };
@@ -2971,11 +2974,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 };
                                 s2.fill(0);
                                 // LocalBudgetGroup (0x80000) only: VRAM the CPU cannot reach through BAR1.
-                                s2[0x00..0x04].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+                                // Use64KBPages (0x800), also set on segment 0 below.
+                                s2[0x00..0x04].copy_from_slice(&0x0008_0800u32.to_le_bytes());
                                 s2[0x08..0x10].copy_from_slice(&b3.to_le_bytes());
                                 s2[0x10..0x18].copy_from_slice(&n3.to_le_bytes());
                                 VRAM_SEG3_BASE.store(b3, Ordering::Relaxed);
-                                klog::record(b"G10seg2", 0x0008_0000, n3, b3, 0);
+                                klog::record(b"G10seg2", 0x0008_0800, n3, b3, 0);
                             }
                             for (tag, sd) in
                                 [(b"G10seg0".as_slice(), &*s0), (b"G10seg1".as_slice(), &*s1)]
@@ -3011,7 +3015,15 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 match fill_gpu_mmu_caps(ctx.adapter.identity, out) {
-                    Ok(()) => NtStatus::SUCCESS.raw(),
+                    Ok(()) => {
+                        if crate::hw_exec::is_ampere() {
+                            // GA10x: 64 KiB pages for VRAM. DualPteSupported (bit 7), and the 64 KiB leaf table
+                            // (32 entries) as a whole 4 KiB page so its address is a page number.
+                            out[0x00] |= 0x80;
+                            out[0x0c..0x10].copy_from_slice(&0x1000u32.to_le_bytes());
+                        }
+                        NtStatus::SUCCESS.raw()
+                    }
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
             }
@@ -3441,8 +3453,11 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             (*w)._pad = 0;
             (*w).size = alloc_size;
         }
-        info.alignment = 0x1000;
-        info.size = alloc_size as usize;
+        // GA10x: VRAM allocations of 64 KiB or more get 64 KiB alignment and size, for 64 KiB pages.
+        let align =
+            wddm_allocation_alignment(alloc_size, !sysmem_only && crate::hw_exec::is_ampere());
+        info.alignment = align as u32;
+        info.size = ((alloc_size + align - 1) & !(align - 1)) as usize;
         info.pitch_aligned_size = 0;
         info.hinted_bank = 0;
         if (arg.flags & 0x04) != 0 {
@@ -4987,6 +5002,22 @@ unsafe fn paging_emit(
     Ok(())
 }
 
+/// Counts the 64 KiB PTEs VidMm hands over. Klog "Pt64" for the first 8: VA of the update, physical address,
+/// index; "Pt64Err" (first 8) for a page that is not 64 KiB aligned, which is written as invalid.
+fn note_64k_pte(first_va: u64, pa: u64, idx: usize) {
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    static BAD: AtomicU32 = AtomicU32::new(0);
+    let n = SEEN.load(Ordering::Relaxed);
+    if n < 8 {
+        SEEN.store(n + 1, Ordering::Relaxed);
+        klog::record(b"Pt64", first_va, pa, idx as u64, 0);
+    }
+    if pa & 0xffff != 0 && BAD.load(Ordering::Relaxed) < 8 {
+        BAD.fetch_add(1, Ordering::Relaxed);
+        klog::record(b"Pt64Err", first_va, pa, idx as u64, 0);
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     miniport_device_context: Pvoid,
     args: Pvoid,
@@ -5007,6 +5038,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             };
             let pt_cpu = upd.page_table_address_lo as *mut u8;
             let repeat = (upd.flags & 1) != 0;
+            // Use64KBPages (bit 3): a level-0 update of a 64 KiB page table (GA10x only, see GpuMmuCaps).
+            let use_64k = (upd.flags & 8) != 0;
             if upd.update_mode == 0 && !pt_cpu.is_null() && !upd.p_page_table_entries.is_null() {
                 let count = upd.num_page_table_entries as usize;
                 let start = upd.start_index as usize;
@@ -5043,8 +5076,11 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                         }
                     }
                     match upd.page_table_level {
-                        0 if idx < 512 => {
-                            let val = if valid {
+                        0 if idx < wddm_leaf_entries(use_64k) => {
+                            if valid && use_64k {
+                                note_64k_pte(upd.first_pte_virtual_address, pa, idx);
+                            }
+                            let val = if valid && !(use_64k && pa & 0xffff != 0) {
                                 crate::hw_exec::mmu_pte_kind(
                                     Pte {
                                         address: pa,
@@ -5068,12 +5104,29 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                             };
                         }
                         1 if idx < 256 => {
-                            let [lo, hi] = if valid {
-                                crate::hw_exec::mmu_dual_pde0(None, Some((pa, ap, !cached)))
-                                    .unwrap_or([crate::hw_exec::mmu_pde_invalid(); 2])
+                            // The 64 KiB page table comes in its own list (DualPteSupported).
+                            let big = if upd.p_page_table_entries_64kb.is_null()
+                                || !crate::hw_exec::is_ampere()
+                            {
+                                None
                             } else {
-                                [crate::hw_exec::mmu_pde_invalid(); 2]
+                                let b = unsafe {
+                                    *upd.p_page_table_entries_64kb
+                                        .add(if repeat { 0 } else { i })
+                                };
+                                let seg = ((b.flags >> 5) & 0x1f) as u32;
+                                let vram = is_vram_segment(seg);
+                                let ap = if vram {
+                                    Aperture::Video
+                                } else {
+                                    Aperture::SystemCoherent
+                                };
+                                ((b.flags & 3) == 1)
+                                    .then(|| (seg_to_gpu_pa(seg, b.page_address << 12), ap, !vram))
                             };
+                            let small = valid.then_some((pa, ap, !cached));
+                            let [lo, hi] = crate::hw_exec::mmu_dual_pde0(big, small)
+                                .unwrap_or([crate::hw_exec::mmu_pde_invalid(); 2]);
                             unsafe {
                                 let dst = pt_cpu.cast::<u64>().add(idx * 2);
                                 core::ptr::write_volatile(dst, lo);
@@ -5100,7 +5153,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     }
                     i += 1;
                 }
-                if upd.page_table_level == 0 {
+                if upd.page_table_level == 0 && !use_64k {
                     // Shadow paging-process PTEs so VIRTUAL_FILL can find the VRAM behind them.
                     let _ = unsafe {
                         crate::paging_fill::note_leaf_update(
