@@ -2572,7 +2572,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 out[0x02..0x04].copy_from_slice(&2u16.to_le_bytes());
                 // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
                 out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
-                // +0x10: Flags = GpuMmuSupported (bit 1 = 0x2)
+                // +0x10: Flags = GpuMmuSupported (0x2) | MovePagingSupported (0x4) | MultiEngineAware (0x8) = 0xE (stock 0x141952688)
                 out[0x10..0x14].copy_from_slice(&0x2u32.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
@@ -2581,7 +2581,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                unsafe { *q.output_data.cast::<u32>() = 0 };
+                unsafe { *q.output_data.cast::<u32>() = 0x2 }; // VirtualModeSupport
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -2715,7 +2715,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
                 // Match DXGK_DRIVERCAPS.WDDMVersion (DXGKDDI_WDDMv2_4 = 0x2400).
-                unsafe { *q.output_data.cast::<u32>() = 0x2400 };
+                unsafe { *q.output_data.cast::<u32>() = 0x2600 };
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -2907,7 +2907,8 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             (*w)._pad = 0;
             (*w).size = alloc_size;
         }
-        let is_cross_adapter = (arg.flags & 0x04) != 0;
+        let is_cross_adapter =
+            (arg.flags & 0x04) != 0 || (sysmem_only && !existing_sysmem && (arg.flags & 1) != 0);
         if is_cross_adapter {
             let ca_size = (alloc_size + 0xffff) & !0xffff;
             info.alignment = 0x10000;
@@ -2918,7 +2919,7 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             info.supported_read_segment_set = 2;
             info.supported_write_segment_set = 2;
             info.eviction_segment_set = 0;
-            info.flags = 0x0100_0005; // CrossAdapter (bit 24) | Cached | CpuVisible
+            info.flags = 0x0000_0000; // CrossAdapter aperture resource (no CpuVisible, no reserved bits)
         } else {
             info.alignment = 0x1000;
             info.size = alloc_size as usize;
@@ -3718,11 +3719,12 @@ unsafe extern "system" fn dxgk_ddi_signal_monitored_fence(
 
 unsafe extern "system" fn dxgk_ddi_get_standard_allocation_driver_data(
     miniport_device_context: Pvoid,
-    _args: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
+
     NtStatus::SUCCESS.raw()
 }
 
@@ -3761,7 +3763,9 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         let _ = ctx.wddm_state.destroy_context(handle);
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
+    let is_gdi = (arg.flags & 0x2) != 0;
     let is_va = (arg.flags & 0x4) != 0;
+    let needs_dma_buf = !is_va || is_gdi;
     unsafe {
         let w = raw.cast::<WddmContextWrapper>();
         (*w).adapter = dev.adapter;
@@ -3784,10 +3788,10 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             }
         }
         arg.context_info = DxgkContextInfo {
-            dma_buffer_size: if is_va { 0 } else { 0x10000 },
-            dma_buffer_segment_set: 0,
+            dma_buffer_size: if needs_dma_buf { 0x10000 } else { 0 },
+            dma_buffer_segment_set: if needs_dma_buf { 2 } else { 0 },
             dma_buffer_private_data_size: 0x4000,
-            allocation_list_size: if is_va { 0 } else { 0x200 },
+            allocation_list_size: if needs_dma_buf { 0x200 } else { 0 },
             patch_location_list_size: 0,
             reserved: 0,
             caps: 1, // NoPatchingRequired
@@ -4680,8 +4684,12 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
                     unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
                 }
                 ch.notified_fence.store(sub, Ordering::Release);
-                let eng = ch.engine_ordinal.load(Ordering::Acquire);
-                unsafe { notify_dma_completed_sync(ctx, sub, ch.node_ordinal, eng) };
+                // Per WDK DxgkDdiResetFromTimeout: VidSch has already discarded in-flight packets,
+                // so never call DxgkCbNotifyInterrupt(DMA_COMPLETED) here (causes 0x119 Arg1=1).
+                if (ch.node_ordinal as usize) < 8 {
+                    LAST_NOTIFIED_NODE_FENCE[ch.node_ordinal as usize]
+                        .fetch_max(sub, Ordering::AcqRel);
+                }
             }
         }
     }
@@ -5002,11 +5010,13 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
     let hi = u64::from(ctx.bar0_map.read32(0x9410));
     let lo = u64::from(ctx.bar0_map.read32(0x9400));
     let gpu_ns = (hi << 32) | lo;
-    let out = unsafe { core::slice::from_raw_parts_mut(clock_calibration.cast::<u8>(), 24) };
-    // DXGKARG_CALIBRATEGPUCLOCK: +0x00 GpuClockCounter, +0x08 CpuClockCounter, +0x10 Flags
-    out[0..8].copy_from_slice(&gpu_ns.to_le_bytes());
+    let cpu_qpc = unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) } as u64;
+    let out = unsafe { core::slice::from_raw_parts_mut(clock_calibration.cast::<u8>(), 28) };
+    // DXGK_GPUCLOCKDATA (d3dkmdt.h): +0x00 GpuFrequency, +0x08 GpuClockCounter, +0x10 CpuClockCounter, +0x18 Flags
+    out[0..8].copy_from_slice(&1_000_000_000u64.to_le_bytes());
     out[8..16].copy_from_slice(&gpu_ns.to_le_bytes());
-    out[16..24].copy_from_slice(&0u64.to_le_bytes());
+    out[16..24].copy_from_slice(&cpu_qpc.to_le_bytes());
+    out[24..28].copy_from_slice(&0u32.to_le_bytes());
     NtStatus::SUCCESS.raw()
 }
 

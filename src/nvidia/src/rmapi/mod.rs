@@ -1750,10 +1750,10 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (FlipOnVSyncMmIo bit 1 = 0x2)
     out[0x038..0x03C].copy_from_slice(&1u32.to_le_bytes());
     out[0x03C..0x040].copy_from_slice(&0x2u32.to_le_bytes());
-    // +0x040: SchedulingCaps (MultiEngineAware|PreemptionAware|NoDmaPatching|CancelCommandAware = 0x1d)
+    // +0x040: SchedulingCaps (matches stock nvlddmkm.sys 0x14195125d = 0x4f)
     out[0x040..0x044].copy_from_slice(&0x1du32.to_le_bytes());
-    // +0x044: MemoryManagementCaps (DedicatedPagingEngine bit 1 | VirtualAddressingSupported bit 5 | GpuMmuSupported bit 6 = 0x62)
-    out[0x044..0x048].copy_from_slice(&0x0000_0066u32.to_le_bytes());
+    // +0x044: MemoryManagementCaps (OutOfOrderLock|DedicatedPaging|Paging|CrossAdapter|VA|GpuMmu|CrossAdapterTexture = 0x77)
+    out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
     out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
     // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 6 (3D, Copy, Paging, Compute, VideoDecode, VideoEncode)
@@ -1766,13 +1766,22 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
         out[0x210..0x214].copy_from_slice(&100u32.to_le_bytes());
         out[0x214..0x218].copy_from_slice(&100u32.to_le_bytes());
     }
-    if out.len() >= 0x219 {
-        // +0x218: SupportNonVGA = TRUE (secondary GPU alongside VirtIO fallback display)
+    if out.len() >= 0x220 {
+        // Matches stock nvlddmkm.sys 0x1419516f4..0x14195178b:
+        // +0x218 SupportNonVGA, +0x219 SupportSmoothRotation, +0x21a SupportPerEngineTDR,
+        // +0x21b SupportDirectFlip, +0x21d SupportRuntimePowerManagement, +0x21f HybridDiscrete
         out[0x218] = 1;
+        out[0x219] = 1;
+        out[0x21b] = 1;
+        out[0x21f] = 1;
     }
     if out.len() >= 0x239 {
         // +0x238: SupportSurpriseRemoval = TRUE
         out[0x238] = 1;
+    }
+    if out.len() >= 0x244 {
+        // +0x240: MiscCaps = SupportContextlessPresent (0x1) | NoHybridDiscreteDListDllSupport (0x20)
+        out[0x240..0x244].copy_from_slice(&0x1u32.to_le_bytes());
     }
     Ok(())
 }
@@ -3122,7 +3131,7 @@ mod tests {
         fill_driver_caps_baseline(&mut caps_raw).unwrap();
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
-            0x66
+            0x77
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),

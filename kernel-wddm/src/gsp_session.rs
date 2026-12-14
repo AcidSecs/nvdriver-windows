@@ -58,10 +58,12 @@ const NV_USABLE_FB_SIZE_IN_MB: u32 = 0x0011_83a4;
 /// and a bounded timestamp spin-wait at `>= DISPATCH_LEVEL`.
 #[inline(never)]
 fn sleep_us(us: u64) {
-    if crate::sync::SpinLock::at_or_above_dpc() {
-        let dl = now_us().saturating_add(us.min(100));
-        while now_us() < dl {
-            core::hint::spin_loop();
+    if us <= 500 || crate::sync::SpinLock::at_or_above_dpc() {
+        let mut rem = us.min(500) as u32;
+        while rem > 0 {
+            let step = rem.min(50);
+            unsafe { crate::nt::KeStallExecutionProcessor(step) };
+            rem -= step;
         }
         return;
     }
@@ -338,11 +340,17 @@ impl GspRuntimeSession {
         timeout_us: u64,
     ) -> Result<Option<Msg620>, NvStatus> {
         let deadline = now_us().saturating_add(timeout_us);
+        let mut spun_us = 0u32;
         while self.msgq_used(bar0) == 0 {
-            if now_us() >= deadline {
-                return Ok(None);
+            if spun_us < 2_000 {
+                unsafe { crate::nt::KeStallExecutionProcessor(5) };
+                spun_us += 5;
+            } else {
+                if now_us() >= deadline {
+                    return Ok(None);
+                }
+                sleep_us(1000);
             }
-            sleep_us(1000);
         }
 
         let q = self.queues;

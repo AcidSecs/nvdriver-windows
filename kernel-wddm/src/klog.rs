@@ -64,8 +64,12 @@ fn push_hex_u64_locked(buf: &mut KlogBuf, val: u64, digits: usize) {
 /// Appends one tagged event line: `<tag> a=0x... b=0x... c=0x... d=0x...\n`.
 #[inline(never)]
 pub fn record(tag: &[u8], a: u64, b: u64, c: u64, d: u64) {
+    let ms =
+        (unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) } as u64) / 10_000;
     let _g = unsafe { KLOG_LOCK.lock_raise_to_dpc() };
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(KLOG) };
+    push_hex_u64_locked(buf, ms, 8);
+    push_bytes_locked(buf, b" ");
     push_bytes_locked(buf, tag);
     push_bytes_locked(buf, b" a=");
     push_hex_u64_locked(buf, a, 8);
