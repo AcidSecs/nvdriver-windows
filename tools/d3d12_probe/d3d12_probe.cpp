@@ -7,6 +7,7 @@
 //   6 cs-c:    the same shader on the COMPUTE queue
 //   7 bench:   copy queue / direct queue VRAM copy bandwidth (best of 5, 256 MiB) and dispatch round trip
 //   "d3d11":   D3D11 at the highest feature level: rtv clear, compute shader, VRAM copy bandwidth
+//   "tdr":     hang the GPU with a looping compute shader and report the device removal (TDR test)
 //   "slow": sleep 200 ms after every fence wait (tells work that finishes late from work that never runs)
 // Every wait has a 5 s timeout; a timeout is reported as HANG and the rest is skipped.
 // Build (x64 Native Tools): cl /O2 /EHsc /std:c++17 d3d12_probe.cpp d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib gdi32.lib
@@ -308,6 +309,65 @@ static int run_d3d11(IDXGIAdapter1* nv) {
     return g_fail ? 1 : 0;
 }
 
+// "tdr": hang the GPU on purpose (a D3D11 compute shader that loops for minutes) and report how the device is
+// removed. Run the normal checks afterwards to see the driver recovered without a reboot.
+static int run_tdr(IDXGIAdapter1* nv) {
+    static const char* kHang =
+        "RWStructuredBuffer<uint> o : register(u0);\n"
+        "[numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+        "  uint v = o[id.x];\n"
+        "  [loop] for (uint i = 0; i < 0x7fffffff; i++) { v = v * 1664525u + 1013904223u;"
+        " if (v == 0x12345678u && i == 7u) break; }\n"
+        "  o[id.x] = v; }\n";
+    const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_0};
+    ID3D11Device* d = nullptr;
+    ID3D11DeviceContext* c = nullptr;
+    if (FAILED(D3D11CreateDevice(nv, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, want, 1, D3D11_SDK_VERSION, &d, nullptr, &c)))
+        return 2;
+    ID3DBlob* cs = nullptr;
+    ID3DBlob* err = nullptr;
+    if (FAILED(D3DCompile(kHang, strlen(kHang), "hang", nullptr, nullptr, "main", "cs_5_0", 0, 0, &cs, &err))) {
+        printf("FAIL tdr compile %s\n", err ? (const char*)err->GetBufferPointer() : "");
+        return 2;
+    }
+    ID3D11ComputeShader* sh = nullptr;
+    if (FAILED(d->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &sh))) return 2;
+    D3D11_BUFFER_DESC bd = {65536 * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                            D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+    ID3D11Buffer* b = nullptr;
+    if (FAILED(d->CreateBuffer(&bd, nullptr, &b))) return 2;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_UNKNOWN;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = 65536;
+    ID3D11UnorderedAccessView* uav = nullptr;
+    if (FAILED(d->CreateUnorderedAccessView(b, &ud, &uav))) return 2;
+    c->CSSetShader(sh, nullptr, 0);
+    c->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    c->Dispatch(1024, 1, 1);
+    D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+    ID3D11Query* q = nullptr;
+    d->CreateQuery(&qd, &q);
+    c->End(q);
+    c->Flush();
+    auto t0 = std::chrono::high_resolution_clock::now();
+    BOOL done = FALSE;
+    HRESULT hr = S_FALSE;
+    double s = 0;
+    while (true) {
+        hr = c->GetData(q, &done, sizeof(done), 0);
+        s = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+        if ((hr == S_OK && done) || FAILED(hr) || FAILED(d->GetDeviceRemovedReason()) || s > 30) break;
+        Sleep(10);
+    }
+    printf("tdr: GetData 0x%08lx done %d after %.2f s, removed reason 0x%08lx\n", (unsigned long)hr, done, s,
+           (unsigned long)d->GetDeviceRemovedReason());
+    fflush(stdout);
+    // Expected: DXGI_ERROR_DEVICE_HUNG (0x887a0006) or DEVICE_RESET (0x887a0007) within a few seconds.
+    HRESULT rr = d->GetDeviceRemovedReason();
+    return (rr == (HRESULT)0x887a0006 || rr == (HRESULT)0x887a0007) ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     bool bench = argc > 1 && !strcmp(argv[1], "bench");
     g_slow = argc > 1 && !strcmp(argv[1], "slow");
@@ -329,6 +389,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (argc > 1 && !strcmp(argv[1], "d3d11")) return run_d3d11(nv);
+    if (argc > 1 && !strcmp(argv[1], "tdr")) return run_tdr(nv);
     if (argc > 1 && !strcmp(argv[1], "dump")) {
         DXGI_ADAPTER_DESC1 d;
         nv->GetDesc1(&d);
