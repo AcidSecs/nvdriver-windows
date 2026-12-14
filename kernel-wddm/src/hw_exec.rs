@@ -2135,8 +2135,8 @@ impl HwExecManager {
 
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
-        // Node 4 = second Copy node (D3D12 copy queues, UMD engine type 0x18).
-        let copy_node = node_ordinal == 1 || node_ordinal == 2 || node_ordinal == 4;
+        // Node 4 is a GR channel: dxgkrnl puts D3D12 compute queues there (copy queues land on node 3).
+        let copy_node = node_ordinal == 1 || node_ordinal == 2;
         let engine_type = if copy_node
             && cfg!(feature = "engine-selftest")
             && is_ampere()
@@ -2299,7 +2299,7 @@ impl HwExecManager {
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
         let mut num_siblings: u8 = 0;
-        if node_ordinal == 0 || node_ordinal == 3 {
+        if node_ordinal == 0 || node_ordinal == 3 || node_ordinal == 4 {
             // GA10x: the context buffers go to GSP-RM before the first GR object (upstream `gr_object_alloc`).
             if is_ampere() {
                 let (m_dma, p_dma, m_va, p_va) = unsafe {
@@ -2381,6 +2381,29 @@ impl HwExecManager {
             };
             if matches!(r_2d, Ok(NvStatus::OK)) {
                 twod_h = h_2d;
+            }
+            // GA10x D3D12 copy/compute queues: the UMD also sends copy-class methods on subch 4 (UAV clears, copies).
+            if is_ampere() && (node_ordinal == 3 || node_ordinal == 4) {
+                let h_ce = self.alloc_rm_handle();
+                zero_slice(&mut self.rpc_buf[..0x08]);
+                self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+                self.rpc_buf[0x04..0x08].copy_from_slice(&ENGINE_COPY0.to_le_bytes());
+                let r_ce = gsp.forward_rm_alloc_live(
+                    bar0,
+                    client,
+                    chan_h,
+                    h_ce,
+                    class_copy(),
+                    &mut self.rpc_buf[..0x08],
+                );
+                let s_ce = match r_ce {
+                    Ok(s) => s.0,
+                    Err(e) => e.0,
+                };
+                klog::record(b"HwN3Ce", u64::from(chan_h), u64::from(h_ce), u64::from(s_ce), 0);
+                if matches!(r_ce, Ok(NvStatus::OK)) {
+                    copy_h = h_ce;
+                }
             }
 
             // Do NOT allocate ENGINE_COPY0 (async CE runlist) on a GR0 channel:
@@ -3784,7 +3807,8 @@ impl HwExecManager {
                         }
                         // 2. Evict GR0 context buffers from FECS before freeing main_ctx_dma!
                         if (self.channels[i].node_ordinal == 0
-                            || self.channels[i].node_ordinal == 3)
+                            || self.channels[i].node_ordinal == 3
+                            || self.channels[i].node_ordinal == 4)
                             && self.channels[i].chan_handle != 0
                         {
                             zero_slice(&mut self.rpc_buf[..0x14]);
@@ -4244,6 +4268,7 @@ impl HwExecManager {
         gp_count: u32,
         sub_gp_va: u64,
         sub_gp_count: u32,
+        extra_gp: u64,
         fence_id: u32,
         engine_ordinal: u32,
         bar1_pa: u64,
@@ -4263,6 +4288,11 @@ impl HwExecManager {
             sub_n = k;
         }
         let mut n = unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) };
+        // GA10x copy/compute queues: the submission's epilogue entry (fence releases) runs after the main list.
+        if extra_gp != 0 && n > 0 && n < self.d3d_gp_scratch.len() {
+            self.d3d_gp_scratch[n] = extra_gp;
+            n += 1;
+        }
         {
             // `D3dRd`: node << 32 | fence, GPFIFO VA, count << 32 | entries read, PA/aperture of the VA page.
             static D3DRD_LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -4342,7 +4372,7 @@ impl HwExecManager {
                 }
             }
         }
-        if ((self.channels[ch_idx].node_ordinal == 3 && n >= 1)
+        if (((self.channels[ch_idx].node_ordinal == 3 || self.channels[ch_idx].node_ordinal == 4) && n >= 1)
             || (self.channels[ch_idx].node_ordinal == 0 && n >= 4))
             && n < 255
         {
@@ -4360,10 +4390,13 @@ impl HwExecManager {
                     core::ptr::write_volatile(pb.add(7), 0x0000_0200);
                 }
                 let pb_va = self.channels[ch_idx].fence_pb_va + (slot_off as u64);
+                // Node 4 (D3D12 compute queue) has no 3D on subch 0: only the compute half (16 B).
+                let pro_len = if self.channels[ch_idx].node_ordinal == 4 { 16 } else { 32 };
                 if let Ok(gp_fix) =
-                    GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 32, false)
+                    GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, pro_len, false)
                 {
-                    let ins = if n >= 4 { 3 } else { 0 };
+                    // Node 0: after the UMD's 3 state entries. Copy/compute queues: first (their last entry is the epilogue).
+                    let ins = if n >= 4 && self.channels[ch_idx].node_ordinal == 0 { 3 } else { 0 };
                     let mut idx = n;
                     while idx > ins {
                         self.d3d_gp_scratch[idx] = self.d3d_gp_scratch[idx - 1];

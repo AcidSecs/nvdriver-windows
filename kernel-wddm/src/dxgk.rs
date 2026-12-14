@@ -319,6 +319,9 @@ pub struct PendingD3dSub {
     pub gp_count: u32,
     pub sub_gp_count: u32,
     pub sub_gp_va: u64,
+    /// GA10x D3D12: the submission's epilogue GPFIFO entry (private data [0x170]: fence and sync releases),
+    /// run after the main list; 0 = none.
+    pub extra_gp: u64,
     pub enqueued_us: u64,
 }
 
@@ -333,6 +336,7 @@ impl PendingD3dSub {
             gp_count: 0,
             sub_gp_count: 0,
             sub_gp_va: 0,
+            extra_gp: 0,
             enqueued_us: 0,
         }
     }
@@ -4196,6 +4200,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                             item.gp_count,
                             item.sub_gp_va,
                             item.sub_gp_count,
+                            item.extra_gp,
                             item.fence_id,
                             item.eng_ord,
                             ctx.bar1_pa,
@@ -4467,7 +4472,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         let hw = unsafe { &mut *ctx.hw_exec };
         let gsp = unsafe { &mut *ctx.gsp_session };
         // GA10x: the golden GR context comes before the first GR channel; without it no GR channel is built.
-        let gr_node = ctx_h != 0 && (node_ord == 0 || node_ord == 3);
+        let gr_node = ctx_h != 0 && (node_ord == 0 || node_ord == 3 || node_ord == 4);
         if gr_node && !unsafe { hw.ensure_golden_ctx(gsp, &mut ctx.bar0_map) } {
             klog::record(b"GoldNone", u64::from(ctx_h), u64::from(node_ord), 0, 0);
             return;
@@ -5398,6 +5403,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let mut d3d_gp_count = 0u32;
     let mut d3d_sub_gp_va = 0u64;
     let mut d3d_sub_gp_count = 0u32;
+    let mut d3d_extra_gp = 0u64;
     let umd_priv_sz = if arg.dma_buffer_umd_private_data_size != 0 {
         arg.dma_buffer_umd_private_data_size
             .min(arg.dma_buffer_private_data_size)
@@ -5442,10 +5448,39 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 } else {
                     0
                 };
+                // GPFIFO lists: list 0 = [0x18] entries at [0x20]; [0x274] = list count; list i >= 1 = {count
+                // [0x27c + 8i], offset from [0x20] [0x280 + 8i]}. D3D12 compute queues (node 4) leave lists 0-1
+                // empty and put their work in list 2: run that as the main list (not on the sibling channel).
+                let mut list1_is_main = false;
+                let (h18, h20) = if h18 == 0 && h20 != 0 && pdata.len() >= 0x290 {
+                    let nl = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
+                    let rd = |o: usize| u32::from_le_bytes(pdata[o..o + 4].try_into().unwrap());
+                    let (c1, o1) = if rd(0x284) != 0 || pdata.len() < 0x294 {
+                        (rd(0x284), u64::from(rd(0x288)))
+                    } else {
+                        (rd(0x28c), u64::from(rd(0x290)))
+                    };
+                    if nl >= 2 && c1 > 0 && c1 <= 256 && o1 < 0x10_0000 {
+                        list1_is_main = true;
+                        (c1, h20.wrapping_add(o1))
+                    } else {
+                        (0, h20)
+                    }
+                } else {
+                    (h18, h20)
+                };
+                // GA10x copy/compute queues (nodes 3/4): [0x170] holds one epilogue GPFIFO entry that releases the
+                // queue's fences (D3D12 fence, per-queue progress semaphores the next submission acquires).
+                if crate::hw_exec::is_ampere() && (node_ord == 3 || node_ord == 4) && pdata.len() >= 0x178 {
+                    let x = u64::from_le_bytes(pdata[0x170..0x178].try_into().unwrap());
+                    if x != 0 && (x >> 42) & 0x1f_ffff != 0 {
+                        d3d_extra_gp = x;
+                    }
+                }
                 if h18 > 0 && h20 != 0 {
                     d3d_gp_va = h20;
                     d3d_gp_count = h18;
-                    if node_ord == 3 && pdata.len() >= 0x290 {
+                    if (node_ord == 3 || node_ord == 4) && !list1_is_main && pdata.len() >= 0x290 {
                         let sub_n = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
                         let sub_cnt = u32::from_le_bytes(pdata[0x284..0x288].try_into().unwrap());
                         let sub_off = u64::from_le_bytes(pdata[0x288..0x290].try_into().unwrap());
@@ -5503,6 +5538,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 gp_count: d3d_gp_count,
                 sub_gp_count: d3d_sub_gp_count,
                 sub_gp_va: d3d_sub_gp_va,
+                extra_gp: d3d_extra_gp,
                 enqueued_us: crate::nt::qpc_us(),
             };
             ctx.d3d_q_tail
