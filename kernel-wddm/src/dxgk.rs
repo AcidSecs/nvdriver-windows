@@ -3462,14 +3462,18 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         let node = s.data.engine_ordinal as usize;
         if node < 8 {
             let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-            s.data.node_ordinal = prev;
             let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
-            if sub_max != 0 {
-                // Track preempted fences separately so stale poller/d3d_q completions are
-                // suppressed WITHOUT poisoning LAST_NOTIFIED_NODE_FENCE (which a subsequent
-                // PreemptCommand would otherwise report as completed -> BUGCHECK 0x119 Arg1=1).
-                LAST_PREEMPTED_NODE_FENCE[node].fetch_max(sub_max, Ordering::AcqRel);
-            }
+            let done = if sub_max != 0 && sub_max.wrapping_sub(prev) < 0x8000_0000 {
+                sub_max
+            } else {
+                prev
+            };
+            // Report and record the exact same watermark `done` so VidSch's
+            // Node->LastCompletedFenceId and our LAST_NOTIFIED_NODE_FENCE stay in lockstep
+            // across back-to-back preemptions (prevents both 0x140024175 and 0x140031d30 0x119).
+            s.data.node_ordinal = done;
+            LAST_NOTIFIED_NODE_FENCE[node].store(done, Ordering::Release);
+            LAST_PREEMPTED_NODE_FENCE[node].fetch_max(done, Ordering::AcqRel);
         }
     }
     let iface = unsafe { &*s.dxgk_interface };
