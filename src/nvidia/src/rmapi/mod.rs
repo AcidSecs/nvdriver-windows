@@ -1399,7 +1399,7 @@ pub fn fill_umdriver_private(
             );
         }
         // Cached `NV2080_CTRL_FB_INFO[69]` table at `+0x11AB..+0x13D3` (69 * 8B `(index, data)`),
-        // read directly by `nvoglv64.dll` (`0x180a7a259`) to serve `NV2080_CTRL_CMD_FB_GET_INFO`.
+        // exact indices and values verified against stock nvlddmkm.sys (621.01) on RTX 5090 / GB202.
         {
             const FB_CACHE_OFF: usize = 0x11ab;
             const FB_CACHE_COUNT: usize = 69;
@@ -1407,19 +1407,42 @@ pub fn fill_umdriver_private(
                 Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
-                _ => 32_607 * 1024,
+                _ => 0x01fd_7c00, // 32,607 MiB (33,389,568 KiB)
             };
+            let heap_kb: u32 = vram_kb.saturating_sub(0x20c40); // 0x01fb_6fc0 on GB202
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
                 let val: u32 = match idx {
-                    0x00 | 0x01 | 0x13 | 0x26 => vram_kb, // RAM_SIZE / HEAP_SIZE / USABLE_SIZE (KiB)
-                    0x02 => 18,                           // RAM_TYPE = GDDR7
-                    0x05 => 512,                          // BUS_WIDTH
-                    0x06 => 16,                           // PARTITION_COUNT
-                    0x07 => 256, // RAM_CFG_STRAP (required by D3D12/WinML UMD)
-                    0x10 => 96 * 1024 * 1024, // L2_CACHE_SIZE (96 MiB)
-                    0x15 => 16,  // FBP_COUNT
+                    0x01 => 0xffff_0000,
+                    0x02 => 0x0002_0000,
+                    0x04 => 0x0000_0008,
+                    0x05 => 0x0200_0000,
+                    0x06 => 0x0001_0000,
+                    0x07 | 0x08 => vram_kb, // RAM_SIZE / TOTAL_RAM_SIZE (KiB)
+                    0x09 | 0x0a | 0x12 | 0x16 => heap_kb, // HEAP_SIZE / USABLE_SIZE (KiB)
+                    0x0b => 512,            // BUS_WIDTH (512-bit GDDR7)
+                    0x0d => 0x15,           // RAM_TYPE = GDDR7 (21)
+                    0x0e => 1,
+                    0x14 => 0xff,
+                    0x15 => 0x400,
+                    0x19 => 8,
+                    0x1a => 0xff,
+                    0x1b => 96 * 1024 * 1024, // L2_CACHE_SIZE (96 MiB = 0x0600_0000)
+                    0x1c => 1,
+                    0x1d | 0x1f => 0x0200_0000,
+                    0x20 => vram_kb.saturating_sub(0x6d00), // 0x01fd_0f00
+                    0x22 => 16,                             // FBP_COUNT
+                    0x23 => 0x30,
+                    0x29 => 0x2000_0000,
+                    0x2a => 1,
+                    0x2b => 0xffff,
+                    0x30 => 0x0008_0000,
+                    0x31 => 0x0001_0000,
+                    0x32 => 0x0080_0000,
+                    0x35 => 4,
+                    0x39 => 1,
+                    0x3b => 0xffff_ffff,
                     _ => 0,
                 };
                 out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
@@ -1466,58 +1489,46 @@ pub fn fill_umdriver_private(
         // & depth-stencil creation (non-zero SubregionWidthAlignPixels/HeightAlignPixels
         // at `+0x6feb`/`+0x6fef` prevent div-by-zero in ZCull subregion setup).
         if out.len() >= 0x6ff3 {
+            // Exact NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS order verified in nvwgf2umx.dll (+0xac6d2b)
+            // and live on GB202 (controls.rs GB202_ZCULL_INFO):
             let zcull_fields: [(usize, u32); 10] = [
-                (0x6fcb, 12288), // aliquotTotal
-                (0x6fcf, 16),    // widthAlignPixels
-                (0x6fd3, 16),    // heightAlignPixels
-                (0x6fd7, 16384), // pixelSquaresByAliquots
-                (0x6fdb, 32),    // zcullRegionByteMultiplier
-                (0x6fdf, 32),    // zcullRegionHeaderSize
-                (0x6fe3, 32),    // zcullSubregionHeaderSize
-                (0x6fe7, 0),     // subregionCount
-                (0x6feb, 16),    // subregionWidthAlignPixels
-                (0x6fef, 16),    // subregionHeightAlignPixels
+                (0x6fcb, 0x0550), // widthAlignPixels (1360)
+                (0x6fcf, 0x0020), // heightAlignPixels (32)
+                (0x6fd3, 0x2a80), // pixelSquaresByAliquots (10880)
+                (0x6fd7, 0x1400), // aliquotTotal (5120)
+                (0x6fdb, 0x0160), // zcullRegionByteMultiplier (352)
+                (0x6fdf, 0x0180), // zcullRegionHeaderSize (384)
+                (0x6fe3, 0x0900), // zcullSubregionHeaderSize (2304)
+                (0x6fe7, 0x0010), // subregionCount (16)
+                (0x6feb, 0x0550), // subregionWidthAlignPixels (1360)
+                (0x6fef, 0x0040), // subregionHeightAlignPixels (64)
             ];
             for (off, val) in zcull_fields {
                 out[off..off + 4].copy_from_slice(&val.to_le_bytes());
             }
         }
-        // Engine/node table parsed by `nvdxgdmal64.dll` (`0x1800036b0`) and checked by
-        // `nvcuda64.dll` (`0x1804c0f00`) during `cuCtxCreate_v2`:
-        // `+0x77ff`: node_count (2: node 0 = 3D/Compute `1 -> 0x1000`, node 1 = Copy `0x0b -> 0x2000`)
-        // `+0x7327 + i * 0x28`: +0x00 engine_type, +0x08 hw_queue_supported (0 = WDDM 2.0 virtual context)
+        // Engine/node table parsed by `nvdxgdmal64.dll` (`0x1800036b0`) and `nvoglv64.dll` (`0x180a6a2e0`),
+        // exact field layout verified against stock nvlddmkm.sys `0x1419442a0..0x1419444b0`:
+        // `+0x77ff`: node_count; `+0x7327 + i * 0x28`: +0x00 engine_type, +0x04 wddm2_enabled,
+        // +0x08 hw_queue_supported, +0x0c preemption_3d, +0x14 max_priority_levels (4), +0x18 preempt_enabled (1).
         if out.len() >= 0x7803 {
-            out[0x77ff..0x7803].copy_from_slice(&4u32.to_le_bytes());
-            // Node 0: 3D / Graphics / Compute (engine_type = 1 -> 0x1000, +0x04 enabled = 1)
-            out[0x7327..0x732b].copy_from_slice(&1u32.to_le_bytes());
-            out[0x732b..0x732f].copy_from_slice(&1u32.to_le_bytes());
-            out[0x732f..0x7333].copy_from_slice(&0u32.to_le_bytes());
-            out[0x7333..0x7337].copy_from_slice(&0u32.to_le_bytes());
-            // Node 1: Copy Engine CE0 (engine_type = 0x0b -> 0x2000, +0x04 enabled = 1)
-            out[0x734f..0x7353].copy_from_slice(&0x0bu32.to_le_bytes());
-            out[0x7353..0x7357].copy_from_slice(&1u32.to_le_bytes());
-            out[0x7357..0x735b].copy_from_slice(&0u32.to_le_bytes());
-            out[0x735b..0x735f].copy_from_slice(&0u32.to_le_bytes());
-            // Node 2: Paging / Copy Engine CE1 (engine_type = 0x0c, +0x04 enabled = 1)
-            out[0x7377..0x737b].copy_from_slice(&0x0cu32.to_le_bytes());
-            out[0x737b..0x737f].copy_from_slice(&1u32.to_le_bytes());
-            out[0x737f..0x7383].copy_from_slice(&0u32.to_le_bytes());
-            out[0x7383..0x7387].copy_from_slice(&0u32.to_le_bytes());
-            // Node 3: Async Compute / D3D12 Compute Queue (engine_type = 0x17, +0x04 enabled = 1)
-            out[0x739f..0x73a3].copy_from_slice(&0x17u32.to_le_bytes());
-            out[0x73a3..0x73a7].copy_from_slice(&1u32.to_le_bytes());
-            out[0x73a7..0x73ab].copy_from_slice(&0u32.to_le_bytes());
-            out[0x73ab..0x73af].copy_from_slice(&0u32.to_le_bytes());
-            // Node 4: Video Decode / NVDEC0 (engine_type = 0x02, +0x04 enabled = 1)
-            out[0x73c7..0x73cb].copy_from_slice(&0x02u32.to_le_bytes());
-            out[0x73cb..0x73cf].copy_from_slice(&1u32.to_le_bytes());
-            out[0x73cf..0x73d3].copy_from_slice(&0u32.to_le_bytes());
-            out[0x73d3..0x73d7].copy_from_slice(&0u32.to_le_bytes());
-            // Node 5: Video Encode / NVENC0 (engine_type = 0x04, +0x04 enabled = 1)
-            out[0x73ef..0x73f3].copy_from_slice(&0x04u32.to_le_bytes());
-            out[0x73f3..0x73f7].copy_from_slice(&1u32.to_le_bytes());
-            out[0x73f7..0x73fb].copy_from_slice(&0u32.to_le_bytes());
-            out[0x73fb..0x73ff].copy_from_slice(&0u32.to_le_bytes());
+            out[0x77ff..0x7803].copy_from_slice(&5u32.to_le_bytes());
+            let nodes: [(u32, u32, u32, u32); 5] = [
+                (0x01, 0, 0, 0), // Node 0: 3D / Graphics / Compute (software scheduling)
+                (0x0b, 0, 0, 0), // Node 1: Copy Engine CE0
+                (0x0c, 0, 0, 0), // Node 2: Paging / Copy Engine CE1
+                (0x17, 0, 0, 0), // Node 3: Async Compute
+                (0x18, 0, 0, 0), // Node 4: Secondary Compute/Vulkan
+            ];
+            for (i, &(eng, p3d, prio, pre)) in nodes.iter().enumerate() {
+                let base = 0x7327 + i * 0x28;
+                out[base..base + 4].copy_from_slice(&eng.to_le_bytes());
+                out[base + 4..base + 8].copy_from_slice(&1u32.to_le_bytes());
+                out[base + 8..base + 12].copy_from_slice(&0u32.to_le_bytes());
+                out[base + 12..base + 16].copy_from_slice(&p3d.to_le_bytes());
+                out[base + 20..base + 24].copy_from_slice(&prio.to_le_bytes());
+                out[base + 24..base + 28].copy_from_slice(&pre.to_le_bytes());
+            }
         }
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
@@ -1534,20 +1545,16 @@ pub fn fill_umdriver_private(
         let sysmem_budget: u64 = 16u64 * 1024 * 1024 * 1024;
         out[0xb970..0xb978].copy_from_slice(&vram_bytes.to_le_bytes());
         out[0xb978..0xb980].copy_from_slice(&sysmem_budget.to_le_bytes());
-        // Per-GPU submission/channel caps flags (`UMDRIVERPRIVATE[+0x1D02]`, read by `nvoglv64.dll`
-        // at `0xA672DC`: `[r9+0x1D3A]`, stride `0x110` per GPU):
-        // bit 7 (`0x80`) -> bit 1 (`0x02`) and bit 8 (`0x100`) -> bit 0 (`0x01`) of `[+0x31A20]`.
+        // Per-node submission/channel caps flags (`UMDRIVERPRIVATE[+0x1D02]`, stride `0x110`,
+        // read by `nvoglv64.dll` at `0xA672DC`):
+        // bit 7 (`0x80`) + bit 8 (`0x100`) = `0x180` enables CPU-locked GPFIFO in software
+        // scheduling mode (stock `0x1b4` also sets HwSch bits that require usermode doorbell).
         for node_i in 0..8usize {
             let off = 0x1d02 + node_i * 0x110;
             out[off..off + 4].copy_from_slice(&0x0000_0180u32.to_le_bytes());
         }
-        if out.len() >= 0xcd38 {
-            let gname = b"NVIDIA GeForce RTX 5090\0";
-            out[0xccf8..0xccf8 + gname.len()].copy_from_slice(gname);
-        }
         // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
-        // copied by `nvdxgdmal64.dll` (`0x1800040da`) and checked for compute class support
-        // (`0xcec0` BLACKWELL_COMPUTE_B, `0xc9c0`, `0xcbc0`, etc.) by `nvcuda64.dll` (`0x1804bdffd`).
+        // exact 140-entry list verified against stock nvlddmkm.sys (621.01) on RTX 5090 / GB202.
         let classes: &[u32] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
                 &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
@@ -1559,8 +1566,20 @@ pub fn fill_umdriver_private(
                 &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
             _ => &[
-                0xcec0, 0xce97, 0xcab5, 0xca6f, 0xceb5, 0xc96f, 0x902d, 0xa140, 0x90f1, 0x2080,
-                0x0080, 0xa0bc, 0xd1b0, 0xcfb0, 0xceb0, 0xd1b7, 0xcfb7, 0xceb7, 0xcefa, 0xc9d1,
+                0x000f, 0x906f, 0x90cc, 0x0093, 0x83de, 0x0090, 0x0100, 0x0101, 0xb1cc, 0xb2cc,
+                0x900e, 0x0020, 0x0092, 0x0002, 0x0080, 0x0005, 0x0078, 0x007e, 0x0079, 0x90ce,
+                0x0076, 0x00b1, 0x0082, 0x0083, 0x0081, 0x00c2, 0x003f, 0x003e, 0x0071, 0x0000,
+                0x0041, 0x0001, 0x0004, 0x2081, 0x2082, 0x2080, 0x208f, 0x30f1, 0x00db, 0x402c,
+                0x9010, 0xa0bc, 0xa0bd, 0x0050, 0x90cd, 0x00c1, 0x00e0, 0x00fe, 0x90d0, 0x90e8,
+                0x00da, 0xb297, 0x0091, 0xb0ce, 0xb0cd, 0x83df, 0xc574, 0xc639, 0xc638, 0xc640,
+                0xc637, 0xc863, 0xc763, 0xcbca, 0x00f1, 0x00f8, 0x00fb, 0x00f9, 0x00fd, 0x77cc,
+                0xcdcd, 0xd0cd, 0xc365, 0xc56f, 0xc561, 0xce97, 0xc96f, 0xca6f, 0xcec0, 0xcab5,
+                0xcd40, 0xc761, 0xcbcc, 0x9067, 0x902d, 0x90f1, 0x844c, 0x9072, 0x90ec, 0x90e7,
+                0x90e6, 0x9074, 0x9096, 0xc076, 0x85b6, 0xc86f, 0xcba2, 0xc661, 0xa06c, 0xa080,
+                0x008f, 0xb6b9, 0xc369, 0x0060, 0x0072, 0x0040, 0x0070, 0x0073, 0x007d, 0x5080,
+                0x50a0, 0x503b, 0x503c, 0x95a1, 0xa081, 0xa082, 0xa084, 0xc372, 0xc77f, 0xca70,
+                0xca71, 0xca73, 0xca7a, 0xca7b, 0xca7d, 0xca7e, 0xcfb0, 0xcfb7, 0xcfd1, 0xcffa,
+                0xcb33, 0xcbcb, 0xc572, 0x00de, 0xc46f, 0xc461, 0xc58b, 0xc36f, 0xc310, 0xc361,
             ],
         };
         out[0xb998..0xb99c].copy_from_slice(&(classes.len() as u32).to_le_bytes());
@@ -1568,62 +1587,51 @@ pub fn fill_umdriver_private(
             let off = 0xb99c + i * 4;
             out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
         }
-        // D3D12 / WDDM 2.x enable flags checked by `nvwgf2umx!OpenAdapter12` and `GetCaps(D3D12_OPTIONS)`:
-        // - `+0x189f` bit 31: virtual addressing / tiled resources capability
-        // - `+0xcc9c != 0`: TiledResourcesTier 3/4 (required for FL 12_0 / 12_1 / 12_2)
-        // - `+0xcca4 != 0`, `+0xccb4 != 0`: D3D12 adapter enable
-        // - `+0xccf4 != 0`: ResourceHeapTier 2
-        // Internal shader/SM architecture IDs read by nvwgf2umx.dll during D3D12 device init:
-        // - +0x024f: SM architecture version (e.g. 0x0809=Ada, 0x0900=Hopper, 0x0A03=Blackwell)
-        // - +0x1893: shader binary ISA arch (e.g. 0x7000=Volta, 0x9000=Ada, 0x9001=Hopper, 0x9003=Blackwell)
-        let (sm_arch_id, shader_isa_id): (u32, u32) = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 0x7000),
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
-            _ => (0x0a04, 0x9004),
+        // Internal shader binary ISA arch at `+0x1893` (0x9004 = Blackwell GB202).
+        let shader_isa_id: u32 = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => 0x7000,
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => 0x9000,
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 0x9001,
+            _ => 0x9004,
         };
-        let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (128, 48),
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (132, 64),
-            _ => (170, 48),
-        };
-        out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
-        out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
-        out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
-        out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
-        // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5).
-        let total_lanes = sm_count.saturating_mul(128);
-        out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
-        out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
         // Cached `NV2080_CTRL_BUS_INFO` table (`0x34` = 52 entries of `(index: u32, data: u32)`)
-        // at `+0x13d3..+0x1573`, read directly by `nvoglv64.dll` (`DrvPresentBuffers+0x1b145`)
-        // to service `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`0x2080_1823`) without a kernel roundtrip.
-        // Entry `0x0d` (`GPU_GART_SIZE` in MiB) MUST be non-zero so `nvBaseAllocator` initializes
-        // non-zero system-memory/pushbuffer pool capacity during `vkCreateDevice`.
+        // at `+0x13d3..+0x1573`, exact values verified against stock nvlddmkm.sys (621.01).
         for idx in 0u32..52u32 {
             let off = 0x13d3 + (idx as usize) * 8;
             let val: u32 = match idx {
-                0x00 => 0x03,                 // BUS_TYPE = PCI_EXPRESS
-                0x01 => 16,                   // PCIE_GPU_LINK_LINECAPS (x16)
-                0x02 => 5,                    // PCIE_GEN (Gen5)
-                0x03 => 0x0000_000f,          // P2P caps unlocked
-                0x0b => 0x01,                 // COHERENT_DMA_FLAGS
-                0x0c => 0x01,                 // NONCOHERENT_DMA_FLAGS
-                0x0d => 0x0001_0000,          // GPU_GART_SIZE = 64 GiB (in MiB)
-                0x0f => (gpu_id >> 8) & 0xff, // BUS_NUMBER (e.g. PCI bus 6)
-                0x32 => 0x00,                 // GPU_GART_SIZE_HI
+                0x00 => 0x03, // BUS_TYPE = PCI_EXPRESS
+                0x03 | 0x05 | 0x16 => 0x0045_7905,
+                0x04 | 0x06 => 0x1530_0604,
+                0x07 | 0x09 | 0x17 => 0x1105_0040,
+                0x08 | 0x0a => 0x0104_0000,
+                0x0b | 0x0c => 0x05,
+                0x0e => 0x02,
+                0x0f => (gpu_id >> 8) & 0xff, // BUS_NUMBER
+                0x13 => 0x03,
+                0x14 | 0x2d | 0x2f | 0x30 => 0x0044_4000,
+                0x18 => 0x09,
+                0x1b => 0x01,
+                0x2e => 0x03,
+                0x32 => 0x20,
                 _ => 0,
             };
             out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
             out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
         }
         out[0x1893..0x1897].copy_from_slice(&shader_isa_id.to_le_bytes());
-        // +0x189f bit 31 is CacheCoherent (read by nvwgf2umx+0x5f6734); must be 0 for discrete non-UMA GPUs.
-        out[0x189f..0x18a3].copy_from_slice(&0u32.to_le_bytes());
+        // +0x189f: exact stock 621.01 flags (bit 31 CacheCoherent = 0 for discrete GPU).
+        out[0x189f..0x18a3].copy_from_slice(&0x0640_0600u32.to_le_bytes());
         out[0xcc9c..0xcca0].copy_from_slice(&1u32.to_le_bytes());
+        out[0xcca0..0xcca4].copy_from_slice(&5u32.to_le_bytes());
         out[0xcca4..0xcca8].copy_from_slice(&1u32.to_le_bytes());
+        out[0xcca8..0xccac].copy_from_slice(&1u32.to_le_bytes());
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccbc..0xccc0].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccc0..0xccc4].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccd4..0xccd8].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccd8..0xccdc].copy_from_slice(&1u32.to_le_bytes());
+        out[0xcce8..0xccec].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccec..0xccf0].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
         let name: &[u8] = match identity.map(|id| id.arch_family) {
@@ -1637,9 +1645,9 @@ pub fn fill_umdriver_private(
             out[off] = b;
             out[off + 1] = 0;
         }
-        // ASCII branch string at `+0xcd78` (`nvdxgdmal64.dll` `0x180003bb3`, < 32 bytes).
-        const BRANCH: &[u8] = b"r620_97-3\0";
-        out[0xcd78..0xcd78 + BRANCH.len()].copy_from_slice(BRANCH);
+        // ASCII chip name at `+0xcd78` (verified against stock 621.01 qai_ump_stock.bin).
+        const CHIP_STR: &[u8] = b"GB202-A\0";
+        out[0xcd78..0xcd78 + CHIP_STR.len()].copy_from_slice(CHIP_STR);
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
@@ -1714,14 +1722,15 @@ pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvSta
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
-    // DXGK_ENGINE_TYPE: 1=3D, 2=VideoDecode, 3=VideoEncode, 5=Copy, 7=Compute
+    // Exact WDK DXGK_ENGINE_TYPE (d3dkmdt.h): 1=3D, 2=VideoDecode, 3=VideoEncode, 6=Copy, 7=Compute
     let (eng_type, name): (u32, &[u8]) = match node_ordinal {
         0 => (1, b"3D"),
-        1 => (5, b"Copy"),
-        2 => (5, b"Paging"),
+        1 => (6, b"Copy"),
+        2 => (6, b"Paging"),
         3 => (7, b"Compute"),
-        4 => (2, b"VideoDecode"),
-        5 => (3, b"VideoEncode"),
+        4 => (7, b"Compute2"),
+        5 => (2, b"VideoDecode"),
+        6 => (3, b"VideoEncode"),
         _ => (7, b"Compute"),
     };
     out[0..4].copy_from_slice(&eng_type.to_le_bytes());
@@ -1748,39 +1757,41 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     out.fill(0);
     // +0x000: HighestAcceptableAddress (48-bit positive physical address ceiling)
     out[0x000..0x008].copy_from_slice(&0x0000_FFFF_FFFF_FFFFu64.to_le_bytes());
-    // +0x008: MaxAllocationListSlotId
-    out[0x008..0x00C].copy_from_slice(&0x1000u32.to_le_bytes());
+    // +0x008: MaxAllocationListSlotId (exact stock nvlddmkm.sys 0x14195109b = 0x428)
+    out[0x008..0x00C].copy_from_slice(&0x428u32.to_le_bytes());
     // +0x010: ApertureSegmentCommitLimit (8 GiB shared system memory commit ceiling)
     out[0x010..0x018].copy_from_slice(&0x0000_0002_0000_0000u64.to_le_bytes());
     // +0x018: MaxPointerWidth / +0x01c: MaxPointerHeight / +0x020: PointerCaps (Monochrome|Color)
     out[0x018..0x01C].copy_from_slice(&64u32.to_le_bytes());
     out[0x01C..0x020].copy_from_slice(&64u32.to_le_bytes());
     out[0x020..0x024].copy_from_slice(&0x7u32.to_le_bytes());
-    // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (FlipOnVSyncMmIo bit 1 = 0x2)
+    // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (exact stock 0x1419511de..0x1419511ff = 0x3b)
     out[0x038..0x03C].copy_from_slice(&1u32.to_le_bytes());
-    out[0x03C..0x040].copy_from_slice(&0x2u32.to_le_bytes());
+    out[0x03C..0x040].copy_from_slice(&0x3bu32.to_le_bytes());
     // +0x040: SchedulingCaps (matches stock nvlddmkm.sys 0x14195125d = 0x4f)
     out[0x040..0x044].copy_from_slice(&0x4fu32.to_le_bytes());
     // +0x044: MemoryManagementCaps (OutOfOrderLock|DedicatedPaging|Paging|CrossAdapter|VA|GpuMmu|CrossAdapterTexture = 0x77)
     out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
     out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
-    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 6 (3D, Copy, Paging, Compute, VideoDecode, VideoEncode)
-    out[0x04C..0x050].copy_from_slice(&4u32.to_le_bytes());
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 5
+    out[0x04C..0x050].copy_from_slice(&5u32.to_le_bytes());
     // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
     out[0x150..0x154].copy_from_slice(&0x2600u32.to_le_bytes());
     if out.len() >= 0x218 {
-        // +0x210: GraphicsPreemptionGranularity = DMA_BUFFER_BOUNDARY (100)
-        // +0x214: ComputePreemptionGranularity  = DMA_BUFFER_BOUNDARY (100)
+        // DMA_BUFFER_BOUNDARY (100 = 0x64) matching our DMA-boundary preemption implementation
+        // (stock 0x190/0xC8 requires hardware pixel/thread-group mid-buffer preemption).
         out[0x210..0x214].copy_from_slice(&100u32.to_le_bytes());
         out[0x214..0x218].copy_from_slice(&100u32.to_le_bytes());
     }
     if out.len() >= 0x220 {
-        // Matches stock nvlddmkm.sys 0x1419516f4..0x14195178b:
+        // Exact stock nvlddmkm.sys 0x1419516f4..0x14195178b:
         // +0x218 SupportNonVGA, +0x219 SupportSmoothRotation, +0x21a SupportPerEngineTDR,
-        // +0x21b SupportDirectFlip, +0x21d SupportRuntimePowerManagement, +0x21f HybridDiscrete
+        // +0x21b SupportDirectFlip, +0x21f HybridDiscrete
+        // (+0x21d SupportRuntimePowerManagement requires DxgkDdiSetPowerComponentFState -> Subsystem 7)
         out[0x218] = 1;
         out[0x219] = 1;
+        out[0x21a] = 1;
         out[0x21b] = 1;
         out[0x21f] = 1;
     }
@@ -2582,9 +2593,9 @@ mod tests {
 
         let mut gr = [0u8; 4 + 3 * 8];
         gr[0..4].copy_from_slice(&3u32.to_le_bytes());
-        gr[4..8].copy_from_slice(&0u32.to_le_bytes()); // SM count
-        gr[12..16].copy_from_slice(&3u32.to_le_bytes()); // CC major
-        gr[20..24].copy_from_slice(&4u32.to_le_bytes()); // CC minor
+        gr[4..8].copy_from_slice(&0x22u32.to_le_bytes()); // SM_COUNT (exact stock 621.01 index 0x22)
+        gr[12..16].copy_from_slice(&0x0cu32.to_le_bytes()); // SM_VERSION (0x0a04 on GB202)
+        gr[20..24].copy_from_slice(&0x07u32.to_le_bytes()); // SHADER_PIPE_COUNT (11 GPCs)
         run_ctrl(
             &mut srv,
             gb202,
@@ -2592,8 +2603,8 @@ mod tests {
             &mut gr,
         );
         assert_eq!(u32::from_le_bytes(gr[8..12].try_into().unwrap()), 170);
-        assert_eq!(u32::from_le_bytes(gr[16..20].try_into().unwrap()), 12);
-        assert_eq!(u32::from_le_bytes(gr[24..28].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(gr[16..20].try_into().unwrap()), 0x0a04);
+        assert_eq!(u32::from_le_bytes(gr[24..28].try_into().unwrap()), 11);
 
         let mut gpu_info = [0u8; 4 + 2 * 8];
         gpu_info[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -3144,7 +3155,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
-            4
+            5
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),
@@ -3405,18 +3416,18 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(u621[0xb998..0xb99c].try_into().unwrap()),
-            20
+            140
         );
         assert_eq!(
             u32::from_le_bytes(u621[0xb99c..0xb9a0].try_into().unwrap()),
-            0xcec0
+            0x000f
         );
-        // UTF-16LE adapter name at +0xccf8 & ASCII branch at +0xcd78
+        // UTF-16LE adapter name at +0xccf8 & ASCII chip string at +0xcd78
         assert_eq!(
             u16::from_le_bytes(u621[0xccf8..0xccfa].try_into().unwrap()),
             b'N' as u16
         );
-        assert!(u621[0xcd78..].starts_with(b"r620_97-3\0"));
+        assert!(u621[0xcd78..].starts_with(b"GB202-A\0"));
 
         let mk_hdr = |eid: u32, sz: usize, sig: u32| NvlEscapeHeader {
             signature: NVL_ESC_SIGNATURE,

@@ -219,6 +219,55 @@ impl GspRuntimeSession {
         unsafe { ptr::write_volatile(shm.as_mut_ptr().add(off as usize).cast::<u32>(), val) };
     }
 
+    /// Drains any pending async GSP-RM `msgq` events (e.g. Xid / MMU fault / RC_TRIGGERED) and logs them.
+    #[inline(never)]
+    pub fn drain_async_events(&mut self, bar0: &mut MappedBar0) {
+        if !self.ready {
+            return;
+        }
+        let mut n = 0u32;
+        while n < 16 && self.msgq_used(bar0) > 0 {
+            match self.recv_msg_620(bar0, 0) {
+                Ok(Some(Msg620::Rpc(hdr, body_off))) => {
+                    let b = &self.scratch[body_off..];
+                    let w0 = if b.len() >= 4 {
+                        u32::from_le_bytes(b[0..4].try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    let w1 = if b.len() >= 8 {
+                        u32::from_le_bytes(b[4..8].try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    let w2 = if b.len() >= 12 {
+                        u32::from_le_bytes(b[8..12].try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    klog::record(
+                        b"GspEvt",
+                        u64::from(hdr.function),
+                        u64::from(w0),
+                        u64::from(w1),
+                        u64::from(w2),
+                    );
+                }
+                Ok(Some(Msg620::GmcApi(hdr, _))) => {
+                    klog::record(
+                        b"GspGmc",
+                        u64::from(hdr.command),
+                        u64::from(hdr.sequence),
+                        0,
+                        0,
+                    );
+                }
+                _ => break,
+            }
+            n += 1;
+        }
+    }
+
     /// Number of occupied 4 KiB pages waiting in `msgq` (R620 V2 monotonic BAR0 `0x110c80`).
     /// Guards against PRI fault / reset values (`used > count` treated as 0, matching `621.01` `0x14095bce4`).
     #[inline]
@@ -2184,6 +2233,33 @@ impl GspRuntimeSession {
                             u64::from(rd(4)),
                             u64::from(rd(8)),
                         );
+                    } else if plen > 0x58 && pstart + plen <= self.scratch.len() {
+                        let tag = &self.scratch[pstart + 0x18..pstart + 0x20];
+                        if tag[0] == b'G' && tag[1] == b'R' && tag[2] == 0 {
+                            let mut off = 0x58usize;
+                            while off + 16 <= plen.min(0x118) {
+                                klog::record(
+                                    b"GrNoc",
+                                    u64::from(rd(off)),
+                                    u64::from(rd(off + 4)),
+                                    u64::from(rd(off + 8)),
+                                    u64::from(rd(off + 12)),
+                                );
+                                off += 16;
+                            }
+                        } else if tag[0] == b'G' && tag[1] == b'E' && tag[2] == b'N' {
+                            let mut off = 0x58usize;
+                            while off + 16 <= plen.min(0xd8) {
+                                klog::record(
+                                    b"GeNoc",
+                                    u64::from(rd(off)),
+                                    u64::from(rd(off + 4)),
+                                    u64::from(rd(off + 8)),
+                                    u64::from(rd(off + 12)),
+                                );
+                                off += 16;
+                            }
+                        }
                     }
                     if rpc.function == event::OS_ERROR_LOG
                         && plen > 0x10

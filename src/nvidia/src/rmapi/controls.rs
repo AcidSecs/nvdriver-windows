@@ -663,29 +663,75 @@ fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
     let count = entries.len() / 8;
     let warps_per_sm = (specs.max_threads_per_sm / 32).max(32);
-    let sm_ver = (specs.cc_major << 8) | specs.cc_minor;
+    let sm_arch_id: u32 = match specs.cc_major {
+        7 => 0x0700,
+        8 => 0x0809,
+        9 => 0x0900,
+        _ => 0x0a04, // GB202 (stock 621.01 qai_ump_stock.bin +0x024F)
+    };
+    let gpc_count: u32 = if specs.sm_count >= 160 { 11 } else { 8 };
+    let tpc_count: u32 = (specs.sm_count / 2).max(1);
+    let total_lanes: u32 = specs.sm_count.saturating_mul(128);
+    // Exact NV2080_CTRL_GR_INFO_INDEX_* values verified against stock nvlddmkm.sys (621.01) on RTX 5090 / GB202.
     for i in 0..count {
         let base = i * 8;
         let idx = rd32(entries, base);
         let val = match idx {
-            0x00 => specs.sm_count,
-            0x01 => 32, // warp size
-            0x02 => specs.max_threads_per_sm,
-            0x03 => specs.cc_major,
-            0x04 => specs.cc_minor,
-            0x07 => specs.sm_count, // THREAD_STACK_SCALING_FACTOR / SHADER_PIPE_COUNT (non-zero divisor in nvoglv64)
-            0x08 => specs.sm_count, // SHADER_PIPE_SUB_COUNT
-            0x09 => sm_ver,         // SM_VERSION (0x0c00 for GB202)
-            0x0b => specs.sm_count * 128, // GPU_CORE_COUNT
-            0x0c => 12,             // LITTER_NUM_GPCS
-            0x0d => 8,              // LITTER_NUM_TPC_PER_GPC
-            0x0e => warps_per_sm,   // MAX_WARPS_PER_SM (48 on GB202)
-            0x10 => 12,             // LITTER_NUM_GPCS
-            0x14 => specs.sm_count, // LITTER_NUM_TPC / SHADER_PIPE_COUNT
-            0x17 => 1,              // MIN_WARP_PER_SM
-            0x1a => 1,              // THREAD_STACK_SCALING_FACTOR
-            0x20 => 2,              // LITTER_NUM_SM_PER_TPC
-            0x22 => 16,             // LITTER_NUM_FBPS
+            0x00 => 0x0001,         // MAXCLIPS
+            0x01 => 0x0000,         // MIN_ATTRS_BUG_261894
+            0x02 => 0x0000,         // XBUF_MAX_SLICES_PER_GPC
+            0x03 => 0x0200,         // BUFFER_ALIGNMENT
+            0x04 => 0x0000,         // SWIZZLE_ALIGNMENT
+            0x05 => 0x0010,         // VERTEX_CACHE_SIZE
+            0x07 => gpc_count,      // SHADER_PIPE_COUNT (11 GPCs on GB202)
+            0x08 => specs.sm_count, // SHADER_PIPE_SUB_COUNT (170 SMs on GB202)
+            0x09 => tpc_count,      // THREAD_STACK_SCALING_FACTOR / TPC count (85)
+            0x0c => sm_arch_id,     // SM_VERSION (0x0a04 on GB202)
+            0x0d => warps_per_sm,   // MAX_WARPS_PER_SM (48 on GB202)
+            0x0e => 0x0020,
+            0x0f => 0x00a0,
+            0x10 => 0x00a0,
+            0x11 => 0x0020,
+            0x12 => 0x0020,
+            0x14 => 0x000c, // LITTER_NUM_GPCS (12)
+            0x15 => 0x0008, // LITTER_NUM_TPC_PER_GPC (8)
+            0x16 => 0x0004, // LITTER_NUM_ZCULL_BANKS_PER_GPC (4)
+            0x17 => 0x0008,
+            0x18 => 0x0001,
+            0x19 => 0x0008,
+            0x1a => 0x0001,
+            0x1b => 0x0008,
+            0x1c => 0x0004,
+            0x1d => total_lanes, // TotalLaneCount (0x5500 = 21760 on GB202)
+            0x1e => 0x0002,
+            0x1f => 0x0002,
+            0x20 => 0x0002, // LITTER_NUM_SM_PER_TPC (2)
+            0x21 => 0x0004,
+            0x22 => specs.sm_count, // SM_COUNT (170 on GB202)
+            0x23 => specs.sm_count.saturating_mul(4), // 0x2a8 = 680 on GB202
+            0x24 => 0x0004,
+            0x25 => 0x0010,
+            0x26 => 0x0008,
+            0x27 => 0x0001,
+            0x28 => 0x0002,
+            0x29 => 0x0002,
+            0x2a => 0x0008,
+            0x2b => 0x0001,
+            0x2c => 0x0040,
+            0x2d => 0x0002,
+            0x2e => 0x0040,
+            0x2f => 0x0010,
+            0x30 => 0x000c,
+            0x31 => 0x0008,
+            0x32 => 0x0004,
+            0x33 => 0x0004,
+            0x34 => 0x000f,
+            0x35 => 0x0004,
+            0x36 => 0x000c,
+            0x37 => 0x0008,
+            0x38 => 0x000c,
+            0x39 => 0x0004,
+            0x3a => 0x0001,
             _ => 0,
         };
         wr32(entries, base + 4, val);

@@ -75,9 +75,24 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 | **NVENC Hardware Encode (Unlocked)** | `nvEncodeAPI64.dll` concurrent session stress test | **10 / 10 concurrent sessions** (GeForce consumer cap bypassed) |
 | **Vulkan 1.4 & OpenGL 4.6** | `vkCreateInstance` / `vkEnumeratePhysicalDevices` & WGL probe | **Live RTX 5090 enumeration** (`physical_devices = 1`) |
 | **`nvidia-smi` / NVML** | `nvidia-smi` + `nvidia-smi -q` | **`0 ERR!`** · Bus-Id `00000000:06:00.0` · `2407 MHz` GR / `14001 MHz` MEM / `1950 MHz` Video |
-| **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `616 B <= 1024 B` · `0` SIMD/FP · `FORCE_INTEGRITY` |
+| **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `808 B <= 1024 B` · `0` SIMD/FP · `FORCE_INTEGRITY` |
 
-> **Note on Windows Gaming Benchmarks:** Head-to-head 3D gaming FPS benchmarks vs. proprietary `nvlddmkm.sys` are **not yet published** because full D3D12 depth/stencil (`ZCull`) and bare-metal display scanout are still in progress. Real-world gaming benchmarks will be added here as soon as D3D12 3D gaming is verified end-to-end.
+### Head-to-Head RTX 5090 3D Gaming & Graphics Benchmarks (`nvdriver_wddm.sys` vs. Stock `nvlddmkm.sys`)
+
+Measured live on **Windows 11 x64 (KVM/VFIO passthrough, cross-adapter VirtIO GPU DOD display)** with **GeForce RTX 5090 (`GB202`)** running `nvdriver_wddm.sys` (`v20.0.16.2294`–`v20.0.16.2296`) vs. proprietary NVIDIA `nvlddmkm.sys` (`621.01`):
+
+| Title / Engine | API | `nvdriver_wddm.sys` (Pure Rust) | Stock `nvlddmkm.sys` (621.01) | Visual & Stability Notes |
+|---|---|---|---|---|
+| **Untitled Goose Game** (Unity) | D3D11 | **39.4 avg FPS** (`47.4` median, `41.7` 1% low, 514 frames) | 19.6 avg FPS (`31.7` median, `5.2` 1% low) | Crisp full-color 3D, 0 errors/hangs/TDRs |
+| **Togges** (Unreal Engine 4) | D3D11 | **8.0 avg FPS** (`7.0` 1% low, 117 frames) | 8.2 avg FPS (`4.1` 1% low, 92 frames) | Full-color UE4 3D (`97.6%` of stock avg, `1.71x` 1% low), 0 errors |
+| **3DMark Solar Bay** (Vulkan RT) | Vulkan 1.4 | **3.21 FPS** (`statusCode: SUCCESS`, all 3 sections, 5,766 GPU submits, 0 faults) | 8.18 FPS (Score 2152) | Full Vulkan RT pipeline completes cleanly; cross-adapter Vulkan swapchain present currently outputs black |
+| **Cyberpunk 2077** (REDengine 4) | D3D12 | Launches cleanly; 0 BSODs; Node 0/1/2 clean; up to 1,146 Node 3 Async Compute TSG dispatches | Full benchmark | Active WIP: intermittent intra-TSG sibling semaphore deadlock (`0xed930000`/`0xed930030`) on Node 3 |
+
+<p align="center">
+  <img src="assets/goose_nvdriver.png" width="48%" alt="Untitled Goose Game (D3D11) running live on nvdriver_wddm.sys" />
+  <img src="assets/togges_nvdriver.png" width="48%" alt="Togges (Unreal Engine 4 D3D11) running live on nvdriver_wddm.sys" />
+</p>
+<p align="center"><em>Live 3D screenshots captured directly on RTX 5090 running pure-Rust <code>nvdriver_wddm.sys</code>: Untitled Goose Game (Unity D3D11, left) and Togges (Unreal Engine 4 D3D11, right).</em></p>
 
 ---
 
