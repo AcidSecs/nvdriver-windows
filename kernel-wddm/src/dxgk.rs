@@ -3203,7 +3203,8 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             info.supported_read_segment_set = 2;
             info.supported_write_segment_set = 2;
             info.eviction_segment_set = 0;
-            info.flags = 0x0000_0000; // CrossAdapter aperture resource (no CpuVisible, no reserved bits)
+            // Exp 3: Cached (bit 2 = 0x4) on CrossAdapter Segment 2 so DWM CPU readback hits WB RAM (~55 GB/s) instead of WC (~130 MB/s).
+            info.flags = 0x0000_0004;
         } else {
             info.alignment = 0x1000;
             info.size = alloc_size as usize;
@@ -3960,10 +3961,6 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
             let item = &ctx.d3d_q[(head & 255) as usize];
             any_pending = true;
-            let poll_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-            if poll_now_us.saturating_sub(item.enqueued_us) < 100 {
-                break;
-            }
             let item_ch = item.ch;
             let item_node = item.node_ord;
             let item_eng = item.eng_ord;
@@ -4060,9 +4057,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             LAST_ACTIVE_US.store(cur_us, Ordering::Relaxed);
         }
         let recently_active =
-            any_pending || cur_us.saturating_sub(LAST_ACTIVE_US.load(Ordering::Relaxed)) < 20_000;
+            any_pending || cur_us.saturating_sub(LAST_ACTIVE_US.load(Ordering::Relaxed)) < 250_000;
         if recently_active {
-            let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(250);
+            let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(100);
             while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
                 && ctx.poller_stop.load(Ordering::Acquire) == 0
                 && ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire)

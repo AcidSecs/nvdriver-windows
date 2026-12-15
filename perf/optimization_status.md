@@ -1,0 +1,97 @@
+# nvdriver-windows Optimization Notebook
+
+Append-only dated log of every performance experiment (baseline, landed, or rejected). Follow `perf/perf.md`.
+
+---
+
+## 2026-12-15: Clean 3-Repeat Baselines (Stock `621.01` vs `nvdriver_wddm.sys` `20.0.16.2303`) — RECORDED
+
+- **Status:** RECORDED
+- **Host / Settings:** RTX 5090 (`GB202`), Windows 11 x64 KVM/VFIO, VirtIO DOD `1280×800`, `Audiosrv` stopped, PresentMon 2.6.1 `--no_track_gpu --no_track_display`, 3 repeats × 10s steady-state window.
+- **Commit:** `1bf0733` (`nvdriver_wddm.sys` `20.0.16.2303`) vs stock `nvlddmkm.sys` `32.0.16.2101`.
+
+| Case | Stock `32.0.16.2101` | `nvdriver_wddm.sys` `20.0.16.2303` | Ratio (`nvdriver / stock`) |
+|---|---:|---:|---:|
+| `goose` (Unity D3D11) | **31.85 FPS** (`0.7%` spread, `30.15` 1% low) | **21.72 FPS** (`0.3%` spread, `19.27` 1% low) | **0.68x** |
+| `heaven` (Unigine D3D11) | *(pending stock re-capture)* | **8.06 FPS** (`9.7%` spread, `7.43` 1% low) | — |
+
+- **Notes:** `goose` shows an ultra-tight `0.3%` repeat spread, making it a high-precision sensor for submission/host/MMU overhead. Target: `> 63.70 FPS` on `goose` (`> 2.00x` stock) and `> 2.00x` across all titles.
+
+## 2026-12-15: Exp 1 — Remove `flush_tlb_gb202` on submit (`20.0.16.2304`) — REJECTED
+
+- **Status:** REJECTED (correctness failure)
+- **Bottleneck hypothesis:** Removing both `BAR0_MMU_INVALIDATE` and `BAR0_L2_SYSMEM_INVALIDATE` from `submit_d3d_async` and `dxgk_ddi_submit_command_virtual` would cut BAR0 spin-wait and GPU L2 thrashing.
+- **Result:** Caused `HwHung` / `ResetEng` on Node 2 (`0x005f404b`) and 0 frames recorded on `goose`/`heaven`.
+- **Finding:** On Blackwell `GB202`, GPU L2 caches sysmem pushbuffer/command lines and requires `BAR0_L2_SYSMEM_INVALIDATE` (or MMU sys_membar) before doorbell ring. Reverted; next test splits out `BAR0_MMU_INVALIDATE` only (`Exp 1b`).
+
+## 2026-12-15: Exp 1b — Skip `BAR0_MMU_INVALIDATE`, keep `BAR0_L2_SYSMEM_INVALIDATE` (`20.0.16.2305`) — REJECTED
+
+- **Status:** REJECTED (correctness failure + locked-screen trap caught)
+- **Bottleneck hypothesis:** Keeping `BAR0_L2_SYSMEM_INVALIDATE` while removing `BAR0_MMU_INVALIDATE` on submit would avoid global MMU shootdowns.
+- **Result:** `heaven` hit `GspEvt a=0x1004` (MMU fault) + `ResetEng` because `BAR0_MMU_INVALIDATE` carries `SYS_MEMBAR | ACK_GLOBALLY`. Also caught a measurement trap: `LogonUI` in Session 2 caused `goose` to report `1090 FPS` occluded. Added a hard `LogonUI` guard to `perf/harness/bench.ps1`.
+- **Action:** Reverted `flush_tlb_gb202` on submit; added lock-screen guard to harness.
+
+## 2026-12-15: Exp 2 — Remove `100 µs` `d3d_q` delay & extend poller burst to `250 ms` (`20.0.16.2306`) — LANDED
+
+- **Status:** LANDED
+- **Bottleneck hypothesis:** `hw_completion_poller` imposed a forced `100 µs` delay on every `d3d_q` dispatch and dropped out of its `20 ms` burst spin into `KeDelayExecutionThread` (`15.6 ms` Windows timer tick) on every frame slower than 50 FPS (`goose` at 46 ms/frame, `heaven` at 124 ms/frame).
+- **One-factor change:** Removed the `< 100 µs` hold in `hw_completion_poller` (`dxgk.rs:3907`), extended `recently_active` burst window `20 ms → 250 ms`, and tightened active spin quantum `25 µs → 10 µs`.
+- **Correctness:** 0 GPU faults, 0 hangs, clean unlocked session (`LogonUI=0`).
+
+| Case | Baseline `20.0.16.2303` | Candidate `20.0.16.2306` | Delta | vs Stock `32.0.16.2101` |
+|---|---:|---:|---:|---:|
+| `goose` Avg FPS | 21.72 (`0.3%` spread) | **30.29** (`1.3%` spread) | **+39.5%** | 0.95x (was 0.68x) |
+| `goose` 1% low | 19.27 | **27.12** | **+40.7%** | 0.90x (was 0.64x) |
+| `heaven` Avg FPS | 8.06 (`9.7%` spread) | **8.11** (`9.7%` spread) | **+0.6%** | — |
+
+- **Decision:** **LANDED.** Cleared the 3% bar by >13× (`+39.5%` on `goose`, `-13.0 ms/frame` matching elimination of the 15.6 ms timer tick) with zero regression on `heaven`.
+
+## 2026-12-15: Exp 3 — Enable `Cached` (`0x04`) on CrossAdapter Segment 2 (`20.0.16.2307`) — LANDED
+
+- **Status:** LANDED
+- **Bottleneck hypothesis:** `dxgk_ddi_create_allocation` set `info.flags = 0x0` (uncached/WC) on CrossAdapter Segment 2 allocations (`dxgk.rs:3198`). On KVM/VFIO with VirtIO GPU DOD, DWM reads back the `1280×800×4` (4 MB) frame on the CPU at WC speed (~130 MB/s ≈ 31 ms/frame, capping even stock NVIDIA at 31.85 FPS). Enabling `DXGK_ALLOCATIONINFOFLAGS::Cached` (`0x04`) moves DWM readback to WB cached RAM (~55 GB/s).
+- **One-factor change:** Changed `info.flags = 0x0000_0000` → `info.flags = 0x0000_0004` (`Cached`) for `is_cross_adapter` in `dxgk_ddi_create_allocation`.
+- **Correctness:** 0 GPU faults, 0 hangs, clean unlocked session (`LogonUI=0`).
+
+| Case | Prev `20.0.16.2306` | Candidate `20.0.16.2307` | Delta | vs Stock `32.0.16.2101` |
+|---|---:|---:|---:|---:|
+| `goose` Avg FPS | 30.29 (`1.3%` spread) | **62.33** (`1.6%` spread) | **+105.8%** | **1.96x** (was 0.95x) |
+| `goose` 1% low | 27.12 | **36.86** | **+35.9%** | **1.22x** (was 0.90x) |
+| `heaven` Avg FPS | 8.11 (`9.7%` spread) | **8.13** (`6.6%` spread) | **+0.2%** | — |
+
+- **Decision:** **LANDED.** Massive **+105.8%** win on `goose` (`2.87x` over initial `20.0.16.2303` baseline, `1.96x` stock NVIDIA!) with tighter spread and higher 1% low on `heaven`.
+
+## 2026-12-15: Exp 4 — 32-entry MRU VA→PA cache + single-map PD0 (`20.0.16.2308`) — REJECTED
+
+- **Status:** REJECTED (inside noise; below 3% bar)
+- **Bottleneck hypothesis:** Caching `(va_idx, va_page) -> hpa` across submits would eliminate 5× `MmMapIoSpaceEx`/`MmUnmapIoSpace` IPI TLB shootdowns per submission.
+- **One-factor change:** Added 32-entry MRU VA→PA cache + `read_phys_u64x2` in `hw_exec.rs`, invalidated on paging updates.
+
+| Case | Prev `20.0.16.2307` | Candidate `20.0.16.2308` | Delta |
+|---|---:|---:|---:|
+| `goose` Avg FPS | 62.33 (`1.6%` spread) | 62.43 (`0.5%` spread) | +0.16% (noise) |
+| `heaven` Avg FPS | 8.13 (`6.6%` spread) | 8.11 (`6.5%` spread) | -0.25% (noise) |
+
+- **Decision:** **REJECTED & REVERTED.** Neither `goose` (now near the ~62 Hz DWM compositor rate) nor `heaven` (8.1 FPS) is page-walk bound. Next step: profile `heaven` counters (`nvidia-smi` clocks/power, CPU%, `NdSt` submits/sec) to name the actual 8.1 FPS bottleneck.
+
+## 2026-12-15: Exp 5 — Restrict `is_std_cross_adapter` to `(seg_pref & 1) == 0` (`20.0.16.2309`) — REJECTED
+
+- **Status:** REJECTED (correctness failure — `dwm.exe` crash-loop)
+- **Bottleneck hypothesis:** Keeping `NVDX` allocations with `seg_pref & 1 != 0` in VRAM Segment 1 would accelerate `heaven` (which ran at 57% GPU util / 103 W).
+- **Result:** `dwm.exe` cross-adapter surfaces carry `seg_pref == 0x41` (`VRAM | Aperture`) with `nvda_flags & 0x800`; routing them out of `is_std_cross_adapter` caused `dwm.exe` to crash-loop (`LogonUI=2`).
+- **Action:** Reverted immediately to `20.0.16.2307` (`Exp 2 + Exp 3` landed state). Re-verified on `20.0.16.2310`: `goose` **62.83 FPS** (`0.8%` spread, `36.98` 1% low, **1.97x stock**), `heaven` **8.12 FPS** (`6.7%` spread, `7.38` 1% low).
+
+## 2026-12-15: Exp 6 — Single `state_lock` + `150 µs` fast-complete spin in `submit_d3d_async` (`20.0.16.2311`) — REJECTED
+
+- **Status:** REJECTED (correctness failure)
+- **Bottleneck hypothesis:** Spinning up to `150 µs` inside `submit_d3d_async` would notify VidSch without a poller round-trip.
+- **Result:** Blocking the poller thread inside `submit_d3d_async` triggered `GspEvt 0x1004` / `ResetEng` and 0 recorded frames.
+- **Action:** Reverted immediately; final landed build (`20.0.16.2312`) keeps ONLY verified wins **Exp 2 + Exp 3**.
+
+
+
+
+
+
+
+
