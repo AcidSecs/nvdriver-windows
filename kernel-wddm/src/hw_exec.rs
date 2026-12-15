@@ -220,6 +220,7 @@ pub struct HwChannel {
     pub main_ctx_va: u64,
     pub patch_ctx_va: u64,
     pub pb0_ring_base: u64,
+    pub tsg_sync_seq: u32,
     pub last_gp_count: AtomicU32,
     pub last_gp0: AtomicU64,
     pub last_gp1: AtomicU64,
@@ -1214,6 +1215,7 @@ impl HwExecManager {
         s: usize,
         entries: &[u64],
         fence_id: u32,
+        tsg_sync: Option<(u64, u32)>,
     ) {
         let sib = &mut self.channels[ch_idx].siblings[s];
         let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd)) = (
@@ -1225,13 +1227,37 @@ impl HwExecManager {
         };
         let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
         let mut put = sib.gp_put;
+        // Exact stock nvlddmkm.sys 0x140e593eb: acquire primary's TSG sync semaphore (with
+        // ACQUIRE_SWITCH_TSG_EN so TSG yields cleanly to primary while waiting) before sibling work.
+        if let Some((sync_va, seq)) = tsg_sync {
+            let acq_off = 0x800usize + ((seq % 28) as usize) * 64;
+            let acq_ptr = unsafe { fence_pb.as_mut_ptr().add(acq_off).cast::<u32>() };
+            unsafe {
+                ptr::write_volatile(acq_ptr.add(0), 0x2005_0017);
+                ptr::write_volatile(acq_ptr.add(1), sync_va as u32);
+                ptr::write_volatile(acq_ptr.add(2), (sync_va >> 32) as u32);
+                ptr::write_volatile(acq_ptr.add(3), seq);
+                ptr::write_volatile(acq_ptr.add(4), 0);
+                // OPERATION_ACQ_CIRC_GEQ (3) | ACQUIRE_SWITCH_TSG_EN (0x1000) | PAYLOAD_SIZE_64BIT (0x0100_0000)
+                ptr::write_volatile(acq_ptr.add(5), 0x0100_1003);
+            }
+            let acq_va = sib.fence_pb_va + (acq_off as u64);
+            if let Ok(gp_acq) =
+                GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, acq_va, 24, false)
+            {
+                unsafe {
+                    ptr::write_volatile(gp_ptr.add((put & SIB_GPFIFO_MASK) as usize), gp_acq.0)
+                };
+                put = (put + 1) & SIB_GPFIFO_MASK;
+            }
+        }
         for &entry in entries {
             if entry != 0 {
                 unsafe { ptr::write_volatile(gp_ptr.add((put & SIB_GPFIFO_MASK) as usize), entry) };
                 put = (put + 1) & SIB_GPFIFO_MASK;
             }
         }
-        let slot_off = ((fence_id % 62) as usize) * 64;
+        let slot_off = ((fence_id % 30) as usize) * 64;
         let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
         unsafe {
             ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
@@ -1276,7 +1302,7 @@ impl HwExecManager {
     ) {
         let arr = [entry];
         let slice = if entry != 0 { &arr[..] } else { &[][..] };
-        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id) };
+        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id, None) };
     }
 
     /// Ensures the `HwVaSpace` has a live GSP-RM `FERMI_VASPACE_A` bound to `PD4 -> PD3 -> root_pd2_pa`.
@@ -1868,6 +1894,7 @@ impl HwExecManager {
         ch.main_ctx_va = main_ctx_va;
         ch.patch_ctx_va = patch_ctx_va;
         ch.pb0_ring_base = 0;
+        ch.tsg_sync_seq = 0;
         ch.num_siblings = num_siblings;
         ch.pending_sib_mask.store(0, Ordering::Release);
         ch.instance_dma = Some(instance_dma);
@@ -2037,8 +2064,8 @@ impl HwExecManager {
         // [1] sem_va_lo, [2] sem_va_hi, [3] fence_id, [4] 0, [5] 0x0110_0001 (RELEASE | WFI | 64BIT)
         // [6] 0x2001_0008 = Increment(subch=0, method=0x20 NON_STALL_INTERRUPT, count=1)
         // [7] 0
-        // Use rolling 64-byte slots 0..61 (0x000..0xF80); +0xF80..0x1000 is reserved for init SET_OBJECT.
-        let slot_off = ((fence_id % 62) as usize) * 64;
+        // Use rolling 64-byte slots 0..29 (0x000..0x780); +0x800..0xF00 is TSG sync; +0xF80..0x1000 is init SET_OBJECT.
+        let slot_off = ((fence_id % 30) as usize) * 64;
         let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
         unsafe {
             ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
@@ -2235,7 +2262,7 @@ impl HwExecManager {
                     put = (put + 1) & GPFIFO_MASK;
                 }
             }
-            let slot_off = ((fence_id % 62) as usize) * 64;
+            let slot_off = ((fence_id % 30) as usize) * 64;
             let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
             unsafe {
                 ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
@@ -2291,7 +2318,14 @@ impl HwExecManager {
                             .submitted_fence
                             .store(fence_id, Ordering::Release);
                         unsafe {
-                            self.ring_sibling_slice(bar0, ch_idx, s, &bucket[..bcnt], fence_id);
+                            self.ring_sibling_slice(
+                                bar0,
+                                ch_idx,
+                                s,
+                                &bucket[..bcnt],
+                                fence_id,
+                                None,
+                            );
                         }
                     }
                 }
@@ -2763,19 +2797,44 @@ impl HwExecManager {
         bar1_size: u64,
     ) -> bool {
         // 1. Primary channel FIRST (matching stock 0x140e59070..0x140e59597):
+        // Read primary (gp_va, gp_count) and also sub_counts[0] if present (stock 0x140e5920b loops rsi=0..sub_n).
         let lim = sub_n.min(8);
-        let (prim_va, prim_cnt) = if gp_count > 0 {
-            (gp_va, gp_count)
-        } else if lim > 0 && sub_counts[0] > 0 {
-            (gp_va.wrapping_add(u64::from(sub_offsets[0])), sub_counts[0])
-        } else {
-            (gp_va, 0)
-        };
-        let mut n = if prim_cnt > 0 && prim_va != 0 {
-            unsafe { self.read_d3d_gpfifo(ch_idx, prim_va, prim_cnt, bar1_pa, bar1_size) }
+        let mut n = if gp_count > 0 && gp_va != 0 {
+            unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) }
         } else {
             0
         };
+        if lim > 0 && sub_counts[0] > 0 && gp_va != 0 {
+            let s0_va = gp_va.wrapping_add(u64::from(sub_offsets[0]));
+            if n == 0 {
+                n = unsafe {
+                    self.read_d3d_gpfifo(ch_idx, s0_va, sub_counts[0], bar1_pa, bar1_size)
+                };
+            } else if n < 2048 {
+                // Save primary entries into upper half of d3d_gp_scratch (zero stack usage!).
+                let save_n = n;
+                let mut si = 0usize;
+                while si < save_n {
+                    self.d3d_gp_scratch[2048 + si] = self.d3d_gp_scratch[si];
+                    si += 1;
+                }
+                let s0_n = unsafe {
+                    self.read_d3d_gpfifo(ch_idx, s0_va, sub_counts[0], bar1_pa, bar1_size)
+                }
+                .min(2048 - save_n);
+                let mut ri = s0_n;
+                while ri > 0 {
+                    ri -= 1;
+                    self.d3d_gp_scratch[save_n + ri] = self.d3d_gp_scratch[ri];
+                }
+                let mut wi = 0usize;
+                while wi < save_n {
+                    self.d3d_gp_scratch[wi] = self.d3d_gp_scratch[2048 + wi];
+                    wi += 1;
+                }
+                n = save_n + s0_n;
+            }
+        }
         // Append post-primary / pre-subchannel raw GPFIFO entries (stock 0x140e59190: pdata[0x170..]).
         if !pre_gp.is_empty() && n + pre_gp.len() <= 4096 {
             let mut pi = 0usize;
@@ -2787,15 +2846,16 @@ impl HwExecManager {
         }
         // (Removed legacy Node 3 0x1000_0000 local-memory window override: S1 UMDRIVERPRIVATE
         // GR_INFO now matches stock 621.01 SM_COUNT=170 so nvwgf2umx programs SLM natively.)
-        let mut any_work = n > 0;
+        let mut any_sib_planned = false;
         let mut s_check = 1usize;
         while s_check < lim {
             if sub_counts[s_check] > 0 && self.channels[ch_idx].siblings[s_check - 1].ready {
-                any_work = true;
+                any_sib_planned = true;
                 break;
             }
             s_check += 1;
         }
+        let any_work = n > 0 || any_sib_planned;
         if any_work {
             flush_tlb_gb202(bar0);
         }
@@ -2805,6 +2865,42 @@ impl HwExecManager {
             > self.channels[ch_idx].notified_fence.load(Ordering::Acquire);
         if !any_work && !in_flight {
             return true;
+        }
+        // Exact stock nvlddmkm.sys 0x140e590ef: when siblings will run in this submission,
+        // emit SEM_RELEASE(tsg_sync_va, seq) with WFI at the start of Primary's batch so all
+        // prior Primary work completes before Siblings start, while allowing Primary's current
+        // batch and Siblings' current batches to execute concurrently without intra-batch deadlock.
+        let mut tsg_sync: Option<(u64, u32)> = None;
+        if any_sib_planned && n + 1 <= 4096 {
+            let sync_va = self.channels[ch_idx].sem_va.wrapping_add(0x100);
+            let seq = self.channels[ch_idx].tsg_sync_seq.wrapping_add(1);
+            let seq = if seq == 0 { 1 } else { seq };
+            if let Some(ref mut fpb) = self.channels[ch_idx].fence_pb_dma {
+                let rel_off = 0x800usize + ((seq % 28) as usize) * 64;
+                let rel_ptr = unsafe { fpb.as_mut_ptr().add(rel_off).cast::<u32>() };
+                unsafe {
+                    ptr::write_volatile(rel_ptr.add(0), 0x2005_0017);
+                    ptr::write_volatile(rel_ptr.add(1), sync_va as u32);
+                    ptr::write_volatile(rel_ptr.add(2), (sync_va >> 32) as u32);
+                    ptr::write_volatile(rel_ptr.add(3), seq);
+                    ptr::write_volatile(rel_ptr.add(4), 0);
+                    ptr::write_volatile(rel_ptr.add(5), 0x0110_0001);
+                }
+                let rel_va = self.channels[ch_idx].fence_pb_va + (rel_off as u64);
+                if let Ok(gp_rel) =
+                    GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, rel_va, 24, false)
+                {
+                    let mut shift = n;
+                    while shift > 0 {
+                        self.d3d_gp_scratch[shift] = self.d3d_gp_scratch[shift - 1];
+                        shift -= 1;
+                    }
+                    self.d3d_gp_scratch[0] = gp_rel.0;
+                    n += 1;
+                    self.channels[ch_idx].tsg_sync_seq = seq;
+                    tsg_sync = Some((sync_va, seq));
+                }
+            }
         }
         let prev_notified = self.channels[ch_idx].notified_fence.load(Ordering::Acquire);
         let ptr = self.d3d_gp_scratch.as_ptr();
@@ -2822,21 +2918,6 @@ impl HwExecManager {
             if sc > 0 && gp_va != 0 && self.channels[ch_idx].siblings[sib_idx].ready {
                 let sib_va = gp_va.wrapping_add(u64::from(sub_offsets[s]));
                 let rn = unsafe { self.read_d3d_gpfifo(ch_idx, sib_va, sc, bar1_pa, bar1_size) };
-                static SUB_SIB_LOG: core::sync::atomic::AtomicU32 =
-                    core::sync::atomic::AtomicU32::new(0);
-                if SUB_SIB_LOG.fetch_add(1, Ordering::Relaxed) < 16 {
-                    klog::record(
-                        b"SubSib",
-                        ((s as u64) << 32) | u64::from(sc),
-                        sib_va,
-                        ((rn as u64) << 32) | u64::from(sub_offsets[s]),
-                        if rn > 0 {
-                            self.d3d_gp_scratch[0]
-                        } else {
-                            gp_va
-                        },
-                    );
-                }
                 if rn > 0 {
                     any_sib_rang = true;
                     self.channels[ch_idx].siblings[sib_idx]
@@ -2845,7 +2926,9 @@ impl HwExecManager {
                     let sptr = self.d3d_gp_scratch.as_ptr();
                     let sib_slice = unsafe { core::slice::from_raw_parts(sptr, rn) };
                     unsafe {
-                        self.ring_sibling_slice(bar0, ch_idx, sib_idx, sib_slice, fence_id);
+                        self.ring_sibling_slice(
+                            bar0, ch_idx, sib_idx, sib_slice, fence_id, tsg_sync,
+                        );
                     }
                 }
             }

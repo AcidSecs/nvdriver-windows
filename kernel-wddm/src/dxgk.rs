@@ -3089,8 +3089,11 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                     || sub_magic == 0x4e56_474c
                     || is_nvkm
                     || (sub_magic == 0x4e56_2a2a && hdr_flags == 0x80);
+                let is_nvgl = sub_magic == 0x4e56_474c;
                 let nvda_flags = u64::from_le_bytes(pdata[0x10..0x18].try_into().unwrap());
-                if (nvda_flags & 0x800) != 0 {
+                // NVDX/NVKM use nvda_flags bit 0x800 for CrossAdapter; on NVGL (Vulkan/OpenGL),
+                // bit 0x800 is a normal VRAM allocation flag (never force NVGL VRAM heaps into SysMem!).
+                if !is_nvgl && (nvda_flags & 0x800) != 0 {
                     is_std_cross_adapter = true;
                 }
                 if is_nvdx {
@@ -3101,7 +3104,6 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                 }
                 let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
                 let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
-                let is_nvgl = sub_magic == 0x4e56_474c;
                 let sz_dx = if is_nvgl {
                     let s70 = u64::from(u32::from_le_bytes(pdata[0x70..0x74].try_into().unwrap()));
                     let s74 = u64::from(u32::from_le_bytes(pdata[0x74..0x78].try_into().unwrap()));
@@ -4014,18 +4016,27 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         // Complete any deferred async DxgkDdiPreemptCommand once the node finishes its in-flight
         // DMA buffer (DMA_BUFFER_BOUNDARY preemption) so VidSch never resubmits live GPU work.
         let now_p_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-        let q_empty =
-            ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire);
+        let q_head = ctx.d3d_q_head.load(Ordering::Acquire);
+        let q_tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         let mut pn = 0usize;
         while pn < 8 {
             let pf = PENDING_PREEMPT_FENCE[pn].load(Ordering::Acquire);
             if pf != 0 {
                 any_pending = true;
+                let mut node_in_q = false;
+                let mut qi = q_head;
+                while qi != q_tail {
+                    if ctx.d3d_q[(qi & 255) as usize].node_ord == pn as u32 {
+                        node_in_q = true;
+                        break;
+                    }
+                    qi = qi.wrapping_add(1);
+                }
                 let last_sub = LAST_SUBMITTED_NODE_FENCE[pn].load(Ordering::Acquire);
                 let last_done = LAST_NOTIFIED_NODE_FENCE[pn].load(Ordering::Acquire);
                 let p_since = PENDING_PREEMPT_US[pn].load(Ordering::Acquire);
                 let timed_out = now_p_us.saturating_sub(p_since) > 1_500_000;
-                if (q_empty && last_done == last_sub) || timed_out {
+                if (!node_in_q && last_done == last_sub) || timed_out {
                     if PENDING_PREEMPT_FENCE[pn]
                         .compare_exchange(pf, 0, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
@@ -5330,21 +5341,6 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                                 s += 1;
                             }
                             d3d_sub_n = s as u8;
-                            if sub_n >= 2 || d3d_pre_n > 0 {
-                                static SUB_MULTI_LOG: core::sync::atomic::AtomicU32 =
-                                    core::sync::atomic::AtomicU32::new(0);
-                                if SUB_MULTI_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
-                                    klog::record(
-                                        b"SubMul",
-                                        (u64::from(node_ord) << 32) | u64::from(sub_n),
-                                        (u64::from(d3d_gp_count) << 32) | u64::from(d3d_pre_n),
-                                        (u64::from(d3d_sub_counts[0]) << 32)
-                                            | u64::from(d3d_sub_counts[1]),
-                                        (u64::from(d3d_sub_offsets[1]) << 32)
-                                            | u64::from(d3d_sub_counts[2]),
-                                    );
-                                }
-                            }
                         }
                     }
                 }
@@ -5392,10 +5388,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     }
 
     let mut completed_now = true;
+    let is_gr_node = node_ord == 0 || node_ord == 3 || node_ord == 4;
     let q_non_empty =
         ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire);
     if !ctx.hw_exec.is_null()
-        && (d3d_gp_count > 0 || d3d_has_extra || (q_non_empty && gp_count <= 8))
+        && (d3d_gp_count > 0 || d3d_has_extra || (is_gr_node && q_non_empty && gp_count <= 8))
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let head = ctx.d3d_q_head.load(Ordering::Acquire);

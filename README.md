@@ -79,20 +79,21 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 
 ### Head-to-Head RTX 5090 3D Gaming & Graphics Benchmarks (`nvdriver_wddm.sys` vs. Stock `nvlddmkm.sys`)
 
-Measured live on **Windows 11 x64 (KVM/VFIO passthrough, cross-adapter VirtIO GPU DOD display)** with **GeForce RTX 5090 (`GB202`)** running `nvdriver_wddm.sys` (`v20.0.16.2294`–`v20.0.16.2296`) vs. proprietary NVIDIA `nvlddmkm.sys` (`621.01`):
+Measured live on **Windows 11 x64 (KVM/VFIO passthrough, cross-adapter VirtIO GPU DOD display)** with **GeForce RTX 5090 (`GB202`)** running `nvdriver_wddm.sys` (`v20.0.16.2294`–`v20.0.16.2303`) vs. proprietary NVIDIA `nvlddmkm.sys` (`621.01`):
 
 | Title / Engine | API | `nvdriver_wddm.sys` (Pure Rust) | Stock `nvlddmkm.sys` (621.01) | Visual & Stability Notes |
 |---|---|---|---|---|
-| **Untitled Goose Game** (Unity) | D3D11 | **39.4 avg FPS** (`47.4` median, `41.7` 1% low, 514 frames) | 19.6 avg FPS (`31.7` median, `5.2` 1% low) | Crisp full-color 3D, 0 errors/hangs/TDRs |
+| **Untitled Goose Game** (Unity) | D3D11 | **39.4 avg FPS** (`47.4` median, `41.7` 1% low, 514 frames) | 19.6 avg FPS (`31.7` median, `5.2` 1% low) | Crisp full-color render (`2.01x` stock avg, `8.02x` 1% low), 0 errors/hangs/TDRs |
 | **Togges** (Unreal Engine 4) | D3D11 | **8.0 avg FPS** (`7.0` 1% low, 117 frames) | 8.2 avg FPS (`4.1` 1% low, 92 frames) | Full-color UE4 3D (`97.6%` of stock avg, `1.71x` 1% low), 0 errors |
-| **3DMark Solar Bay** (Vulkan RT) | Vulkan 1.4 | **3.21 FPS** (`statusCode: SUCCESS`, all 3 sections, 5,766 GPU submits, 0 faults) | 8.18 FPS (Score 2152) | Full Vulkan RT pipeline completes cleanly; cross-adapter Vulkan swapchain present currently outputs black |
-| **Cyberpunk 2077** (REDengine 4) | D3D12 | Launches cleanly; 0 BSODs; Node 0/1/2 clean; up to 1,146 Node 3 Async Compute TSG dispatches | Full benchmark | Active WIP: intermittent intra-TSG sibling semaphore deadlock (`0xed930000`/`0xed930030`) on Node 3 |
+| **Unigine Heaven 4.0** (Unigine) | D3D11 | **Live 3D fullscreen** (1280x800, tessellation + lighting + DoF) | Reference | Crisp tessellated cobblestone village, airship & shadows, 0 errors/hangs |
+| **Wobbly Life** (Unity) | D3D11 | **Live fullscreen** (1280x800, animated snow & scene) | Reference | Smooth fullscreen hardware render, 0 errors/hangs |
+| **3DMark Solar Bay** (Vulkan RT) | Vulkan 1.4 | **155–160 FPS** in GDDR7 VRAM (`3.21 FPS` pre-VRAM fix, `statusCode: SUCCESS`, 5,766–63,799 GPU submits) | 8.18–9.0 FPS (cross-adapter capped) | `NVGL` VRAM Segment 1 routing yields 50x speedup; cross-adapter Vulkan swapchain present WIP |
+| **Cyberpunk 2077** (REDengine 4) | D3D12 | Launches cleanly; 0 BSODs; Node 0/1/2 clean; **2,050+ Node 3 TSG dispatches** (35s runtime) | Full benchmark | Stock Primary->Sibling `tsg_sync_va` barrier & Node 2 paging queue fix landed; late D3D12 TDR WIP |
 
 <p align="center">
-  <img src="assets/goose_nvdriver.png" width="48%" alt="Untitled Goose Game (D3D11) running live on nvdriver_wddm.sys" />
-  <img src="assets/togges_nvdriver.png" width="48%" alt="Togges (Unreal Engine 4 D3D11) running live on nvdriver_wddm.sys" />
+  <img src="assets/gaming_montage.png" width="100%" alt="4-panel live 3D montage on RTX 5090 running pure-Rust nvdriver_wddm.sys: Unigine Heaven 4.0, Togges, Wobbly Life, and Untitled Goose Game" />
 </p>
-<p align="center"><em>Live 3D screenshots captured directly on RTX 5090 running pure-Rust <code>nvdriver_wddm.sys</code>: Untitled Goose Game (Unity D3D11, left) and Togges (Unreal Engine 4 D3D11, right).</em></p>
+<p align="center"><em>4-panel live screenshot montage captured directly on GeForce RTX 5090 running pure-Rust <code>nvdriver_wddm.sys</code>: Unigine Heaven 4.0 (Unigine D3D11), Togges (Unreal Engine 4 D3D11), Wobbly Life (Unity D3D11), and Untitled Goose Game (Unity D3D11).</em></p>
 
 ---
 
