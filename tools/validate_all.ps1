@@ -34,6 +34,8 @@ try {
     }
 
     Invoke-Step "5/6 build pure-Rust WDDM .sys (kernel-wddm)" {
+        python (Join-Path $RepoRoot "tools\check_wddm_callbacks.py")
+        if ($LASTEXITCODE -ne 0) { return }
         powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "tools\build_sys.ps1")
     }
 

@@ -23,9 +23,12 @@ use nv_win_abi::NvStatus;
 use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::MmioAccess;
-use nv_win_core::mmu::{
-    encode_dual_pde0_v3, encode_pde_v3, encode_pte_v3_with_kind, Aperture, Protection, Pte, K4,
-    V3_PDE_INVALID,
+use nv_win_core::mmu::{encode_dual_pde0_v3, encode_pde_v3, Aperture, K4, V3_PDE_INVALID};
+use nv_win_core::wddm_state::{
+    allocate_gr_objects, descriptor_route, gp_completion_offset, gp_fits, gp_identity, gp_progress,
+    gp_slot_retired, gp_sync_offset, gr_page_entry, split_gp_prefix, user_channel_flags, GpRoute,
+    GpSync, GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES,
+    GP_PRODUCER, GR_GLOBAL_COUNT,
 };
 
 pub const MAX_HW_VASPACES: usize = 64;
@@ -34,7 +37,7 @@ pub const MAX_HW_CHANNELS: usize = 64;
 /// Private 512 MiB KMD GPU VA window inside 40-bit GPFIFO segment (`PD2[3] -> PD1[511] -> PD0[0..256]`):
 /// - `0x0000_00ff_e000_0000..0x0000_00ff_e400_0000` (64 MiB): GPU-global GR context buffers
 /// - `0x0000_00ff_e400_0000..0x0000_00ff_f400_0000` (256 MiB): 64 x 4 MiB fixed per-channel `MAIN` + `PATCH`
-/// - `0x0000_00ff_f400_0000..0x0000_00ff_f800_0000` (64 MiB): 64 x 1 MiB per-channel GR0 siblings
+/// - `0x0000_00ff_f400_0000..0x0000_00ff_f800_0000` (64 MiB): 512 pooled 128 KiB auxiliary channel ranges
 /// - `0x0000_00ff_ff80_0000..0x0000_0100_0000_0000` (8 MiB): 64 x 128 KiB primary GPFIFO/fence/sem
 pub const KMD_VA_BASE: u64 = 0x0000_00ff_ff80_0000;
 const KMD_WINDOW_END: u64 = 0x0000_0100_0000_0000;
@@ -42,24 +45,31 @@ pub const KMD_GR_VA_BASE: u64 = 0x0000_00ff_e000_0000;
 const KMD_CH_GR_VA_BASE: u64 = 0x0000_00ff_e400_0000;
 const KMD_CH_GR_STRIDE: u64 = 0x0040_0000; // 4 MiB per channel (>= 0x377000 + 0x9000)
 const KMD_SIB_VA_BASE: u64 = 0x0000_00ff_f400_0000;
-const KMD_SIB_CH_STRIDE: u64 = 0x0010_0000; // 1 MiB per HwChannel (up to 8 x 128 KiB)
-const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000; // 128 KiB per sibling channel
-const GR0_SIBLING_COUNT: usize = 7;
-const SIB_GPFIFO_RING_BYTES: usize = 0x4000; // 16 KiB = 2,048 GPFIFO entries per sibling
+const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000;
+const KMD_PRIM_GP_VA_BASE: u64 = 0x0000_00ff_f800_0000;
+const GR0_SIBLING_COUNT: usize = GP_PRODUCER + 1;
+const AUX_VA_COUNT: usize =
+    ((KMD_PRIM_GP_VA_BASE - KMD_SIB_VA_BASE) / KMD_SIB_SLOT_STRIDE) as usize;
+const _: () = assert!(AUX_VA_COUNT == 512 && KMD_SIB_SLOT_STRIDE >= 0x19000);
+const SIB_GPFIFO_RING_BYTES: usize = 0x8000; // 32 KiB = 4,096 GPFIFO entries per sibling
 const SIB_GPFIFO_ENTRIES: u32 = (SIB_GPFIFO_RING_BYTES / 8) as u32;
-const SIB_GPFIFO_MASK: u32 = SIB_GPFIFO_ENTRIES - 1;
+const fn sibling_capacity(index: usize) -> u32 {
+    if index == GP_PRODUCER {
+        0x400
+    } else {
+        SIB_GPFIFO_ENTRIES
+    }
+}
 const KMD_GR_PD0_START: usize = 0;
 const KMD_GR_PT_SLOTS: usize = 256;
-const KMD_PD2_INDEX: usize = 3;
+pub(crate) const KMD_PD2_INDEX: usize = (KMD_GR_VA_BASE >> 38) as usize;
 const KMD_PD1_INDEX: usize = 511;
 
-/// Number of GPU-wide global GR context buffers managed for `GB202` `PROMOTE_CTX`.
-const GR_GLOBAL_COUNT: usize = 7;
 /// `NV_LITTER_NUM_SUBCTX` on Blackwell `GB202`: 64 x 4 KiB per-VEID subcontext headers appended to `MAIN`.
 const GB202_SUBCTX_HEADER_BYTES: usize = 64 * 0x1000;
 
-/// Per-channel GPFIFO ring size: `64 KiB` (`8,192` x `8 B` entries = `16` x `4 KiB` pages).
-const GPFIFO_RING_BYTES: usize = 0x1_0000;
+/// Per-channel GPFIFO ring size: `256 KiB` (`32,768` x `8 B` entries = `64` x `4 KiB` pages).
+const GPFIFO_RING_BYTES: usize = 0x4_0000;
 const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
 const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 
@@ -70,7 +80,7 @@ const CLASS_BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
 const CLASS_BLACKWELL_COMPUTE_B: u32 = 0xcec0;
 const CLASS_BLACKWELL_B: u32 = 0xce97;
 const CLASS_BLACKWELL_DMA_COPY_B: u32 = 0xcab5;
-const CLASS_KEPLER_INLINE_TO_MEMORY_B: u32 = 0xa140;
+const CLASS_BLACKWELL_INLINE_TO_MEMORY: u32 = 0xcd40;
 const CLASS_FERMI_TWOD_A: u32 = 0x902d;
 
 /// RM control commands verified against `621.73.03` / `620.85.02`.
@@ -85,15 +95,24 @@ const CTRL_CHAN_STOP_CHANNEL: u32 = 0xa06f_0112;
 const CTRL_CHAN_GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
 
 /// Blackwell `GB202` PF VREG MMU TLB invalidate & L2 sysmem invalidate BAR0 offsets (`gb100/dev_vm.h`).
+const BAR0_UFLUSH_FB_FLUSH: u32 = 0x0007_0000;
 const BAR0_MMU_INVALIDATE: u32 = 0x00b8_30b0;
 const BAR0_L2_SYSMEM_INVALIDATE: u32 = 0x00b8_0f10;
 const BAR0_L2_SYSMEM_INVALIDATE_COMPLETED: u32 = 0x00b8_0f14;
 
-/// Exact R620.85.02 Blackwell `GB202` synchronous MMU TLB flush (`ACK_GLOBALLY | SYS_MEMBAR | ALL_PDB | ALL_VA`)
-/// + GPU L2 sysmem cache invalidation so newly updated PTEs/PDEs and user-mode pushbuffers are immediately coherent.
+/// Exact R620.85.02 Blackwell `GB202` synchronous BAR1 FB flush (`NV_UFLUSH_FB_FLUSH`),
+/// MMU TLB flush (`ACK_GLOBALLY | SYS_MEMBAR | ALL_PDB | ALL_VA`), and GPU L2 sysmem
+/// cache invalidation so newly updated PTEs/PDEs and user-mode pushbuffers are immediately coherent.
 #[inline(never)]
 pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
     fence(Ordering::SeqCst);
+    // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
+    bar0.write32(BAR0_UFLUSH_FB_FLUSH, 1);
+    let mut fb_spins = 0u32;
+    while (bar0.read32(BAR0_UFLUSH_FB_FLUSH) & 0x3) != 0 && fb_spins < 50_000 {
+        core::hint::spin_loop();
+        fb_spins += 1;
+    }
     let mut attempt = 0u32;
     while attempt < 2 {
         let mut spins = 0u32;
@@ -125,7 +144,7 @@ pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
             break;
         }
         let diff = tok.wrapping_sub(comp & 0x7fff_ffff) & 0x7fff_ffff;
-        if diff > 140 {
+        if diff == 0 || diff >= 0x4000_0000 {
             break;
         }
         core::hint::spin_loop();
@@ -165,11 +184,31 @@ pub struct HwVaSpace {
 /// GPU-wide global GR context buffer descriptors & DMA allocations (`GB202` `bClientRmAllocatedCtxBuffer`).
 pub struct GrGlobalCtx {
     pub queried: bool,
-    pub initialized: bool,
+    pub initialized: u16,
     pub main_size: usize,
     pub patch_size: usize,
-    pub sizes: [usize; GR_GLOBAL_COUNT],
+    pub specs: [GrBufferSpec; GR_GLOBAL_COUNT],
     pub bufs: [Option<DmaAllocation>; GR_GLOBAL_COUNT],
+}
+
+impl GrGlobalCtx {
+    fn backing(&self, index: usize) -> Option<(u64, u64)> {
+        let d = self.bufs[index].as_ref()?;
+        let spec = self.specs[index];
+        Some((
+            spec.aligned_base(d.phys_addr(), d.size())?,
+            spec.size as u64,
+        ))
+    }
+
+    fn ready(&self) -> bool {
+        self.main_size > 0
+            && self
+                .specs
+                .iter()
+                .enumerate()
+                .all(|(i, s)| s.size == 0 || self.backing(i).is_some())
+    }
 }
 
 /// Sibling hardware channel (`subctx 1..7`) inside a `GR0` TSG for concurrent multi-PB execution.
@@ -205,6 +244,7 @@ pub struct HwChannel {
     pub node_ordinal: u32,
     pub vaspace_idx: usize,
     pub tsg_handle: u32,
+    rm_client: u32,
     pub chan_handle: u32,
     pub compute_handle: u32,
     pub gr3d_handle: u32,
@@ -220,7 +260,6 @@ pub struct HwChannel {
     pub main_ctx_va: u64,
     pub patch_ctx_va: u64,
     pub pb0_ring_base: u64,
-    pub tsg_sync_seq: u32,
     pub last_gp_count: AtomicU32,
     pub last_gp0: AtomicU64,
     pub last_gp1: AtomicU64,
@@ -251,16 +290,16 @@ pub struct HwChannel {
 
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
 pub struct HwExecManager {
+    gr_partners: GrPartners,
     pub next_rm_handle: u32,
-    pub last_ce_pb_pa: u64,
+    last_producer: [u64; GP_LANES],
     pub poller_epoch: AtomicU64,
     pub gr_global: GrGlobalCtx,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
     pub channels: [HwChannel; MAX_HW_CHANNELS],
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (`0x700` B >= `0x680` KGR_GET_CTX_BUFS).
     pub rpc_buf: [u8; 0x700],
-    /// Off-stack scratch buffer for D3D12 GPU-resident GPFIFO entries.
-    pub d3d_gp_scratch: [u64; 4096],
+    last_copy_failure: u64,
 }
 
 #[inline(never)]
@@ -273,6 +312,83 @@ fn fill_invalid_pdes_4k(dma: &mut DmaAllocation, dual: bool) {
         i += 1;
     }
     let _ = dual;
+}
+
+/// GB202 has no legacy USERD GET. Queue slot two is a GPU-written
+/// progress marker (621.01 0x140e30097, 0x140e59525, 0x140e38b91).
+/// In addition to ring space, require retirement of the command storage.
+#[inline(never)]
+unsafe fn ring_ready(
+    pb: &Option<DmaAllocation>,
+    base: u64,
+    sem: &Option<DmaAllocation>,
+    id: u32,
+    cap: u32,
+    put: u32,
+    required: u32,
+) -> bool {
+    let (Some(pb), Some(sem)) = (pb, sem) else {
+        return false;
+    };
+    let off = gp_completion_offset(id);
+    if base == 0
+        || pb.size() < off + 96
+        || sem.size() < 4
+        || GpEntry::encode(
+            HostFormat::Hopper { segment_base: 0 },
+            base + off as u64,
+            56,
+            false,
+        )
+        .is_err()
+        || GpEntry::encode(
+            HostFormat::Hopper { segment_base: 0 },
+            base + gp_sync_offset(id) as u64,
+            24,
+            false,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let get = unsafe { ptr::read_volatile(pb.as_ptr().add(0x40).cast::<u32>()) };
+    let assigned = unsafe { ptr::read_volatile(pb.as_ptr().add(off + 36).cast::<u32>()) };
+    let completed = unsafe { ptr::read_volatile(sem.as_ptr().cast::<u32>()) };
+    let ok = gp_fits(cap, put, get, required) && gp_slot_retired(assigned, completed);
+    if !ok {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        if LAST.swap(id, Ordering::Relaxed) != id {
+            klog::record(
+                b"GpSpace",
+                u64::from(required),
+                u64::from(cap),
+                u64::from(put),
+                u64::from(get),
+            );
+            klog::record(
+                b"GpBusy",
+                u64::from(id),
+                u64::from(assigned),
+                u64::from(completed),
+                base,
+            );
+        }
+    }
+    ok
+}
+
+#[inline(never)]
+unsafe fn progress_before_completion(
+    pb: &mut DmaAllocation,
+    offset: usize,
+    base: u64,
+    put: u32,
+) -> *mut u32 {
+    let dst = unsafe { pb.as_mut_ptr().add(offset).cast::<u32>() };
+    for (i, v) in gp_progress(base, put).into_iter().enumerate() {
+        unsafe { ptr::write_volatile(dst.add(i), v) };
+    }
+    unsafe { dst.add(6) }
 }
 
 #[inline(never)]
@@ -341,8 +457,8 @@ impl HwExecManager {
 
     /// Finds or allocates a `HwVaSpace` keyed by WDDM's root `PD2` physical address.
     #[inline(never)]
-    pub unsafe fn get_or_create_vaspace(&mut self, root_pd2_pa: u64) -> Option<usize> {
-        if root_pd2_pa == 0 {
+    unsafe fn get_or_create_vaspace(&mut self, root_pd2_pa: u64) -> Option<usize> {
+        if root_pd2_pa == 0 || root_pd2_pa & 0xfff != 0 {
             return None;
         }
         for i in 0..MAX_HW_VASPACES {
@@ -369,21 +485,16 @@ impl HwExecManager {
         fill_invalid_pdes_4k(&mut kmd_pd1, false);
         fill_invalid_pdes_4k(&mut kmd_pd0, true);
 
-        // Wire PD4[0] -> PD3
-        if let Ok(pde4) = encode_pde_v3(pd3.phys_addr(), Aperture::SystemCoherent, false) {
-            unsafe { ptr::write_volatile(pd4.as_mut_ptr().cast::<u64>(), pde4) };
-        }
-        // Wire KMD_PD1[511] -> KMD_PD0
-        if let Ok(pde1) = encode_pde_v3(kmd_pd0.phys_addr(), Aperture::SystemCoherent, false) {
-            unsafe {
-                ptr::write_volatile(kmd_pd1.as_mut_ptr().cast::<u64>().add(KMD_PD1_INDEX), pde1);
-            }
+        let pde4 = encode_pde_v3(pd3.phys_addr(), Aperture::SystemCoherent, true).ok()?;
+        let pde1 = encode_pde_v3(kmd_pd0.phys_addr(), Aperture::SystemCoherent, true).ok()?;
+        unsafe {
+            ptr::write_volatile(pd4.as_mut_ptr().cast::<u64>(), pde4);
+            ptr::write_volatile(kmd_pd1.as_mut_ptr().cast::<u64>().add(KMD_PD1_INDEX), pde1);
         }
         // PD0[0..256] page tables are lazily wired by map_gr_va_at.
         fence(Ordering::SeqCst);
 
         let va = &mut self.vaspaces[idx];
-        va.in_use = true;
         va.root_pd2_pa = root_pd2_pa;
         va.root_ap = Aperture::SystemCoherent;
         va.gsp_vaspace_handle = 0;
@@ -394,32 +505,23 @@ impl HwExecManager {
         va.kmd_pd0_dma = Some(kmd_pd0);
         va.kmd_pt_dma = Some(kmd_pt);
         va.next_gr_va = KMD_GR_VA_BASE;
+        va.in_use = true;
         Some(idx)
     }
 
-    /// Patches `PD2[3]` inside WDDM's CPU-mapped root `PD2` page to point to our KMD subtree.
-    #[inline(never)]
-    pub unsafe fn patch_wddm_pd2(&mut self, pd2_pa: u64, pd2_cpu: *mut u8) {
-        if pd2_pa == 0 || pd2_cpu.is_null() {
-            return;
+    /// The live allocator has a single owner (SetRoot under gsp_lock).
+    /// The paging callback receives only this encoded value, never DMA.
+    pub fn private_pde(&self, idx: usize) -> Option<u64> {
+        let va = self.vaspaces.get(idx)?;
+        if !va.in_use || !va.pd_bound || va.root_ap != Aperture::SystemCoherent {
+            return None;
         }
-        let Some(idx) = (unsafe { self.get_or_create_vaspace(pd2_pa) }) else {
-            return;
-        };
-        if let Some(ref kmd_pd1) = self.vaspaces[idx].kmd_pd1_dma {
-            if let Ok(pde) = encode_pde_v3(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false) {
-                unsafe {
-                    ptr::write_volatile(pd2_cpu.cast::<u64>().add(KMD_PD2_INDEX), pde);
-                }
-                fence(Ordering::SeqCst);
-            }
-        }
-    }
-
-    /// Maps `num_pages` contiguous 4 KiB SysMem pages into `vaspace[va_idx]`'s KMD PT at `gpu_va`.
-    #[inline(never)]
-    fn map_kmd_pages(&mut self, va_idx: usize, gpu_va: u64, phys_base: u64, num_pages: usize) {
-        let _ = unsafe { self.map_gr_va_at(va_idx, gpu_va, phys_base, num_pages * 0x1000) };
+        encode_pde_v3(
+            va.kmd_pd1_dma.as_ref()?.phys_addr(),
+            Aperture::SystemCoherent,
+            true,
+        )
+        .ok()
     }
 
     /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
@@ -448,33 +550,24 @@ impl HwExecManager {
             if self.vaspaces[va_idx].kmd_gr_pts[slot].is_none() {
                 let pt = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
                 let pt_pa = pt.phys_addr();
-                if let Some(ref mut pd0) = self.vaspaces[va_idx].kmd_pd0_dma {
-                    if let Ok([lo, hi]) =
-                        encode_dual_pde0_v3(None, Some((pt_pa, Aperture::SystemCoherent, false)))
-                    {
-                        unsafe {
-                            let dst = pd0.as_mut_ptr().cast::<u64>().add(pd0_idx * 2);
-                            ptr::write_volatile(dst, lo);
-                            ptr::write_volatile(dst.add(1), hi);
-                        }
-                    }
+                let pd0 = self.vaspaces[va_idx].kmd_pd0_dma.as_mut()?;
+                let [lo, hi] =
+                    encode_dual_pde0_v3(None, Some((pt_pa, Aperture::SystemCoherent, true)))
+                        .ok()?;
+                unsafe {
+                    let dst = pd0.as_mut_ptr().cast::<u64>().add(pd0_idx * 2);
+                    ptr::write_volatile(dst, lo);
+                    ptr::write_volatile(dst.add(1), hi);
                 }
                 self.vaspaces[va_idx].kmd_gr_pts[slot] = Some(pt);
             }
             let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
             if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {
-                if let Ok(pte) = encode_pte_v3_with_kind(
-                    Pte {
-                        address: phys_base + (p as u64) * K4,
-                        aperture: Aperture::SystemCoherent,
-                        protection: Protection::ReadWriteAtomic,
-                        cached: true,
-                        access_counters_disabled: true,
-                    },
-                    6,
-                ) {
-                    unsafe { ptr::write_volatile(pt.as_mut_ptr().cast::<u64>().add(pt_idx), pte) };
-                }
+                let pte = gr_page_entry(
+                    phys_base.checked_add((p as u64) * K4)?,
+                    cur_va < KMD_SIB_VA_BASE,
+                )?;
+                unsafe { ptr::write_volatile(pt.as_mut_ptr().cast::<u64>().add(pt_idx), pte) };
             }
             p += 1;
         }
@@ -488,9 +581,11 @@ impl HwExecManager {
         va_idx: usize,
         phys_base: u64,
         size: usize,
+        alignment: usize,
     ) -> Option<u64> {
         let aligned = (size + 0xfff) & !0xfff;
-        let va_start = (self.vaspaces[va_idx].next_gr_va + 0xffff) & !0xffff;
+        let mask = alignment.max(65536) as u64 - 1;
+        let va_start = self.vaspaces[va_idx].next_gr_va.checked_add(mask)? & !mask;
         if va_start.checked_add(aligned as u64)? > KMD_CH_GR_VA_BASE {
             return None;
         }
@@ -508,7 +603,7 @@ impl HwExecManager {
         bar0: &mut MappedBar0,
     ) -> bool {
         if self.gr_global.queried {
-            return self.gr_global.main_size > 0;
+            return self.gr_global.ready();
         }
         let client = gsp.static_info.internal_client;
         let subdev = gsp.static_info.internal_subdevice;
@@ -534,17 +629,18 @@ impl HwExecManager {
         };
         let main_raw = rd_sz(&self.rpc_buf, 0x00);
         let patch_raw = rd_sz(&self.rpc_buf, 0x10);
-        let global_indices: [usize; GR_GLOBAL_COUNT] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x18];
-        let mut gsz = [0usize; GR_GLOBAL_COUNT];
-        let mut i = 0usize;
-        while i < GR_GLOBAL_COUNT {
-            let s = rd_sz(&self.rpc_buf, global_indices[i]);
-            gsz[i] = if s > 0 { (s + 0xfff) & !0xfff } else { 0 };
-            i += 1;
+        // 0x1403dfdca..0x1403dfe4f supplies one 0xd0-byte record
+        // per engine. 0x1407738f2 reads both words of property 0x17.
+        for (i, spec) in self.gr_global.specs.iter_mut().enumerate() {
+            let Some(value) = GrBufferSpec::global(&self.rpc_buf[..0xd0], i) else {
+                return false;
+            };
+            *spec = value;
         }
-        // Only allocate GFXP_CTRL_BLK ([5]) if GFXP_POOL ([4]) is also non-zero.
-        if gsz[4] == 0 {
-            gsz[5] = 0;
+        let specs = &mut self.gr_global.specs;
+        // GFXP control storage accompanies the preemption pool.
+        if specs[4].size == 0 {
+            specs[5].size = 0;
         }
         self.gr_global.main_size = if main_raw > 0 {
             ((main_raw + 0xfff) & !0xfff) + GB202_SUBCTX_HEADER_BYTES
@@ -556,35 +652,29 @@ impl HwExecManager {
         } else {
             0
         };
-        self.gr_global.sizes = gsz;
         klog::record(
-            b"GrBuf0",
+            b"GrBuf",
             self.gr_global.main_size as u64,
             self.gr_global.patch_size as u64,
-            gsz[0] as u64,
-            gsz[1] as u64,
+            specs[6].size as u64,
+            specs[6].alignment as u64,
         );
-        klog::record(
-            b"GrBuf1",
-            gsz[2] as u64,
-            gsz[3] as u64,
-            gsz[4] as u64,
-            gsz[6] as u64,
-        );
-
-        let mut g = 0usize;
-        while g < GR_GLOBAL_COUNT {
-            if gsz[g] > 0 {
-                let dma = unsafe { DmaAllocation::alloc_coherent(gsz[g], DEFAULT_DMA_MAX_PHYS) };
-                if dma.is_none() {
-                    klog::record(b"GrOom", g as u64, gsz[g] as u64, 0, 0);
-                }
-                self.gr_global.bufs[g] = dma;
+        for (i, spec) in specs.iter().enumerate() {
+            if spec.size == 0 {
+                continue;
             }
-            g += 1;
+            let Some(len) = spec.allocation_size() else {
+                return false;
+            };
+            let Some(dma) = (unsafe { DmaAllocation::alloc_coherent(len, DEFAULT_DMA_MAX_PHYS) })
+            else {
+                klog::record(b"GrOom", i as u64, len as u64, 0, 0);
+                return false;
+            };
+            self.gr_global.bufs[i] = Some(dma);
         }
         self.gr_global.queried = true;
-        self.gr_global.main_size > 0
+        self.gr_global.ready()
     }
 
     /// Allocates per-channel `MAIN` & `PATCH` GR context buffers, maps all GR context buffers into
@@ -597,51 +687,45 @@ impl HwExecManager {
         va_idx: usize,
         ch_idx: usize,
         chan_h: u32,
-        instance_dma: &DmaAllocation,
-    ) -> (Option<DmaAllocation>, Option<DmaAllocation>, u64, u64) {
+    ) -> Option<(DmaAllocation, Option<DmaAllocation>, u64, u64, bool)> {
         if !unsafe { self.ensure_gr_global_ctx(gsp, bar0) } {
-            return (None, None, 0, 0);
+            return None;
         }
-        let Some(main_dma) = (unsafe {
-            DmaAllocation::alloc_coherent(self.gr_global.main_size, DEFAULT_DMA_MAX_PHYS)
-        }) else {
-            klog::record(b"GrOom", 0xfe, self.gr_global.main_size as u64, 0, 0);
-            return (None, None, 0, 0);
+        let main_dma = unsafe {
+            DmaAllocation::alloc_coherent(self.gr_global.main_size, DEFAULT_DMA_MAX_PHYS)?
         };
         let patch_dma = if self.gr_global.patch_size > 0 {
-            unsafe {
-                DmaAllocation::alloc_coherent(self.gr_global.patch_size, DEFAULT_DMA_MAX_PHYS)
-            }
+            Some(unsafe {
+                DmaAllocation::alloc_coherent(self.gr_global.patch_size, DEFAULT_DMA_MAX_PHYS)?
+            })
         } else {
             None
         };
+        let patch_off = ((main_dma.size() as u64) + 0xffff) & !0xffff;
+        if patch_off.checked_add(self.gr_global.patch_size as u64)? > KMD_CH_GR_STRIDE {
+            return None;
+        }
 
         // Ensure GPU-global GR buffers are mapped into `va_idx` (once per VASpace).
         let mut g = 0usize;
         while g < GR_GLOBAL_COUNT {
             if self.vaspaces[va_idx].global_gr_vas[g] == 0 {
-                if let Some((pa, sz)) = self.gr_global.bufs[g]
-                    .as_ref()
-                    .map(|d| (d.phys_addr(), d.size()))
-                {
-                    if let Some(va) = unsafe { self.alloc_and_map_gr_va(va_idx, pa, sz) } {
-                        self.vaspaces[va_idx].global_gr_vas[g] = va;
-                    }
+                if let Some((pa, sz)) = self.gr_global.backing(g) {
+                    let alignment = self.gr_global.specs[g].alignment;
+                    self.vaspaces[va_idx].global_gr_vas[g] =
+                        unsafe { self.alloc_and_map_gr_va(va_idx, pa, sz as usize, alignment)? };
                 }
             }
             g += 1;
         }
         // Map per-channel MAIN + PATCH into fixed non-leaking 4 MiB slot for `ch_idx`.
         let ch_gr_base = KMD_CH_GR_VA_BASE + (ch_idx as u64) * KMD_CH_GR_STRIDE;
-        let Some(main_va) = (unsafe {
+        let main_va = unsafe {
             self.map_gr_va_at(va_idx, ch_gr_base, main_dma.phys_addr(), main_dma.size())
-        }) else {
-            return (Some(main_dma), patch_dma, 0, 0);
-        };
-        let patch_off = ((main_dma.size() as u64) + 0xffff) & !0xffff;
+        }?;
         let patch_va = match patch_dma.as_ref() {
             Some(d) => unsafe {
-                self.map_gr_va_at(va_idx, ch_gr_base + patch_off, d.phys_addr(), d.size())
+                Some(self.map_gr_va_at(va_idx, ch_gr_base + patch_off, d.phys_addr(), d.size())?)
             },
             None => None,
         };
@@ -649,139 +733,60 @@ impl HwExecManager {
         // Synchronous GB202 TLB + L2 flush so GSP/FECS sees the newly mapped GR context buffer PTEs.
         flush_tlb_gb202(bar0);
 
-        // Build NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS (0x230 B).
-        let client = gsp.static_info.internal_client;
-        let subdev = gsp.static_info.internal_subdevice;
-        zero_slice(&mut self.rpc_buf[..0x230]);
-        self.rpc_buf[0x00..0x04].copy_from_slice(&ENGINE_GR0.to_le_bytes());
-        self.rpc_buf[0x0c..0x10].copy_from_slice(&client.to_le_bytes());
-        self.rpc_buf[0x10..0x14].copy_from_slice(&chan_h.to_le_bytes());
-
-        let push_entry = |buf: &mut [u8],
-                          idx: &mut usize,
-                          pa: u64,
-                          va: u64,
-                          sz: u64,
-                          buf_id: u16,
-                          init: bool| {
-            if *idx >= 16 || va == 0 || (init && (pa == 0 || sz == 0)) {
-                return;
-            }
-            let base = 0x30 + (*idx) * 0x20;
-            // Per R620 kgrctxPreparePromoteCtxBuffer_IMPL: only pass PA/size/physAttr when bInitialize == 1.
-            if init {
-                buf[base..base + 8].copy_from_slice(&pa.to_le_bytes());
-                buf[base + 16..base + 24].copy_from_slice(&sz.to_le_bytes());
-                // physAttr = APERTURE_COH_SYS (1) | (GPU_CACHEABLE_NO (1) << 2) = 0x5
-                buf[base + 24..base + 28].copy_from_slice(&0x5u32.to_le_bytes());
-            }
-            buf[base + 8..base + 16].copy_from_slice(&va.to_le_bytes());
-            buf[base + 28..base + 30].copy_from_slice(&buf_id.to_le_bytes());
-            buf[base + 30] = u8::from(init);
-            buf[base + 31] = 0; // bNonmapped = 0
-            *idx += 1;
-        };
-
-        // Promote PATCH + global GR buffers (3,4,5,6,7,8,10) FIRST so MAIN's status cannot abort them,
-        // and mark `gr_global.initialized = true` on NV_OK so PRIV_ACCESS_MAP is only initialized ONCE!
-        let mut count = 0usize;
-        if let (Some(pd), Some(pva)) = (&patch_dma, patch_va) {
-            push_entry(
-                &mut self.rpc_buf,
-                &mut count,
-                pd.phys_addr(),
-                pva,
-                pd.size() as u64,
-                2,
-                true,
-            );
-        }
-        // Global buffers: BUNDLE_CB(3), PAGEPOOL(4), ATTR_CB(5), RTV_CB(6),
-        //                 GFXP_POOL(7), GFXP_CTRL_BLK(8), PRIV_ACCESS_MAP(10)
-        const GLOBAL_IDS: [u16; GR_GLOBAL_COUNT] = [3, 4, 5, 6, 7, 8, 10];
-        const GLOBAL_INIT_ONCE: [bool; GR_GLOBAL_COUNT] =
-            [false, false, false, false, false, true, true];
-        let first_init = !self.gr_global.initialized;
-        let mut gi = 0usize;
-        while gi < GR_GLOBAL_COUNT {
-            if let Some(ref gd) = self.gr_global.bufs[gi] {
-                let gva = self.vaspaces[va_idx].global_gr_vas[gi];
-                push_entry(
-                    &mut self.rpc_buf,
-                    &mut count,
-                    gd.phys_addr(),
-                    gva,
-                    gd.size() as u64,
-                    GLOBAL_IDS[gi],
-                    first_init && GLOBAL_INIT_ONCE[gi],
-                );
-            }
-            gi += 1;
-        }
-
-        self.rpc_buf[0x28..0x2c].copy_from_slice(&(count as u32).to_le_bytes());
-        let res_glob = gsp.forward_rm_control_obj_live(
-            bar0,
-            client,
-            subdev,
-            CTRL_GPU_PROMOTE_CTX,
-            &mut self.rpc_buf[..0x230],
-        );
-        let st_glob = match res_glob {
-            Ok(s) => s.0,
-            Err(e) => e.0,
-        };
-        if matches!(res_glob, Ok(NvStatus::OK)) {
-            self.gr_global.initialized = true;
-        }
-
-        // Now promote per-channel MAIN (id=0) in its own call.
-        zero_slice(&mut self.rpc_buf[..0x230]);
-        self.rpc_buf[0x00..0x04].copy_from_slice(&ENGINE_GR0.to_le_bytes());
-        self.rpc_buf[0x0c..0x10].copy_from_slice(&client.to_le_bytes());
-        self.rpc_buf[0x10..0x14].copy_from_slice(&chan_h.to_le_bytes());
-        let mut mcount = 0usize;
-        push_entry(
+        // No explicit context share. Legacy groups select the full
+        // candidate set even when compute is created first (621.01
+        // 0x1405b39e5). PM is absent. Initialize shared pages once.
+        let init = |d: &DmaAllocation| (d.phys_addr(), d.size() as u64);
+        let mut packet = GrPromotion::new(
             &mut self.rpc_buf,
-            &mut mcount,
-            main_dma.phys_addr(),
-            main_va,
-            main_dma.size() as u64,
             0,
-            true,
-        );
-        self.rpc_buf[0x28..0x2c].copy_from_slice(&(mcount as u32).to_le_bytes());
-        let res_main = gsp.forward_rm_control_obj_live(
-            bar0,
-            client,
-            subdev,
-            CTRL_GPU_PROMOTE_CTX,
-            &mut self.rpc_buf[..0x230],
-        );
-        let st_main = match res_main {
-            Ok(s) => s.0,
-            Err(e) => e.0,
-        };
-        let inst_p = instance_dma.as_ptr().cast::<u32>();
-        let wfi_lo = unsafe { ptr::read_volatile(inst_p.add(0x210 / 4)) };
-        let wfi_hi = unsafe { ptr::read_volatile(inst_p.add(0x214 / 4)) };
-        let mp = main_dma.as_ptr().cast::<u32>();
-        let mut nz = 0u32;
-        let mut mi = 0usize;
-        while mi < 256 {
-            if unsafe { ptr::read_volatile(mp.add(mi)) } != 0 {
-                nz += 1;
-            }
-            mi += 1;
+            gsp.static_info.internal_client,
+            chan_h,
+        )?;
+        packet.add(0, Some(init(&main_dma)), None)?;
+        packet.add(2, patch_dma.as_ref().map(init), None)?;
+        let globals = &self.gr_global;
+        let pending = packet.initialize_globals(globals.initialized, |i| globals.backing(i))?;
+        let ok = Self::send_promotion(gsp, bar0, packet, chan_h, 0).is_some();
+        if ok {
+            self.gr_global.initialized = pending;
         }
-        klog::record(
-            b"GrProm",
-            (u64::from(st_glob) << 32) | u64::from(st_main),
-            ((count as u64) << 16) | u64::from(nz),
-            u64::from(wfi_lo),
-            u64::from(wfi_hi),
+        Some((main_dma, patch_dma, main_va, patch_va.unwrap_or(0), ok))
+    }
+
+    // 621.01 0x1405b3d83..0x1405b3db3 tests the control result before
+    // committing any initialization state. Suppress empty requests.
+    #[inline(never)]
+    fn send_promotion(
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        packet: GrPromotion<'_>,
+        channel: u32,
+        phase: u32,
+    ) -> Option<()> {
+        let Some(buf) = packet.finish() else {
+            return Some(());
+        };
+        let count = buf[0x28];
+        let result = gsp.forward_rm_control_obj_live(
+            bar0,
+            gsp.static_info.internal_client,
+            gsp.static_info.internal_subdevice,
+            CTRL_GPU_PROMOTE_CTX,
+            buf,
         );
-        (Some(main_dma), patch_dma, main_va, patch_va.unwrap_or(0))
+        let ok = matches!(result, Ok(NvStatus::OK));
+        let status = match result {
+            Ok(v) | Err(v) => v.0,
+        };
+        klog::record(
+            if ok { b"GrCtxOk" } else { b"GrCtxErr" },
+            u64::from(channel),
+            u64::from(phase),
+            u64::from(count),
+            u64::from(status),
+        );
+        ok.then_some(())
     }
 
     /// Binds a separate ZCull context-switch buffer to a promoted GR0 channel via
@@ -811,86 +816,144 @@ impl HwExecManager {
         )
     }
 
-    /// Promotes a sibling `GR0` TSG channel (`k = 1..7`) reusing the TSG's shared `MAIN`/`PATCH`/global
-    /// VAs with `bInitialize = 0` (programming `NV_RAMIN_ENGINE_WFI_PTR` without re-initializing).
+    /// The KMD owns these mappings. Bind the channel after creating
+    /// its objects, before scheduling. No physical page is reinitialized.
     #[inline(never)]
-    unsafe fn promote_gr_sibling_ctx(
+    fn bind_gr_channel(
         &mut self,
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
         va_idx: usize,
-        chan_h: u32,
+        channel: u32,
         main_va: u64,
         patch_va: u64,
-        instance_dma: &DmaAllocation,
-    ) {
-        let inst_p = instance_dma.as_ptr().cast::<u32>();
-        let wfi_lo = unsafe { ptr::read_volatile(inst_p.add(0x210 / 4)) };
-        let wfi_hi = unsafe { ptr::read_volatile(inst_p.add(0x214 / 4)) };
-        if wfi_lo != 0 || wfi_hi != 0 || main_va == 0 {
-            return;
+    ) -> Option<()> {
+        let mut packet = GrPromotion::new(
+            &mut self.rpc_buf,
+            0,
+            gsp.static_info.internal_client,
+            channel,
+        )?;
+        packet.add(0, None, Some(main_va))?;
+        packet.add(
+            2,
+            None,
+            (self.gr_global.patch_size != 0).then_some(patch_va),
+        )?;
+        let mappings = &self.vaspaces[va_idx].global_gr_vas;
+        if self
+            .gr_global
+            .specs
+            .iter()
+            .zip(mappings)
+            .any(|(s, va)| (s.size != 0) != (*va != 0))
+        {
+            return None;
         }
-        let client = gsp.static_info.internal_client;
-        let subdev = gsp.static_info.internal_subdevice;
-        zero_slice(&mut self.rpc_buf[..0x230]);
-        self.rpc_buf[0x00..0x04].copy_from_slice(&ENGINE_GR0.to_le_bytes());
-        self.rpc_buf[0x0c..0x10].copy_from_slice(&client.to_le_bytes());
-        self.rpc_buf[0x10..0x14].copy_from_slice(&chan_h.to_le_bytes());
-
-        // Promote PATCH + global GR buffers FIRST, then MAIN (matching promote_gr_channel_ctx).
-        let mut count = 0usize;
-        let push_va = |buf: &mut [u8], idx: &mut usize, va: u64, buf_id: u16| {
-            if *idx >= 16 || va == 0 {
-                return;
-            }
-            let base = 0x30 + (*idx) * 0x20;
-            buf[base + 8..base + 16].copy_from_slice(&va.to_le_bytes());
-            buf[base + 28..base + 30].copy_from_slice(&buf_id.to_le_bytes());
-            // bInitialize = 0, bNonmapped = 0, PA/size/physAttr = 0
-            *idx += 1;
-        };
-        if patch_va != 0 {
-            push_va(&mut self.rpc_buf, &mut count, patch_va, 2);
-        }
-        const GLOBAL_IDS: [u16; GR_GLOBAL_COUNT] = [3, 4, 5, 6, 7, 8, 10];
-        let mut gi = 0usize;
-        while gi < GR_GLOBAL_COUNT {
-            if self.gr_global.bufs[gi].is_some() {
-                push_va(
-                    &mut self.rpc_buf,
-                    &mut count,
-                    self.vaspaces[va_idx].global_gr_vas[gi],
-                    GLOBAL_IDS[gi],
-                );
-            }
-            gi += 1;
-        }
-        self.rpc_buf[0x28..0x2c].copy_from_slice(&(count as u32).to_le_bytes());
-        let _ = gsp.forward_rm_control_obj_live(
-            bar0,
-            client,
-            subdev,
-            CTRL_GPU_PROMOTE_CTX,
-            &mut self.rpc_buf[..0x230],
-        );
-        // Now promote MAIN (id=0) in its own call.
-        zero_slice(&mut self.rpc_buf[..0x230]);
-        self.rpc_buf[0x00..0x04].copy_from_slice(&ENGINE_GR0.to_le_bytes());
-        self.rpc_buf[0x0c..0x10].copy_from_slice(&client.to_le_bytes());
-        self.rpc_buf[0x10..0x14].copy_from_slice(&chan_h.to_le_bytes());
-        let mut mcount = 0usize;
-        push_va(&mut self.rpc_buf, &mut mcount, main_va, 0);
-        self.rpc_buf[0x28..0x2c].copy_from_slice(&(mcount as u32).to_le_bytes());
-        let _ = gsp.forward_rm_control_obj_live(
-            bar0,
-            client,
-            subdev,
-            CTRL_GPU_PROMOTE_CTX,
-            &mut self.rpc_buf[..0x230],
-        );
+        packet.bind_globals(self.gr_global.initialized, mappings)?;
+        Self::send_promotion(gsp, bar0, packet, channel, 2)
     }
 
-    /// Allocates 7 sibling `GR0` channels inside `tsg_h` before `CTRL_TSG_GPFIFO_SCHEDULE`.
+    /// Keep logical slots independent of VA position. The GR auxiliary
+    /// window is private to one address space. Include in-progress
+    /// siblings of the channel currently being built. Caller holds gsp_lock.
+    #[inline(never)]
+    fn auxiliary_va(&self, va_idx: usize, building: usize) -> Option<u64> {
+        let mut busy = [0u64; AUX_VA_COUNT / 64];
+        for (i, ch) in self.channels.iter().enumerate() {
+            if i != building && (!ch.in_use || ch.vaspace_idx != va_idx) {
+                continue;
+            }
+            for sib in &ch.siblings {
+                if sib.chan_handle == 0 {
+                    continue;
+                }
+                let n =
+                    ((sib.gpfifo_va.checked_sub(KMD_SIB_VA_BASE)?) / KMD_SIB_SLOT_STRIDE) as usize;
+                *busy.get_mut(n / 64)? |= 1u64 << (n % 64);
+            }
+        }
+        for (i, b) in busy.into_iter().enumerate() {
+            if b != u64::MAX {
+                let n = (64 * i) as u64 + u64::from(b.trailing_ones());
+                return Some(KMD_SIB_VA_BASE + n * KMD_SIB_SLOT_STRIDE);
+            }
+        }
+        None
+    }
+
+    /// Resolve both runqueues once per live adapter under the GSP lock.
+    #[inline(never)]
+    fn gr_objects(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        chan_h: u32,
+        role: GrRole,
+    ) -> Option<GrObjects> {
+        let client = gsp.static_info.internal_client;
+        if self.gr_partners.primary == 0 {
+            let subdev = gsp.static_info.internal_subdevice;
+            self.gr_partners = GrPartners::discover(&mut self.rpc_buf, |cmd, p| {
+                // Reuse the same ordered class inventory as KMT and RM.
+                if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
+                    if let Some(inv) = &gsp.r620_engines {
+                        return inv.write(p) == NvStatus::OK;
+                    }
+                }
+                let result = gsp.forward_rm_control_obj_live(bar0, client, subdev, cmd, p);
+                if !matches!(result, Ok(NvStatus::OK)) {
+                    klog::record(
+                        b"GrQuery",
+                        u64::from(cmd),
+                        p.len() as u64,
+                        u64::from(result.unwrap_or_else(|e| e).0),
+                        0,
+                    );
+                    return false;
+                }
+                true
+            })?;
+        }
+        allocate_gr_objects(role, self.gr_partners, |class, engine| {
+            let h = self.alloc_rm_handle();
+            // Flat R620 class parameters used by this GSP interface, as
+            // verified by successful GB202 RM allocations before binding.
+            zero_slice(&mut self.rpc_buf[..16]);
+            let len = match class {
+                CLASS_BLACKWELL_DMA_COPY_B => {
+                    self.rpc_buf[..4].copy_from_slice(&1u32.to_le_bytes());
+                    self.rpc_buf[4..8].copy_from_slice(&engine.to_le_bytes());
+                    8
+                }
+                CLASS_FERMI_TWOD_A => 0,
+                CLASS_BLACKWELL_COMPUTE_B
+                | CLASS_BLACKWELL_B
+                | CLASS_BLACKWELL_INLINE_TO_MEMORY => {
+                    self.rpc_buf[..4].copy_from_slice(&2u32.to_le_bytes());
+                    self.rpc_buf[8..12].copy_from_slice(&16u32.to_le_bytes());
+                    16
+                }
+                _ => return None,
+            };
+            let result =
+                gsp.forward_rm_alloc_live(bar0, client, chan_h, h, class, &mut self.rpc_buf[..len]);
+            if matches!(result, Ok(NvStatus::OK)) {
+                Some(h)
+            } else {
+                klog::record(
+                    b"GrObjErr",
+                    u64::from(chan_h),
+                    u64::from(class),
+                    u64::from(engine),
+                    u64::from(result.unwrap_or_else(|e| e).0),
+                );
+                None
+            }
+        })
+    }
+
+    /// Allocates the auxiliary `GR0` channels inside `tsg_h` before `CTRL_TSG_GPFIFO_SCHEDULE`.
     #[inline(never)]
     unsafe fn alloc_gr0_siblings(
         &mut self,
@@ -901,11 +964,17 @@ impl HwExecManager {
         tsg_h: u32,
         main_va: u64,
         patch_va: u64,
+        mut members: u32,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
         let mut created = 0u8;
-        let mut s = 0usize;
-        while s < GR0_SIBLING_COUNT {
+        let indexed = members & 1 != 0;
+        // 0x141983625 allocates the producer before attached child
+        // channels. Bits 1..31 retain sparse logical descriptor numbers.
+        while members != 0 {
+            let bit = members.trailing_zeros() as usize;
+            members &= members - 1;
+            let s = if bit == 0 { GP_PRODUCER } else { bit - 1 };
             let (Some(inst), Some(userd), Some(mthd), Some(gp), Some(fpb), Some(sem)) = (
                 unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
                 unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
@@ -913,20 +982,20 @@ impl HwExecManager {
                 unsafe {
                     DmaAllocation::alloc_coherent(SIB_GPFIFO_RING_BYTES, DEFAULT_DMA_MAX_PHYS)
                 },
-                unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
+                unsafe { DmaAllocation::alloc_coherent(0x1_0000, DEFAULT_DMA_MAX_PHYS) },
                 unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
             ) else {
                 break;
             };
-            let base_va = KMD_SIB_VA_BASE
-                + (ch_idx as u64) * KMD_SIB_CH_STRIDE
-                + (s as u64) * KMD_SIB_SLOT_STRIDE;
+            let Some(base_va) = self.auxiliary_va(va_idx, ch_idx) else {
+                break;
+            };
             let gp_va = base_va;
-            let fpb_va = base_va + 0x1_0000;
-            let sem_va = base_va + 0x1_1000;
+            let fpb_va = base_va + 0x8000;
+            let sem_va = base_va + 0x1_8000;
             if unsafe { self.map_gr_va_at(va_idx, gp_va, gp.phys_addr(), SIB_GPFIFO_RING_BYTES) }
                 .is_none()
-                || unsafe { self.map_gr_va_at(va_idx, fpb_va, fpb.phys_addr(), 0x1000) }.is_none()
+                || unsafe { self.map_gr_va_at(va_idx, fpb_va, fpb.phys_addr(), 0x1_0000) }.is_none()
                 || unsafe { self.map_gr_va_at(va_idx, sem_va, sem.phys_addr(), 0x1000) }.is_none()
             {
                 break;
@@ -934,13 +1003,25 @@ impl HwExecManager {
             let chan_h = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x178]);
             self.rpc_buf[0x08..0x10].copy_from_slice(&gp_va.to_le_bytes());
-            self.rpc_buf[0x10..0x14].copy_from_slice(&SIB_GPFIFO_ENTRIES.to_le_bytes());
+            self.rpc_buf[0x10..0x14].copy_from_slice(&sibling_capacity(s).to_le_bytes());
+            // Standalone descriptors enter 0x141981ad0 directly at
+            // 0x141983c06. Only the 0x141983820 constructor supplies
+            // the role bits tested by 0x1419820bf.
+            let role = if bit == 0 {
+                GrRole::Producer
+            } else if indexed {
+                GrRole::Child
+            } else {
+                GrRole::Graphics
+            };
             self.rpc_buf[0x88..0x8c].copy_from_slice(&ENGINE_GR0.to_le_bytes());
             write_mem_desc(&mut self.rpc_buf, 0x98, inst.phys_addr(), 0x1000);
             write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
             write_mem_desc(&mut self.rpc_buf, 0xc8, inst.phys_addr(), 0x200);
             write_mem_desc(&mut self.rpc_buf, 0xe0, mthd.phys_addr(), 0x1_0000);
-            self.rpc_buf[0xfc..0x100].copy_from_slice(&0x16u32.to_le_bytes());
+            let (flags, internal) = user_channel_flags(if indexed { 0x1000_0010 } else { 0 });
+            self.rpc_buf[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
+            self.rpc_buf[0xfc..0x100].copy_from_slice(&internal.to_le_bytes());
             let r_ch = gsp.forward_rm_alloc_live(
                 bar0,
                 client,
@@ -952,110 +1033,28 @@ impl HwExecManager {
             if !matches!(r_ch, Ok(NvStatus::OK)) {
                 break;
             }
-            // Flush TLB for the sibling's GPFIFO/fence/sem VAs and promote GR context BEFORE
-            // allocating GR engine objects (matching primary channel & kgrobjConstruct).
+            // Shared backing is already initialized by the TSG owner.
             flush_tlb_gb202(bar0);
-            unsafe {
-                self.promote_gr_sibling_ctx(gsp, bar0, va_idx, chan_h, main_va, patch_va, &inst);
-            }
-            let mut cmp_h = 0u32;
-            let mut g3d_h = 0u32;
-            let mut g2d_h = 0u32;
-            let h_cmp = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x10]);
-            self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-            self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-            if matches!(
-                gsp.forward_rm_alloc_live(
-                    bar0,
-                    client,
-                    chan_h,
-                    h_cmp,
-                    CLASS_BLACKWELL_COMPUTE_B,
-                    &mut self.rpc_buf[..0x10]
-                ),
-                Ok(NvStatus::OK)
-            ) {
-                cmp_h = h_cmp;
-            }
-            let h_3d = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x10]);
-            self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-            self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-            if matches!(
-                gsp.forward_rm_alloc_live(
-                    bar0,
-                    client,
-                    chan_h,
-                    h_3d,
-                    CLASS_BLACKWELL_B,
-                    &mut self.rpc_buf[..0x10]
-                ),
-                Ok(NvStatus::OK)
-            ) {
-                g3d_h = h_3d;
-            }
-            let h_2d = self.alloc_rm_handle();
-            if matches!(
-                gsp.forward_rm_alloc_live(bar0, client, chan_h, h_2d, CLASS_FERMI_TWOD_A, &mut []),
-                Ok(NvStatus::OK)
-            ) {
-                g2d_h = h_2d;
-            }
-            let mut i2m_h = 0u32;
-            let i2m_cls: u32 = 0xcd40;
-            if i2m_cls != 0 {
-                let h_i2m = self.alloc_rm_handle();
-                zero_slice(&mut self.rpc_buf[..0x10]);
-                self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-                self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-                if matches!(
-                    gsp.forward_rm_alloc_live(
-                        bar0,
-                        client,
-                        chan_h,
-                        h_i2m,
-                        i2m_cls,
-                        &mut self.rpc_buf[..0x10]
-                    ),
-                    Ok(NvStatus::OK)
-                ) || matches!(
-                    gsp.forward_rm_alloc_live(bar0, client, chan_h, h_i2m, i2m_cls, &mut []),
-                    Ok(NvStatus::OK)
-                ) {
-                    i2m_h = h_i2m;
-                }
-            }
-            let mut grce_h = 0u32;
-            let grce_eng: u32 = 10; // ENGINE_COPY1 (GRCE)
-            if grce_eng != 0 {
-                let h_ce = self.alloc_rm_handle();
-                zero_slice(&mut self.rpc_buf[..0x08]);
-                self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-                self.rpc_buf[0x04..0x08].copy_from_slice(&grce_eng.to_le_bytes());
-                if matches!(
-                    gsp.forward_rm_alloc_live(
-                        bar0,
-                        client,
-                        chan_h,
-                        h_ce,
-                        CLASS_BLACKWELL_DMA_COPY_B,
-                        &mut self.rpc_buf[..0x08]
-                    ),
-                    Ok(NvStatus::OK)
-                ) {
-                    grce_h = h_ce;
-                }
-            }
+            let Some(objects) = self.gr_objects(gsp, bar0, chan_h, role).filter(|_| {
+                self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
+                    .is_some()
+            }) else {
+                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
+                break;
+            };
             let sib = &mut self.channels[ch_idx].siblings[s];
             sib.ready = false;
             sib.chan_handle = chan_h;
-            sib.compute_handle = cmp_h;
-            sib.gr3d_handle = g3d_h;
-            sib.twod_handle = g2d_h;
-            sib.i2m_handle = i2m_h;
-            sib.i2m_class = if i2m_h != 0 { i2m_cls } else { 0 };
-            sib.grce_handle = grce_h;
+            sib.compute_handle = objects.compute;
+            sib.gr3d_handle = objects.threed;
+            sib.twod_handle = objects.twod;
+            sib.i2m_handle = objects.inline;
+            sib.i2m_class = if objects.inline != 0 {
+                CLASS_BLACKWELL_INLINE_TO_MEMORY
+            } else {
+                0
+            };
+            sib.grce_handle = objects.copy;
             sib.work_submit_token = 0;
             sib.gp_put = 0;
             sib.gpfifo_va = gp_va;
@@ -1067,16 +1066,17 @@ impl HwExecManager {
             sib.userd_dma = Some(userd);
             sib.mthdbuf_dma = Some(mthd);
             sib.gpfifo_dma = Some(gp);
+            let mut fpb = fpb;
+            unsafe { ptr::write_volatile(fpb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
             sib.fence_pb_dma = Some(fpb);
             sib.sem_dma = Some(sem);
             created += 1;
-            s += 1;
         }
         flush_tlb_gb202(bar0);
         created
     }
 
-    /// Schedules sibling `GR0` channels (`0..num_siblings`), binds subchannels 0/1/3, and verifies WFI.
+    /// Schedule each requested channel and bind only its selected objects.
     #[inline(never)]
     unsafe fn schedule_and_init_gr0_siblings(
         &mut self,
@@ -1084,11 +1084,12 @@ impl HwExecManager {
         bar0: &mut MappedBar0,
         ch_idx: usize,
         num_siblings: u8,
-    ) {
+    ) -> bool {
         let client = gsp.static_info.internal_client;
         let mut ok_cnt = 0u32;
+        let mut dbg_s0 = 0u64;
         let mut s = 0usize;
-        while s < num_siblings as usize {
+        while s < GR0_SIBLING_COUNT {
             let chan_h = self.channels[ch_idx].siblings[s].chan_handle;
             if chan_h == 0 {
                 s += 1;
@@ -1097,7 +1098,7 @@ impl HwExecManager {
             self.rpc_buf[0] = 1;
             self.rpc_buf[1] = 0;
             self.rpc_buf[2] = 0;
-            let _ = gsp.forward_rm_control_obj_live(
+            let r_sch = gsp.forward_rm_control_obj_live(
                 bar0,
                 client,
                 chan_h,
@@ -1114,13 +1115,32 @@ impl HwExecManager {
             );
             let tok = u32::from_le_bytes(self.rpc_buf[0..4].try_into().unwrap());
             let sib = &mut self.channels[ch_idx].siblings[s];
+            if s == 0 {
+                let sch_c = match r_sch {
+                    Ok(v) => v.0,
+                    Err(e) => e.0,
+                } & 0xff;
+                let tok_c = match r_tok {
+                    Ok(v) => v.0,
+                    Err(e) => e.0,
+                } & 0xff;
+                let om = (u32::from(sib.compute_handle != 0))
+                    | (u32::from(sib.gr3d_handle != 0) << 1)
+                    | (u32::from(sib.twod_handle != 0) << 2)
+                    | (u32::from(sib.i2m_handle != 0) << 3)
+                    | (u32::from(sib.grce_handle != 0) << 4);
+                dbg_s0 = (u64::from(sch_c) << 24)
+                    | (u64::from(tok_c) << 16)
+                    | (u64::from(tok != 0) << 8)
+                    | u64::from(om);
+            }
             sib.work_submit_token = tok;
-            sib.ready = tok != 0
-                && (matches!(r_tok, Ok(NvStatus::OK)) || matches!(r_tok, Ok(NvStatus(0x40))));
+            sib.ready =
+                tok != 0 && matches!(r_sch, Ok(NvStatus::OK)) && matches!(r_tok, Ok(NvStatus::OK));
             if sib.ready {
                 let mut init_gp = 0u64;
                 if let Some(ref mut fpb) = sib.fence_pb_dma {
-                    const INIT_OFF: usize = 0xF80;
+                    const INIT_OFF: usize = 0xFF00;
                     let p = unsafe { fpb.as_mut_ptr().add(INIT_OFF).cast::<u32>() };
                     let mut nw = 0usize;
                     let mut push_set_obj = |subch: u32, class_id: u32| {
@@ -1145,6 +1165,16 @@ impl HwExecManager {
                     }
                     if sib.grce_handle != 0 {
                         push_set_obj(4, CLASS_BLACKWELL_DMA_COPY_B);
+                    }
+                    if sib.compute_handle != 0 {
+                        // Exact stock nvlddmkm.sys 0x140e59341: NVCDC0_SET_NOTIFY_A (subch 1, method 0x0104, count=2)
+                        let notify_va = sib.sem_va.wrapping_add(0x200);
+                        unsafe {
+                            ptr::write_volatile(p.add(nw), 0x2002_2041);
+                            ptr::write_volatile(p.add(nw + 1), (notify_va >> 32) as u32);
+                            ptr::write_volatile(p.add(nw + 2), notify_va as u32);
+                        }
+                        nw += 3;
                     }
                     if nw > 0 {
                         fence(Ordering::SeqCst);
@@ -1176,11 +1206,11 @@ impl HwExecManager {
                         let put = sib.gp_put;
                         unsafe {
                             ptr::write_volatile(
-                                gp_ptr.add((put & SIB_GPFIFO_MASK) as usize),
+                                gp_ptr.add((put & (sibling_capacity(s) - 1)) as usize),
                                 init_gp,
                             );
                         }
-                        let new_put = (put + 1) & SIB_GPFIFO_MASK;
+                        let new_put = (put + 1) & (sibling_capacity(s) - 1);
                         sib.gp_put = new_put;
                         fence(Ordering::SeqCst);
                         unsafe {
@@ -1202,8 +1232,9 @@ impl HwExecManager {
             u64::from(ch_idx as u32),
             u64::from(num_siblings),
             u64::from(ok_cnt),
-            0,
+            dbg_s0,
         );
+        ok_cnt == u32::from(num_siblings)
     }
 
     /// Enqueues a slice of GPFIFO entries + WFI `SEM_RELEASE(fence_id)` on `siblings[s]` and rings doorbell.
@@ -1215,7 +1246,8 @@ impl HwExecManager {
         s: usize,
         entries: &[u64],
         fence_id: u32,
-        tsg_sync: Option<(u64, u32)>,
+        tsg_sync: Option<GpSync>,
+        staged: u32,
     ) {
         let sib = &mut self.channels[ch_idx].siblings[s];
         let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd)) = (
@@ -1227,56 +1259,60 @@ impl HwExecManager {
         };
         let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
         let mut put = sib.gp_put;
-        // Exact stock nvlddmkm.sys 0x140e593eb: acquire primary's TSG sync semaphore (with
-        // ACQUIRE_SWITCH_TSG_EN so TSG yields cleanly to primary while waiting) before sibling work.
-        if let Some((sync_va, seq)) = tsg_sync {
-            let acq_off = 0x800usize + ((seq % 28) as usize) * 64;
+        if let Some(gate) = tsg_sync {
+            let acq_off = gp_sync_offset(fence_id);
             let acq_ptr = unsafe { fence_pb.as_mut_ptr().add(acq_off).cast::<u32>() };
-            unsafe {
-                ptr::write_volatile(acq_ptr.add(0), 0x2005_0017);
-                ptr::write_volatile(acq_ptr.add(1), sync_va as u32);
-                ptr::write_volatile(acq_ptr.add(2), (sync_va >> 32) as u32);
-                ptr::write_volatile(acq_ptr.add(3), seq);
-                ptr::write_volatile(acq_ptr.add(4), 0);
-                // OPERATION_ACQ_CIRC_GEQ (3) | ACQUIRE_SWITCH_TSG_EN (0x1000) | PAYLOAD_SIZE_64BIT (0x0100_0000)
-                ptr::write_volatile(acq_ptr.add(5), 0x0100_1003);
+            for (i, v) in gate.words(true).into_iter().enumerate() {
+                unsafe { ptr::write_volatile(acq_ptr.add(i), v) };
             }
             let acq_va = sib.fence_pb_va + (acq_off as u64);
             if let Ok(gp_acq) =
                 GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, acq_va, 24, false)
             {
                 unsafe {
-                    ptr::write_volatile(gp_ptr.add((put & SIB_GPFIFO_MASK) as usize), gp_acq.0)
+                    ptr::write_volatile(
+                        gp_ptr.add((put & (sibling_capacity(s) - 1)) as usize),
+                        gp_acq.0,
+                    )
                 };
-                put = (put + 1) & SIB_GPFIFO_MASK;
+                put = (put + 1) & (sibling_capacity(s) - 1);
             }
         }
+        put = (put + staged) & (sibling_capacity(s) - 1);
         for &entry in entries {
             if entry != 0 {
-                unsafe { ptr::write_volatile(gp_ptr.add((put & SIB_GPFIFO_MASK) as usize), entry) };
-                put = (put + 1) & SIB_GPFIFO_MASK;
+                unsafe {
+                    ptr::write_volatile(
+                        gp_ptr.add((put & (sibling_capacity(s) - 1)) as usize),
+                        entry,
+                    )
+                };
+                put = (put + 1) & (sibling_capacity(s) - 1);
             }
         }
-        let slot_off = ((fence_id % 30) as usize) * 64;
-        let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
+        let slot_off = gp_completion_offset(fence_id);
+        let pb_ptr =
+            unsafe { progress_before_completion(fence_pb, slot_off, sib.fence_pb_va, put) };
         unsafe {
             ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
             ptr::write_volatile(pb_ptr.add(1), sib.sem_va as u32);
             ptr::write_volatile(pb_ptr.add(2), (sib.sem_va >> 32) as u32);
             ptr::write_volatile(pb_ptr.add(3), fence_id);
             ptr::write_volatile(pb_ptr.add(4), 0);
-            ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
-            ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
-            ptr::write_volatile(pb_ptr.add(7), 0);
+            // 32-bit RELEASE | WFI so sibling work completes before fence signals
+            ptr::write_volatile(pb_ptr.add(5), 0x0010_0001);
         }
         let pb_va = sib.fence_pb_va + (slot_off as u64);
         if let Ok(gp_fence) =
-            GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 32, false)
+            GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 48, false)
         {
             unsafe {
-                ptr::write_volatile(gp_ptr.add((put & SIB_GPFIFO_MASK) as usize), gp_fence.0)
+                ptr::write_volatile(
+                    gp_ptr.add((put & (sibling_capacity(s) - 1)) as usize),
+                    gp_fence.0,
+                )
             };
-            put = (put + 1) & SIB_GPFIFO_MASK;
+            put = (put + 1) & (sibling_capacity(s) - 1);
         }
         sib.gp_put = put;
         fence(Ordering::SeqCst);
@@ -1302,7 +1338,7 @@ impl HwExecManager {
     ) {
         let arr = [entry];
         let slice = if entry != 0 { &arr[..] } else { &[][..] };
-        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id, None) };
+        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id, None, 0) };
     }
 
     /// Ensures the `HwVaSpace` has a live GSP-RM `FERMI_VASPACE_A` bound to `PD4 -> PD3 -> root_pd2_pa`.
@@ -1314,7 +1350,7 @@ impl HwExecManager {
         root_pd2_pa: u64,
         root_ap: Aperture,
     ) -> Option<usize> {
-        if !gsp.ready {
+        if !gsp.ready || root_ap != Aperture::SystemCoherent {
             return None;
         }
         // Reclaim any unreferenced HwVaSpace slots (e.g. transient DWM contexts) so the table never exhausts.
@@ -1356,14 +1392,10 @@ impl HwExecManager {
             }
         }
         let idx = unsafe { self.get_or_create_vaspace(root_pd2_pa)? };
-        // Always refresh PD3[0] -> WDDM's root PD2
-        if let Some(ref mut pd3) = self.vaspaces[idx].pd3_dma {
-            if let Ok(pde3) = encode_pde_v3(root_pd2_pa, root_ap, false) {
-                unsafe { ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3) };
-                fence(Ordering::SeqCst);
-            }
-        }
-        self.vaspaces[idx].root_ap = root_ap;
+        let pde3 = encode_pde_v3(root_pd2_pa, root_ap, true).ok()?;
+        let pd3 = self.vaspaces[idx].pd3_dma.as_mut()?;
+        unsafe { ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3) };
+        fence(Ordering::SeqCst);
 
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
@@ -1393,7 +1425,7 @@ impl HwExecManager {
                 u64::from(va_h),
                 u64::from(st_raw),
                 root_pd2_pa,
-                0,
+                root_pd2_pa >> 32,
             );
             if matches!(res, Ok(NvStatus::OK)) {
                 self.vaspaces[idx].gsp_vaspace_handle = va_h;
@@ -1429,6 +1461,8 @@ impl HwExecManager {
             klog::record(b"HwVaPd", u64::from(va_h), u64::from(st_raw), pd4_pa, 0);
             if matches!(res, Ok(NvStatus::OK)) {
                 self.vaspaces[idx].pd_bound = true;
+            } else {
+                return None;
             }
         }
         Some(idx)
@@ -1443,13 +1477,14 @@ impl HwExecManager {
         context_handle: u32,
         node_ordinal: u32,
         va_idx: usize,
+        members: u32,
     ) -> Option<usize> {
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
             return None;
         }
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
-                return if self.channels[i].ready {
+                return if self.channels[i].ready && self.channels[i].vaspace_idx == va_idx {
                     Some(i)
                 } else {
                     None
@@ -1475,34 +1510,26 @@ impl HwExecManager {
         let err_notif_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let gpfifo_dma =
             unsafe { DmaAllocation::alloc_coherent(GPFIFO_RING_BYTES, DEFAULT_DMA_MAX_PHYS)? };
-        let fence_pb_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+        let fence_pb_dma =
+            unsafe { DmaAllocation::alloc_coherent(0x1_F000, DEFAULT_DMA_MAX_PHYS)? };
         let sem_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
 
         let ch_va_base = KMD_VA_BASE + (ch_idx as u64) * 0x2_0000;
-        let gpfifo_va = ch_va_base;
-        let fence_pb_va = ch_va_base + 0x1_0000;
-        let sem_va = ch_va_base + 0x1_1000;
+        let gpfifo_va = KMD_PRIM_GP_VA_BASE + (ch_idx as u64) * (GPFIFO_RING_BYTES as u64);
+        let fence_pb_va = ch_va_base;
+        let sem_va = ch_va_base + 0x1_F000;
 
-        self.map_kmd_pages(va_idx, gpfifo_va, gpfifo_dma.phys_addr(), 16);
-        self.map_kmd_pages(va_idx, fence_pb_va, fence_pb_dma.phys_addr(), 1);
-        self.map_kmd_pages(va_idx, sem_va, sem_dma.phys_addr(), 1);
-        let rpd2 = self.vaspaces[va_idx].root_pd2_pa;
-        if rpd2 != 0 {
-            if let Some(ref kmd_pd1) = self.vaspaces[va_idx].kmd_pd1_dma {
-                if let Ok(pde) = encode_pde_v3(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false)
-                {
-                    let rp = unsafe {
-                        crate::nt::MmMapIoSpaceEx(rpd2, 0x1000, crate::nt::PAGE_READWRITE)
-                    };
-                    if !rp.is_null() {
-                        unsafe { ptr::write_volatile(rp.cast::<u64>().add(KMD_PD2_INDEX), pde) };
-                        unsafe { crate::nt::MmUnmapIoSpace(rp, 0x1000) };
-                        fence(Ordering::SeqCst);
-                    }
-                }
-            }
+        if unsafe {
+            self.map_gr_va_at(va_idx, gpfifo_va, gpfifo_dma.phys_addr(), GPFIFO_RING_BYTES)
         }
-
+        .is_none()
+        {
+            return None;
+        }
+        unsafe {
+            self.map_gr_va_at(va_idx, fence_pb_va, fence_pb_dma.phys_addr(), 31 * 0x1000)?;
+            self.map_gr_va_at(va_idx, sem_va, sem_dma.phys_addr(), 0x1000)?;
+        }
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
         let engine_type = if node_ordinal == 1 || node_ordinal == 2 {
@@ -1550,8 +1577,9 @@ impl HwExecManager {
         write_mem_desc(&mut self.rpc_buf, 0xb0, userd_dma.phys_addr(), 0x200);
         write_mem_desc(&mut self.rpc_buf, 0xc8, instance_dma.phys_addr(), 0x200);
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
-        // internalFlags = PRIVILEGE_KERNEL(2) | ERROR_NOTIFIER_NONE(1<<2) | ECC_NONE(1<<4) = 0x16
-        self.rpc_buf[0xfc..0x100].copy_from_slice(&0x16u32.to_le_bytes());
+        let (flags, internal) = user_channel_flags(0);
+        self.rpc_buf[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
+        self.rpc_buf[0xfc..0x100].copy_from_slice(&internal.to_le_bytes());
 
         let res_ch = gsp.forward_rm_alloc_live(
             bar0,
@@ -1583,203 +1611,88 @@ impl HwExecManager {
         let mut gr3d_h = 0u32;
         let mut i2m_h = 0u32;
         let mut twod_h = 0u32;
-        let mut copy_h = 0u32;
+        let copy_h;
         let mut main_ctx_dma: Option<DmaAllocation> = None;
         let mut patch_ctx_dma: Option<DmaAllocation> = None;
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
         let mut num_siblings: u8 = 0;
-        let mut i2m_cls_used: u32 = CLASS_KEPLER_INLINE_TO_MEMORY_B;
         if node_ordinal == 0 || node_ordinal == 3 || node_ordinal == 4 {
-            // Promote GR0 context buffers (GB202 bClientRmAllocatedCtxBuffer = NV_TRUE) BEFORE
-            // allocating the first GR engine object (matching stock kgrobjConstruct / kgrctxPromoteCtx_IMPL).
-            let (m_dma, p_dma, m_va, p_va) = unsafe {
-                self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, tsg_h, &instance_dma)
+            // The parent of each graphics object is the channel, one
+            // level below its TSG (621.01 0x1405b3d26..0x1405b3d36).
+            let Some((m_dma, p_dma, m_va, p_va, ok)) =
+                (unsafe { self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h) })
+            else {
+                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
+                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+                return None;
             };
-            main_ctx_dma = m_dma;
+            if !ok {
+                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
+                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+                return None;
+            }
+            main_ctx_dma = Some(m_dma);
             patch_ctx_dma = p_dma;
             main_ctx_va = m_va;
             patch_ctx_va = p_va;
 
-            let h_cmp = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x10]);
-            self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes()); // version = 2
-            self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-            let r_cmp = gsp.forward_rm_alloc_live(
-                bar0,
-                client,
-                chan_h,
-                h_cmp,
-                CLASS_BLACKWELL_COMPUTE_B,
-                &mut self.rpc_buf[..0x10],
-            );
-            let s_cmp = match r_cmp {
-                Ok(s) => s.0,
-                Err(e) => e.0,
+            let Some(objects) = self
+                .gr_objects(gsp, bar0, chan_h, GrRole::Graphics)
+                .filter(|_| {
+                    self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)
+                        .is_some()
+                })
+            else {
+                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
+                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+                return None;
             };
-            if matches!(r_cmp, Ok(NvStatus::OK)) {
-                compute_h = h_cmp;
-            }
-
-            let h_3d = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x10]);
-            self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes()); // version = 2
-            self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-            let r_3d = gsp.forward_rm_alloc_live(
-                bar0,
-                client,
-                chan_h,
-                h_3d,
-                CLASS_BLACKWELL_B,
-                &mut self.rpc_buf[..0x10],
-            );
-            let s_3d = match r_3d {
-                Ok(s) => s.0,
-                Err(e) => e.0,
-            };
-            if matches!(r_3d, Ok(NvStatus::OK)) {
-                gr3d_h = h_3d;
-            }
-
-            // Probe & cache Blackwell I2M class (subchannel 2) + GRCE copy engine (subchannel 4).
-            static CACHED_I2M_CLASS: AtomicU32 = AtomicU32::new(0);
-            static CACHED_GRCE_ENGINE: AtomicU32 = AtomicU32::new(0);
-            let mut s_i2m = 0x56u32;
-            i2m_cls_used = CACHED_I2M_CLASS.load(Ordering::Acquire);
-            if i2m_cls_used != 0 {
-                let h_i2m = self.alloc_rm_handle();
-                zero_slice(&mut self.rpc_buf[..0x10]);
-                self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-                self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-                let r_i2m = gsp.forward_rm_alloc_live(
-                    bar0,
-                    client,
-                    chan_h,
-                    h_i2m,
-                    i2m_cls_used,
-                    &mut self.rpc_buf[..0x10],
-                );
-                s_i2m = match r_i2m {
-                    Ok(s) => s.0,
-                    Err(e) => e.0,
+            compute_h = objects.compute;
+            gr3d_h = objects.threed;
+            i2m_h = objects.inline;
+            twod_h = objects.twod;
+            copy_h = objects.copy;
+            // Allocate auxiliary GR0 channels inside the same TSG BEFORE CTRL_TSG_GPFIFO_SCHEDULE!
+            if members != 0 {
+                num_siblings = unsafe {
+                    self.alloc_gr0_siblings(
+                        gsp,
+                        bar0,
+                        va_idx,
+                        ch_idx,
+                        tsg_h,
+                        main_ctx_va,
+                        patch_ctx_va,
+                        members,
+                    )
                 };
-                if matches!(r_i2m, Ok(NvStatus::OK)) {
-                    i2m_h = h_i2m;
-                }
-            } else {
-                const I2M_CANDS: [u32; 7] = [
-                    0xcd40,
-                    0xce40,
-                    0xcf40,
-                    0xc940,
-                    0xca40,
-                    CLASS_KEPLER_INLINE_TO_MEMORY_B,
-                    0xa040,
-                ];
-                for &cls in &I2M_CANDS {
-                    let h_try = self.alloc_rm_handle();
-                    zero_slice(&mut self.rpc_buf[..0x10]);
-                    self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-                    self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-                    let r1 = gsp.forward_rm_alloc_live(
-                        bar0,
-                        client,
-                        chan_h,
-                        h_try,
-                        cls,
-                        &mut self.rpc_buf[..0x10],
-                    );
-                    if matches!(r1, Ok(NvStatus::OK)) {
-                        i2m_h = h_try;
-                        i2m_cls_used = cls;
-                        s_i2m = 0;
-                        CACHED_I2M_CLASS.store(cls, Ordering::Release);
-                        break;
-                    }
-                    let h_try2 = self.alloc_rm_handle();
-                    let r2 = gsp.forward_rm_alloc_live(bar0, client, chan_h, h_try2, cls, &mut []);
-                    if matches!(r2, Ok(NvStatus::OK)) {
-                        i2m_h = h_try2;
-                        i2m_cls_used = cls;
-                        s_i2m = 0;
-                        CACHED_I2M_CLASS.store(cls, Ordering::Release);
-                        break;
+            }
+            if u32::from(num_siblings) != members.count_ones() {
+                // Never schedule a partial group. Undo unpublished objects
+                // while their backing is still pinned.
+                for sib in &mut self.channels[ch_idx].siblings {
+                    if sib.chan_handle != 0 {
+                        let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, sib.chan_handle);
+                        sib.chan_handle = 0;
+                        sib.instance_dma.take();
+                        sib.userd_dma.take();
+                        sib.mthdbuf_dma.take();
+                        sib.gpfifo_dma.take();
+                        sib.fence_pb_dma.take();
+                        sib.sem_dma.take();
                     }
                 }
+                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
+                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+                return None;
             }
-
-            let h_2d = self.alloc_rm_handle();
-            let r_2d =
-                gsp.forward_rm_alloc_live(bar0, client, chan_h, h_2d, CLASS_FERMI_TWOD_A, &mut []);
-            let s_2d = match r_2d {
-                Ok(s) => s.0,
-                Err(e) => e.0,
-            };
-            if matches!(r_2d, Ok(NvStatus::OK)) {
-                twod_h = h_2d;
-            }
-
-            // Probe & allocate GRCE (Graphics-shared Copy Engine, subchannel 4) on GR0 runlist.
-            // Skip ENGINE_COPY0 (9, async CE runlist); try COPY1..COPY9 (10..19).
-            let mut grce_eng_used = CACHED_GRCE_ENGINE.load(Ordering::Acquire);
-            if grce_eng_used != 0 {
-                let h_ce = self.alloc_rm_handle();
-                zero_slice(&mut self.rpc_buf[..0x08]);
-                self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-                self.rpc_buf[0x04..0x08].copy_from_slice(&grce_eng_used.to_le_bytes());
-                let r_ce = gsp.forward_rm_alloc_live(
-                    bar0,
-                    client,
-                    chan_h,
-                    h_ce,
-                    CLASS_BLACKWELL_DMA_COPY_B,
-                    &mut self.rpc_buf[..0x08],
-                );
-                if matches!(r_ce, Ok(NvStatus::OK)) {
-                    copy_h = h_ce;
-                }
-            } else {
-                let mut eng = 10u32;
-                while eng <= 18 {
-                    let h_try = self.alloc_rm_handle();
-                    zero_slice(&mut self.rpc_buf[..0x08]);
-                    self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-                    self.rpc_buf[0x04..0x08].copy_from_slice(&eng.to_le_bytes());
-                    let r_try = gsp.forward_rm_alloc_live(
-                        bar0,
-                        client,
-                        chan_h,
-                        h_try,
-                        CLASS_BLACKWELL_DMA_COPY_B,
-                        &mut self.rpc_buf[..0x08],
-                    );
-                    if matches!(r_try, Ok(NvStatus::OK)) {
-                        copy_h = h_try;
-                        grce_eng_used = eng;
-                        CACHED_GRCE_ENGINE.store(eng, Ordering::Release);
-                        break;
-                    }
-                    eng += 1;
-                }
-            }
-            klog::record(
-                b"HwEng",
-                u64::from(chan_h),
-                (u64::from(s_cmp) << 16) | u64::from(s_3d & 0xffff),
-                (u64::from(s_i2m) << 16) | u64::from(s_2d & 0xffff),
-                (u64::from(i2m_cls_used) << 16) | u64::from(grce_eng_used),
-            );
-
-            // Allocate 7 sibling GR0 channels inside the same TSG BEFORE CTRL_TSG_GPFIFO_SCHEDULE!
-            num_siblings = unsafe {
-                self.alloc_gr0_siblings(gsp, bar0, va_idx, ch_idx, tsg_h, main_ctx_va, patch_ctx_va)
-            };
         } else {
             let h_ce = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x08]);
-            // NVB0B5_ALLOCATION_PARAMETERS: version=1, engineType=COPY0(9)
+            // NVB0B5_ALLOCATION_PARAMETERS: version=1, engineType=engine_type (COPY0=9 or COPY2=11)
             self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-            self.rpc_buf[0x04..0x08].copy_from_slice(&ENGINE_COPY0.to_le_bytes());
+            self.rpc_buf[0x04..0x08].copy_from_slice(&engine_type.to_le_bytes());
             let r_ce = gsp.forward_rm_alloc_live(
                 bar0,
                 client,
@@ -1792,10 +1705,19 @@ impl HwExecManager {
                 Ok(s) => s.0,
                 Err(e) => e.0,
             };
-            if matches!(r_ce, Ok(NvStatus::OK)) {
-                copy_h = h_ce;
+            if !matches!(r_ce, Ok(NvStatus::OK)) {
+                klog::record(
+                    b"GrObjErr",
+                    u64::from(chan_h),
+                    u64::from(CLASS_BLACKWELL_DMA_COPY_B),
+                    u64::from(engine_type),
+                    u64::from(s_ce),
+                );
+                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
+                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+                return None;
             }
-            klog::record(b"HwEng", u64::from(chan_h), 0, 0, u64::from(s_ce));
+            copy_h = h_ce;
         }
 
         // 4. Schedule TSG & Channel (`bEnable = 1`).
@@ -1873,13 +1795,16 @@ impl HwExecManager {
 
         let ch = &mut self.channels[ch_idx];
         ch.in_use = true;
-        ch.ready = work_submit_token != 0
-            && (matches!(r_tok, Ok(NvStatus::OK)) || matches!(r_tok, Ok(NvStatus(0x40))));
+        ch.ready = matches!(r_stsg, Ok(NvStatus::OK))
+            && work_submit_token != 0
+            && matches!(r_sch, Ok(NvStatus::OK))
+            && matches!(r_tok, Ok(NvStatus::OK));
         ch.context_handle = context_handle;
         ch.node_ordinal = node_ordinal;
         ch.vaspace_idx = va_idx;
         ch.tsg_handle = tsg_h;
         ch.chan_handle = chan_h;
+        ch.rm_client = client;
         ch.compute_handle = compute_h;
         ch.gr3d_handle = gr3d_h;
         ch.i2m_handle = i2m_h;
@@ -1894,7 +1819,6 @@ impl HwExecManager {
         ch.main_ctx_va = main_ctx_va;
         ch.patch_ctx_va = patch_ctx_va;
         ch.pb0_ring_base = 0;
-        ch.tsg_sync_seq = 0;
         ch.num_siblings = num_siblings;
         ch.pending_sib_mask.store(0, Ordering::Release);
         ch.instance_dma = Some(instance_dma);
@@ -1902,6 +1826,8 @@ impl HwExecManager {
         ch.mthdbuf_dma = Some(mthdbuf_dma);
         ch.err_notif_dma = Some(err_notif_dma);
         ch.gpfifo_dma = Some(gpfifo_dma);
+        let mut fence_pb_dma = fence_pb_dma;
+        unsafe { ptr::write_volatile(fence_pb_dma.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
         ch.fence_pb_dma = Some(fence_pb_dma);
         ch.sem_dma = Some(sem_dma);
         ch.main_ctx_dma = main_ctx_dma;
@@ -1916,7 +1842,7 @@ impl HwExecManager {
             let mut init_gp = [0u64; 1];
             let mut init_cnt = 0usize;
             if let Some(ref mut fpb) = self.channels[ch_idx].fence_pb_dma {
-                const INIT_OFF: usize = 0xF80;
+                const INIT_OFF: usize = 0x1_E800;
                 let p = unsafe { fpb.as_mut_ptr().add(INIT_OFF).cast::<u32>() };
                 let mut nw = 0usize;
                 let mut push_set_obj = |subch: u32, class_id: u32| {
@@ -1934,7 +1860,7 @@ impl HwExecManager {
                     push_set_obj(1, CLASS_BLACKWELL_COMPUTE_B);
                 }
                 if self.channels[ch_idx].i2m_handle != 0 {
-                    push_set_obj(2, i2m_cls_used);
+                    push_set_obj(2, CLASS_BLACKWELL_INLINE_TO_MEMORY);
                 }
                 if self.channels[ch_idx].twod_handle != 0 {
                     push_set_obj(3, CLASS_FERMI_TWOD_A);
@@ -2004,10 +1930,12 @@ impl HwExecManager {
                 }
             }
             gsp.drain_events_to_klog(bar0);
-            if num_siblings > 0 {
-                unsafe {
-                    self.schedule_and_init_gr0_siblings(gsp, bar0, ch_idx, num_siblings);
-                }
+            if num_siblings > 0
+                && !unsafe { self.schedule_and_init_gr0_siblings(gsp, bar0, ch_idx, num_siblings) }
+            {
+                // Keep channel backing pinned until the context teardown.
+                self.channels[ch_idx].ready = false;
+                return None;
             }
             Some(ch_idx)
         } else {
@@ -2059,28 +1987,24 @@ impl HwExecManager {
             }
         }
 
-        // Write 8-dword KMD fence pushbuffer in rolling 64-byte slot inside fence_pb_dma:
-        // [0] 0x2005_0017 = Increment(subch=0, method=0x5c SEM_ADDR_LO, count=5)
-        // [1] sem_va_lo, [2] sem_va_hi, [3] fence_id, [4] 0, [5] 0x0110_0001 (RELEASE | WFI | 64BIT)
-        // [6] 0x2001_0008 = Increment(subch=0, method=0x20 NON_STALL_INTERRUPT, count=1)
-        // [7] 0
-        // Use rolling 64-byte slots 0..29 (0x000..0x780); +0x800..0xF00 is TSG sync; +0xF80..0x1000 is init SET_OBJECT.
-        let slot_off = ((fence_id % 30) as usize) * 64;
-        let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
+        // GP progress release, OS fence release and non-stall interrupt.
+        let slot_off = gp_completion_offset(fence_id);
+        let pb_ptr = unsafe { progress_before_completion(fence_pb, slot_off, ch.fence_pb_va, put) };
         unsafe {
             ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
             ptr::write_volatile(pb_ptr.add(1), ch.sem_va as u32);
             ptr::write_volatile(pb_ptr.add(2), (ch.sem_va >> 32) as u32);
             ptr::write_volatile(pb_ptr.add(3), fence_id);
             ptr::write_volatile(pb_ptr.add(4), 0);
-            ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
+            // Exact stock 32-bit RELEASE | WFI so sibling work completes before fence signals
+            ptr::write_volatile(pb_ptr.add(5), 0x0010_0001);
             ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
             ptr::write_volatile(pb_ptr.add(7), 0);
         }
 
         let pb_va = ch.fence_pb_va + (slot_off as u64);
         if let Ok(gp_fence) =
-            GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 32, false)
+            GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 56, false)
         {
             unsafe { ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), gp_fence.0) };
             put = (put + 1) & GPFIFO_MASK;
@@ -2126,31 +2050,6 @@ impl HwExecManager {
                 u64::from(pb_get),
                 u64::from(ch.node_ordinal),
             );
-            if ch.node_ordinal == 1 && self.last_ce_pb_pa != 0 && !entries.is_empty() {
-                let off = (entries[0] & 0xfff) as usize;
-                let p = unsafe {
-                    crate::nt::MmMapIoSpaceEx(self.last_ce_pb_pa, 0x1000, crate::nt::PAGE_READWRITE)
-                };
-                if !p.is_null() && off + 0x50 <= 0x1000 {
-                    let u = unsafe { p.cast::<u8>().add(off).cast::<u32>() };
-                    let mut k = 0usize;
-                    while k < 20 {
-                        let w0 = unsafe { ptr::read_volatile(u.add(k)) };
-                        let w1 = unsafe { ptr::read_volatile(u.add(k + 1)) };
-                        let w2 = unsafe { ptr::read_volatile(u.add(k + 2)) };
-                        let w3 = unsafe { ptr::read_volatile(u.add(k + 3)) };
-                        klog::record(
-                            b"CePb",
-                            u64::from(w0),
-                            u64::from(w1),
-                            u64::from(w2),
-                            u64::from(w3),
-                        );
-                        k += 4;
-                    }
-                    unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
-                }
-            }
         }
         (cur_sem, gp_get, elapsed)
     }
@@ -2217,7 +2116,7 @@ impl HwExecManager {
             }
         }
         let ring_base = self.channels[ch_idx].pb0_ring_base;
-        let num_sibs = self.channels[ch_idx].num_siblings as usize;
+        let num_sibs = (self.channels[ch_idx].num_siblings as usize).min(GP_PRODUCER);
         self.channels[ch_idx]
             .last_gp_count
             .store(entries.len() as u32, Ordering::Release);
@@ -2262,8 +2161,9 @@ impl HwExecManager {
                     put = (put + 1) & GPFIFO_MASK;
                 }
             }
-            let slot_off = ((fence_id % 30) as usize) * 64;
-            let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
+            let slot_off = gp_completion_offset(fence_id);
+            let pb_ptr =
+                unsafe { progress_before_completion(fence_pb, slot_off, ch.fence_pb_va, put) };
             unsafe {
                 ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
                 ptr::write_volatile(pb_ptr.add(1), ch.sem_va as u32);
@@ -2276,7 +2176,7 @@ impl HwExecManager {
             }
             let pb_va = ch.fence_pb_va + (slot_off as u64);
             if let Ok(gp_fence) =
-                GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 32, false)
+                GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 56, false)
             {
                 unsafe {
                     ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), gp_fence.0)
@@ -2325,6 +2225,7 @@ impl HwExecManager {
                                 &bucket[..bcnt],
                                 fence_id,
                                 None,
+                                0,
                             );
                         }
                     }
@@ -2346,7 +2247,7 @@ impl HwExecManager {
                 return false;
             }
             let mut s = 0usize;
-            while s < num_sibs {
+            while s < ch.siblings.len() {
                 let target_s = ch.siblings[s].submitted_fence.load(Ordering::Acquire);
                 if target_s != 0 {
                     let sv = ch.siblings[s].sem_cpu_va.load(Ordering::Acquire);
@@ -2578,6 +2479,8 @@ impl HwExecManager {
                 self.channels[i].num_siblings = 0;
                 for sib in &mut self.channels[i].siblings {
                     sib.ready = false;
+                    sib.submitted_fence.store(0, Ordering::Release);
+                    sib.sem_cpu_va.store(0, Ordering::Release);
                     sib.chan_handle = 0;
                     sib.compute_handle = 0;
                     sib.gr3d_handle = 0;
@@ -2656,10 +2559,10 @@ impl HwExecManager {
         va: u64,
         bar1_pa: u64,
         bar1_size: u64,
-    ) -> Option<(u64, u64)> {
+    ) -> Result<(u64, u64), u32> {
         let va_i = self.channels[ch_idx].vaspace_idx;
         if va_i >= self.vaspaces.len() || !self.vaspaces[va_i].in_use {
-            return None;
+            return Err(2);
         }
         let host_pa = |pa: u64, ap: u64| -> Option<u64> {
             match ap {
@@ -2670,17 +2573,17 @@ impl HwExecManager {
         };
         let pd2_pa = self.vaspaces[va_i].root_pd2_pa;
         if pd2_pa == 0 {
-            return None;
+            return Err(2);
         }
         let pd2_idx = ((va >> 38) & 0x1ff) as usize;
         let e2 = unsafe { Self::read_phys_u64(pd2_pa, pd2_idx) };
         let ap2 = (e2 >> 1) & 3;
-        let pd1_pa = host_pa(e2 & 0x000f_ffff_ffff_f000, ap2)?;
+        let pd1_pa = host_pa(e2 & 0x000f_ffff_ffff_f000, ap2).ok_or(3u32)?;
 
         let pd1_idx = ((va >> 29) & 0x1ff) as usize;
         let e1 = unsafe { Self::read_phys_u64(pd1_pa, pd1_idx) };
         let ap1 = (e1 >> 1) & 3;
-        let pd0_pa = host_pa(e1 & 0x000f_ffff_ffff_f000, ap1)?;
+        let pd0_pa = host_pa(e1 & 0x000f_ffff_ffff_f000, ap1).ok_or(4u32)?;
 
         let pd0_idx = ((va >> 21) & 0xff) as usize;
         let lo = unsafe { Self::read_phys_u64(pd0_pa, pd0_idx * 2) };
@@ -2688,7 +2591,7 @@ impl HwExecManager {
         if (lo & 1) != 0 {
             let ap = (lo >> 1) & 3;
             let pa = (lo & 0x000f_ffff_ffe0_0000) | (va & 0x1f_ffff);
-            return Some((pa, ap));
+            return Ok((pa, ap));
         }
         let hi_ap = (hi >> 1) & 3;
         if hi_ap != 0 {
@@ -2698,7 +2601,7 @@ impl HwExecManager {
                 if (pte & 1) != 0 {
                     let ap = (pte >> 1) & 3;
                     let pa = (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff);
-                    return Some((pa, ap));
+                    return Ok((pa, ap));
                 }
             }
         }
@@ -2710,72 +2613,246 @@ impl HwExecManager {
                 if (pte & 1) != 0 {
                     let ap = (pte >> 1) & 3;
                     let pa = (pte & 0x000f_ffff_ffff_0000) | (va & 0xffff);
-                    return Some((pa, ap));
+                    return Ok((pa, ap));
                 }
             }
         }
-        None
+        Err(if hi_ap == 0 && lo_ap == 0 { 5 } else { 6 })
     }
 
-    /// Reads up to 256 pre-encoded 64-bit Blackwell GPFIFO entries from GPU VA `gp_va`
-    /// into `self.d3d_gp_scratch`. Must be called at PASSIVE_LEVEL.
+    /// Stage GPU-resident lists in the reserved, unpublished region.
+    /// There are no fallible GPU reads in the publication phase.
     #[inline(never)]
-    pub unsafe fn read_d3d_gpfifo(
+    unsafe fn stage_group(
         &mut self,
-        ch_idx: usize,
-        gp_va: u64,
-        count: u32,
+        id: usize,
+        base: u64,
+        main: u32,
+        counts: &[u32],
+        offsets: &[u32; GP_CHANNELS],
+        setup: u32,
+        wait: bool,
+        fence_id: u32,
         bar1_pa: u64,
         bar1_size: u64,
-    ) -> usize {
-        if gp_va == 0 || count == 0 {
-            return 0;
+    ) -> Option<u64> {
+        let mut first = 0;
+        let result = nv_win_core::wddm_state::stage_gp_pages(base, main, counts, offsets, |page| {
+            let (pa, ap) = unsafe { self.walk_va_to_pa(id, page.va & !4095, bar1_pa, bar1_size) }?;
+            let hpa = match ap {
+                2 | 3 if pa != 0 => pa,
+                1 if pa.checked_add(4096).is_some_and(|end| end <= bar1_size) && bar1_pa != 0 => {
+                    bar1_pa.checked_add(pa).ok_or(7u32)?
+                }
+                _ => return Err(7),
+            };
+            let ch = &mut self.channels[id];
+            let (gp, start, cap) = match page.route {
+                GpRoute::Main => (&mut ch.gpfifo_dma, ch.gp_put + setup, GPFIFO_ENTRIES),
+                GpRoute::Auxiliary(i) => {
+                    let sib = &mut ch.siblings[i];
+                    (&mut sib.gpfifo_dma, sib.gp_put, sibling_capacity(i))
+                }
+            };
+            let ring = gp.as_mut().ok_or(8u32)?;
+            if ring.size() < cap as usize * 8 {
+                return Err(8);
+            }
+            let ptr = ring.as_mut_ptr().cast::<u64>();
+            let pos = start + u32::from(wait) + page.dst;
+            let map = unsafe { crate::nt::MmMapIoSpaceEx(hpa, 4096, crate::nt::PAGE_READWRITE) };
+            if map.is_null() {
+                return Err(9);
+            }
+            let src = unsafe { map.cast::<u64>().add(((page.va & 4095) / 8) as usize) };
+            for k in 0..page.count {
+                let word = unsafe { ptr::read_volatile(src.add(k as usize)) };
+                if page.route == GpRoute::Main && page.dst == 0 && k == 0 {
+                    first = word;
+                }
+                unsafe { ptr::write_volatile(ptr.add(((pos + k) & (cap - 1)) as usize), word) };
+            }
+            unsafe { crate::nt::MmUnmapIoSpace(map, 4096) };
+            Ok(())
+        });
+        if let Err((page, why)) = result {
+            let ch = &self.channels[id];
+            let key = (u64::from(ch.context_handle) << 32) | u64::from(fence_id);
+            if key != self.last_copy_failure {
+                self.last_copy_failure = key;
+                let slot = match page.route {
+                    GpRoute::Main => 0,
+                    GpRoute::Auxiliary(i) => i + 1,
+                };
+                let va = &self.vaspaces[ch.vaspace_idx];
+                klog::record(
+                    b"D3dMiss",
+                    u64::from(ch.context_handle),
+                    u64::from(fence_id),
+                    (slot as u64) << 16 | u64::from(why),
+                    u64::from(page.count),
+                );
+                klog::record(
+                    b"D3dRoot",
+                    u64::from(va.gsp_vaspace_handle),
+                    ch.vaspace_idx as u64,
+                    va.root_pd2_pa,
+                    va.root_pd2_pa >> 32,
+                );
+                klog::record(
+                    b"D3dPage",
+                    page.va,
+                    page.va >> 32,
+                    u64::from(page.dst),
+                    u64::from(main),
+                );
+            }
+            return None;
         }
-        let max_n = (count as usize).min(self.d3d_gp_scratch.len());
-        let mut out_n = 0usize;
-        let mut cur_va_page = u64::MAX;
-        let mut cur_map: *mut u8 = ptr::null_mut();
+        Some(first)
+    }
 
-        let mut i = 0usize;
-        while i < max_n {
-            let va = gp_va.wrapping_add((i as u64) * 8);
-            let va_page = va & !0xfffu64;
-            if va_page != cur_va_page {
-                if !cur_map.is_null() {
-                    unsafe { crate::nt::MmUnmapIoSpace(cur_map.cast(), 0x1000) };
-                    cur_map = ptr::null_mut();
-                }
-                cur_va_page = va_page;
-                if let Some((pa, ap)) =
-                    unsafe { self.walk_va_to_pa(ch_idx, va_page, bar1_pa, bar1_size) }
-                {
-                    let hpa = match ap {
-                        2 | 3 => pa & !0xfffu64,
-                        0 | 1 if bar1_pa != 0 && pa < bar1_size => (bar1_pa + pa) & !0xfffu64,
-                        _ => 0,
-                    };
-                    if hpa != 0 {
-                        cur_map = unsafe {
-                            crate::nt::MmMapIoSpaceEx(hpa, 0x1000, crate::nt::PAGE_READWRITE)
-                                .cast::<u8>()
-                        };
-                    }
-                }
-            }
-            if !cur_map.is_null() {
-                let qidx = ((va & 0xfff) as usize) / 8;
-                let entry = unsafe { ptr::read_volatile(cur_map.cast::<u64>().add(qidx)) };
-                if entry != 0 {
-                    self.d3d_gp_scratch[out_n] = entry;
-                    out_n += 1;
-                }
-            }
-            i += 1;
+    /// Reserve all participating rings before advancing any PUT. The
+    /// single consumer can retry the unchanged head if space is unavailable.
+    #[inline(never)]
+    pub unsafe fn group_ready(
+        &self,
+        id: usize,
+        fence_id: u32,
+        main: u32,
+        pre: usize,
+        indexed: bool,
+        counts: &[u32],
+    ) -> bool {
+        let ch = &self.channels[id];
+        if !ch.ready
+            || ch.gpfifo_dma.is_none()
+            || ch.userd_dma.is_none()
+            || ch.work_submit_token == 0
+            || ch.rm_client == 0
+            || ch.chan_handle == 0
+            || counts.len() > GP_CHANNELS
+        {
+            return false;
         }
-        if !cur_map.is_null() {
-            unsafe { crate::nt::MmUnmapIoSpace(cur_map.cast(), 0x1000) };
+        let base = counts.first().copied().unwrap_or_default();
+        let Some(required) = main
+            .checked_add(base)
+            .and_then(|n| n.checked_add(if indexed { 3 } else { pre as u32 + 1 }))
+        else {
+            return false;
+        };
+        if !unsafe {
+            ring_ready(
+                &ch.fence_pb_dma,
+                ch.fence_pb_va,
+                &ch.sem_dma,
+                fence_id,
+                GPFIFO_ENTRIES,
+                ch.gp_put,
+                required,
+            )
+        } {
+            return false;
         }
-        out_n
+        for (i, sib) in ch.siblings.iter().enumerate() {
+            let n = if indexed && i == GP_PRODUCER {
+                pre as u32
+            } else {
+                counts.get(i + 1).copied().unwrap_or_default()
+            };
+            if n == 0 {
+                continue;
+            }
+            if !sib.ready
+                || sib.chan_handle == 0
+                || sib.work_submit_token == 0
+                || sib.userd_dma.is_none()
+                || sib.gpfifo_dma.is_none()
+                || !unsafe {
+                    ring_ready(
+                        &sib.fence_pb_dma,
+                        sib.fence_pb_va,
+                        &sib.sem_dma,
+                        fence_id,
+                        sibling_capacity(i),
+                        sib.gp_put,
+                        n.saturating_add(2),
+                    )
+                }
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Publish a host semaphore method on the selected ring. A consumer
+    /// can wait on +0x20 without waiting for the UMD completion list.
+    #[inline(never)]
+    unsafe fn publish_group_sync(
+        &mut self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        sync: GpSync,
+        fence_id: u32,
+        wait: bool,
+    ) {
+        let ch = &mut self.channels[ch_idx];
+        let (pb, va, gp, put, userd, token, mask) = if wait {
+            (
+                &mut ch.fence_pb_dma,
+                ch.fence_pb_va,
+                &mut ch.gpfifo_dma,
+                &mut ch.gp_put,
+                &mut ch.userd_dma,
+                ch.work_submit_token,
+                GPFIFO_MASK,
+            )
+        } else {
+            let p = &mut ch.siblings[GP_PRODUCER];
+            (
+                &mut p.fence_pb_dma,
+                p.fence_pb_va,
+                &mut p.gpfifo_dma,
+                &mut p.gp_put,
+                &mut p.userd_dma,
+                p.work_submit_token,
+                sibling_capacity(GP_PRODUCER) - 1,
+            )
+        };
+        let (Some(pb), Some(gp), Some(userd)) = (pb, gp, userd) else {
+            return;
+        };
+        let off = gp_sync_offset(fence_id);
+        let Ok(word) = GpEntry::encode(
+            HostFormat::Hopper { segment_base: 0 },
+            va + off as u64,
+            24,
+            false,
+        ) else {
+            return;
+        };
+        let dst = unsafe { pb.as_mut_ptr().add(off).cast::<u32>() };
+        for (i, v) in sync.words(wait).into_iter().enumerate() {
+            unsafe { ptr::write_volatile(dst.add(i), v) };
+        }
+        unsafe {
+            ptr::write_volatile(
+                gp.as_mut_ptr().cast::<u64>().add((*put & mask) as usize),
+                word.0,
+            )
+        };
+        *put = (*put + 1) & mask;
+        fence(Ordering::SeqCst);
+        unsafe {
+            ptr::write_volatile(
+                userd.as_mut_ptr().add(USERD_GP_PUT as usize).cast::<u32>(),
+                *put,
+            )
+        };
+        fence(Ordering::SeqCst);
+        bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, token);
     }
 
     /// Reads D3D12 GPFIFO entries from GPU memory and submits them in-order to the channel.
@@ -2788,167 +2865,197 @@ impl HwExecManager {
         gp_va: u64,
         gp_count: u32,
         sub_n: usize,
-        sub_counts: &[u32; 8],
-        sub_offsets: &[u32; 8],
+        sub_counts: &[u32; GP_CHANNELS],
+        sub_offsets: &[u32; GP_CHANNELS],
         pre_gp: &[u64],
+        indexed: bool,
+        sequence: u32,
+        lane: usize,
         fence_id: u32,
         engine_ordinal: u32,
         bar1_pa: u64,
         bar1_size: u64,
-    ) -> bool {
-        // 1. Primary channel FIRST (matching stock 0x140e59070..0x140e59597):
-        // Read primary (gp_va, gp_count) and also sub_counts[0] if present (stock 0x140e5920b loops rsi=0..sub_n).
-        let lim = sub_n.min(8);
-        let mut n = if gp_count > 0 && gp_va != 0 {
-            unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) }
+    ) -> Option<bool> {
+        let (prefix, setup) = split_gp_prefix(pre_gp, indexed);
+        let lim = sub_n.min(GP_CHANNELS);
+        let ch = &self.channels[ch_idx];
+        let current = gp_identity(
+            ch.rm_client,
+            if indexed {
+                ch.siblings[GP_PRODUCER].chan_handle
+            } else {
+                ch.chan_handle
+            },
+        );
+        let sync = if indexed {
+            GpSync::producer(
+                ch.siblings[GP_PRODUCER].fence_pb_va,
+                sequence,
+                self.last_producer[lane],
+                current,
+            )
         } else {
-            0
+            None
         };
-        if lim > 0 && sub_counts[0] > 0 && gp_va != 0 {
-            let s0_va = gp_va.wrapping_add(u64::from(sub_offsets[0]));
-            if n == 0 {
-                n = unsafe {
-                    self.read_d3d_gpfifo(ch_idx, s0_va, sub_counts[0], bar1_pa, bar1_size)
-                };
-            } else if n < 2048 {
-                // Save primary entries into upper half of d3d_gp_scratch (zero stack usage!).
-                let save_n = n;
-                let mut si = 0usize;
-                while si < save_n {
-                    self.d3d_gp_scratch[2048 + si] = self.d3d_gp_scratch[si];
-                    si += 1;
-                }
-                let s0_n = unsafe {
-                    self.read_d3d_gpfifo(ch_idx, s0_va, sub_counts[0], bar1_pa, bar1_size)
-                }
-                .min(2048 - save_n);
-                let mut ri = s0_n;
-                while ri > 0 {
-                    ri -= 1;
-                    self.d3d_gp_scratch[save_n + ri] = self.d3d_gp_scratch[ri];
-                }
-                let mut wi = 0usize;
-                while wi < save_n {
-                    self.d3d_gp_scratch[wi] = self.d3d_gp_scratch[2048 + wi];
-                    wi += 1;
-                }
-                n = save_n + s0_n;
-            }
-        }
-        // Append post-primary / pre-subchannel raw GPFIFO entries (stock 0x140e59190: pdata[0x170..]).
-        if !pre_gp.is_empty() && n + pre_gp.len() <= 4096 {
-            let mut pi = 0usize;
-            while pi < pre_gp.len() {
-                self.d3d_gp_scratch[n + pi] = pre_gp[pi];
-                pi += 1;
-            }
-            n += pre_gp.len();
-        }
-        // (Removed legacy Node 3 0x1000_0000 local-memory window override: S1 UMDRIVERPRIVATE
-        // GR_INFO now matches stock 621.01 SM_COUNT=170 so nvwgf2umx programs SLM natively.)
-        let mut any_sib_planned = false;
-        let mut s_check = 1usize;
-        while s_check < lim {
-            if sub_counts[s_check] > 0 && self.channels[ch_idx].siblings[s_check - 1].ready {
-                any_sib_planned = true;
-                break;
-            }
-            s_check += 1;
-        }
-        let any_work = n > 0 || any_sib_planned;
-        if any_work {
+        let acquire = sync.filter(|s| s.acquire);
+        // No descriptor can ever alias the completion producer. The
+        // scheduler's prefix is still queued here, independent of main.
+        let has_main = gp_count != 0 || (lim > 0 && sub_counts[0] != 0) || !setup.is_empty();
+        if has_main || lim > 0 {
             flush_tlb_gb202(bar0);
         }
-        let in_flight = self.channels[ch_idx]
-            .submitted_fence
-            .load(Ordering::Acquire)
-            > self.channels[ch_idx].notified_fence.load(Ordering::Acquire);
-        if !any_work && !in_flight {
-            return true;
-        }
-        // Exact stock nvlddmkm.sys 0x140e590ef: when siblings will run in this submission,
-        // emit SEM_RELEASE(tsg_sync_va, seq) with WFI at the start of Primary's batch so all
-        // prior Primary work completes before Siblings start, while allowing Primary's current
-        // batch and Siblings' current batches to execute concurrently without intra-batch deadlock.
-        let mut tsg_sync: Option<(u64, u32)> = None;
-        if any_sib_planned && n + 1 <= 4096 {
-            let sync_va = self.channels[ch_idx].sem_va.wrapping_add(0x100);
-            let seq = self.channels[ch_idx].tsg_sync_seq.wrapping_add(1);
-            let seq = if seq == 0 { 1 } else { seq };
-            if let Some(ref mut fpb) = self.channels[ch_idx].fence_pb_dma {
-                let rel_off = 0x800usize + ((seq % 28) as usize) * 64;
-                let rel_ptr = unsafe { fpb.as_mut_ptr().add(rel_off).cast::<u32>() };
-                unsafe {
-                    ptr::write_volatile(rel_ptr.add(0), 0x2005_0017);
-                    ptr::write_volatile(rel_ptr.add(1), sync_va as u32);
-                    ptr::write_volatile(rel_ptr.add(2), (sync_va >> 32) as u32);
-                    ptr::write_volatile(rel_ptr.add(3), seq);
-                    ptr::write_volatile(rel_ptr.add(4), 0);
-                    ptr::write_volatile(rel_ptr.add(5), 0x0110_0001);
-                }
-                let rel_va = self.channels[ch_idx].fence_pb_va + (rel_off as u64);
-                if let Ok(gp_rel) =
-                    GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, rel_va, 24, false)
-                {
-                    let mut shift = n;
-                    while shift > 0 {
-                        self.d3d_gp_scratch[shift] = self.d3d_gp_scratch[shift - 1];
-                        shift -= 1;
-                    }
-                    self.d3d_gp_scratch[0] = gp_rel.0;
-                    n += 1;
-                    self.channels[ch_idx].tsg_sync_seq = seq;
-                    tsg_sync = Some((sync_va, seq));
-                }
-            }
-        }
-        let prev_notified = self.channels[ch_idx].notified_fence.load(Ordering::Acquire);
-        let ptr = self.d3d_gp_scratch.as_ptr();
-        let entries = unsafe { core::slice::from_raw_parts(ptr, n) };
-        let prim_done = unsafe {
-            self.submit_async_ex(bar0, ch_idx, entries, fence_id, engine_ordinal, 0, false)
+        // GPFIFO entries include legitimate all-zero CA6F NOPs. Copy
+        // the exact range once, into reserved slots beyond visible PUT.
+        let staged_main = unsafe {
+            self.stage_group(
+                ch_idx,
+                gp_va,
+                gp_count,
+                &sub_counts[..lim],
+                sub_offsets,
+                setup.len() as u32,
+                acquire.is_some(),
+                fence_id,
+                bar1_pa,
+                bar1_size,
+            )?
         };
-
-        // 2. Submit all active TSG sibling sub-channels AFTER primary (stock 0x140e5920b..0x140e59597).
-        let mut any_sib_rang = false;
-        let mut s = 1usize;
-        while s < lim {
-            let sc = sub_counts[s];
-            let sib_idx = s - 1;
-            if sc > 0 && gp_va != 0 && self.channels[ch_idx].siblings[sib_idx].ready {
-                let sib_va = gp_va.wrapping_add(u64::from(sub_offsets[s]));
-                let rn = unsafe { self.read_d3d_gpfifo(ch_idx, sib_va, sc, bar1_pa, bar1_size) };
-                if rn > 0 {
-                    any_sib_rang = true;
-                    self.channels[ch_idx].siblings[sib_idx]
-                        .submitted_fence
-                        .store(fence_id, Ordering::Release);
-                    let sptr = self.d3d_gp_scratch.as_ptr();
-                    let sib_slice = unsafe { core::slice::from_raw_parts(sptr, rn) };
-                    unsafe {
-                        self.ring_sibling_slice(
-                            bar0, ch_idx, sib_idx, sib_slice, fence_id, tsg_sync,
-                        );
-                    }
-                }
-            }
-            s += 1;
+        if let Some(gate) = sync {
+            self.channels[ch_idx].siblings[GP_PRODUCER]
+                .submitted_fence
+                .store(fence_id, Ordering::Release);
+            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false) };
         }
+        let mut any_sib_rang = sync.is_some();
+        for s in 1..lim {
+            let Some(GpRoute::Auxiliary(sib_idx)) = descriptor_route(s) else {
+                continue;
+            };
+            let sc = sub_counts[s];
+            if sc > 0 {
+                any_sib_rang = true;
+                self.channels[ch_idx].siblings[sib_idx]
+                    .submitted_fence
+                    .store(fence_id, Ordering::Release);
+                unsafe {
+                    self.ring_sibling_slice(bar0, ch_idx, sib_idx, &[], fence_id, acquire, sc)
+                };
+            }
+        }
+        if let Some(gate) = acquire {
+            if has_main {
+                unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true) };
+            }
+        }
+
+        let prev_notified = self.channels[ch_idx].notified_fence.load(Ordering::Acquire);
+        // In the owner, descriptor zero resolves to the base channel
+        // (0x14198345e). Its range precedes the main range. Never fold
+        // the producer into either one, regardless of list size.
+        let prim_done = if gp_va != 0 && has_main {
+            let gp_ptr = match self.channels[ch_idx].gpfifo_dma.as_mut() {
+                Some(g) => g.as_mut_ptr().cast::<u64>(),
+                None => return Some(false),
+            };
+            let mut put = self.channels[ch_idx].gp_put;
+            let mut first_gp = 0;
+            let mut total_n = 0usize;
+            for &entry in setup {
+                if first_gp == 0 {
+                    first_gp = entry;
+                }
+                unsafe { ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), entry) };
+                put = (put + 1) & GPFIFO_MASK;
+                total_n += 1;
+            }
+            let n = gp_count + sub_counts[..lim].first().copied().unwrap_or_default();
+            if total_n == 0 {
+                first_gp = staged_main;
+            }
+            total_n += n as usize;
+            put = (put + n) & GPFIFO_MASK;
+            {
+                let ch = &mut self.channels[ch_idx];
+                ch.last_gp_count.store(total_n as u32, Ordering::Release);
+                ch.last_gp0.store(first_gp, Ordering::Release);
+                let (Some(ref mut fence_pb), Some(ref mut userd)) =
+                    (ch.fence_pb_dma.as_mut(), ch.userd_dma.as_mut())
+                else {
+                    return Some(false);
+                };
+                let slot_off = gp_completion_offset(fence_id);
+                let pb_ptr =
+                    unsafe { progress_before_completion(fence_pb, slot_off, ch.fence_pb_va, put) };
+                unsafe {
+                    ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
+                    ptr::write_volatile(pb_ptr.add(1), ch.sem_va as u32);
+                    ptr::write_volatile(pb_ptr.add(2), (ch.sem_va >> 32) as u32);
+                    ptr::write_volatile(pb_ptr.add(3), fence_id);
+                    ptr::write_volatile(pb_ptr.add(4), 0);
+                    ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
+                    ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
+                    ptr::write_volatile(pb_ptr.add(7), 0);
+                }
+                let pb_va = ch.fence_pb_va + (slot_off as u64);
+                if let Ok(gp_fence) =
+                    GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 56, false)
+                {
+                    unsafe {
+                        ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), gp_fence.0)
+                    };
+                    put = (put + 1) & GPFIFO_MASK;
+                }
+                ch.gp_put = put;
+                fence(Ordering::SeqCst);
+                unsafe {
+                    ptr::write_volatile(
+                        userd.as_mut_ptr().add(USERD_GP_PUT as usize).cast::<u32>(),
+                        put,
+                    );
+                }
+                fence(Ordering::SeqCst);
+                bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                if ch
+                    .stall_fence
+                    .compare_exchange(0, fence_id, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    ch.stall_gp_count.store(total_n as u32, Ordering::Release);
+                    ch.stall_gp0.store(first_gp, Ordering::Release);
+                    ch.pending_since_us.store(now_us(), Ordering::Release);
+                    ch.hung_logged.store(0, Ordering::Release);
+                }
+                ch.engine_ordinal.store(engine_ordinal, Ordering::Release);
+                ch.submitted_fence.store(fence_id, Ordering::Release);
+                false
+            }
+        } else {
+            let ch = &self.channels[ch_idx];
+            if setup.is_empty()
+                && !any_sib_rang
+                && ch.submitted_fence.load(Ordering::Acquire)
+                    == ch.notified_fence.load(Ordering::Acquire)
+            {
+                return Some(true);
+            }
+            unsafe { self.submit_async_ex(bar0, ch_idx, setup, fence_id, engine_ordinal, 0, false) }
+        };
+        // The producer's waits depend on both preceding streams. Publish
+        // its UMD list at final commit, then track its own WFI completion.
+        if sync.is_some() {
+            unsafe {
+                self.ring_sibling_slice(bar0, ch_idx, GP_PRODUCER, prefix, fence_id, None, 0)
+            };
+        }
+        // The selected channel may also be an ordinary primary. Preserve
+        // its RM pair across submissions on this lane (0x140e3b37d).
+        self.last_producer[lane] = current;
         if any_sib_rang && prim_done {
-            // `submit_async_ex` fast-completed primary and set `notified_fence = fence_id` before
-            // siblings were rung; restore `prev_notified` so the completion poller waits for all
-            // siblings and notifies VidSch when they finish.
             self.channels[ch_idx]
                 .notified_fence
                 .store(prev_notified, Ordering::Release);
-            self.channels[ch_idx]
-                .pending_since_us
-                .store(now_us(), Ordering::Release);
-            self.channels[ch_idx]
-                .hung_logged
-                .store(0, Ordering::Release);
         }
-        prim_done && !any_sib_rang
+        Some(prim_done && !any_sib_rang)
     }
 
     /// Tears down all live channels & VASpaces and frees the `HwExecManager` pool block.
@@ -2996,7 +3103,7 @@ impl HwExecManager {
                 b.take();
             }
             mgr.gr_global.queried = false;
-            mgr.gr_global.initialized = false;
+            mgr.gr_global.initialized = 0;
         }
         unsafe { ExFreePoolWithTag(ptr.cast(), NVWIN_POOL_TAG) };
     }

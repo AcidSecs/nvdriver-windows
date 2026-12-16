@@ -253,8 +253,8 @@ unsafe fn handle_admin_rm_control_nvos54(
     };
 
     // Marshal pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`, 16B:
-    // `+0x00 busInfoListSize`, `+0x08 NvP64 busInfoList`) into fixed 404-byte (`0x194` B)
-    // `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS` (`0x2080_1823`, max 50 entries) at PASSIVE_LEVEL.
+    // `+0x00 busInfoListSize`, `+0x08 NvP64 busInfoList`) into fixed 420-byte (`0x1a4` B)
+    // `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS` (`0x2080_1823`, max 52 entries) at PASSIVE_LEVEL.
     let mut bus_info_user_ptr: u64 = 0;
     let mut bus_info_count: usize = 0;
     let mut bus_v2_raw: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -336,30 +336,10 @@ unsafe fn handle_admin_rm_control_nvos54(
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
             let gsp = unsafe { &mut *ctx.gsp_session };
-            match gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice) {
-                Ok(s) => {
-                    if s == NvStatus::OK && vslice.len() >= 12 {
-                        let cnt = u32::from_le_bytes(vslice[0..4].try_into().unwrap()) as usize;
-                        let max_items = (vslice.len() - 4) / 8;
-                        for i in 0..cnt.min(max_items) {
-                            let base = 4 + i * 8;
-                            let idx =
-                                u32::from_le_bytes(vslice[base..base + 4].try_into().unwrap());
-                            let val =
-                                u32::from_le_bytes(vslice[base + 4..base + 8].try_into().unwrap());
-                            if idx == 0x0d && val == 0 {
-                                vslice[base + 4..base + 8]
-                                    .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                            } else if idx == 0x0f && val == 0 {
-                                let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
-                                vslice[base + 4..base + 8].copy_from_slice(&pci_bus.to_le_bytes());
-                            }
-                        }
-                    }
-                    s
-                }
-                Err(_) => NvStatus::NOT_SUPPORTED,
-            }
+            let st = gsp
+                .forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
+                .unwrap_or_else(|status| status);
+            nv_win_core::rmapi::controls::finish_bus_info(st, ctx.rm_server.gpu_id(), vslice)
         } else {
             // When live RTX 5090 GSP-RM is online, prefer live silicon GSP-RM for all flat
             // `NV0080`/`NV2080` telemetry & hardware controls while preserving CPU-local controls
@@ -377,33 +357,19 @@ unsafe fn handle_admin_rm_control_nvos54(
                 let gsp = unsafe { &mut *ctx.gsp_session };
                 if gsp.ready {
                     match gsp.forward_rm_control_live(&mut ctx.bar0_map, req.cmd, params_slice) {
-                        Ok(gsp_st) => {
-                            if req.cmd == 0x2080_1823
-                                && gsp_st == NvStatus::OK
-                                && params_slice.len() >= 12
-                            {
-                                let cnt = u32::from_le_bytes(params_slice[0..4].try_into().unwrap())
-                                    as usize;
-                                let max_items = (params_slice.len() - 4) / 8;
-                                for i in 0..cnt.min(max_items) {
-                                    let base = 4 + i * 8;
-                                    let idx = u32::from_le_bytes(
-                                        params_slice[base..base + 4].try_into().unwrap(),
-                                    );
-                                    let val = u32::from_le_bytes(
-                                        params_slice[base + 4..base + 8].try_into().unwrap(),
-                                    );
-                                    if idx == 0x0d && val == 0 {
-                                        params_slice[base + 4..base + 8]
-                                            .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                                    } else if idx == 0x0f && val == 0 {
-                                        let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
-                                        params_slice[base + 4..base + 8]
-                                            .copy_from_slice(&pci_bus.to_le_bytes());
-                                    }
-                                }
-                            }
-                            gsp_st
+                        Ok(st) if req.cmd == 0x2080_1823 => {
+                            nv_win_core::rmapi::controls::finish_bus_info(
+                                st,
+                                ctx.rm_server.gpu_id(),
+                                params_slice,
+                            )
+                        }
+                        Ok(st) => st,
+                        Err(st)
+                            if matches!(req.cmd, 0x2080_1823 | 0x2080_1303)
+                                && st != NvStatus::NOT_SUPPORTED =>
+                        {
+                            st
                         }
                         Err(_) => ctx.rm_server.dispatch_control_params(
                             identity,

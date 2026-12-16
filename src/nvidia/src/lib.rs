@@ -8,5 +8,6 @@ pub mod fifo;
 pub mod gpu;
 pub mod hardware;
 pub mod mmu;
+pub mod paging;
 pub mod rmapi;
 pub mod wddm_state;

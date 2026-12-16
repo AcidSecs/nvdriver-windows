@@ -354,6 +354,39 @@ pub struct RpcHeader {
     pub cpu_rm_gfid: u32,
 }
 
+/// Valid prefix of the R620 RC_TRIGGERED v17_02 event. These are not
+/// reply fields. MMU_FAULT_QUEUED has a different layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RecoveryEvent {
+    pub engine: u32,
+    pub channel: u32,
+    pub exception: u32,
+    pub address: u64,
+    pub fault_type: u32,
+}
+
+impl RecoveryEvent {
+    pub fn decode(header: &RpcHeader, body: &[u8]) -> Result<Option<Self>, Error> {
+        if header.function != event::RC_TRIGGERED {
+            return Ok(None);
+        }
+        let n = header.length as usize;
+        if n > body.len() || n < RPC_HEADER_BYTES + 40 {
+            return Err(Error::BadLength);
+        }
+        let payload = &body[RPC_HEADER_BYTES..n];
+        let read =
+            |i| u32::from_le_bytes([payload[i], payload[i + 1], payload[i + 2], payload[i + 3]]);
+        Ok(Some(Self {
+            engine: read(0),
+            channel: read(4),
+            exception: read(16),
+            address: u64::from(read(28)) | u64::from(read(32)) << 32,
+            fault_type: read(36),
+        }))
+    }
+}
+
 impl RpcHeader {
     pub const fn request(function: u32, payload_bytes: u32, sequence: u32, gfid: u32) -> Self {
         Self {
@@ -1468,6 +1501,38 @@ impl ContinuationAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_event_is_bounded_by_both_declared_and_received_sizes() {
+        let mut bytes = [0xa5; RPC_HEADER_BYTES + 64];
+        let mut header = RpcHeader::request(event::RC_TRIGGERED, 40, 8, 0);
+        header.encode(&mut bytes).unwrap();
+        let expected = RecoveryEvent {
+            engine: 1,
+            channel: 40,
+            exception: 31,
+            address: 0x1_0c96_1000,
+            fault_type: 2,
+        };
+        for (offset, word) in [
+            (0, 1u32),
+            (4, 40),
+            (16, 31),
+            (28, 0x0c96_1000),
+            (32, 1),
+            (36, 2),
+        ] {
+            bytes[RPC_HEADER_BYTES + offset..RPC_HEADER_BYTES + offset + 4]
+                .copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(RecoveryEvent::decode(&header, &bytes), Ok(Some(expected)));
+        for n in 0..RPC_HEADER_BYTES + 40 {
+            assert!(RecoveryEvent::decode(&header, &bytes[..n]).is_err());
+        }
+        header.length -= 1;
+        assert!(RecoveryEvent::decode(&header, &bytes).is_err());
+        header.function = event::MMU_FAULT_QUEUED;
+        assert_eq!(RecoveryEvent::decode(&header, &bytes), Ok(None));
+    }
 
     #[test]
     fn r620_mctp_nvdm_roundtrip_and_boot_phase() {

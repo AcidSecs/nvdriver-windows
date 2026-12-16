@@ -45,7 +45,7 @@ Evidence tag: `[A]` Static REA inspection (`inspect_pe_imports`, `inspect_native
 - `DriverEntry` OS floor (`0x1461f0129`): requires Windows 10 (`dwMajorVersion >= 10`, `dwBuildNumber >= 0x42ad` = 17069), else returns `STATUS_NOT_SUPPORTED` (`0xC00000BB`).
 - `DRIVER_INITIALIZATION_DATA` (`0x1461f055d..0x1461f05a5`):
   - Exact size: **`0x608` (1,544) bytes**.
-  - Version: **`0x11007`** (`DXGKDDI_INTERFACE_VERSION_WDDM3_3`).
+  - Version: **`0x11007`** (observed interface value in this binary).
   - Populated by `0x1461f2e10` (trampolines) and `0x1461f3f70` (backing table at `0x1413e11c8`).
   - Verified callback offsets: `+0x08` `DxgkDdiAddDevice` (`0x1419873b0`), `+0x10` `DxgkDdiStartDevice` (`0x14198a420`), `+0x18` `DxgkDdiStopDevice` (`0x14198a820`), `+0x20` `DxgkDdiRemoveDevice` (`0x141989c40`), `+0x28` `DxgkDdiDispatchIoRequest` (`0x1419876e0`), `+0x30` `DxgkDdiInterruptRoutine` (`0x1400bddd0`, non-paged), `+0x38` `DxgkDdiDpcRoutine` (non-paged), `+0x68` `DxgkDdiResetDevice` (non-paged), `+0x70` `DxgkDdiUnload`, `+0x88` `DxgkDdiQueryAdapterInfo` (`0x141890db0`), `+0x100` `DxgkDdiResetFromTimeout`, `+0x108` `DxgkDdiRestartFromTimeout`, `+0x110` `DxgkDdiEscape` (`0x14188d3b0`).
 - `displib!DxgkInitialize` (`0x1400e2b1c`):

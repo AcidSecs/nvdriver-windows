@@ -88,10 +88,26 @@ Append-only dated log of every performance experiment (baseline, landed, or reje
 - **Result:** Blocking the poller thread inside `submit_d3d_async` triggered `GspEvt 0x1004` / `ResetEng` and 0 recorded frames.
 - **Action:** Reverted immediately; final landed build (`20.0.16.2312`) keeps ONLY verified wins **Exp 2 + Exp 3**.
 
+## 2026-12-16 — RTX 5090 MTT 1920×1080 correctness control
 
+- **2430 rejected for timing.** Cyberpunk 2077 displayed a black window, logged hardware stalls and engine reset, then opened the error reporter. The run ended without a new summary. The previous run also had a node 3 stall at 52 seconds.
+- **2431 pending.** The locked-desktop control had no DWM crashes during the 31-second trace. Verify the unlocked session before running games. This build changes multiple correctness paths and cannot isolate an FPS effect.
+- No matched samples, ratio or optimization retained. See the [WDDM audit](../analysis/closed-driver-621/wddm-submission-audit.md).
 
+## 2026-12-16 — 2432 unlocked MTT control
 
+Both 2431 and 2432 completed a 31-second unlocked desktop trace without DWM crashes. A DMA allocation diagnostic occurred in both. The first 2432 game attempt stopped on a reporter process without proof of a crash. A subsequent monitored run reached the Cyberpunk 2077 benchmark scene, then recorded 0x887a0005 at about 31 seconds. No fresh summary was produced. The [dump and capture findings](../analysis/closed-driver-621/wddm-submission-audit.md#unlocked-verification-on-2026-12-16-vfio) exclude this run from FPS comparisons.
 
+## 2026-12-16 — Build 2457 paging correction and first clean MTT comparison
 
+Recorded a correctness baseline on the Windows VFIO guest. Restored the aperture ID, paging command generation and lifetime across partial submissions. All 16 fresh D3D12 buffers passed the zero and marker checks. The [three-run medians](scoreboard.md) for Cyberpunk High were 20.727 FPS on 2457 and 70.499 FPS on 621.01. All 58 invariant report fields matched. Do not count earlier corrupted runs toward an improvement or treat synthetic clock fields as measurements. Other games and visual equivalence remain open.
 
+## 2026-12-16 — 2458 indexed RM correction and Togges control
 
+Recorded the first matched Togges D3D12 tutorial comparison with engine caps disabled and SyncInterval zero. NVIDIA 621.01 measured 791.11 FPS and 2458 measured 61.67 FPS, medians of three windows. Exclude the earlier 124 FPS run. No 2457 baseline exists for the identical scene, so the indexed RM correction has no measured performance attribution. See the [results](scoreboard.md) and [RM comparison](../analysis/closed-driver-621/wddm-submission-audit.md).
+
+## 2026-12-16 — 2459 and 2460 private data
+
+The [application observer](../tools/observe_private.md) found a status mismatch for NVDX. After fixing full response initialization, stock differed in three words out of 15. Reproducing processor information from CPUID and Windows counters removed two more. Node count remains different. The CPU information query now matched twice on the reference VM. No benchmark ran under CDB. There is no measured speedup for these correctness changes.
+
+Untitled Goose Game on 2458 requested SyncInterval 1 on all 894 DXGI presents across three 15-second captures. The median window average was 20.00 FPS. A short stock check also requested interval 1. Exclude these recordings from the uncapped results. Wobbly Life ran its D3D11 menu on the RTX 5090 but remained at save loading without a signed-in Steam session. No Wobbly Life screenshot or FPS result qualifies from that test.

@@ -4,7 +4,7 @@ Distilled durable truths and rejected ideas from `perf/optimization_status.md`. 
 
 ## Established Truths
 
-1. **RTX 5090 Clocks (2026-12-15):** Under `nvdriver_wddm.sys` `20.0.16.2303`, GSP-RM already runs the RTX 5090 at **2,407 MHz core / 14,001 MHz GDDR7** (575 W power limit). Low FPS on cross-adapter D3D11 workloads is **not** a 210 MHz P8 clock-lock issue.
+1. **Clock evidence (corrected 2026-12-16).** The previous conclusion about P8 was unsupported. The port supplies constants in `rmapi/mod.rs`, `rmapi/controls.rs`, `admin.rs` and `dxgk.rs`. Values such as 2407 MHz and 14001 MHz cannot establish live frequencies, power limits or the cause of low FPS. Stock 621.01 resolves dynamic domain data through 0x14194e550, with a separate cache path. Verify live data under load before attributing performance to clocks.
 2. **Vulkan `NVGL` Segment Routing (2026-12-15, commit `1bf0733`):** Misclassifying `NVGL` bit `0x800` as `CrossAdapter` forced all 32 MiB Vulkan heaps into SysMem Segment 2 (`3.21 FPS`). Restricting `is_std_cross_adapter` to `!is_nvgl` moved Vulkan heaps to GDDR7 VRAM Segment 1, lifting 3DMark Solar Bay to **155–160 FPS** (~50× speedup).
 3. **PresentMon on Cross-Adapter VirtIO DOD (2026-12-15):** PresentMon 2.6.1 must be invoked elevated with `--no_track_gpu --no_track_display` to record frame rows on `nvdriver_wddm.sys`.
 
@@ -17,7 +17,8 @@ Distilled durable truths and rejected ideas from `perf/optimization_status.md`. 
 5. **Restricting `is_std_cross_adapter` to `(seg_pref & 1) == 0` (2026-12-15, Exp 5 `20.0.16.2309`):** Broke `dwm.exe` (`LogonUI=2` crash-loop) because DWM cross-adapter `NVDX` surfaces carry `seg_pref == 0x41` (`VRAM | Aperture`) with `nvda_flags & 0x800`. Keep `!is_nvgl && (nvda_flags & 0x800) != 0`.
 6. **Blocking `fast_spin = 150 µs` inside `submit_d3d_async` (2026-12-15, Exp 6 `20.0.16.2311`):** Triggered `GspEvt 0x1004` / `ResetEng` by stalling `hw_completion_poller` before draining subsequent queued items. Keep `spin_us = 0` in `submit_d3d_async`.
 
+## MTT controls on 2026-12-16
 
+Check every active node and the Windows watchdog reports. The game process continued accumulating CPU time after GPU progress stalled on 2430. Treat a missing fresh Cyberpunk benchmark summary, hardware stall or black capture as a failed run. Validate the desktop first. DxgKrnl rejected shared local CPU-visible allocations and incompatible managed primary flags while idle on 2430.
 
-
-
+Togges on the MTT display held 124.00 FPS across three 15-second windows with `SyncInterval=0`, VSync off and `FrameRateLimit=0`. A separate control disabled UE4 smoothing and fixed timing in Engine.ini in addition to those settings. The same stock driver then exceeded 770 FPS in the same tutorial scene. Preserve both config files for the comparison. A zero DXGI interval alone cannot establish an uncapped workload. Starting a screenshot task could pause gameplay. Keep the same foreground guard alive for the entire session, and check the scene before and after measurement.

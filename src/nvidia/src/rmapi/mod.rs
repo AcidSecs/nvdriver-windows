@@ -2,7 +2,11 @@
 //! core `NV0000`/`NV0080`/`NV2080` RM controls, and `KMTQAITYPE_UMDRIVERPRIVATE` serializer.
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
+mod capabilities;
+mod classes;
 pub mod controls;
+pub mod cpu;
+pub mod engines;
 pub mod escape_table;
 pub use controls::fill_gr_info_entries;
 
@@ -18,11 +22,10 @@ use nv_win_abi::wddm::{
     NvAdminEnumAdapters, NvAdminIoctlHeader, NvlEscapeHeader, QueryGpuMmuCaps, RmAlloc21,
     RmAllocContextDma2, RmAllocInlineHeader, RmAllocMemory64, RmBindContextDma, RmConfigGet,
     RmControlInlineHeader, RmDupObject, RmI2cAccess, RmMapMemory, RmMapMemoryDma, RmShare,
-    RmUnmapMemoryDma, RmVidHeapControl, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
-    NVL_ESC_KMD_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC,
-    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_ARCH_ID,
-    UMDRIVERPRIVATE_OFF_BOARD_ID_A, UMDRIVERPRIVATE_OFF_BOARD_ID_B,
-    UMDRIVERPRIVATE_OFF_DRV_VER_621, UMDRIVERPRIVATE_OFF_GPU_COUNT,
+    RmUnmapMemoryDma, RmVidHeapControl, NVL_ESC_HEADER_BYTES, NVL_ESC_KMD_SIGNATURE,
+    NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC, UMDRIVERPRIVATE_COMPACT_SIZE,
+    UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_ARCH_ID, UMDRIVERPRIVATE_OFF_BOARD_ID_A,
+    UMDRIVERPRIVATE_OFF_BOARD_ID_B, UMDRIVERPRIVATE_OFF_DRV_VER_621, UMDRIVERPRIVATE_OFF_GPU_COUNT,
     UMDRIVERPRIVATE_OFF_GPU_COUNT_621, UMDRIVERPRIVATE_OFF_GPU_IDS, UMDRIVERPRIVATE_OFF_PCI_DEV_ID,
     UMDRIVERPRIVATE_OFF_PCI_REV_ID, UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID,
     UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID, UMDRIVERPRIVATE_OFF_STATUS, UMDRIVERPRIVATE_SIZE_582,
@@ -92,6 +95,9 @@ impl RmObjectEntry {
 
 /// Stateful `#![no_std]` RM client/object/DMA handle server for Windows escape dispatch.
 pub struct RmServer {
+    pub engines: engines::EngineInventory,
+    pub system_memory_bytes: u64,
+    cpu: cpu::CpuInfo,
     next_client_handle: u32,
     next_gpu_va: u64,
     vram_total: u64,
@@ -105,6 +111,9 @@ pub struct RmServer {
 impl RmServer {
     pub const fn new() -> Self {
         Self {
+            engines: engines::EngineInventory::EMPTY,
+            system_memory_bytes: 0,
+            cpu: cpu::CpuInfo::EMPTY,
             next_client_handle: 0xC1D0_0001,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
@@ -118,6 +127,9 @@ impl RmServer {
 
     /// Initializes a zero-filled `RmServer` in-place with zero stack allocation.
     pub fn init_zeroed(&mut self) {
+        self.engines = engines::EngineInventory::EMPTY;
+        self.system_memory_bytes = 0;
+        self.cpu = cpu::CpuInfo::EMPTY;
         self.next_client_handle = 0xC1D0_0001;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
@@ -130,6 +142,14 @@ impl RmServer {
         if gpu_id != 0 {
             self.gpu_id = gpu_id;
         }
+    }
+
+    pub fn set_cpu_info(&mut self, cpu: cpu::CpuInfo) {
+        self.cpu = cpu;
+    }
+
+    pub fn cpu_info(&self) -> &cpu::CpuInfo {
+        &self.cpu
     }
 
     pub const fn gpu_id(&self) -> u32 {
@@ -600,6 +620,12 @@ impl RmServer {
         }
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
+        }
+        if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
+            return self.engines.write(params);
+        }
+        if cmd == controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO {
+            return self.cpu.write_control(params);
         }
         controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params)
     }
@@ -1236,6 +1262,23 @@ impl Default for RmServer {
     }
 }
 
+/// Finish a successful, cleared full KMT reply for a started R620 GB202.
+/// 621.01 0x141975c54 writes the current process, even when the lookup
+/// at 0x141979c30 finds no registrations. The port has no record producer.
+/// The main writer already cleared four 0x34-byte slots. The independent
+/// policy DWORD at +0x7d47 is outside the process header and slots.
+pub fn fill_private_empty_process_table(
+    identity: Option<ProbedIdentity>,
+    pid: u32,
+    out: &mut [u8],
+) {
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 && identity.is_some() && capabilities::gb202(identity)
+    {
+        out[0x7c6f..0x7c73].copy_from_slice(&pid.to_le_bytes());
+        out[0x7c73..0x7c77].fill(0);
+    }
+}
+
 /// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) buffer supporting BOTH
 /// R620 (`621.01`/`621.47`, `0xCDF8` B), R580 (`582.78`, `0xC115` B), and compact (`0x040D` B) UMDs
 /// (`nvwgf2umx.dll`, `nvoglv64.dll`, `nvd3dumx.dll`, `nvcuda64.dll`), aligned with live `[O]` `621.01`.
@@ -1243,6 +1286,36 @@ pub fn fill_umdriver_private(
     identity: Option<ProbedIdentity>,
     adapter_id: u32,
     gpu_id: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    fill_umdriver_private_with_cpu(identity, adapter_id, gpu_id, &cpu::CpuInfo::EMPTY, out)
+}
+
+pub fn fill_umdriver_private_with_cpu(
+    identity: Option<ProbedIdentity>,
+    adapter_id: u32,
+    gpu_id: u32,
+    cpu: &cpu::CpuInfo,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    fill_umdriver_private_with_inventory(
+        identity,
+        adapter_id,
+        gpu_id,
+        cpu,
+        &engines::EngineInventory::EMPTY,
+        0,
+        out,
+    )
+}
+
+pub fn fill_umdriver_private_with_inventory(
+    identity: Option<ProbedIdentity>,
+    adapter_id: u32,
+    gpu_id: u32,
+    cpu: &cpu::CpuInfo,
+    engines: &engines::EngineInventory,
+    system_memory_bytes: u64,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
     let valid_size = matches!(
@@ -1279,16 +1352,10 @@ pub fn fill_umdriver_private(
         out[0x08..0x0C].copy_from_slice(&(UMDRIVERPRIVATE_COMPACT_SIZE as u32).to_le_bytes());
         out[0x0C..0x10].copy_from_slice(&NVL_ESC_KMD_SIGNATURE.to_le_bytes());
         out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
-        // Engine presence bitmask at +0x1C (parsed by nvcuvid.dll +0x35ff3..+0x36170):
-        // bits 0x13..0x14 = 2x NVDEC, bits 0x1B..0x1D = 3x NVENC, bit 0x2B = NVJPG0, bit 0x33 = OFA0.
-        const GB202_ENGINE_MASK_LO: u64 = (1u64 << 0x13)
-            | (1u64 << 0x14)
-            | (1u64 << 0x1b)
-            | (1u64 << 0x1c)
-            | (1u64 << 0x1d)
-            | (1u64 << 0x2b)
-            | (1u64 << 0x33);
-        out[0x1c..0x24].copy_from_slice(&GB202_ENGINE_MASK_LO.to_le_bytes());
+        // Same public IDs as GET_ENGINES_V2. Each word starts unaligned.
+        let [low, high] = engines.mask();
+        out[0x1c..0x24].copy_from_slice(&low.to_le_bytes());
+        out[0x24..0x2c].copy_from_slice(&high.to_le_bytes());
         out[0x34..0x38].copy_from_slice(&pci_dev_id.to_le_bytes());
         out[0x38..0x3c].copy_from_slice(&arch_id.to_le_bytes());
         out[0x3c..0x40].copy_from_slice(&impl_id.to_le_bytes());
@@ -1314,6 +1381,15 @@ pub fn fill_umdriver_private(
             0x0000_c9b7, // ADA_NVENC fallback
             0x0000_cdfa, // ADA_OFA fallback
         ];
+        // 0x141958103 uses the same ordered cache as the full reply.
+        if capabilities::gb202(identity) {
+            let status = classes::write_list(classes::GB202, &mut out[0xe9..]);
+            return if status == NvStatus::OK {
+                Ok(())
+            } else {
+                Err(status)
+            };
+        }
         out[0x00e9..0x00ed].copy_from_slice(&(COMPACT_CLASSES.len() as u32).to_le_bytes());
         for (i, &cls) in COMPACT_CLASSES.iter().enumerate() {
             let off = 0x00ed + i * 4;
@@ -1322,21 +1398,38 @@ pub fn fill_umdriver_private(
         return Ok(());
     }
 
-    let sig = u32::from_le_bytes(out[0x00..0x04].try_into().unwrap());
-    let client_sig = u32::from_le_bytes(out[0x0C..0x10].try_into().unwrap());
-    // Live Windows dxgkrnl passes a zero-initialized output buffer for KMTQAITYPE_UMDRIVERPRIVATE
-    // (pInputData = NULL), while direct callers may pre-fill NVDA / NV**. Accept both.
-    let valid_hdr = (sig == 0 && client_sig == 0)
-        || (sig == NVL_ESC_SIGNATURE && client_sig == NVL_ESC_CLIENT_SIGNATURE);
-    if !valid_hdr {
-        return Err(NvStatus::INVALID_ARGUMENT);
+    // The KMT response is selected by the outer buffer length. The input
+    // signature belongs to the UMD and is overwritten, including for NVDX.
+    // 621.01 0x1419561fe, 621.47 0x14196330e, 582.78 0x141a2563e.
+    // This serializer implements the returned bytes only. Stock's internal
+    // per-adapter accounting for the incoming +0x14 flag is separate.
+    out[0x14..].fill(0);
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+        // 0x141969689..69b and 0x141950568..571.
+        let [caps, mhz] = cpu.adapter_words();
+        out[0x40..0x44].copy_from_slice(&caps.to_le_bytes());
+        out[0x44..0x48].copy_from_slice(&mhz.to_le_bytes());
+        // 621.01 0x14196963e..64b. Truncate to whole MiB before rounding
+        // to an eight-MiB multiple. The source is DXGK_DEVICE_INFO +0x28.
+        let mib = ((system_memory_bytes >> 20) as u32).wrapping_add(7) & !7;
+        out[0x48..0x4c].copy_from_slice(&mib.to_le_bytes());
+        // 0x1419b4642 aliases both selectors to the same descriptor.
+        // Convert its Size to MiB without the +0x48 reporting round-up.
+        if let Some(bytes) = coherent_aperture_bytes(identity, system_memory_bytes) {
+            let size = ((bytes >> 20) as u32).to_le_bytes();
+            out[0x4c..0x50].copy_from_slice(&size);
+            out[0x50..0x54].copy_from_slice(&size);
+        }
+        // 0x1419506ec..701, same inventory as the compact reply.
+        let [low, high] = engines.mask();
+        out[0x1d3..0x1db].copy_from_slice(&low.to_le_bytes());
+        out[0x1db..0x1e3].copy_from_slice(&high.to_le_bytes());
     }
-
     let out_len = out.len() as u32;
     out[0x00..0x04].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
     out[0x04..0x08].copy_from_slice(&UMDRIVERPRIVATE_VERSION_1_4.to_le_bytes());
     out[0x08..0x0C].copy_from_slice(&out_len.to_le_bytes());
-    // Live-verified [O] 621.01 overwrites +0x0c from "NV**" to "NVKM" and writes status=1 at +0x10.
+    // Both full layouts use NVKM and status 1.
     out[0x0C..0x10].copy_from_slice(&NVL_ESC_KMD_SIGNATURE.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_STATUS..UMDRIVERPRIVATE_OFF_STATUS + 4]
         .copy_from_slice(&1u32.to_le_bytes());
@@ -1382,6 +1475,10 @@ pub fn fill_umdriver_private(
         out[0x00b0..0x00b4].copy_from_slice(&vid_khz.to_le_bytes());
     }
 
+    // The live 621.01 GB202 profile is a single physical device with no
+    // linked GPU group. Keep the legacy 582 format and other chips separate.
+    let single_gb202 = out.len() == UMDRIVERPRIVATE_SIZE_621
+        && (arch_id, impl_id, pci_dev_id) == (0x1b0, 2, 0x2b85);
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         // Cached `NV2080_CTRL_GR_INFO[63]` table at `+0x01EB..+0x03E3` (63 * 8B `(index, data)`),
         // read directly by `nvoglv64.dll` (`0x180a79e0d`) to serve `NV2080_CTRL_CMD_GR_GET_INFO`.
@@ -1403,60 +1500,24 @@ pub fn fill_umdriver_private(
         {
             const FB_CACHE_OFF: usize = 0x11ab;
             const FB_CACHE_COUNT: usize = 69;
+            if single_gb202 && capabilities::gb202(identity) {
+                capabilities::write_private(out);
+            }
             let vram_kb: u32 = match identity.map(|id| id.arch_family) {
                 Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
-                _ => 0x01fd_7c00, // 32,607 MiB (33,389,568 KiB)
+                _ => capabilities::GB202_RAM_KIB,
             };
-            let heap_kb: u32 = vram_kb.saturating_sub(0x20c40); // 0x01fb_6fc0 on GB202
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
-                let val: u32 = match idx {
-                    0x01 => 0xffff_0000,
-                    0x02 => 0x0002_0000,
-                    0x04 => 0x0000_0008,
-                    0x05 => 0x0200_0000,
-                    0x06 => 0x0001_0000,
-                    0x07 | 0x08 => vram_kb, // RAM_SIZE / TOTAL_RAM_SIZE (KiB)
-                    0x09 | 0x0a | 0x12 | 0x16 => heap_kb, // HEAP_SIZE / USABLE_SIZE (KiB)
-                    0x0b => 512,            // BUS_WIDTH (512-bit GDDR7)
-                    0x0d => 0x15,           // RAM_TYPE = GDDR7 (21)
-                    0x0e => 1,
-                    0x14 => 0xff,
-                    0x15 => 0x400,
-                    0x19 => 8,
-                    0x1a => 0xff,
-                    0x1b => 96 * 1024 * 1024, // L2_CACHE_SIZE (96 MiB = 0x0600_0000)
-                    0x1c => 1,
-                    0x1d | 0x1f => 0x0200_0000,
-                    0x20 => vram_kb.saturating_sub(0x6d00), // 0x01fd_0f00
-                    0x22 => 16,                             // FBP_COUNT
-                    0x23 => 0x30,
-                    0x29 => 0x2000_0000,
-                    0x2a => 1,
-                    0x2b => 0xffff,
-                    0x30 => 0x0008_0000,
-                    0x31 => 0x0001_0000,
-                    0x32 => 0x0080_0000,
-                    0x35 => 4,
-                    0x39 => 1,
-                    0x3b => 0xffff_ffff,
-                    _ => 0,
-                };
+                let val = capabilities::fb_entry(idx, vram_kb);
                 out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
                 out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
             }
         }
         let pci_bus = (gpu_id >> 8) & 0xff;
-        // Bus type at `+0x13d7` = 3 (PCI Express), checked by `nvdxgdmal64.dll` (`0x180002c43`)
-        // before copying PCI domain/bus/device (`+0x1537`, `+0x144f`, `+0x1457`).
-        out[0x13d7..0x13db].copy_from_slice(&3u32.to_le_bytes());
-        // PCI bus / device / domain fields parsed by `nvdxgdmal64.dll` (`0x180002c8e`, `0x1800041b7`).
-        out[0x144f..0x1453].copy_from_slice(&pci_bus.to_le_bytes());
-        out[0x1457..0x145b].copy_from_slice(&0u32.to_le_bytes());
-        out[0x1537..0x153b].copy_from_slice(&0u32.to_le_bytes());
         // Non-zero 16-byte GPU UUID at `+0x15cb` (`nvdxgdmal64.dll` `0x180002bdb`).
         const DEFAULT_UUID: [u8; 16] = [
             0xa1, 0x69, 0xf5, 0x77, 0x17, 0x2e, 0xbb, 0xb9, 0xce, 0x7b, 0xdb, 0x1b, 0x79, 0x29,
@@ -1468,19 +1529,25 @@ pub fn fill_umdriver_private(
         out[0x18a3..0x18a7].copy_from_slice(&0u32.to_le_bytes());
         out[0x18a7..0x18ab].copy_from_slice(&pci_bus.to_le_bytes());
         out[0x18ab..0x18af].copy_from_slice(&0u32.to_le_bytes());
+        // 0x141956562..594 gates +3df8 independently of the physical
+        // count at +3dfc (0x1419566fb..718). The former drives the UMD's
+        // pair selection loops at 0x18021b4fb. +3e04 is an independent
+        // eight-element array (0x141956816..843), not a PCI identifier.
         out[UMDRIVERPRIVATE_OFF_GPU_COUNT..UMDRIVERPRIVATE_OFF_GPU_COUNT + 4]
-            .copy_from_slice(&1u32.to_le_bytes());
+            .copy_from_slice(&u32::from(!single_gb202).to_le_bytes());
         out[UMDRIVERPRIVATE_OFF_GPU_COUNT_621..UMDRIVERPRIVATE_OFF_GPU_COUNT_621 + 4]
             .copy_from_slice(&1u32.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 4]
-            .copy_from_slice(&gpu_id.to_le_bytes());
+        if single_gb202 {
+            out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 32].fill(0);
+        } else {
+            out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 4]
+                .copy_from_slice(&gpu_id.to_le_bytes());
+        }
         out[UMDRIVERPRIVATE_OFF_BOARD_ID_A..UMDRIVERPRIVATE_OFF_BOARD_ID_A + 4]
             .copy_from_slice(&gpu_id.to_le_bytes());
         out[UMDRIVERPRIVATE_OFF_BOARD_ID_B..UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4]
             .copy_from_slice(&gpu_id.to_le_bytes());
         if out.len() >= 0x3e8c {
-            // Subdevice / GPU count at +0x3df8 checked by nvwgf2umx (+0x21b4fb, +0x22e484).
-            out[0x3df8..0x3dfc].copy_from_slice(&1u32.to_le_bytes());
             out[0x3e84..0x3e88].copy_from_slice(&pci_bus.to_le_bytes());
             out[0x3e88..0x3e8c].copy_from_slice(&0u32.to_le_bytes());
         }
@@ -1488,7 +1555,14 @@ pub fn fill_umdriver_private(
         // read by `nvwgf2umx.dll` (`0xac6d2b`) during D3D12/D3D11 2D render-target
         // & depth-stencil creation (non-zero SubregionWidthAlignPixels/HeightAlignPixels
         // at `+0x6feb`/`+0x6fef` prevent div-by-zero in ZCull subregion setup).
-        if out.len() >= 0x6ff3 {
+        // 0x14196ccf0 derives two capability banks from class membership.
+        // 0x141956c8e gates the GR property block on a graphics winner.
+        let graphics = if single_gb202 && capabilities::gb202(identity) {
+            classes::apply_features(classes::GB202, &mut out[0x58..0x78])
+        } else {
+            true
+        };
+        if out.len() >= 0x6ff3 && graphics {
             // Exact NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS order verified in nvwgf2umx.dll (+0xac6d2b)
             // and live on GB202 (controls.rs GB202_ZCULL_INFO):
             let zcull_fields: [(usize, u32); 10] = [
@@ -1507,28 +1581,8 @@ pub fn fill_umdriver_private(
                 out[off..off + 4].copy_from_slice(&val.to_le_bytes());
             }
         }
-        // Engine/node table parsed by `nvdxgdmal64.dll` (`0x1800036b0`) and `nvoglv64.dll` (`0x180a6a2e0`),
-        // exact field layout verified against stock nvlddmkm.sys `0x1419442a0..0x1419444b0`:
-        // `+0x77ff`: node_count; `+0x7327 + i * 0x28`: +0x00 engine_type, +0x04 wddm2_enabled,
-        // +0x08 hw_queue_supported, +0x0c preemption_3d, +0x14 max_priority_levels (4), +0x18 preempt_enabled (1).
         if out.len() >= 0x7803 {
-            out[0x77ff..0x7803].copy_from_slice(&5u32.to_le_bytes());
-            let nodes: [(u32, u32, u32, u32); 5] = [
-                (0x01, 0, 0, 0), // Node 0: 3D / Graphics / Compute (software scheduling)
-                (0x0b, 0, 0, 0), // Node 1: Copy Engine CE0
-                (0x0c, 0, 0, 0), // Node 2: Paging / Copy Engine CE1
-                (0x17, 0, 0, 0), // Node 3: Async Compute
-                (0x18, 0, 0, 0), // Node 4: Secondary Compute/Vulkan
-            ];
-            for (i, &(eng, p3d, prio, pre)) in nodes.iter().enumerate() {
-                let base = 0x7327 + i * 0x28;
-                out[base..base + 4].copy_from_slice(&eng.to_le_bytes());
-                out[base + 4..base + 8].copy_from_slice(&1u32.to_le_bytes());
-                out[base + 8..base + 12].copy_from_slice(&0u32.to_le_bytes());
-                out[base + 12..base + 16].copy_from_slice(&p3d.to_le_bytes());
-                out[base + 20..base + 24].copy_from_slice(&prio.to_le_bytes());
-                out[base + 24..base + 28].copy_from_slice(&pre.to_le_bytes());
-            }
+            write_node_table(&mut out[0x7327..0x7803]);
         }
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
@@ -1542,16 +1596,28 @@ pub fn fill_umdriver_private(
         out[0xb968..0xb970].copy_from_slice(&vram_bytes.to_le_bytes());
         // Dedicated/BAR1 & system/GART memory budget in bytes (`nvoglv64.dll` `0x180a7fd67`
         // checks `[rax + 0xB9B0]` = `UMDRIVERPRIVATE[+0xB978]` against SysMem alloc size).
-        let sysmem_budget: u64 = 16u64 * 1024 * 1024 * 1024;
+        // 0x14195701b reads segment-manager vslot +0xf0 (S+0x640).
+        // The UMD receives one preliminary budget in bytes. The two
+        // selectors at +0x4c and +0x50 report the merged size in MiB.
+        let sysmem_budget = if single_gb202 && capabilities::gb202(identity) {
+            system_aperture_budget(system_memory_bytes).unwrap_or(0)
+        } else {
+            16u64 << 30
+        };
         out[0xb970..0xb978].copy_from_slice(&vram_bytes.to_le_bytes());
         out[0xb978..0xb980].copy_from_slice(&sysmem_budget.to_le_bytes());
-        // Per-node submission/channel caps flags (`UMDRIVERPRIVATE[+0x1D02]`, stride `0x110`,
-        // read by `nvoglv64.dll` at `0xA672DC`):
-        // bit 7 (`0x80`) + bit 8 (`0x100`) = `0x180` enables CPU-locked GPFIFO in software
-        // scheduling mode (stock `0x1b4` also sets HwSch bits that require usermode doorbell).
-        for node_i in 0..8usize {
-            let off = 0x1d02 + node_i * 0x110;
-            out[off..off + 4].copy_from_slice(&0x0000_0180u32.to_le_bytes());
+        if single_gb202 && capabilities::gb202(identity) {
+            // 0x14195704b reads the same vslot and keeps the low DWORD.
+            out[0xbccc..0xbcd0].copy_from_slice(&(sysmem_budget as u32).to_le_bytes());
+        }
+        if single_gb202 {
+            write_engine_attachments(&mut out[0x1cdb..0x3df2]);
+        } else {
+            // Existing compatibility profile for other architectures.
+            for node_i in 0..8usize {
+                let off = 0x1d02 + node_i * 0x110;
+                out[off..off + 4].copy_from_slice(&0x0000_0180u32.to_le_bytes());
+            }
         }
         // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
         // exact 140-entry list verified against stock nvlddmkm.sys (621.01) on RTX 5090 / GB202.
@@ -1565,27 +1631,11 @@ pub fn fill_umdriver_private(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
-            _ => &[
-                0x000f, 0x906f, 0x90cc, 0x0093, 0x83de, 0x0090, 0x0100, 0x0101, 0xb1cc, 0xb2cc,
-                0x900e, 0x0020, 0x0092, 0x0002, 0x0080, 0x0005, 0x0078, 0x007e, 0x0079, 0x90ce,
-                0x0076, 0x00b1, 0x0082, 0x0083, 0x0081, 0x00c2, 0x003f, 0x003e, 0x0071, 0x0000,
-                0x0041, 0x0001, 0x0004, 0x2081, 0x2082, 0x2080, 0x208f, 0x30f1, 0x00db, 0x402c,
-                0x9010, 0xa0bc, 0xa0bd, 0x0050, 0x90cd, 0x00c1, 0x00e0, 0x00fe, 0x90d0, 0x90e8,
-                0x00da, 0xb297, 0x0091, 0xb0ce, 0xb0cd, 0x83df, 0xc574, 0xc639, 0xc638, 0xc640,
-                0xc637, 0xc863, 0xc763, 0xcbca, 0x00f1, 0x00f8, 0x00fb, 0x00f9, 0x00fd, 0x77cc,
-                0xcdcd, 0xd0cd, 0xc365, 0xc56f, 0xc561, 0xce97, 0xc96f, 0xca6f, 0xcec0, 0xcab5,
-                0xcd40, 0xc761, 0xcbcc, 0x9067, 0x902d, 0x90f1, 0x844c, 0x9072, 0x90ec, 0x90e7,
-                0x90e6, 0x9074, 0x9096, 0xc076, 0x85b6, 0xc86f, 0xcba2, 0xc661, 0xa06c, 0xa080,
-                0x008f, 0xb6b9, 0xc369, 0x0060, 0x0072, 0x0040, 0x0070, 0x0073, 0x007d, 0x5080,
-                0x50a0, 0x503b, 0x503c, 0x95a1, 0xa081, 0xa082, 0xa084, 0xc372, 0xc77f, 0xca70,
-                0xca71, 0xca73, 0xca7a, 0xca7b, 0xca7d, 0xca7e, 0xcfb0, 0xcfb7, 0xcfd1, 0xcffa,
-                0xcb33, 0xcbcb, 0xc572, 0x00de, 0xc46f, 0xc461, 0xc58b, 0xc36f, 0xc310, 0xc361,
-            ],
+            _ => classes::GB202,
         };
-        out[0xb998..0xb99c].copy_from_slice(&(classes.len() as u32).to_le_bytes());
-        for (i, &cls) in classes.iter().enumerate() {
-            let off = 0xb99c + i * 4;
-            out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
+        let status = classes::write_list(classes, &mut out[0xb998..0xbcbc]);
+        if status != NvStatus::OK {
+            return Err(status);
         }
         // Internal shader binary ISA arch at `+0x1893` (0x9004 = Blackwell GB202).
         let shader_isa_id: u32 = match identity.map(|id| id.arch_family) {
@@ -1598,23 +1648,7 @@ pub fn fill_umdriver_private(
         // at `+0x13d3..+0x1573`, exact values verified against stock nvlddmkm.sys (621.01).
         for idx in 0u32..52u32 {
             let off = 0x13d3 + (idx as usize) * 8;
-            let val: u32 = match idx {
-                0x00 => 0x03, // BUS_TYPE = PCI_EXPRESS
-                0x03 | 0x05 | 0x16 => 0x0045_7905,
-                0x04 | 0x06 => 0x1530_0604,
-                0x07 | 0x09 | 0x17 => 0x1105_0040,
-                0x08 | 0x0a => 0x0104_0000,
-                0x0b | 0x0c => 0x05,
-                0x0e => 0x02,
-                0x0f => (gpu_id >> 8) & 0xff, // BUS_NUMBER
-                0x13 => 0x03,
-                0x14 | 0x2d | 0x2f | 0x30 => 0x0044_4000,
-                0x18 => 0x09,
-                0x1b => 0x01,
-                0x2e => 0x03,
-                0x32 => 0x20,
-                _ => 0,
-            };
+            let val = capabilities::bus_entry(idx, gpu_id);
             out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
             out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
         }
@@ -1628,8 +1662,11 @@ pub fn fill_umdriver_private(
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
         out[0xccbc..0xccc0].copy_from_slice(&1u32.to_le_bytes());
         out[0xccc0..0xccc4].copy_from_slice(&1u32.to_le_bytes());
-        out[0xccd4..0xccd8].copy_from_slice(&1u32.to_le_bytes());
-        out[0xccd8..0xccdc].copy_from_slice(&1u32.to_le_bytes());
+        // Both require the same upstream adapter capability
+        // (0x1419564e6..526), absent in both 621.01 GB202 captures.
+        for offset in [0xccd4, 0xccd8] {
+            out[offset..offset + 4].copy_from_slice(&u32::from(!single_gb202).to_le_bytes());
+        }
         out[0xcce8..0xccec].copy_from_slice(&1u32.to_le_bytes());
         out[0xccec..0xccf0].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
@@ -1668,7 +1705,13 @@ pub fn fill_gpu_mmu_caps(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mmu = QueryGpuMmuCaps {
-        flags: 0x1d, // ReadOnly (bit 0) | ZeroInPte (bit 2) | CacheCoherent (bit 3) | PageTableInSysMem (bit 4)
+        // 621.01 0x141952705..728 clears bit 5 for GPU_PHYSICAL
+        // updates ordered by paging commands. Our stores and invalidates
+        // run on the CPU. Require VidMm to suspend every context sharing
+        // the address space while changing translations (WDK bit 5).
+        // ReadOnly | ZeroInPte | ExplicitInvalidation | CacheCoherent
+        // | PageTableUpdateRequireAddressSpaceIdle.
+        flags: 0x3d,
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
         va_bit_count: 47,
         leaf_page_table_size_64k: 0,
@@ -1715,36 +1758,102 @@ pub fn fill_wddm_ext_caps(out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
-/// Populates exact WDK `DXGK_NODEMETADATA` (`0x4a` B) for `DxgkDdiGetNodeMetadata`:
-/// `+0x00` `EngineType`, `+0x04` `FriendlyName[32]` (UTF-16LE), `+0x44` `Flags`, `+0x48` `GpuMmuSupported`.
-pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
-    if out.len() < 16 {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    out.fill(0);
-    // Exact WDK DXGK_ENGINE_TYPE (d3dkmdt.h): 1=3D, 2=VideoDecode, 3=VideoEncode, 6=Copy, 7=Compute
-    let (eng_type, name): (u32, &[u8]) = match node_ordinal {
-        0 => (1, b"3D"),
-        1 => (6, b"Copy"),
-        2 => (6, b"Paging"),
-        3 => (7, b"Compute"),
-        4 => (7, b"Compute2"),
-        5 => (2, b"VideoDecode"),
-        6 => (3, b"VideoEncode"),
-        _ => (7, b"Compute"),
-    };
-    out[0..4].copy_from_slice(&eng_type.to_le_bytes());
-    if out.len() >= 0x44 {
-        for (i, &ch) in name.iter().take(31).enumerate() {
-            let off = 4 + i * 2;
-            out[off] = ch;
-            out[off + 1] = 0;
+/// Compact software-scheduled subset. Keep the public metadata and
+/// private table keyed by the same internal ID. 621.01 0x1419440e0,
+/// 0x1419442a0 and 0x1419444d0. Public type 7 is Overlay.
+struct EngineNode {
+    id: u32,
+    kind: u32,
+    name: &'static [u8],
+}
+
+const NODES: [EngineNode; crate::wddm_state::SCHEDULER_NODES as usize] = [
+    EngineNode {
+        id: 1,
+        kind: 1,
+        name: b"",
+    },
+    EngineNode {
+        id: 11,
+        kind: 6,
+        name: b"",
+    },
+    EngineNode {
+        id: 12,
+        kind: 6,
+        name: b"",
+    },
+    EngineNode {
+        id: 23,
+        kind: 0,
+        name: b"Graphics_1",
+    },
+    EngineNode {
+        id: 24,
+        kind: 0,
+        name: b"Compute_1",
+    },
+];
+
+/// The parallel attachment area contains two bitmaps, one byte per
+/// ordinal and 31 records (0x141956a38..c87). Do not compact the records
+/// or copy stock ordinals. The UMD looks them up via the ID-to-ordinal
+/// map it built from +7327 (0x18021b4a7, 0x18022a445).
+fn write_engine_attachments(area: &mut [u8]) {
+    area.fill(0);
+    let mut mask = 0u32;
+    for (ordinal, node) in NODES.iter().enumerate() {
+        // Complete nonzero DWORDs observed under software scheduling.
+        // 0x141956af3..b1e ties record bit 5 to the first bitmap.
+        let (flags, engine): (u32, u32) = match node.id {
+            1 | 23 => (0x1b4, 9),
+            11 | 12 => (0x1b0, node.id + 2),
+            24 => (0x1a4, 9),
+            _ => continue,
+        };
+        if flags & 0x20 != 0 {
+            mask |= 1 << ordinal;
         }
+        let offset = 8 + 31 + ordinal * 0x110;
+        let entry = &mut area[offset..offset + 0x110];
+        entry[..4].copy_from_slice(&flags.to_le_bytes());
+        entry[8..12].copy_from_slice(&2u32.to_le_bytes());
+        entry[12..16].copy_from_slice(&engine.to_le_bytes());
     }
-    if out.len() >= 0x49 {
-        // +0x48: GpuMmuSupported = TRUE
-        out[0x48] = 1;
+    area[..4].copy_from_slice(&mask.to_le_bytes());
+}
+
+/// GB202 R620 with hardware queues off. QueryAdapterInfo(0) on 621.01
+/// returned these flags on rows 0, 4, 5, 12 and 14. Use engine IDs for
+/// lookup, as nvwgf2umx does at 0x18021b4a7. Clear unused rows as well.
+fn write_node_table(table: &mut [u8]) {
+    table.fill(0);
+    for (node, row) in NODES.iter().zip(table.as_chunks_mut::<0x28>().0.iter_mut()) {
+        row[..4].copy_from_slice(&node.id.to_le_bytes());
+        row[4] = 1;
+        // 0x1419443b7..c0, bit 7 in the source node flags.
+        row[0x0c] = u8::from(matches!(node.id, 1 | 23 | 24));
+        // The software branch uses four levels on this adapter.
+        row[0x14] = 4;
+        // 0x1419443cd..f5, per-node bit 14 under adapter bit 45.
+        row[0x18] = u8::from(matches!(node.id, 1 | 11 | 12));
     }
+    table[0x4d8..0x4dc].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
+}
+
+/// Packed WDK DXGK_NODEMETADATA. The caller has separated the adapter
+/// index. Invalid ordinals fail before any output write (0x141944236).
+pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+    let node = NODES
+        .get(node_ordinal as usize)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let data = out.get_mut(..0x4a).ok_or(NvStatus::INVALID_ARGUMENT)?;
+    data.fill(0);
+    data[..4].copy_from_slice(&node.kind.to_le_bytes());
+    for (dst, &c) in data[4..0x44].iter_mut().step_by(2).zip(node.name) {
+        *dst = c;
+    }
+    data[0x48] = 1;
     Ok(())
 }
 
@@ -1775,7 +1884,7 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
     out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
     // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 5
-    out[0x04C..0x050].copy_from_slice(&5u32.to_le_bytes());
+    out[0x04C..0x050].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
     // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
     out[0x150..0x154].copy_from_slice(&0x2600u32.to_le_bytes());
     if out.len() >= 0x218 {
@@ -1807,21 +1916,20 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
 }
 
 /// Populates exact x64 WDK `DXGK_QUERYSEGMENTOUT4` (`DXGKQAITYPE_QUERYSEGMENT4 = 11`, `0x28` B)
-/// header (`NbSegment = 1`: segment 1 = local VRAM; `PagingBufferSegmentId = 0` = implicit system memory,
-/// `PagingBufferSize = 64 KiB`). WDDM 2.0 `VirtualAddressingSupported` uses implicit system memory
-/// (`SegmentId = 0`) rather than legacy aperture segments.
+/// header. Keep both queries consistent with the 621.01 default at
+/// 0x141955ba9..be0 and 0x1419518f0. Segment IDs start at one.
 pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < 0x28 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     // +0x00: NbSegment = 2 (Segment 1 = local VRAM BAR1; Segment 2 = coherent SysMem Aperture)
     out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-    // +0x10: PagingBufferSegmentId = 0 (implicit system memory)
-    out[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
-    // +0x14: PagingBufferSize = 64 KiB
-    out[0x14..0x18].copy_from_slice(&0x1_0000u32.to_le_bytes());
-    // +0x18: PagingBufferPrivateDataSize = 0
-    out[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes());
+    // 621.01 0x14193b8e6..b9f7 rejects zero. The aperture built at
+    // 0x1419b4551 may alias the coherent aperture at 0x1419b4648.
+    // The two-segment profile exposes a single aperture, descriptor 2.
+    out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+    out[0x14..0x18].copy_from_slice(&crate::paging::DMA_SIZE.to_le_bytes());
+    out[0x18..0x1c].copy_from_slice(&(crate::paging::PRIVATE_SIZE as u32).to_le_bytes());
     // +0x20: Preserve caller stride (`0x58` on WDDM 2.0, `0x60`/`0x68` on newer OS builds); set 0x58 only if 0.
     let cur_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
     if cur_stride == 0 {
@@ -1830,13 +1938,33 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
+// 621.01 0x1419b3620, 0x1419b69b8. Apply the floor before page
+// alignment. A missing physical memory sample cannot establish a budget.
+fn system_aperture_budget(system_bytes: u64) -> Option<u64> {
+    (system_bytes != 0).then_some((system_bytes >> 1).max(64 << 20) & !0xfff)
+}
+
+/// R620 discrete adapter profile with one coherent aperture, no separate
+/// reserved-memory segment and no overrides. The private selectors and
+/// the VidMm segment must all describe the same physical-memory budget.
+pub fn coherent_aperture_bytes(identity: Option<ProbedIdentity>, system_bytes: u64) -> Option<u64> {
+    if identity?.gsp_abi != GspAbiVersion::R620 {
+        return None;
+    }
+    // 621.01 0x1419b3620, 0x1419b69b8, 0x1419b48a8. Page-align the
+    // half budgets independently, before the policy bit 8 merge at
+    // 0x1419b6ccf. They always fit because each is at most 2^63 - 4096.
+    system_aperture_budget(system_bytes).map(|half| half * 2)
+}
+
 /// Populates one x64 WDK `DXGK_SEGMENTDESCRIPTOR4` entry (`0x58`..`0x68` B):
 /// - `seg_index == 0` (SegmentId 1): Local VRAM segment backed by live PCIe BAR1
-/// - `seg_index == 1` (SegmentId 2): Shared system memory segment (`PopulatedFromSystemMemory | NonLocalBudgetGroup`)
+/// - `seg_index == 1` (SegmentId 2): Coherent system memory aperture (`Aperture | CacheCoherent | NonLocalBudgetGroup`)
 pub fn fill_segment_descriptor4(
     seg_index: u32,
     bar1_phys: u64,
     bar1_size: u64,
+    coherent_bytes: Option<u64>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
     if out.len() < 0x58 {
@@ -1870,7 +1998,10 @@ pub fn fill_segment_descriptor4(
             // upgrades allocations targeting this aperture segment to implicit system memory
             // (SegmentId = 0) with real host physical PFNs, including ExistingSysMem.
             let flags: u32 = 0x0010_0011;
-            let sz: u64 = 0x0000_0002_0000_0000; // 8 GiB shared system memory aperture
+            // Keep the earlier 8 GiB profile for devices without an R620
+            // memory measurement. The finite Windows aperture limit equals
+            // the merged size on the measured configuration.
+            let sz = coherent_bytes.unwrap_or(8u64 << 30);
             out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
             out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
             out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
@@ -2114,7 +2245,7 @@ mod tests {
     use super::*;
     use crate::gpu::chip_arch::{ArchFamily, BootId};
     use crate::gpu::gsp_boot::GspAbiVersion;
-    use nv_win_abi::wddm::NVL_ESC_VERSION_1_2;
+    use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_VERSION_1_2};
     use std::vec;
 
     #[test]
@@ -2221,6 +2352,81 @@ mod tests {
     }
 
     #[test]
+    fn private_query_rebuilds_full_output_for_every_caller() {
+        for size in [UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_SIZE_582] {
+            let mut clean = vec![0; size];
+            fill_umdriver_private(None, 1, 0x600, &mut clean).unwrap();
+            for (signature, client) in [
+                (NVL_ESC_SIGNATURE, 0x4e56_4458u32),
+                (NVL_ESC_SIGNATURE, NVL_ESC_CLIENT_SIGNATURE),
+                (NVL_ESC_SIGNATURE, 0x4e56_474c),
+                (0, 0),
+                (0xa5a5_a5a5, 0xa5a5_a5a5),
+            ] {
+                let mut reply = vec![0xa5; size];
+                for (word, value) in reply.as_chunks_mut::<4>().0.iter_mut().zip([
+                    signature,
+                    0x10004,
+                    size as u32,
+                    client,
+                    1,
+                    0,
+                ]) {
+                    word.copy_from_slice(&value.to_le_bytes());
+                }
+                fill_umdriver_private(None, 1, 0x600, &mut reply).unwrap();
+                assert_eq!(reply.iter().zip(&clean).position(|(a, b)| a != b), None);
+                assert_eq!(&reply[0x0c..0x10], &NVL_ESC_KMD_SIGNATURE.to_le_bytes());
+                assert_eq!(&reply[0x10..0x14], &1u32.to_le_bytes());
+            }
+            for bad in [size - 1, size + 1] {
+                let mut out = vec![0x5a; bad];
+                assert_eq!(
+                    fill_umdriver_private(None, 1, 0x600, &mut out),
+                    Err(NvStatus::INVALID_ARGUMENT)
+                );
+                assert!(out.iter().all(|b| *b == 0x5a));
+            }
+        }
+    }
+
+    #[test]
+    fn private_process_table_is_per_query_and_only_in_the_full_gb202_reply() {
+        let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let id = ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        let mut out = vec![0x5a; UMDRIVERPRIVATE_SIZE_621];
+        for pid in [0xfedc_0014, 0x1234_0014, 4] {
+            fill_umdriver_private(Some(id), 1, 0x600, &mut out).unwrap();
+            out[0x7c6e] = 0x71;
+            out[0x7d47..0x7d4b].fill(0x39);
+            fill_private_empty_process_table(Some(id), pid, &mut out);
+            assert_eq!(out[0x7c6e], 0x71);
+            assert_eq!(&out[0x7c6f..0x7c73], &pid.to_le_bytes());
+            assert!(out[0x7c73..0x7d47].iter().all(|&b| b == 0));
+            assert_eq!(&out[0x7d47..0x7d4b], &[0x39; 4]);
+        }
+        let mut other = id;
+        other.boot_id.chip_id = 0x192;
+        for (identity, len) in [
+            (None, UMDRIVERPRIVATE_SIZE_621),
+            (Some(other), UMDRIVERPRIVATE_SIZE_621),
+            (Some(id), UMDRIVERPRIVATE_SIZE_582),
+            (Some(id), UMDRIVERPRIVATE_COMPACT_SIZE),
+        ] {
+            out.fill(0x7e);
+            fill_private_empty_process_table(identity, 37, &mut out[..len]);
+            assert!(out.iter().all(|&b| b == 0x7e));
+        }
+    }
+
+    #[test]
     fn fills_umdriver_private_for_gb202() {
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let id = ProbedIdentity {
@@ -2237,14 +2443,60 @@ mod tests {
 
         fill_umdriver_private(Some(id), 1, 0x0100, &mut out).unwrap();
         assert_eq!(u32::from_le_bytes(out[0x1c..0x20].try_into().unwrap()), 0);
-        assert_eq!(
-            u32::from_le_bytes(out[0x3df8..0x3dfc].try_into().unwrap()),
-            1
-        );
-        assert_eq!(
-            u32::from_le_bytes(out[0x3e04..0x3e08].try_into().unwrap()),
-            0x0100
-        );
+        assert_eq!(&out[0x3df8..0x3dfc], &0u32.to_le_bytes());
+        assert_eq!(&out[0x3dfc..0x3e00], &1u32.to_le_bytes());
+        assert_eq!(&out[0x3e04..0x3e24], &[0; 32]);
+        for pos in [0x3e24, 0x3e44] {
+            assert_eq!(&out[pos..pos + 4], &0x100u32.to_le_bytes());
+        }
+        assert_eq!(&out[0xccd4..0xccdc], &[0; 8]);
+        assert_eq!(&out[0x20..0x24], &3u32.to_le_bytes());
+        assert_eq!(&out[0x24..0x28], &512u32.to_le_bytes());
+        assert_eq!(&out[0x20..0x24], &out[0x13d7..0x13db]);
+        assert_eq!(&out[0x24..0x28], &out[0x1207..0x120b]);
+        for (command, len, start, count) in [
+            (0x20801823, 0x1a4, 0x13d3, 52usize),
+            (0x20801303, 0x404, 0x11ab, 69usize),
+        ] {
+            let mut params = vec![0xa5; len];
+            params[..4].copy_from_slice(&(count as u32).to_le_bytes());
+            for i in 0..count {
+                params[4 + i * 8..8 + i * 8].copy_from_slice(&(i as u32).to_le_bytes());
+            }
+            assert_eq!(
+                controls::dispatch_rm_control(Some(id), command, &mut params),
+                NvStatus::OK
+            );
+            assert_eq!(&params[4..4 + 8 * count], &out[start..start + 8 * count]);
+            assert!(params[4 + 8 * count..].iter().all(|&x| x == 0xa5));
+        }
+        assert_eq!(&out[0x100..0x104], &2u32.to_le_bytes());
+        assert_eq!(&out[0x124..0x12c], &[0, 0, 0, 0xb, 0x81, 0x10, 6, 0x20]);
+        let mut legacy = vec![0; UMDRIVERPRIVATE_SIZE_582];
+        fill_umdriver_private(Some(id), 1, 0x0100, &mut legacy).unwrap();
+        assert_eq!(&legacy[0x20..0x28], &[0; 8]);
+        assert_eq!(&legacy[0xfc..0x104], &[0; 8]);
+        assert_eq!(&legacy[0x124..0x143], &[0; 31]);
+    }
+
+    #[test]
+    fn gb202_attachments_follow_the_same_ordinal_mapping_and_clear_unused_slots() {
+        let mut area = vec![0xa5; 0x2118];
+        write_engine_attachments(&mut area[..0x2117]);
+        assert_eq!(&area[..4], &0x1fu32.to_le_bytes());
+        assert_eq!(&area[4..39], &[0; 35]);
+        let expected: [(u32, u32); 5] =
+            [(0x1b4, 9), (0x1b0, 13), (0x1b0, 14), (0x1b4, 9), (0x1a4, 9)];
+        for (i, entry) in area[39..0x2117].as_chunks::<0x110>().0.iter().enumerate() {
+            let mut reference = [0; 0x110];
+            if let Some(&(flags, engine)) = expected.get(i) {
+                reference[..4].copy_from_slice(&flags.to_le_bytes());
+                reference[8] = 2;
+                reference[12..16].copy_from_slice(&engine.to_le_bytes());
+            }
+            assert_eq!(*entry, reference);
+        }
+        assert_eq!(area[0x2117], 0xa5);
     }
 
     fn make_nvl_hdr(escape_id: u32, size: u32) -> NvlEscapeHeader {
@@ -3134,6 +3386,9 @@ mod tests {
         let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];
         fill_gpu_mmu_caps(Some(gb202), &mut mmu_raw).unwrap();
         let mmu_gb = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
+        assert_eq!(mmu_gb.page_table_update_mode, 0);
+        assert_eq!(mmu_gb.flags, 0x3d);
+        assert_eq!(mmu_gb.leaf_page_table_size_64k, 0);
         assert_eq!(
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
             (47, 4)
@@ -3164,13 +3419,14 @@ mod tests {
 
         let mut seg_hdr = [0u8; 0x28];
         fill_query_segment4_header(&mut seg_hdr).unwrap();
+        assert_eq!(&seg_hdr[0x14..0x1c], &[0, 0, 2, 0, 0x90, 0x11, 0, 0]);
         assert_eq!(u32::from_le_bytes(seg_hdr[0..4].try_into().unwrap()), 2);
         assert_eq!(
             u64::from_le_bytes(seg_hdr[0x20..0x28].try_into().unwrap()),
             0x58
         );
         let mut seg0 = [0u8; 0x60];
-        fill_segment_descriptor4(0, 0x3828_0000_0000, 32u64 << 30, &mut seg0).unwrap();
+        fill_segment_descriptor4(0, 0x3828_0000_0000, 32u64 << 30, None, &mut seg0).unwrap();
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
@@ -3181,7 +3437,127 @@ mod tests {
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(3, &mut node_raw).unwrap();
-        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 7); // Compute
+        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 0); // OTHER
+    }
+
+    #[test]
+    fn paging_uses_the_declared_aperture_on_both_query_passes() {
+        let mut header = [0u8; 0x28];
+        for stride in [0x58u64, 0x60, 0x68] {
+            for pointer in [0u64, 0x1234_5678] {
+                header[8..16].copy_from_slice(&pointer.to_le_bytes());
+                header[32..40].copy_from_slice(&stride.to_le_bytes());
+                fill_query_segment4_header(&mut header).unwrap();
+                assert_eq!(&header[8..16], &pointer.to_le_bytes());
+                assert_eq!(&header[32..40], &stride.to_le_bytes());
+                let u32_at = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+                let id = u32_at(0x10);
+                assert!((1..=u32_at(0)).contains(&id));
+                let mut desc = [0u8; 0x68];
+                fill_segment_descriptor4(id - 1, 0, 0, None, &mut desc[..stride as usize]).unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(desc[..4].try_into().unwrap()) & 0x100011,
+                    0x100011
+                );
+                assert_eq!(u32_at(0x14), crate::paging::DMA_SIZE);
+                assert_eq!(u32_at(0x18), crate::paging::PRIVATE_SIZE as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn coherent_segment_and_both_private_selectors_use_raw_capacity() {
+        let boot42 = (0x1b2 << 20) | (0xa << 16) | (1 << 12);
+        let identity = Some(ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        });
+        assert_eq!(coherent_aperture_bytes(None, 1 << 30), None);
+        assert_eq!(coherent_aperture_bytes(identity, 0), None);
+        let mut full = vec![0; UMDRIVERPRIVATE_SIZE_621];
+        let server = RmServer::new();
+        for (raw, expected) in [
+            (64 << 20, 128u64 << 20),
+            ((1u64 << 30) + 8191, 1 << 30),
+            ((1 << 30) + 8192, (1 << 30) + 8192),
+            (17_109_008_384, 17_109_008_384),
+            ((13 << 30) - 4096, (13 << 30) - 8192),
+            (u64::MAX, u64::MAX - 8191),
+        ] {
+            let size = coherent_aperture_bytes(identity, raw);
+            assert_eq!(size, Some(expected));
+            let mut descriptor = [0xcc; 0x68];
+            fill_segment_descriptor4(1, 0, 0, size, &mut descriptor).unwrap();
+            for i in [0x10, 0x18] {
+                assert_eq!(descriptor[i..i + 8], expected.to_le_bytes());
+            }
+            fill_umdriver_private_with_inventory(
+                identity,
+                1,
+                0,
+                server.cpu_info(),
+                &server.engines,
+                raw,
+                &mut full,
+            )
+            .unwrap();
+            for i in [0x4c, 0x50] {
+                assert_eq!(full[i..i + 4], ((expected >> 20) as u32).to_le_bytes());
+            }
+            assert_eq!(full[0x54..0x58], [0; 4]);
+            assert_eq!(full[0xb978..0xb980], (expected / 2).to_le_bytes());
+            assert_eq!(full[0xbccc..0xbcd0], ((expected / 2) as u32).to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn gb202_software_node_pairs_match_stock_by_engine_id() {
+        let mut private = vec![0xa5; 0x4dc];
+        write_node_table(&mut private);
+        assert_eq!(&private[0x4d8..], &5u32.to_le_bytes());
+        assert!(private[5 * 40..0x4d8].iter().all(|&b| b == 0));
+        let rows: [([u32; 10], u32, &str); 5] = [
+            ([1, 1, 0, 1, 0, 4, 1, 0, 0, 0], 1, ""),
+            ([11, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([12, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([23, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Graphics_1"),
+            ([24, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Compute_1"),
+        ];
+        for (i, (row, kind, name)) in rows.into_iter().enumerate() {
+            let start = 40 * i;
+            for (index, value) in row.into_iter().enumerate() {
+                let pos = start + 4 * index;
+                assert_eq!(&private[pos..pos + 4], &value.to_le_bytes());
+            }
+            let mut actual = [0x55; 0x4b];
+            fill_node_metadata(i as u32, &mut actual).unwrap();
+            let mut expected = [0; 0x4b];
+            expected[..4].copy_from_slice(&kind.to_le_bytes());
+            for (k, c) in name.encode_utf16().enumerate() {
+                expected[4 + 2 * k..6 + 2 * k].copy_from_slice(&c.to_le_bytes());
+            }
+            expected[0x48] = 1;
+            expected[0x4a] = 0x55;
+            assert_eq!(actual, expected);
+        }
+        let mut guard = [0x55; 0x4a];
+        assert_eq!(
+            fill_node_metadata(5, &mut guard),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            fill_node_metadata(u32::MAX, &mut guard),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            fill_node_metadata(0, &mut guard[..0x49]),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(guard, [0x55; 0x4a]);
     }
 
     #[test]

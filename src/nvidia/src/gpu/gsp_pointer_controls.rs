@@ -154,6 +154,18 @@ pub fn holds_user_pointer(abi: GspAbiVersion, cmd: u32) -> bool {
 
 /// Returns true if `cmd` may be forwarded flat to GSP-RM over `NV_RM_RPC_CONTROL`.
 pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
+    // R620 user escapes share the device inventory with compact KMT.
+    // The internal kernel attribute provider is never a user GSP request.
+    if abi == GspAbiVersion::R620
+        && matches!(
+            cmd,
+            crate::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+                | crate::rmapi::engines::ATTR_CMD
+                | crate::rmapi::engines::STUBBED_CE_CMD
+        )
+    {
+        return false;
+    }
     !holds_user_pointer(abi, cmd)
 }
 
@@ -178,12 +190,15 @@ mod tests {
         assert!(NVP64_CONTROLS_620.windows(2).all(|w| w[0] < w[1]));
         assert!(NVP64_CONTROLS_580.windows(2).all(|w| w[0] < w[1]));
 
+        assert!(!forwards_flat(GspAbiVersion::R620, 0x2080_0170));
+        assert!(!forwards_flat(GspAbiVersion::R620, 0x2080_0184));
         // R620-only NvP64 controls:
         assert!(holds_user_pointer(GspAbiVersion::R620, 0x2080_01f2));
         assert!(!holds_user_pointer(GspAbiVersion::R580, 0x2080_01f2));
         // Shared pointer control (NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS):
         assert!(!forwards_flat(GspAbiVersion::R620, 0x0000_0127));
         assert!(!forwards_flat(GspAbiVersion::R580, 0x0000_0127));
+        assert!(!forwards_flat(GspAbiVersion::R620, 0x2080_2a06));
         // Flat RM control (NV2080_CTRL_CMD_GPU_GET_NAME_STRING):
         assert!(forwards_flat(GspAbiVersion::R620, 0x2080_0110));
         // ROUTE_TO_PHYSICAL flat exception:

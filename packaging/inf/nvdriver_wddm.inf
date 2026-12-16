@@ -1,4 +1,4 @@
-; Clean-room Windows WDDM 3.3 INF for nvdriver-windows
+; Clean-room Windows WDDM INF for nvdriver-windows
 ; Audited against 621.47 nv_dispi.inf WDDM service/FeatureScore/MSI/UMD registry contract
 ; without copying any proprietary NVIDIA INF entries, binaries, or firmware.
 
@@ -7,7 +7,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer = 12/14/2026,20.0.16.2296
+DriverVer = 12/16/2026,20.0.16.2467
 CatalogFile = nvdriver_wddm.cat
 PnpLockdown = 1
 

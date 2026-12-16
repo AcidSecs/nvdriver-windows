@@ -4,6 +4,2108 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2467 verified caller identity, clock and scheduler differences remain, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] Installed signed 20.0.16.2467 SYS EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085 on guest boot 20261216-103527. NVIDIA 621.01 (32.0.16.2101) SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 was the reference on boot 20261216-103346. Previous verified 2466 is the rollback. The [audit](analysis/closed-driver-621/wddm-submission-audit.md#installed-build-2467) and [probe instructions](tools/observe_private.md) separate the three coverage levels. Only differences and totals persist.
+
+- The paired full KMT request retained 4,673 differing offsets in 403 ranges but both identities now agree locally. The port previously failed to report the caller PID. REA 0x141979420, 0x141979720, 0x141979be0, 0x1400bcc00, 0x141975c54 and 0x141979c30. Per-call PID for the initialized empty process table only. No process record registration support or attempt to infer the independent +0x7d47 policy bit. Paired engine discovery and aperture limits matched. No property payload after access denial. Three class lists agree on 140 entries, fixed GB202 inventory.
+- The full observer now takes PID at entry from the debugger, independent of the driver. Keep the CDB script, Python controller and responders at matching revisions. The CPU responder using OS and compact KMT inputs differed from NVIDIA on 4,670 Togges bytes and 4,665 direct/copy bytes. The full process region matches both. Against installed 2467 the responder matched all bytes on Togges and differed by one CPU-speed byte on the direct/copy test. This is the first workload request only.
+- All six validation gates, 121 workspace tests and seven PE tests passed. Largest frame 824 bytes. The wire probe passed 13 tests including all four observer tests. On 2467, all six adapter and 59 RM queries including CPU agreed with the Rust model. 16 fresh buffers, 262,144 graphics and compute pixels and 4,096 direct/copy pixels passed. Port-only GSP window paired 73 exchanges with zero cursor loss and checked ten allocation roles. No stock GSP observation.
+- Investigate the clock resolver 0x14194e550 and final overwrite at 0x141956654. Current values and two 0x2080a028 selectors plus a 0x2080a026 result or fallback. Shared cache, sample validity and synchronization need further REA. 2467 still reports fixed values. Do not infer throughput from them. No new FPS results. No publication or performance claim until the real-game requirements are met.
+
+## First workload KMT query obsPortPairCtx467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2467 SYS EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085 with Rust core mock E944A20F9582DA00618D61E631DA028959F20A7A7C6959BDDAE5640D79B50139. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. REA 0x141975c54 verified process lookup. Entry PID supplied by debugger only over the pipe. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPortCtx467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2467 SYS EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085 with Rust core mock E944A20F9582DA00618D61E631DA028959F20A7A7C6959BDDAE5640D79B50139. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. REA 0x141975c54 verified process lookup. Entry PID supplied by debugger only over the pipe. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Paired transport custom467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2467 signed package EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085, guest boot 20261216-103527. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Compute draw and copy color check math467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2467 EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Default-heap zero and round-trip probe zero467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2467 EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## Checkout adapter comparator repo467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2467 SYS EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## R620 serializer offsets profPort467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2467 SYS EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085. Isolated read-only 20s KMT full query type 0 compared with five initialization defaults and the half-memory budget. 621.01 0x14196a187 0x14196b1bb 0x14195058c 0x14195701b. WDK ABI checked. Probe 0a1a591d25c89fbdc80c5e3fe9009bbee84843d2da452b1bc6ce58441a01b068. Mismatches only.
+
+## Class inventory portClass467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2467 SYS EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085. Probe E944A20F9582DA00618D61E631DA028959F20A7A7C6959BDDAE5640D79B50139 offline tests passed. 20s total. 621.01 REA 0x140428da0 0x140428e20 0x140282480 0x141969db9. Read the ordered device class list via V2 0x800292, 804 bytes, compare count and IDs in memory with compact and full KMT. Same 200 class limit as WDDM. No pointers or class creation outside the existing short-lived admin client, device and subdevice. Keep only differences and totals. Stop on failure, missing coverage, watchdog or hang.
+
+## Port identity V2 paired NVDX 2467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2467 SYS EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085 guest 20261216-103527 and live-wire-probe E944A20F9582DA00618D61E631DA028959F20A7A7C6959BDDAE5640D79B50139. Verified REA 0x180a2c3a1, 0x1419560a0, 0x141956654, 0x14194e550, 0x141957b14, 0x141975c54, 0x141979c30 and 0x141957738. Compare reply PID to local probe PID, reply LUID to enumerated LUID. Emit boolean differences only, never print actual identifiers. Also compare 0x20800170 and 0x20800184, compact availability masks and aperture limits across installations per REA 0x1404aa440,0x1404aa180,0x141957ef8 and WDK QueryStatistics. Hold only in RAM. Fixed-size KMTQAITYPE_UMDRIVERPRIVATE 0xcdf8 NVDX with flag 0. Each driver gets a new local request and never sees the other reply. Check loopback and hold one reference packet in a host process over a binary pipe through the guarded guest switch. Emit differences and totals only. Report 12 clock-related DWORDs only on mismatches. Discard matched values. 20s per query. Abort on health alerts or incomplete responses.
+
+## 2467 Full KMT process context for an initialized empty table, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2467 passed validate_all.ps1 6/6, 121 Rust tests and seven PE tests. Largest frame 824 bytes. Validated SYS 82058EEDAFC4EA8F6E9DFB3BD756E949935F1D966FD4E45A4119DDD72293F299. Verified signed SYS EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085, CAT 499A3C48119D3FDB9BEE9CB357F2BD85C80A0B7D618D2857B03A9BCA1C3D7CE1.
+
+[D/VM] WDK 10.0.28000.0 ntddk.h PsGetCurrentProcessId and PASSIVE_LEVEL d3dkmddi.h. REA 0x1418a9709, 0x141979420, 0x141979720, 0x141979be0, 0x1400bcc00, 0x141975c4e, 0x141979c30, 0x141957b14. 2466 failed the caller relation in two-way NVDX comparison. Initialized GB202 R620 single adapter, no registered process records in this port. Per-call PID and empty count only after successful full query on started adapter. Test caller equality independently with each probe, distinguish raw byte churn. Separate dynamic input on transient debugger and Python controller pipes. No printed IDs.
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261216-103346. Guarded SetupAPI bind, 105s, reboot guest normally, wait 120s. Validate health, MTT and active signature. 2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93 is the last healthy rollback. Stop on watchdog, kernel alerts or timeout. No forced reset.
+
+## Stock identity V2 paired NVDX 2467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 guest 20261216-103346 and live-wire-probe E944A20F9582DA00618D61E631DA028959F20A7A7C6959BDDAE5640D79B50139. Verified REA 0x180a2c3a1, 0x1419560a0, 0x141956654, 0x14194e550, 0x141957b14, 0x141975c54, 0x141979c30 and 0x141957738. Compare reply PID to local probe PID, reply LUID to enumerated LUID. Emit boolean differences only, never print actual identifiers. Also compare 0x20800170 and 0x20800184, compact availability masks and aperture limits across installations per REA 0x1404aa440,0x1404aa180,0x141957ef8 and WDK QueryStatistics. Hold only in RAM. Fixed-size KMTQAITYPE_UMDRIVERPRIVATE 0xcdf8 NVDX with flag 0. Each driver gets a new local request and never sees the other reply. Check loopback and hold one reference packet in a host process over a binary pipe through the guarded guest switch. Emit differences and totals only. Report 12 clock-related DWORDs only on mismatches. Discard matched values. 20s per query. Abort on health alerts or incomplete responses.
+
+## Checkout adapter comparator stock467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## First workload KMT query obsPairCtx467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock E944A20F9582DA00618D61E631DA028959F20A7A7C6959BDDAE5640D79B50139. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGameCtx467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock E944A20F9582DA00618D61E631DA028959F20A7A7C6959BDDAE5640D79B50139. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Stock NVDX process ownership control before 2467, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2466 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93. Recheck watchdogs and alerts before the guarded PnP bind to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Allow 105 seconds for the bind, restart the VM normally, wait at most 120 seconds for the guest. Check audio, MTT, health and signed driver before probes. Stop on failure. Never force reset. 2466 is the last validated custom package. Do not reinstall 2453 or 2456.
+
+## Port identity V2 paired NVDX 2466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93 guest 20261216-102803 and live-wire-probe 226E2A38A9DA1F69D0DACB9240EF4A01935E3F2996A4DECE8D99E1FC7D742361. Verified REA 0x180a2c3a1, 0x1419560a0, 0x141956654, 0x14194e550, 0x141957b14, 0x141975c54, 0x141979c30 and 0x141957738. Compare reply PID to local probe PID, reply LUID to enumerated LUID. Emit boolean differences only, never print actual identifiers. Fixed-size KMTQAITYPE_UMDRIVERPRIVATE 0xcdf8 NVDX with flag 0. Each driver gets a new local request and never sees the other reply. Check loopback and hold one reference packet in a host process over a binary pipe through the guarded guest switch. Emit differences and totals only. Report 12 clock-related DWORDs only on mismatches. Discard matched values. 20s per query. Abort on health alerts or incomplete responses.
+
+## 2466 reverse order paired checks with caller and adapter context, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Return from NVIDIA 32.0.16.2101 boot 20261216-102429 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 to previously verified 2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93 for repeat of fixed NVDX and identity comparisons with 621.01 as reference. Guarded SetupAPI on VFIO guest, 105s, normal guest reboot bounded to 120s, MTT and kernel health checks. No forced reset. Stop on health alerts. Firmware telemetry is outside this test.
+
+## Stock identity V2 paired NVDX 2466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 guest 20261216-102429 and live-wire-probe 226E2A38A9DA1F69D0DACB9240EF4A01935E3F2996A4DECE8D99E1FC7D742361. Verified REA 0x180a2c3a1, 0x1419560a0, 0x141956654, 0x14194e550, 0x141957b14, 0x141975c54, 0x141979c30 and 0x141957738. Compare reply PID to local probe PID, reply LUID to enumerated LUID. Emit boolean differences only, never print actual identifiers. Fixed-size KMTQAITYPE_UMDRIVERPRIVATE 0xcdf8 NVDX with flag 0. Each driver gets a new local request and never sees the other reply. Check loopback and hold one reference packet in a host process over a binary pipe through the guarded guest switch. Emit differences and totals only. Report 12 clock-related DWORDs only on mismatches. Discard matched values. 20s per query. Abort on health alerts or incomplete responses.
+
+## First workload KMT query obsPairCtx466p, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock B68058F3B7BFC472F17F046D65E648A29A93E802105C6DB4AADBEC5CB635756A. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGameCtx466p, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock B68058F3B7BFC472F17F046D65E648A29A93E802105C6DB4AADBEC5CB635756A. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## NVIDIA paired NVDX 2466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 guest 20261216-102429 and live-wire-probe B68058F3B7BFC472F17F046D65E648A29A93E802105C6DB4AADBEC5CB635756A. Verified REA 0x180a2c3a1, 0x1419560a0, 0x141956654, 0x14194e550. Fixed-size KMTQAITYPE_UMDRIVERPRIVATE 0xcdf8 NVDX with flag 0. Each driver gets a new local request and never sees the other reply. Check loopback and hold one reference packet in a host process over a binary pipe through the guarded guest switch. Emit differences and totals only. Report 12 clock-related DWORDs only on mismatches. Discard matched values. 20s per query. Abort on health alerts or incomplete responses.
+
+## Return to stock for paired NVDX verification against 2466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2466 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93. Recheck watchdogs and alerts before the guarded PnP bind to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Allow 105 seconds for the bind, restart the VM normally, wait at most 120 seconds for the guest. Check audio, MTT, health and signed driver before probes. Stop on failure. Never force reset. 2466 is the last validated custom package. Do not reinstall 2453 or 2456.
+
+## Port paired NVDX 2466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93 guest 20261216-101728 and live-wire-probe B68058F3B7BFC472F17F046D65E648A29A93E802105C6DB4AADBEC5CB635756A. Verified REA 0x180a2c3a1, 0x1419560a0, 0x141956654, 0x14194e550. Fixed-size KMTQAITYPE_UMDRIVERPRIVATE 0xcdf8 NVDX with flag 0. Each driver gets a new local request and never sees the other reply. Check loopback and hold one reference packet in a host process over a binary pipe through the guarded guest switch. Emit differences and totals only. Report 12 clock-related DWORDs only on mismatches. Discard matched values. 20s per query. Abort on health alerts or incomplete responses.
+
+## First workload KMT query obsPortCtx466p, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93 with Rust core mock B68058F3B7BFC472F17F046D65E648A29A93E802105C6DB4AADBEC5CB635756A. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPortPairCtx466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93 with Rust core mock BEAA2B4D06960C4AD80EB596CE4E1D68358212E71A3E386005F796B9ADE59CE3. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPortCtx466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93 with Rust core mock BEAA2B4D06960C4AD80EB596CE4E1D68358212E71A3E386005F796B9ADE59CE3. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Paired transport custom466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2466 signed package 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93, guest boot 20261216-101728. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Compute draw and copy color check math466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2466 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Default-heap zero and round-trip probe zero466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2466 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## Checkout adapter comparator repo466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## R620 serializer offsets profPort466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93. Isolated read-only 20s KMT full query type 0 compared with five initialization defaults and the half-memory budget. 621.01 0x14196a187 0x14196b1bb 0x14195058c 0x14195701b. WDK ABI checked. Probe 0a1a591d25c89fbdc80c5e3fe9009bbee84843d2da452b1bc6ce58441a01b068. Mismatches only.
+
+## Class inventory portClass466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2466 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93. Probe BEAA2B4D06960C4AD80EB596CE4E1D68358212E71A3E386005F796B9ADE59CE3 offline tests passed. 20s total. 621.01 REA 0x140428da0 0x140428e20 0x140282480 0x141969db9. Read the ordered device class list via V2 0x800292, 804 bytes, compare count and IDs in memory with compact and full KMT. Same 200 class limit as WDDM. No pointers or class creation outside the existing short-lived admin client, device and subdevice. Keep only differences and totals. Stop on failure, missing coverage, watchdog or hang.
+
+## 2466 direct engine and compact comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2466 guest 20261216-101728 SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93. Reference from actual 621.01 guest. Exit 1 indicates one or more mismatches. Treat 0x1b as a denied request only. Verify all 58 controls plus CPU afterwards. Verified live-wire-probe BEAA2B4D06960C4AD80EB596CE4E1D68358212E71A3E386005F796B9ADE59CE3. 20s per probe. No files with matching replies. Include WDK QueryStatistics per-segment aperture limits via --send-apertures/--read-apertures, binary pipe only. WDK size 808 verified. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## 2466 Share the class inventory, byte budget and both WDDM capability banks, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2466 passed validate_all.ps1 6/6, 120 Rust tests and seven PE tests. Largest frame 824 bytes. Validated SYS 9816B6D8723335C95B43400DE44AB09748619FCE83CAB437EFEC4AECD0038192. Verified signed SYS 736BBE76F18A0588B1E655D73171C1AF4B57664679A841D1954946B7639FCA93, CAT 33536FBD46371E463855DBE180FD9A207EAEF1DFDAA2C360E671F55F389BE335.
+
+[D/VM] REA 0x140428da0, 0x140428e20, 0x140282480, 0x141969db9, 0x14196ccf0, 0x141950785, 0x14195716e and 0x141958103. 621.01 full and compact KMT and 0x00800292 all 140 IDs identical. 2464 full list measured identical to stock. Two other replies were stale (17 and 21 IDs). Reuse the existing measured full GB202 profile for both and derive the two 128-bit capability banks. Check all three active lists on the installed driver, both engine and segment probes, CPU and 58 controls, six adapter queries, rendered pixels and fresh buffer checks. Keep only disagreement metadata and counts.
+[D/VM] Includes the offline 2465 class fixes and 2466 serializer corrections at +78,94,98,9c,a0,b978,bccc. REA 14196a187, 14196b1bb, 14195701b and 14195704b. Five initial values and the half-memory budget verified via stock API. Confirm the resulting six-field probe and both full game and synthetic workload responses. Same two-segment no-reservation profile. No change to clocks or GR properties.
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261216-101027. Check guest health, signature, MTT 1080p, audio off. Allow 105s for guarded SetupAPI bind, reboot only this VM normally and wait up to 120s. Verify boot and driver. Stop on health issues. Hold engine replies in host RAM across bind. 2464 F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125 known clean rollback. Never use 2453/2456.
+
+## Aperture and engine baseline paired with 2466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 guest 20261216-101027 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Compact membership REA 141957ef8 and 14196b520. Check loopback and CPU order recovery. 0x1b is a denial, zero property payload coverage. Verified live-wire-probe BEAA2B4D06960C4AD80EB596CE4E1D68358212E71A3E386005F796B9ADE59CE3. 20s per probe. No files with matching replies. Include WDK QueryStatistics per-segment aperture limits via --send-apertures/--read-apertures, binary pipe only. WDK size 808 verified. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## Checkout adapter comparator stock466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## First workload KMT query obsPairCtx466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock BEAA2B4D06960C4AD80EB596CE4E1D68358212E71A3E386005F796B9ADE59CE3. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGameCtx466, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock BEAA2B4D06960C4AD80EB596CE4E1D68358212E71A3E386005F796B9ADE59CE3. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## R620 serializer offsets profStock465, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Isolated read-only 20s KMT full query type 0 compared with five initialization defaults and the half-memory budget. 621.01 0x14196a187 0x14196b1bb 0x14195058c 0x14195701b. WDK ABI checked. Probe 0a1a591d25c89fbdc80c5e3fe9009bbee84843d2da452b1bc6ce58441a01b068. Mismatches only.
+
+## Checkout adapter comparator stock465, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## First workload KMT query obsPairCtx465, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 7B09F9D40C7D7D1EDED26BDA9B42AA84A76E9A2B80B15877602EFE9B9D1FFAB5. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGameCtx465, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 7B09F9D40C7D7D1EDED26BDA9B42AA84A76E9A2B80B15877602EFE9B9D1FFAB5. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Class inventory stockClass464C, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Probe 75B54A0CE973D0068B20472D00EF8668B86DA76A8E9FB4150F7EFE6DA1493D07 offline tests passed. 20s total. 621.01 REA 0x140428da0 0x140428e20 0x140282480 0x141969db9. Read the ordered device class list via V2 0x800292, 804 bytes, compare count and IDs in memory with compact and full KMT. Same 200 class limit as WDDM. No pointers or class creation outside the existing short-lived admin client, device and subdevice. Keep only differences and totals. Stop on failure, missing coverage, watchdog or hang.
+
+## Return to stock after three class lists differed on 2464, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2464 F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125. Recheck watchdogs and alerts before the guarded PnP bind to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Allow 105 seconds for the bind, restart the VM normally, wait at most 120 seconds for the guest. Check audio, MTT, health and signed driver before probes. Stop on failure. Never force reset. 2464 is the last validated custom package. Do not reinstall 2453 or 2456.
+
+## Class inventory portClass464C, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2464 SYS F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125. Probe 75B54A0CE973D0068B20472D00EF8668B86DA76A8E9FB4150F7EFE6DA1493D07 offline tests passed. 20s total. 621.01 REA 0x140428da0 0x140428e20 0x140282480 0x141969db9. Read the ordered device class list via V2 0x800292, 804 bytes, compare count and IDs in memory with compact and full KMT. Same 200 class limit as WDDM. No pointers or class creation outside the existing short-lived admin client, device and subdevice. Keep only differences and totals. Stop on failure, missing coverage, watchdog or hang.
+
+## First workload KMT query obsPortPairCtx464B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2464 SYS F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125 with Rust core mock C1417A69A346B07D5D78F9A53D36D3BECC6B256496343E5E96D48AC4293EE8B1. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPortCtx464B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2464 SYS F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125 with Rust core mock C1417A69A346B07D5D78F9A53D36D3BECC6B256496343E5E96D48AC4293EE8B1. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Paired transport custom464, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2464 signed package F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125, guest boot 20261216-100358. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Compute draw and copy color check math464, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2464 F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Default-heap zero and round-trip probe zero464, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2464 F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## Checkout adapter comparator repo464, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2464 SYS F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## 2464 direct engine and compact comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2464 guest 20261216-100358 SYS F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125. Reference from actual 621.01 guest. Exit 1 indicates one or more mismatches. Treat 0x1b as a denied request only. Verify all 58 controls plus CPU afterwards. Verified live-wire-probe C1417A69A346B07D5D78F9A53D36D3BECC6B256496343E5E96D48AC4293EE8B1. 20s per probe. No files with matching replies. Include WDK QueryStatistics per-segment aperture limits via --send-apertures/--read-apertures, binary pipe only. WDK size 808 verified. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## 2464 Use one R620 coherent aperture size for VidMm and private queries, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2464 passed validate_all.ps1 6/6, 116 Rust tests and seven PE tests. Largest frame 824 bytes. Validated SYS A556CDBF171674111F5C976E6B756B78388774261AFDFDB2DC91A4266CD49B55. Verified signed SYS F0D3175956F57B6A079E98766F5C6ED68732303C98AA88113ABD620776F2D125, CAT 1DE7927094A703FCCE1C3EC7BB079D760889D6A55F14A0A249C0D35C1844C36F.
+
+[D/VM] Guest Codex REA 0x1419b53a0, 0x1419b6780, 0x1419b4750, 0x1419b6b20, 0x1419b3da0, 0x1419b5bd0 and 0x141950510. No reservation profile. Merge the two page-aligned half budgets before reporting the aperture size. Both public private selectors returned 16316 MiB stock on both workloads. Raw RAM 17109008384 bytes, same as the finite measured WDK aperture commit. Keep the existing Size=CommitLimit relationship for this profile. No new segment, flags or node. Verify OS limit counts including the second unlimited entry. 2463 on card already matched ID order plus both masks. 2463 context check only remaining difference 1 MHz in Togges.
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261216-095756. Check guest health, signature, MTT 1080p, audio off. Allow 105s for guarded SetupAPI bind, reboot only this VM normally and wait up to 120s. Verify boot and driver. Stop on health issues. Hold engine replies in host RAM across bind. 2463 FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6 known clean rollback. Never use 2453/2456.
+
+## Aperture and engine baseline paired with 2464, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 guest 20261216-095756 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Compact membership REA 141957ef8 and 14196b520. Check loopback and CPU order recovery. 0x1b is a denial, zero property payload coverage. Verified live-wire-probe C1417A69A346B07D5D78F9A53D36D3BECC6B256496343E5E96D48AC4293EE8B1. 20s per probe. No files with matching replies. Include WDK QueryStatistics per-segment aperture limits via --send-apertures/--read-apertures, binary pipe only. WDK size 808 verified. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## Checkout adapter comparator stock464B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## First workload KMT query obsPairCtx464B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock C1417A69A346B07D5D78F9A53D36D3BECC6B256496343E5E96D48AC4293EE8B1. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGameCtx464B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock C1417A69A346B07D5D78F9A53D36D3BECC6B256496343E5E96D48AC4293EE8B1. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Aperture commit and capacity apertureStock463, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Isolated read-only 20s Windows KMT_QUERYSTATISTICS per segment compared with hypotheses 2H/H/zero and current 8GiB, H = max(64MiB, raw system RAM divided by two) aligned down to page. 621.01 REA 1419b6780, 1419b4750, 1419b6b20, 1419b3da0. Local x64 WDK d3dkmthk.h ABI measured 808 aligned 8 result +24 NbSegments or CommitLimit, Aperture +64, selector +800. Test script 12f13c2f00857c09f14e0b69c5d246169bcd6475045ed91b00d7ae7d6f70065c. Retain only differing commit observations and counts. No resource creation or writes.
+
+## First workload KMT query obsPairCtx463B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock A78D236A2C702927A1DAF2EB97B5CCE34AC57DFD6A6ADF3472CB39135E561F5C. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGameCtx463B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock A78D236A2C702927A1DAF2EB97B5CCE34AC57DFD6A6ADF3472CB39135E561F5C. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Return to stock after engine masks matched on 2463, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2463 FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6. Recheck watchdogs and alerts before the guarded PnP bind to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Allow 105 seconds for the bind, restart the VM normally, wait at most 120 seconds for the guest. Check audio, MTT, health and signed driver before probes. Stop on failure. Never force reset. 2463 is the last validated custom package. Do not reinstall 2453 or 2456.
+
+## First workload KMT query obsPortCtx463B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2463 SYS FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6 with Rust core mock A78D236A2C702927A1DAF2EB97B5CCE34AC57DFD6A6ADF3472CB39135E561F5C. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Independent context pass uses local Windows EnumAdapters2 identity and both membership words from a compact KMT 0x40d probe before serialization. REA 1418b49e6, 141957738, 1419506ec, 141957ef8. This tests cross-query consistency. Does not test discovery. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPort463, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2463 SYS FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6 with Rust core mock 1CEEDD097501929341AD26D4F1EC3F5026D99A919838933CF12A2B96C7F620D3. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Paired transport custom463, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2463 signed package FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6, guest boot 20261216-095151. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Compute draw and copy color check math463, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2463 FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Default-heap zero and round-trip probe zero463, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2463 FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## Checkout adapter comparator repo463, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2463 SYS FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## 2463 direct engine and compact comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2463 guest 20261216-095151 SYS FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6. Reference from actual 621.01 guest. Exit 1 indicates one or more mismatches. Treat 0x1b as a denied request only. Verify all 58 controls plus CPU afterwards. Verified live-wire-probe 65B09FAF2334559329E1E1186CD90E35ADB2438CAC007FBB33F586C430AE5CA0. 20s per probe. No files with matching replies. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## 2463 Sync the internal CE class view before publishing R620 inventory, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2463 passed validate_all.ps1 6/6, 115 Rust tests and seven PE tests. Largest frame 824 bytes. Validated SYS 803094E402BDB5D8D3AC7936758585116EDC35EC588040E8C2286E41B42007B5. Verified signed SYS FBAF4CD91C69D7274F11AF79290B4F19FCCCF04ADA058E427D191DCC49A795F6, CAT 96E33D3C8E12F7A44805C9ABFDC9E9D68AF34BEBB23CCB928643E744D6915337.
+
+[D/VM] 2461 vs 621.01 real installed difference +2 copy engines with 0 classes on stock. Guest Codex REA 14031bdb0, 140504f20, 14012b250, 1404aa440, 14031eff0. Read the 4-byte stubbed CE mask once at R620 startup with physical RM API on the negotiated internal subdevice, followed by 0x20800170. The first call can refresh CE state. No mapping mutation commands. Check the prediction by matching public order and masks, no guessed exclusions. GR partner queries use the same inventory. Includes 2462 full KMT mask and 1419b1570 system memory correction.
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261216-093456. Check guest health, signature, MTT 1080p, audio off. Allow 105s for guarded SetupAPI bind, reboot only this VM normally and wait up to 120s. Verify boot and driver. Stop on health issues. Hold engine replies in host RAM across bind. 2461 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7 known clean rollback. Never use 2453/2456.
+
+## Stock membership baseline for physical CE test, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 guest 20261216-093456 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Compact membership REA 141957ef8 and 14196b520. Check loopback and CPU order recovery. 0x1b is a denial, zero property payload coverage. Verified live-wire-probe 65B09FAF2334559329E1E1186CD90E35ADB2438CAC007FBB33F586C430AE5CA0. 20s per probe. No files with matching replies. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## Checkout adapter comparator stock462C, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses using a separate compact membership query to seed the hardware model with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## First workload KMT query obsPair462C, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 04C6EBBD2448C9982A029826BEF311C824C493B0BCCB66C69A638F03AD447EDE. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGame462C, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 04C6EBBD2448C9982A029826BEF311C824C493B0BCCB66C69A638F03AD447EDE. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Stock class membership and copy discovery, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 stock SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261216-093456. REA 0x1404a9710, 0x14012b250 and 0x140282480 support count-only 20800124 with engine ID, capacity zero and NULL nested class list, NVOS54 read-only. Compare visible CEs plus observed difference bits 0x18000. Stop on error. 20s hash 5FE8FA4C04B53179CA82658016F9C8131E24D0BD61D562CD147907064861DAAE. No raw data. All five partner lists previously matched.
+
+## First workload KMT query obsGame462B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 889864814BEA3F0ED41C0E391968C6E479B747F3E30881599CD8CA0764997888. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPair462B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 889864814BEA3F0ED41C0E391968C6E479B747F3E30881599CD8CA0764997888. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPair462A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 889864814BEA3F0ED41C0E391968C6E479B747F3E30881599CD8CA0764997888. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Observe only first 0xcdf8 private query at the OS API. Use a transient local pipe for the KMT buffer only. Check same thread/stack/return site, detach, compare the full 52728-byte input and response in memory, checking every row and the return buffer, emit only difference offsets, named differences and counts, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Stock 621.01 vs 2461 partner membership, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 guest 20261216-093456 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Same selectors as 2461. Record mismatches and aggregate coverage, no raw lists. Verified live-wire-probe 76A1A69082AB6AB824C0DD96B4BC2C1825E2C569EA8E90B20D93028F1E68DB57. 20s per probe. No files with matching replies. Compact KMT mask then 0x20800147 (0x90) NVOS54 subdevice, each base copy engine in the mask, class 0xca6f, selector zero. Read-only REA 1404a9bc0, 1403d7b40 and 1403bd8e0. No raw dumps, hold partner lists across reboot in RAM only. Abort on health alerts.
+
+## Return to stock after engine enumeration on 2461, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2461 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7. Recheck watchdogs and alerts before the guarded PnP bind to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Allow 105 seconds for the bind, restart the VM normally, wait at most 120 seconds for the guest. Check audio, MTT, health and signed driver before probes. Stop on failure. Never force reset. 2461 is the last validated custom package. Do not reinstall 2453 or 2456.
+
+## Measured 2461 copy partner test, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2461 boot 20261216-092932 SYS 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7. 2461 returned all 13 stock engines plus 15 and 16. Test partner hypothesis. 5 tool tests passed. 73/73 firmware pairs. 58/58 controls. 1MHz CPU difference. Four clean graphics cases. Verified live-wire-probe 76A1A69082AB6AB824C0DD96B4BC2C1825E2C569EA8E90B20D93028F1E68DB57. 20s per probe. No files with matching replies. Compact KMT mask then 0x20800147 (0x90) NVOS54 subdevice, each base copy engine in the mask, class 0xca6f, selector zero. Read-only REA 1404a9bc0, 1403d7b40 and 1403bd8e0. No raw dumps, hold partner lists across reboot in RAM only. Abort on health alerts.
+
+## First workload KMT query obsPort461B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2461 SYS 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7 with Rust core mock 6D37A133975871769ACF5CAB37FEB4AFE5C310A432F14234CA3295DA9BA0FC53. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPort461, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2461 SYS 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7 with Rust core mock 6D37A133975871769ACF5CAB37FEB4AFE5C310A432F14234CA3295DA9BA0FC53. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Paired transport custom461, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2461 signed package 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7, guest boot 20261216-092932. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Compute draw and copy color check math461, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2461 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Default-heap zero and round-trip probe zero461, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2461 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## Checkout adapter comparator repo461, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2461 SYS 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## 2461 direct engine and compact comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2461 guest 20261216-092932 SYS 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7. Reference from actual 621.01 guest. Exit 1 indicates one or more mismatches. Treat 0x1b as a denied request only. Verify all 58 controls plus CPU afterwards. Verified live-wire-probe 4BBCC8BB3AE37A16BE81C7B30C9F92273C9E010AF01145BF98F8722E084F38F9. 20s per probe. No files with matching replies. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## 2461 Discover physical engines for RM and compact KMT, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2461 passed validate_all.ps1 6/6, 114 Rust tests and seven PE tests. Largest frame 824 bytes. Validated SYS 113D0066B7BDFB92FD1360C6182273F32AB41B0B800AC6A6AA6B5B75B8DA7B40. Verified signed SYS 160C96AA8D0F8D6D81194C127AE5478B74C1CDCF7EDA1BAB29DDC84C6D9B49C7, CAT A27DEC5061D561C38773A3821E2AE22C24B2740BC36D53D6CBE8817BDDB5C3F5.
+
+[O/D] Stock 621.01 returned 13 engines vs 2460's nine. REA 1404aa440, 1404aa700, 14012b250, 14196b4f0, 141957ef8, 141943719, 1404aa180. The startup query uses internal subdevice 20800170 with the 0x154 payload through the existing live R620 channel. One inventory supplies admin and compact mask. Keep only the user-mode status for 20800184. No unsupported scheduler nodes or fabricated properties.
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261216-092050. Check guest health, signature, MTT 1080p, audio off. Allow 105s for guarded SetupAPI bind, reboot only this VM normally and wait up to 120s. Verify boot and driver. Stop on health issues. Hold engine replies in host RAM across bind. 2460 BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D known clean rollback. Never use 2453/2456.
+
+## Render-only compact masks and admin order, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 guest 20261216-092050 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Compact membership REA 141957ef8 and 14196b520. Check loopback and CPU order recovery. 0x1b is a denial, zero property payload coverage. Verified live-wire-probe 4BBCC8BB3AE37A16BE81C7B30C9F92273C9E010AF01145BF98F8722E084F38F9. 20s per probe. No files with matching replies. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## NVIDIA compact masks to admin engine order, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 guest 20261216-092050 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Compact membership REA 141957ef8 and 14196b520. Check loopback and CPU order recovery. 0x1b is a denial, zero property payload coverage. Verified live-wire-probe 554466CD811AA7620374B24C9E81BB4F6B1E0015EBC82218EC8D5A748D1655DD. 20s per probe. No files with matching replies. Compact KMT 0x40d membership plus two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## NVIDIA 621.01 paired engine queries, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 guest 20261216-092050 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Use reference from installed 2460 and compare independent Rust core. Verified live-wire-probe 034040139F0E7E8C5F46BF07969BDA077BBF9FF20E2E5F3202E08F14FDCB1987. 20s per probe. No files with matching replies. Two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## Return to stock after engine enumeration on 2460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2460 BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D. Recheck watchdogs and alerts before the guarded PnP bind to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Allow 105 seconds for the bind, restart the VM normally, wait at most 120 seconds for the guest. Check audio, MTT, health and signed driver before probes. Stop on failure. Never force reset. 2460 is the last validated custom package. Do not reinstall 2453 or 2456.
+
+## Signed 2460 unsupported attribute check, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2460 on boot 20261216-090932 SYS BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D. REA of 0x1404aa180 requires an attribute provider. Installed 2460 twice returned 0x56 NOT_SUPPORTED on 184. This path falls through to a missing CPU handler. Gate passed. Compare against stock and keep that outcome incomplete on controls where both lack support. Verified live-wire-probe 034040139F0E7E8C5F46BF07969BDA077BBF9FF20E2E5F3202E08F14FDCB1987. 20s per probe. No files with matching replies. Two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## Signed 2460 engine inventory comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2460 on boot 20261216-090932 SYS BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D. Verify same-driver pair first. Verified live-wire-probe 034040139F0E7E8C5F46BF07969BDA077BBF9FF20E2E5F3202E08F14FDCB1987. 20s per probe. No files with matching replies. Two flat read-only calls 0x20800170 (340 bytes), 0x20800184 (1008 bytes), REA 1404aa440 and 1404aa180. Compare installed driver to Rust model, then installed to installed with replies in RAM only. Abort on health alerts.
+
+## Paired transport custom460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2460 signed package BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D, guest boot 20261216-090932. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## First workload KMT query obsPort460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Installed 20.0.16.2460 SYS BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D with Rust core mock 672757C9244117C7906D37EF2731E90B3F6B3B3C9622395AAE17329F4E67DFB8. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Installed 2460 CPU and RM comparisons, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2460 SYS BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D on 20261216-090932 vs same checked-out CPU model. Test 58 read-only controls and 0x102 against Rust using DBCF65C7520B4BD14CC2D96766E14636229F0B3381785EB38CD8EAA294C2A26A with 20s per process. Signed MTT guest, audio disabled. Verify returned sizes, model CPU name without emitting it. Pass only complete comparisons. No GPU writes or power configuration.
+
+## Compute draw and copy color check math460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2460 BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Default-heap zero and round-trip probe zero460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2460 BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## Checkout adapter comparator repo460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2460 SYS BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## 2460 D3D application private data and CPU information, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2460 passed validate_all.ps1 6/6, 111 Rust tests and seven PE tests. Largest frame 824 bytes. Validated SYS 5344E2BC977C40DF6FBF29302B63A579DCC2D219A1C53B4C3A0B2D5C4BD32CCB. Verified signed SYS BBAB0632AF833F68925FD340A1EC79249FCFD90F0C33F8528959E580A6646D2D, CAT 8C80AC4C5BF3AF2E0B35D9B96B8AEE92135CF18A2110C1D8BA62906A0553B2B1.
+
+[O/D] Guest REA checked client and KMD writers at 0x18051ebd3, 0x1419560a0, 0x1419631b0, 0x141a254e0. A live 621.01 Togges D3D12 launch and an offscreen test sent NVDX while the Rust core rejected a direct replay. 2459 corrects both full output layouts and clears unused bytes. [D] 2460 snapshots typed CPU inputs in StartDevice outside the submission locks, uses one CPU description for 0x102 and the 621 adapter-private data. Verified 0x1401cbf20, 0x1401cc3e0, 0x1401cc770, 0x1401ccac0, 0x1400f0290, 0x1402dda60, 0x141969658 and 0x141950510. [O] Both stock CPU control comparisons matched. Each application has 14/15 selected words equal, node count differs by 12. Other adapter byte offset differences fell 4623 to 4617, no new offsets. No optimization claim.
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261216-085457. Check guest health, signature, MTT 1080p, audio off. Allow 105 seconds for guarded SetupAPI bind, reboot only this VM normally and wait up to 120s. Verify boot and driver, stop on any incident. 2458 BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE known clean rollback. Never use 2453/2456.
+
+## Checkout adapter comparator stock460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## CPU control cpuStock460B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 guest boot 20261216-085457 vs offline Rust core. Read-only NV0000 0x102, 0x6c bytes on root client. Guest REA 0x1402dda60 and 0x141969658. Tool DBCF65C7520B4BD14CC2D96766E14636229F0B3381785EB38CD8EAA294C2A26A. Keep only differing fields, omit brand text. MTT guard, no audio. Deadline 20s, verify active driver and no new dumps. No driver settings changes.
+
+## First workload KMT query obsPair460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 672757C9244117C7906D37EF2731E90B3F6B3B3C9622395AAE17329F4E67DFB8. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGame460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 672757C9244117C7906D37EF2731E90B3F6B3B3C9622395AAE17329F4E67DFB8. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## CPU control cpuStock460, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 guest boot 20261216-085457 vs offline Rust core. Read-only NV0000 0x102, 0x6c bytes on root client. Guest REA 0x1402dda60 and 0x141969658. Tool DBCF65C7520B4BD14CC2D96766E14636229F0B3381785EB38CD8EAA294C2A26A. Keep only differing fields, omit brand text. MTT guard, no audio. Deadline 20s, verify active driver and no new dumps. No driver settings changes.
+
+## CPU control cpuStock459, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 guest boot 20261216-085457 vs offline Rust core. Read-only NV0000 0x102, 0x6c bytes on root client. Guest REA 0x1402dda60 and 0x141969658. Tool 01C7292EE7C9D06231DCD5BC5E347F8AE3E7915C6EAFB13C3E2F985180FB0EFE. Keep only differing fields, omit brand text. MTT guard, no audio. Deadline 20s, verify active driver and no new dumps. No driver settings changes.
+
+## First workload KMT query obsPair459, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 677F2B8264B347C8BC5B248AD545631403C6B9ED73CC963BCE07E629B24075DC. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGame459, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock 677F2B8264B347C8BC5B248AD545631403C6B9ED73CC963BCE07E629B24075DC. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGame458C, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock FF32FF94737B0B9F8872E0DA48C3193E994BEE22D1DCB07D68372BD4D6669E51. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGame458B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock FF32FF94737B0B9F8872E0DA48C3193E994BEE22D1DCB07D68372BD4D6669E51. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsGame458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock FF32FF94737B0B9F8872E0DA48C3193E994BEE22D1DCB07D68372BD4D6669E51. User-mode Windows SDK debugger launches offline single-player Togges D3D12 application startup in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## First workload KMT query obsPair458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] Stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with Rust core mock FF32FF94737B0B9F8872E0DA48C3193E994BEE22D1DCB07D68372BD4D6669E51. User-mode Windows SDK debugger launches lab_pair.exe SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 in isolated test session. Observe only first 0xcdf8 private query at the OS API. Check same thread/stack/return site, detach, compare 6 request words and status with 15 known fields on success, keep just differences and totals. No game file edits, memory dump, ongoing tracing, timing or other applications. 55s cap. Close only fresh child. Abort on unexpected process, driver or incomplete query. MTT 1080p, silent. REA 0x18051ebd3 and 0x1419560a0.
+
+## Stock first D3D12 query stockNvdx458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Observe 0xcdf8 private request from user mode D3D12 lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 via CDB, compare on entry to Rust shadow, check return thread, stack, PC and 12 fields only on success. Silent 1080p VM, no timing. Reject timeout (35s), unpaired trace, signature change, or pixel error.
+
+## Return to stock after observing NVDX on 2458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2458 BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Recheck watchdogs and alerts before the guarded PnP bind to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Allow 105 seconds for the bind, restart the VM normally, wait at most 120 seconds for the guest. Check audio, MTT, health and signed driver before probes. Stop on failure. Never force reset. 2458 is the last validated custom package. Do not reinstall 2453 or 2456.
+
+## Observe workload private query proto458B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2458 BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Windows SDK user mode debugger launching lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3. Observe only the first KMTQAITYPE_UMDRIVERPRIVATE 0xcdf8 query delivered to this D3D12 process. Verify x64 thread and return, compare 12 REA fields against the Rust CPU model in memory, discard matches. Stock 141956257,141950510,141969658. 35 s limit. Reject missing request or response, unexpected signatures, nonzero pixel errors or health failure. Silent 1080p MTT.
+
+## Observe workload private query proto458A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2458 BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Windows SDK user mode debugger launching lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3. Observe only the first KMTQAITYPE_UMDRIVERPRIVATE 0xcdf8 query delivered to this D3D12 process. Verify x64 thread and return, compare 12 REA fields against the Rust CPU model in memory, discard matches. Stock 141956257,141950510,141969658. 35 s limit. Reject missing request or response, unexpected signatures, nonzero pixel errors or health failure. Silent 1080p MTT.
+
+## wobbly nv458wobblyB open init, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 20.0.16.2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## Wobbly Life Steam readiness on 2458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Standalone D3D11 chose GB202 on MTT, Steam API initialization failed, save loading pending. Close only lab game. Start installed signed Valve Steam via normal UI in test session without entering credentials or interacting with cloud saves, check readiness and Windows health. 16 min Steam test limit, no audio.
+
+## wobbly nv458wobblyA open init, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 20.0.16.2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## goose nv458gooseA measure vis, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 20.0.16.2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## goose nv458gooseA open init, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 20.0.16.2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## togges nv458toggesA measure aligned, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 20.0.16.2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## togges nv458toggesA open init, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 20.0.16.2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## Paired transport custom458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2458 signed package BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE, guest boot 20261216-083302. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Installed 2458 vs offline 58-control shadow, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM Plan] 20.0.16.2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE on boot 20261216-083302. Bounded 20s in-memory comparison using the same 58 calls and executable SHA256 16057ADEAFDA3593E040697332E2EFA6FA7A1DEC6A12901BFB78A45F1038E025 as used against 621.01. Five fixed-size controls, 52 separate BUS entries and FB V2. Store only first discrepancy and coverage totals. Halt on failure, check health before and after. No game or other workloads.
+
+## Compute draw and copy color check math458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2458 BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Default-heap zero and round-trip probe zero458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2458 BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## Checkout adapter comparator repo458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2458 SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## 2458 Shared indexed control snapshot and live aperture halves, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2458 passed validate_all.ps1 6/6, 107 Rust tests and seven PE tests. Largest frame 824 bytes. Validated SYS 2AEEC164CA0EE77283A10ADCF3DAF84FFE47606F3A850ED671911EB37C53D520. Verified signed SYS BCC5AC7DD4D072507DB6F77BB96A4536ADAB52092417AC771EAE083DB2AACBEE, CAT 633944C259BD4E0D91F9F331A4B7E954D08193CEBEB44AA1233609FC4FA473AC.
+
+[O/D] Real stock first two adapter offset differences 0x20, 0x25 traced to BUS and FB. REA-verified writers at 141968f10, 141950510, 1419560a0 and methods 14041cc00, 140414060, 140411e80. The GB202 comparison against 621.01 cleared both and reduced differing responses from 28/58 to 10/58. Preserve both GART halves (0x14041ce9d, 0x14041cec1). No performance claim.
+
+[VM plan] Guard 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 on boot 20261216-080540 and no apps or health alerts. Bind the staged driver via SetupAPI in 105 seconds, normal isolated guest reboot. Wait at most 120 s, check driver signature, MTT, disabled audio and kernel health. Stop on failures and use KD and REA before any retries. Last validated rollback is 2457 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10. Do not load 2453 or 2456.
+
+## togges toggesStockC measure world, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## togges toggesStockC open init, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## Stock Togges frame pacing check, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock NVIDIA 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. A was a menu run excluded. B held gameplay for 76 s and used High 1080p VSync off, but was exactly 124 FPS in all three samples. Exclude from uncapped scores. In the disposable guest only, back up the test user's UE engine settings and disable smoothing, fixed timestep and the FPS cap. No image quality changes. Check active game settings, actual present timings and capture foreground before and after. Restore after the measurements. Standard bounded sessions 540 s. No host changes.
+
+## togges toggesStockB measure world, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## togges toggesStockB open init, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## togges toggesStockA measure world, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## Indexed RM comparison scan458play, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in isolated Windows guest. Validated offline test tool 16057ADEAFDA3593E040697332E2EFA6FA7A1DEC6A12901BFB78A45F1038E025. Compare the same 58 read-only controls in memory on a temporary stock client and the CPU-only checkout. Add 52 single 0x20801823 queries and one 69-entry 0x20801303 to cover the BUS and FB metadata. PE sizes 0x1a4 and 0x404. REA 0x141968f10, 0x1419560a0 and 0x141950510. Report only differences and coverage, mode all. Limit 20s. Exit 1 accepted only for a reported difference. No driver or power setting changes.
+
+## Indexed RM comparison scan458togges, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in isolated Windows guest. Validated offline test tool 16057ADEAFDA3593E040697332E2EFA6FA7A1DEC6A12901BFB78A45F1038E025. Compare the same 58 read-only controls in memory on a temporary stock client and the CPU-only checkout. Add 52 single 0x20801823 queries and one 69-entry 0x20801303 to cover the BUS and FB metadata. PE sizes 0x1a4 and 0x404. REA 0x141968f10, 0x1419560a0 and 0x141950510. Report only differences and coverage, mode all. Limit 20s. Exit 1 accepted only for a reported difference. No driver or power setting changes.
+
+## togges toggesStockA open init, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## Checkout adapter comparator stock458, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## Indexed RM comparison scan458all, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in isolated Windows guest. Validated offline test tool 16057ADEAFDA3593E040697332E2EFA6FA7A1DEC6A12901BFB78A45F1038E025. Compare the same 58 read-only controls in memory on a temporary stock client and the CPU-only checkout. Add 52 single 0x20801823 queries and one 69-entry 0x20801303 to cover the BUS and FB metadata. PE sizes 0x1a4 and 0x404. REA 0x141968f10, 0x1419560a0 and 0x141950510. Report only differences and coverage, mode all. Limit 20s. Exit 1 accepted only for a reported difference. No driver or power setting changes.
+
+## Indexed RM comparison scan458first, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in isolated Windows guest. Validated offline test tool 16057ADEAFDA3593E040697332E2EFA6FA7A1DEC6A12901BFB78A45F1038E025. Compare the same 58 read-only controls in memory on a temporary stock client and the CPU-only checkout. Add 52 single 0x20801823 queries and one 69-entry 0x20801303 to cover the BUS and FB metadata. PE sizes 0x1a4 and 0x404. REA 0x141968f10, 0x1419560a0 and 0x141950510. Report only differences and coverage, mode first. Limit 20s. Exit 1 accepted only for a reported difference. No driver or power setting changes.
+
+## Indexed RM comparison scan457all, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in isolated Windows guest. Validated offline test tool A31D989F4E6011427178C4F70DB8F5D013BE36ACCEB3CAB894513DBD735C5C4D. Compare the same 58 read-only controls in memory on a temporary stock client and the CPU-only checkout. Add 52 single 0x20801823 queries and one 69-entry 0x20801303 to cover the BUS and FB metadata. PE sizes 0x1a4 and 0x404. REA 0x141968f10, 0x1419560a0 and 0x141950510. Report only differences and coverage, mode all. Limit 20s. Exit 1 accepted only for a reported difference. No driver or power setting changes.
+
+## Indexed RM comparison realindex457all, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in isolated Windows guest. Validated offline test tool 0E9EBC173AD9E3FB8A8837E729252A42F11E358E93E5AE7792833984B4C6B885. Compare the same seven read-only controls in memory on a temporary stock client and the CPU-only checkout. Add 0x20801823[0] and 0x20801303[b,1b,5,d,19] to cover the BUS and FB metadata. PE sizes 0x1a4 and 0x404. REA 0x141968f10, 0x1419560a0 and 0x141950510. Report only differences and coverage, mode all. Limit 20s. Exit 1 accepted only for a reported difference. No driver or power setting changes.
+
+## Indexed RM comparison realindex457, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in isolated Windows guest. Validated offline test tool 0E9EBC173AD9E3FB8A8837E729252A42F11E358E93E5AE7792833984B4C6B885. Compare the same seven read-only controls in memory on a temporary stock client and the CPU-only checkout. Add 0x20801823[0] and 0x20801303[b,1b,5,d,19] to cover the BUS and FB metadata. PE sizes 0x1a4 and 0x404. REA 0x141968f10, 0x1419560a0 and 0x141950510. Report only differences and coverage, mode first. Limit 20s. Exit 1 accepted only for a reported difference. No driver or power setting changes.
+
+## Five RM wire reply comparisons realrm457, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM Plan] 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. On the isolated Windows guest, compare the live admin adapter with the CPU-only RmServer using the --compare-gb202 --first-difference mode (SHA256 24DA9495272777E9A5CAA307F5EB1F2886EC4044A8B6F72952704483BED8D632, two offline unit tests passed). Five read-only controls, exact verified response lengths, temporary client released at completion. Limit 20 seconds, stop if incomplete. No other probe modes.
+
+## Checkout adapter comparator real457, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## Default-heap zero and round-trip probe zeroStock457, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## Return to stock after three clean 2457 runs, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 2457 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10. Recheck watchdogs and alerts before the guarded PnP bind to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Allow 105 seconds for the bind, restart the VM normally, wait at most 120 seconds for the guest. Check audio, MTT, health and signed driver before probes. Stop on failure. Never force reset. 2457 is the last validated custom package. Do not reinstall 2453 or 2456.
+
+## 2457 Cyberpunk clean repeat 3 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10, 20.0.16.2457. Same uncapped High control, UserSettings.json 80c95f0ddd581e75897242a4d3a8fa8cf84e17591a01d53ff60c4d725f5d7498. No diagnostic capture or ETW. Continue health checks for desktop, audio, driver alerts and watchdogs. Use only a fresh game-written summary and compare all quality fields against the control. Stop on failure or 240 s.
+
+## 2457 Cyberpunk clean repeat 2 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10, 20.0.16.2457. Same uncapped High control, UserSettings.json 80c95f0ddd581e75897242a4d3a8fa8cf84e17591a01d53ff60c4d725f5d7498. No diagnostic capture or ETW. Continue health checks for desktop, audio, driver alerts and watchdogs. Use only a fresh game-written summary and compare all quality fields against the control. Stop on failure or 240 s.
+
+## 2457 Cyberpunk clean repeat 1 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10, 20.0.16.2457. Same uncapped High control, UserSettings.json 80c95f0ddd581e75897242a4d3a8fa8cf84e17591a01d53ff60c4d725f5d7498. No diagnostic capture or ETW. Continue health checks for desktop, audio, driver alerts and watchdogs. Use only a fresh game-written summary and compare all quality fields against the control. Stop on failure or 240 s.
+
+## 2457 render457B instrumented paging comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Stock controls A and B used the same settings. The 2452 baseline dropped all virtual fills and transfers. The signed 2457 package passed the zero and marker test plus bounded synthetic workloads. Run A stopped when a simultaneous read of the diagnostic log blocked a PowerShell append. That run is excluded. Wait for process exit before collecting logs. Check whether the controlled paging change fixed the lighting of multiple scenes and collect a diagnostic image. Exclude this run from scoring. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Store paging totals and first skipped DMA shape only. On 2452 attach the driver skipped all 379 requested fills. Compare emission against the 621.01 command builder preconditions. Preserve reports and stop on error.
+
+## 2457 render457A instrumented paging comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Stock controls A and B used the same settings. The 2452 baseline dropped all virtual fills and transfers. The signed 2457 package passed the zero and marker test plus bounded synthetic workloads. Check whether the controlled paging change fixed the lighting of multiple scenes and collect a diagnostic image. Exclude this run from scoring. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Store paging totals and first skipped DMA shape only. On 2452 attach the driver skipped all 379 requested fills. Compare emission against the 621.01 command builder preconditions. Preserve reports and stop on error.
+
+## Compute draw and copy color check math457A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2457 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Five RM wire reply comparisons rmwire457, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM Plan] 20.0.16.2457 SYS 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10. On the isolated Windows guest, compare the live admin adapter with the CPU-only RmServer using the --compare-gb202 --first-difference mode (SHA256 24DA9495272777E9A5CAA307F5EB1F2886EC4044A8B6F72952704483BED8D632, two offline unit tests passed). Five read-only controls, exact verified response lengths, temporary client released at completion. Limit 20 seconds, stop if incomplete. No other probe modes.
+
+## Checkout adapter comparator repo457, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2457 SYS 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## Paired transport custom457, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2457 signed package 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10, guest boot 20261216-075057. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Default-heap zero and round-trip probe zero457, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2457 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## 2457 Preserve paging construction across partial submission, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2457 passed validate_all.ps1 6/6, 105 Rust tests and seven PE tests. Largest frame 824 bytes. Validated SYS 835955695F85422367899C50224084F5CBB5850A95CF5DECA58B3CAFCFFFF862. Verified signed SYS 7AF272B55BCC093E43743D231D38BA76088F49FC34271BA4D872672A63787F10, CAT CAB64366AEC61E4FC5A3B12C214D278FCFDDB6EF85C68BFA9980E7B54C26EC25.
+
+[VM] 2455 restored after WinRE, signed package and health verified on 20261216-074903. 2456 KD twice confirmed 10e b from BuildPagingBuffer on offset 84. No repro on 2455, which intentionally emits no commands.
+[D] Guest REA ranges456 and matching disassembly. VidMm 0x1400b5865..899 submits the delta, 0x1400b5a11..34 advances the flush offsets, 0x1400b5ac3..b1b resets the allocation only on replacement. 0x1400c95fd adds the offset to the submitted GPU address. 621.01 0x141994f47 continues building, 0x140e3802b..075 filters the descriptor interval. The old implementation removed the record on first submit and rejected shifted VA and partial lengths. Offline regression reproduces the two captured 1 MiB fills on VA 0x420000 and the exact 84-byte continuation offset. Also tested both orderings of submit vs append, independent outstanding slices, range overlap, page padding, all 384 descriptors, rollover and stale private rejection. Snapshot to the queue under its publication lock.
+[VM plan] 75s PnP. Check transition for alerts and paging counts. On clean result monitored guest-only restart, verify image, MTT, silence, no new dumps. Next run the bounded readback, graphics and control probes only after clean checks. No benchmark yet. Stop on incident. 2455 available as verified rollback.
+
+## 2456 KD 0x10e 0xb, rollback to the signed 2455 diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] 2456 PnP and Windows automated recovery resulted in two identical crashes. Removed only the verified 2456 oem351.inf via guest WinRE. MTT and audio guards healthy, 5090 Code39, guest boot 20261216-074448. KD 121626-7734-01 and 121626-5343-01 both 0x10e B C000000D from BuildPagingBuffer, CompleteBuildPagingBufferIteration via FillAllocationUsingGpuVa. Both Arg2 tuples show CPU cursor and offset +84, DMA VA 0x420000, 0x1ffac remaining, 0x1190 private, op9, 1 MiB destination 0x440000. The scheduling code can flush the first 84-byte span and append the next span before resetting this buffer. Current consumption loses that state. Keep 2456 disabled. No benchmark or readback.
+[VM plan] Restore 2455 only, catalog and hash checked, 85C0C44DAA460A4D31081E440008451C2936637C944581996BE06D7F048472C8. SetupAPI selected package under 70 s after verifying idle device and no new alerts. Follow with normal monitored guest-only restart, verify image, MTT, audio and dump guard. No stock switch or reset. Stop on any incident.
+
+## 2456 Mapped paging DMA with fixed-private range validation, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2456 passed validate_all.ps1 6/6, 103 Rust tests and seven PE tests. Largest frame 808 bytes. Validated SYS 128A747079CB11A572A188A8C0BAA99D86A1DA9466447758B1516723A99175F7. Verified signed SYS C2E0E919FA4E100597D70AA0E54D39EF720E12CEADDEAC6846BAC563D88A1926, CAT C5FC0BD1FDCA90F0DAAFB5B6567807BFD38C7FFB17F2E470746B6951962BF88C.
+
+[VM] 2455 emitted no GPU fill commands by design in the isolated diagnostic. All 335 attach fills now had nonzero build GPUVA and full private capacity. 48 nonblocking lock misses. In 287 of 287 completed PD walks DMA resolved to precisely the physical page behind the CPU cursor. Both destination endpoints were mapped each time. No warnings on attach or restart.
+[D] Guest REA case454, seg454, vfill, pdma, reloc and KD dxgmms2 SetupForBuildPagingBufferIteration 0x1400be507..568, SubmitPagingCommand 0x1400c95e6..645 and virtual submit 0x14001c9ec..a2b. Build and submit carry the DMA base and initial private cursor from the same VidMm buffer. The private size is a cursor delta. Stock 621.01 0x140e3bf05 uses the fixed private block on this path. Build and validate the ranges while both extents are present, preserve private cursor, match by system context, DMA VA, opaque private identity and byte length. Never dereference private storage with a zero submitted extent. Transfer to the existing owned FIFO slots, original node and fence. Reject the 2453 missing mapping before a nonempty buffer can reach submit. Tests for stale, truncated, cancelled, recycled, unmapped and reordered cases. Retain signed 2455 for rollback.
+[VM plan] Enable only the REA-derived raw DMA path on the mapped buffer. PnP under 75s. Stop and inspect dumps before any retry if timeout, kernel errors or health gate failure. On clean attach, guest-only restart under monitoring, verify hash, audio, MTT and test readbacks. No game until clean.
+
+## 2455 Check one-based paging-buffer segment selection, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2455 passed validate_all.ps1 6/6, 101 Rust tests and seven PE tests. Largest frame 760 bytes. Validated SYS 978D899A97707DDB97BDFBE389B018C288F7121E2849099C4781D8A21D66EF0A. Verified signed SYS 85C0C44DAA460A4D31081E440008451C2936637C944581996BE06D7F048472C8, CAT AA5D258939BD9F2F089CF4E75E7E28603A4EF629F477DD73E309888462013117.
+
+[VM] 2454 passed attach, restart and health on 20261216-073617. Last attach snapshot 335 fills. 33 lock misses. All 302 successful walks saw the node 2 system context, fully provisioned private blocks, unmapped DMA VA zero at PD0 and mapped fill destination endpoints.
+[D] Guest Codex REA seg454 and case454. 621.01 0x1419b4551 and 0x1419b4648 select an aperture by one-based ID including the coherent alias. 0x14193b8e6..f7 caches it, rejecting zero. Query 11 0x1419527d8 calls 0x141955a00 and writes the ID at 0x141955bba. This port's sole aperture is 2. The physical ID and alias configuration on stock are not inferred. WDK x64 layout, pointer, sizes, flags, one-based range and stride covered offline.
+[VM plan] 2455 publishes the aperture ID. Keep paging command emission disabled during this mapping check, no game or benchmark. Compare actual page-table translations and CPU DMA identity. Bounded 75s PnP then inspect before guest-only restart, verify MTT, audio and driver hash. Stop on any kernel error, dump or timeout.
+
+## 2454 Paging alias diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2454 passed validate_all.ps1 6/6, 100 Rust tests and seven PE tests. Largest frame 760 bytes. Validated SYS C4818CAD9963EDA46678254CC1671606B5B38C758F24637494AF509C5AEC0342. Verified signed SYS 76A9FCF4AB4A83F98756B058F9FD4092B02A76D03F0AD2E4856C464349D52B1E, CAT 7A9DB36C64FD2263B9C21DC067F66D8149DCBED4E5CEB72CED8FF5BD2666B046.
+
+[D] 2453 KD 0x119 Arg1=2 STATUS_NOT_SUPPORTED, paging submit 84 bytes, VA 0 and private pointer with zero size. The private size is a cursor delta per dxgmms2 0x14001c9ec, not the 0x1190 block size. At 0x141995660 NVIDIA advances the DMA cursor only. Confirmed restoration to signed 2452 after WinRE package removal on guest boot 20261216-073059.
+[VM plan] Retain 2452 submission behavior. Keep the 621.01 size queries and WDK offsets. Under the existing context lock, compare the CPU DMA page to the GPU page translation at the WDDM base plus write offset, and check destination endpoints. Resolve hSystemContext by equality with SetRootPageTable only. Counters only. No new DMA or game. Bounded PnP 75s, inspect transition, then normal guest restart and verify driver, MTT, silence and health. Stop on timeout, new dump or any driver error. Preserve signed 2452 rollback.
+
+## 2453 scheduler bugcheck 0x119 and 2452 guest recovery, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] PnP selected 2453, oem349.inf. Windows automatically entered Recovery. Removed only that package via WinRE DISM. Windows boot 20261216-072646, MTT active, 5090 Code 39, audio still off. KD on 121626-5312-01.dmp confirmed 0x119_2_DRIVER_FAILED_SUBMIT_COMMAND, STATUS_NOT_SUPPORTED on paging from VidSchiSubmitPagingCommand. Node 2, fence 1. Arg3 has 84 bytes, VA zero, non-null private pointer and zero private length. The new validation rejected a paging request with zero used private bytes. No clock benchmarks or readback on 2453. [D] dxgmms2 10.0.26100.10248 0x14001ca13..21 reports the private cursor difference. 621.01 0x141995660 advances only the main cursor. Guest REA case453 checks this distinction.
+[VM plan] Restore only previous package 2452 from validated 6/6 and catalog-verified SYS 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7 using documented device update with the 2452 INF on this guest. Verify the device error and no active driver, no WHEA or display issues, voice disabled, binding timeout 70 s. Check health, ordinary Windows guest restart with a 120 s check, no host or forced reset, no stock rebind. Stop on any new incident.
+
+## 2453 Restore ordinary CPU-built DMA, private ranges and CE copies, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2453 passed validate_all.ps1 6/6, 100 Rust tests and seven PE tests. Largest frame 792 bytes. Validated SYS D92965FCF0FD1D4A591D8EE26CAFA34F46A2232629912A5FA41E2AB7FA0BA0E8. Verified signed SYS 379228D5F3007D2B07600AAC9D312B021E1D8FE15F332EA7836E4F028D6239A6, CAT 544262B6655AAC282D46F8F6BF0982D0E8C72C9C06C7E642EE99C2B5F25B60CA.
+
+[VM] 2452 clean attach 379 valid zero-pattern fills, no commands. During the benchmark interval the counters increased by 6014 skipped fills and four skipped transfers. First missing transfer had writable CPU pointer, 65536 bytes, null build GPUVA and null private pointer. No op14, no GPU alerts. Severe color failure and all 570 GSP requests paired. Reject diagnostic FPS. Default-heap readback found our own marker in 31457280 of 33554432 words in fresh buffers. All 16 had nonzero words. Explicit writes all passed.
+[D] Guest REA vfill, pdma, reloc. 621.01 0x141952546, 0x1419518f0, 0x141952d55 set the same 128 KiB and 0x1190 defaults. 0x141994e80 uses the CPU cursor, no build-GPUVA gate. 0x14194ab60, 0x141995660, 0x140e3807c and 0x140e2ff30 establish relative spans. 0x140e3802b is a separate absolute path. Use an explicit private mode and check all ranges. Scope limited to raw memory operations, CPU virtual tables, 64 inline slots and CE 64-bit signaling. No claim of support for typed nonzero color conversion or auxiliary residency.
+[VM plan] Upgrade from healthy 2452 under 75s, check attachment, ordinary Windows guest only restart monitored for 120s, verify active version and hash, MTT/audio guards, stop on errors. Run 16 default heap zero checks and write readbacks again, then 4096 pixels and compute checks only after clean results. No forced reset.
+
+## Default-heap zero and round-trip probe zero452, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2452 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7. Bounded 30 s D3D12 test lab_zprobe.exe SHA256 1F1DE10ECEDE7195008B873D4004A5779222542A1D4E131F93FFB83A193DE69E on the render adapter. Sixteen fresh committed 8 MiB DEFAULT buffers, heap flags NONE. Compare untouched words to zero and our prior marker, then write and read back our deterministic pattern. Report counts only. No data copied to logs. Stop on bad health, timeout or execution errors. No benchmark.
+
+## 2452 render452A instrumented paging comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Stock controls A and B used the same settings. Visually repeat 2450. The first 2450 run had no apparent discoloration, 58 identical summary settings, 569 paired and 103 modeled allocations, and no transfer alerts. Treat both capture runs as diagnostics. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Store paging totals and first skipped DMA shape only. On 2452 attach the driver skipped all 379 requested fills. Compare emission against the 621.01 command builder preconditions. Preserve reports and stop on error.
+
+## Compute draw and copy color check math452A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2452 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Five RM wire reply comparisons rmwire452B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM Plan] 20.0.16.2452 SYS 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7. On the isolated Windows guest, compare the live admin adapter with the CPU-only RmServer using the --compare-gb202 --first-difference mode (SHA256 3CAC60F49957D63F11D04391AD9085E34FAA3AABEC737C5DA9F342E1B5BA7570, two offline unit tests passed). Five read-only controls, exact verified response lengths, temporary client released at completion. Limit 20 seconds, stop if incomplete. No other probe modes.
+
+## Five RM wire reply comparisons rmwire452, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM Plan] 20.0.16.2452 SYS 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7. On the isolated Windows guest, compare the live admin adapter with the CPU-only RmServer using the --compare-gb202 --first-difference mode (SHA256 D5249A112F25D0B28F77848318392C4508B729066376EEF22730BF98050F5ABA, two offline unit tests passed). Five read-only controls, exact verified response lengths, temporary client released at completion. Limit 20 seconds, stop if incomplete. No other probe modes.
+
+## Checkout adapter comparator repo452, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2452 SYS 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## Paired transport custom452, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2452 signed package 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7, guest boot 20261216-071409. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## 2452 Paging dispatch for WDDM 2.6 and VM coverage, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2452 passed validate_all.ps1 6/6, 96 Rust tests and seven PE tests. Largest frame 760 bytes. Validated SYS 9A04BCEE6B35C33B40A605A76DAF9B80880476B256BA258C7D2B4FBA8C47E838. Verified signed SYS 30ED29D5D8614737D8F1556FCA2E36CD451BE4C7C1B59183E14C1709748FFFA7, CAT 0E833B6AE6CA962C1BAD378FF25A36F59E846F46624C82B530210E02DB00AB65.
+
+[VM] On 2451 both instrumented Cyberpunk launches completed and showed abnormal red and blue lighting. No TDR or GP/RPC error. 570/570 pairs with 103 checked allocations on A and 171/171 pairs with 34 on the warm B. Reject both for scoring. Guest REA and WDK 28000 confirm stock dispatcher 0x14194ac50, table RVA 194afd4. Centralize opcode mapping for Rust and WDK callers. Reject legacy and future opcodes. Return STATUS_NOT_SUPPORTED for op 14 without dereferencing COPY_RANGE GPU addresses. Count per-op, submit, DMA emission and first disagreement shape. No claim of visual fix. Remove 2449 route diagnostics.
+[VM plan] Signed 2452, PnP over healthy 2451 bounded at 75 seconds then ordinary Windows guest restart monitored for 120 seconds. Verify transition, image, MTT and audio disabled. Stop and analyze any incident. Test paired 4096 pixels, first-difference adapter and RM probes, compute and readback tests. No forced reset.
+
+## 2451 render451B instrumented route comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS E21EA1D0E2F995C02479591F2BBA9D8538E227A38BE90E227FF6EABFE3E5262C. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Stock controls A and B used the same settings. Visually repeat 2450. The first 2450 run had no apparent discoloration, 58 identical summary settings, 569 paired and 103 modeled allocations, and no transfer alerts. Treat both capture runs as diagnostics. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Store coverage counters and the first disagreement shape per class. Preserve reports and stop on error.
+
+## 2451 render451A instrumented route comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS E21EA1D0E2F995C02479591F2BBA9D8538E227A38BE90E227FF6EABFE3E5262C. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Stock controls A and B used the same settings. Visually repeat 2450. The first 2450 run had no apparent discoloration, 58 identical summary settings, 569 paired and 103 modeled allocations, and no transfer alerts. Treat both capture runs as diagnostics. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Store coverage counters and the first disagreement shape per class. Preserve reports and stop on error.
+
+## Compute draw and copy color check math451A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2451 E21EA1D0E2F995C02479591F2BBA9D8538E227A38BE90E227FF6EABFE3E5262C. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Five RM wire reply comparisons rmwire451, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM Plan] 20.0.16.2451 SYS E21EA1D0E2F995C02479591F2BBA9D8538E227A38BE90E227FF6EABFE3E5262C. On the isolated Windows guest, compare the live admin adapter with the CPU-only RmServer using the --compare-gb202 --first-difference mode (SHA256 D5249A112F25D0B28F77848318392C4508B729066376EEF22730BF98050F5ABA, two offline unit tests passed). Five read-only controls, exact verified response lengths, temporary client released at completion. Limit 20 seconds, stop if incomplete. No other probe modes.
+
+## Checkout adapter comparator repo451, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2451 SYS E21EA1D0E2F995C02479591F2BBA9D8538E227A38BE90E227FF6EABFE3E5262C in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs stop on the first discrepancy comparing the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## Paired transport custom451, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2451 signed package E21EA1D0E2F995C02479591F2BBA9D8538E227A38BE90E227FF6EABFE3E5262C, guest boot 20261216-070241. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## 2451 CPU page update lifetime and R620 recovery event coverage, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2451 passed validate_all.ps1 6/6, 95 Rust tests and seven PE tests. Largest frame 792 bytes. Validated SYS 44DE359EC8558519B0F0A1AF18587EACC513E93396380C949368FF68C0B23E8B. Verified signed SYS E21EA1D0E2F995C02479591F2BBA9D8538E227A38BE90E227FF6EABFE3E5262C, CAT 8F50D4263C70D15775DC9094741ABFE7C732478E87BD4CD9F104BDC630773E06.
+
+[VM] The 0649 incident was analyzed with KD and guest REA. Post-recovery 2450 guest boot 20261216-070105 matches signed hash with MTT, audio disabled and no fresh incident. [D] Stock 621.01 0x141952705..79a advertises GPU_PHYSICAL, three levels, dual PTE and clears bit 5. 0x14199a330 emits page copies, 0x141995cc0..0x141996e70 stages invalidation. The CPU implementation has no ordered GPU packet there. WDK DXGK_GPUMMUCAPS bit 5 requires suspension of all contexts in the address space during CPU writes/invalidation. Declare this constraint in 2451. The premature-unmap explanation for 2450 remains a hypothesis. Fix diagnostics centrally for 0x1004 recovery and 0x1005 notifications. Distinguish the latter from the former. Repeated tests must check both firmware exceptions and RPC disagreements.
+[VM plan] Signed candidate, PnP bounded 75s from healthy 2450. Check transition, bounded Windows-only restart 120s, verify image, MTT, service and audio, no forced reset. Stop on any fault. Test 4096 pixels followed by first-difference query probes, compute tests and only then a game retest.
+
+## 2450 second run fault investigation and guest recovery, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] Active SYS AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB. Attach, restart, diagnostics and initial CP2077 High benchmark passed with 58 identical settings, 569 pairs and 103 modeled allocations. Outdoor lighting no longer clipped red and blue in those frames. Exclude 21.983 diagnostic FPS. On the repeat the bounded launcher stopped at HwHung. WATCHDOG-20261216-0649.dmp KD 0x141 VidSchiResetEngine, image 6B22A3F1 checksum 42314. Xid 31, GR channel 40, PTE fault 0x10c961000, node 3 fence 6854, prior 6853, no D3dMiss. All 122 RPCs paired and a separate recovery event arrived. GPU healthy, no additional dump or DWM failure. [D] Guest REA and local disassembly identified 0x1419a32d0 dispatching leaf 0x14199dc30, flush 0x141995cc0 and 0x141996e70 generating GPU commands. Candidate CPU updates and immediate global flush have no equivalent dependency. Also found a length used as an offset in one asynchronous consumer. Verify all event handling at the common receive site.
+[VM plan] Normal bounded guest reboot, 120 seconds, verify 2450 signed image, fresh events, audio, MTT and desktop. No game on this build following the fault. No forced reset.
+
+## 2450 render450B instrumented route comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Stock controls A and B used the same settings. Visually repeat 2450. The first 2450 run had no apparent discoloration, 58 identical summary settings, 569 paired and 103 modeled allocations, and no transfer alerts. Treat both capture runs as diagnostics. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Store coverage counters and the first disagreement shape per class. Preserve reports and stop on error.
+
+## 2450 render450 instrumented route comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Require fresh stock repeat before scoring, collect in-world images separately from clean measurements. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Store coverage counters and the first disagreement shape per class. Preserve reports and stop on error.
+
+## Compute draw and copy color check math450A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2450 AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## User-mode submit caller op450A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Custom 20.0.16.2450 image AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f254b,7e1655 of the verified stock UMD in that process only. Keep only differing GP lengths and control fields in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## D3D12 comparison of request shapes custom450B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 20.0.16.2450 AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## Five RM wire reply comparisons rmwire450, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM Plan] 20.0.16.2450 SYS AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB. On the isolated Windows guest, compare the live admin adapter with the CPU-only RmServer using the --compare-gb202 mode (SHA256 69D80DA85160D817860214E0536D8FE6464165FB2654EF536969CAF0E51DD93C, two offline unit tests passed). Five read-only controls, exact verified response lengths, temporary client released at completion. Limit 20 seconds, stop if incomplete. No other probe modes.
+
+## Checkout adapter comparator repo450, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2450 SYS AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs compare the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## Paired transport custom450, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2450 signed package AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB, guest boot 20261216-064623. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## 2450 Shared root publication and exact GP range staging, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2450 passed validate_all.ps1 6/6, 94 Rust tests and seven PE tests. Largest frame 792 bytes. Validated SYS C1C51234FD4DDB18AAB2BEB866F4E20EE3FB2ED037A837CFA6A4671EBD262E7D. Verified signed SYS AE85FD6586020D00EFC93B943D1C1F60F1B342DD49CB96266DDB2A1B83B300FB, CAT CC58CB44EB171840643A64B5E7D458DA3F7D25FC4C284C05DA821BE886A0BF88.
+
+[VM] 2449 post-KD guest recovery verified on boot 20261216-063749, matching SHA and no more incidents. [D] REA 621.01 0x141920f72 and 0x141920fa4 pass CreateDevice.hKmdProcess into the constructor. WDK x64 size 32, offset 24. Context now resolves device and process. 0x14188903d..65 handles unsuccessful root setup on the context. Eliminate competing allocations from paging, publish only one encoded entry per bound root with context references. Surface failed page-directory and channel setup. 0x140e594d9 and 0x140e5967f reject failed copies. Stage all ranges in reserved ring slots first. NVCA6F opcode 0 is a NOP. Preserve actual zeroes, suppress release and retain queue head on translation or mapping failure. 2449 root cause remains a hypothesis. Keep per-class route mismatch and aggregate counts during this test.
+[VM plan] Bounded PnP signed 2450 install from 2449, 75 s. Review attach, normal guest restart within 120 s, verify MTT/desktop, hash, audio and no new events or dumps. Stop on any error or timeout, inspect KD before proceeding. 4096 pixel check first after health gate.
+
+## 2449 guest recovery after 0632, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] Signed 2449 SHA256 2D8B85807BE95823B310315C97BC077D8E52ED901637BA59C63C0BD5AAB8B501 during PnP attach. D3dMiss 21 to 0, channel 7 fence 27, PUT 2, HwHung and ResetEng. WATCHDOG-20261216-0632.dmp confirmed 0x141, nvdriver_wddm.sys checksum 3CD1A timestamp 6B22A0DE. No game run. Device healthy again and no later dump. [D] Guest Codex REA verified stock transfer boundaries and error paths. Competing root allocators and partial-copy publication need correction. Only low halves of the two PD2 addresses were recorded, so a race is not proven for this incident.
+[VM plan] Normal Windows guest restart, 120 s wait. Verify matching image, MTT, audio, event and new dump history on a fresh boot. No forced resets, no game until investigated.
+
+## 2449 Isolated route comparison instrumentation, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2449 passed validate_all.ps1 6/6, 92 Rust tests and seven PE tests. Largest frame 792 bytes. Validated SYS E3600B0D8EB14AA45286584FB06DEE9BB6B32C32A64AC0247C7B519FAABFCCAE. Verified signed SYS 2D8B85807BE95823B310315C97BC077D8E52ED901637BA59C63C0BD5AAB8B501, CAT 148DB39B3EDB86DB3EE83FDA2C497D8B420ACE3C6D6BD5DF634E7F3882A854F8.
+
+[O/V] The three changed submission sizes, the 19 entry lengths and attributes and four wait positions now agree with stock in 2448. 563/563 firmware pairs, 94 GR allocation checks passed. 4096+262144 correct pixels. Live query mock comparison 6/6 plus five direct RM controls exact. Cyberpunk 2077 visual diagnostics failed (red pavement, blue shadows) despite 58 settings matching stock and 569/569 successful pairs including 103 modeled allocations. 22.465 diagnostic FPS excluded.
+[A/D] REA verified 140e3c6a0, 140e576b0 and 140e58bd0. Observe counts at W+170, W+270..284, effective context, 2438 selection vs 2448, transition, queue alias, acquire multiplicity and possibly pending predecessor. Unknown stock capabilities and replay fields not equated to zero. Temporary probe only. No command changes.
+[VM plan] Check 2448 healthy. 75 s bounded signed upgrade to 2449. Check for new reports and stop on error. Normal Windows guest restart within 120 s, verify signature, health and desktop. Guarded 4096-pixel short test first.
+
+## Five RM wire reply comparisons rmwire448, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM Plan] 20.0.16.2448 SYS D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178. On the isolated Windows guest, compare the live admin adapter with the CPU-only RmServer using the --compare-gb202 mode (SHA256 B111A8183F6BE6BAD6F464D27F57059A69B8822E4F49D0A9C7AF90BE59A3C621, two offline unit tests passed). Five read-only controls, exact verified response lengths, temporary client released at completion. Limit 20 seconds, stop if incomplete. No other probe modes.
+
+## 2448 render448 repeated visual diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Require fresh stock repeat before scoring, collect in-world images separately from clean measurements. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Preserve reports and stop on error.
+
+## Compute draw and copy color check math448A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2448 D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## User-mode submit caller op448A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Custom 20.0.16.2448 image D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f254b,7e1655 of the verified stock UMD in that process only. Keep only differing GP lengths and control fields in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## D3D12 comparison of request shapes custom448B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 20.0.16.2448 D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## Paired transport custom448, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2448 signed package D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178, guest boot 20261216-062331. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Checkout adapter comparator twin448, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2448 SYS D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs compare the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## Readback metadata for 2448, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+SYS D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178. Verify exact signed image, check desktop and hardware health before QueryAdapterInfo calls on the RTX 5090 render adapter only. Compare the public and private node structures to software-scheduled stock 621.01 rows selected by engine ID. Limit 15 seconds.
+
+## 2448 GB202 cached system memory and device capabilities, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2448 passed validate_all.ps1 6/6, 92 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS 7551B5AEA7A601F5C73C3C4F624501382A55B8A616A7734F0A52C15C5437EF18. Verified signed SYS D72694BE49CB61BE9EE27A47A784ACAB5E387127D505F11BBDAC21A2D375C178, CAT 7955D61F35308102CB7CC785041D9584985685FD18F4F88C58F6E879E708FC27.
+
+[A/D/O] Read-only guest REA and stock PE analysis verified the query path at 0x14196ad27..ae81 and 0x14196b2bb..4b0 and serialization at 0x1419506a4..8ae. On stock, two UMD branches at 0x1805b76f6 and 0x1805b7a77 emitted the waits absent in three 2447 submissions. A direct stock test against the offline core found five mismatched controls. Fixed capability dispatch, default-route handling and cached memory mode mapping in shared core. Keep UMD settings untouched. No GP padding. Stock scheduling restored. No claim about visual parity.
+[VM plan] Check signed build, guest health and desktop, ordinary signed device install within 105 s, normal guest reboot within 120 s, active hash and MTT, audio disabled. Readback query tables and verify matched against offline core. Stop on any incident.
+
+## Stock scheduler reference restoredList, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Stock default HW scheduling enabled, as verified by dxdiag and 8 hardware queues plus 6 hardware submissions from the bounded D3D12 workload with all 4096 pixels correct. R620 queue head and tail counters were stationary across this workload. The matching GSP firmware queue was unavailable. The earlier assumption of identical transport is withdrawn.
+This separate diagnostic comparison targets the software scheduling path. Completed controlled submission and capability comparisons. Restore stock scheduling. Guest-only temporary HwSchMode override. Original override absent, restore marker C:\Temp\lab_pair_sched_restore.json. Normal Windows VM restart, verify driver, MTT, no alert and disabled audio. Limits 120 s for sign-in, 65 s dxdiag. No performance measurements using modified settings.
+
+## Checkout adapter comparator repoSoft448, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs compare the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## Stock versus core capability queries 448, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. 20 s bounded read-only lab_ctrl.exe 197DA74398B9CA1325298563524528D8C60E81F09426C541FE0145EDCE287EFD using the existing wire probe enumeration, temporary client, device, subdevice and client free, comparing five verified fixed-size controls to offline Rust checkout. Zero inputs, one GPU. HOST, FB, FIFO, GR and GPU cache. Keep differing bytes and totals only. Halt if incomplete.
+
+## Live versus mock metadata twinCaps447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 signed image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe 50F5AD3C28AD7FE378C1AA0C4EE58337F5B321C5FA297CAED13C5408BFFFEECA, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## Stock versus core capability queries 447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. 20 s bounded read-only lab_ctrl.exe 9DD5A993C946CB0F07C8B84D92EE8BCBCFD9AE70065E5A8EC2D379D47E33D468 using the existing wire probe enumeration, temporary client, device, subdevice and client free, comparing five verified fixed-size controls to offline Rust checkout. Zero inputs, one GPU. HOST, FB, FIFO, GR and GPU cache. Keep differing bytes and totals only. Halt if incomplete.
+
+## Live versus mock metadata twinFields447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 signed image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe 50F5AD3C28AD7FE378C1AA0C4EE58337F5B321C5FA297CAED13C5408BFFFEECA, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## User-mode submit caller gateStock447A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f1d0b,1f1e5f,5b7a77,5b76f6 of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller mapStock447E, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f1f05,7e1655 plus a watch of slot 1 during the life of the test process of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller mapStock447D, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f1f05,7e1655 plus a watch of slot 1 during the life of the test process of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller mapStock447C, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f1f05,7e1655 plus a watch of slot 1 during the life of the test process of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller mapStock447B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f1f05,7e1655 plus a watch of slot 1 during the life of the test process of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller mapStock447A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f1f05,7e1655 plus a watch of slot 1 during the life of the test process of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller opStock447A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 7e1655,1f254b of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## Checkout adapter comparator repoSoft447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in the Windows guest. tools/compare_gb202.py and tools/gb202_shadow.rs compare the live KMT adapter-private call and public metadata responses with the Rust core. Offline comparator tests passed. Isolated process, read-only, 120s limit. Accept mismatch exit code 1 only with complete coverage record. Reject missing or incomplete results.
+
+## User-mode submit caller appendStock447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f6532,1f6568,1f6686,1f42d2 of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller listStock447B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f3b70,1f42d2,1f254b of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller listStock447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 32.0.16.2101 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f3b70,1f42d2,1f254b of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## Stock scheduler reference softList, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Stock default HW scheduling enabled, as verified by dxdiag and 8 hardware queues plus 6 hardware submissions from the bounded D3D12 workload with all 4096 pixels correct. R620 queue head and tail counters were stationary across this workload. The matching GSP firmware queue was unavailable. The earlier assumption of identical transport is withdrawn.
+This separate diagnostic comparison targets the software scheduling path. Compare the three mismatches in the controlled D3D12 microtest on the stock software path.. Guest-only temporary HwSchMode override. Original override absent, restore marker C:\Temp\lab_pair_sched_restore.json. Normal Windows VM restart, verify driver, MTT, no alert and disabled audio. Limits 120 s for sign-in, 65 s dxdiag. No performance measurements using modified settings.
+
+## Controlled software submission metadata reference, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] Build 2447 signed SYS 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60 passed clear/copy and all 262144 computed pixels. Verified public and private with actual Rust core. Cyberpunk completed with visibly incorrect outdoor rendering. Reject timing. In-memory comparison paired 569 requests with 569 replies and checked 103 allocations. No new hang or dump. Offscreen test submitted counts 5,1,5 instead of 7,3,9. User-mode execution at +1f254b confirmed the direct builder. Check caller-side lists on stock.
+[VM plan] Verify clean VM, no active applications, image hashes and hardware health. Switch only Windows guest to 32.0.16.2101 SHA256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 in 105s and restart normally within 120s. Restore temporary scheduling override at end of diagnostics. Use no frame timing for performance.
+
+## User-mode submit caller append447A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Custom 20.0.16.2447 image 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f6532,1f6568,1f6686,1f42d2 of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller list447A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Custom 20.0.16.2447 image 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f3b70,1f42d2,1f254b of the verified stock UMD in that process only. Keep only differing submission counts, cursor data, lengths and entry attributes without addresses or commands in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller count447A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Custom 20.0.16.2447 image 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary with user-mode execution observations at offsets 1f254b,1f256a,1f4f2e of the verified stock UMD in that process only. Keep only differing submit call paths in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller ump447A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Custom 20.0.16.2447 image 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Verify actual loaded UMD path and version in lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process on module load. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## User-mode submit caller callers447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Custom 20.0.16.2447 image 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Inspect the user-mode call site for the three changed D3DKMT submissions of lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 using only its own CDB process at the win32u boundary. Keep only differing submit call paths in the NVIDIA D3D library. No debugger on games, kernel or other processes. Confirm all 4096 pixels match. Root cause investigation only. Timeout 30s.
+
+## 2447 render447 repeated visual diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Require fresh stock repeat before scoring, collect in-world images separately from clean measurements. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Preserve reports and stop on error.
+
+## Compute draw and copy color check math447A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2447 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## D3D12 comparison of request shapes custom447B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 20.0.16.2447 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## Paired transport custom447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2447 signed package 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60, guest boot 20261216-055335. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Live versus mock metadata twin447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2447 signed image 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe 50F5AD3C28AD7FE378C1AA0C4EE58337F5B321C5FA297CAED13C5408BFFFEECA, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## Readback metadata for 2447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+SYS 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60. Verify exact signed image, check desktop and hardware health before QueryAdapterInfo calls on the RTX 5090 render adapter only. Compare the public and private node structures to software-scheduled stock 621.01 rows selected by engine ID. Limit 15 seconds.
+
+## 2447 GB202 adapter metadata from live 621.01 and mock comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2447 passed validate_all.ps1 6/6, 90 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS EE8CF57AEA88DEEC2C6EE960AF9C7937559F938626DC730A393DC62C5EF2E1BD. Verified signed SYS 0259693929B30CD41897723B85EB798DE1AC13C4D328A219CC836A1E48D2DE60, CAT BEE24B6B798C610FEFB8F5E6C4A23FA762DE604E74F924254B697DE0CCF7272B.
+
+[A/D/O] REA on the stock guest verified 0x1419560a0, +6562..+6718 and +6a38..+6c87 in the adapter writer. Stock and the offline Rust responder received the same adapter-private query and five public queries paired by internal engine ID. On stock software scheduling, 2446 differed on all five 272-byte attachments and every corresponding bit in the first engine mask, plus three nonzero unused records. The D3D12 test received the same conditional zero count at 3df8 and physical one at 3dfc. The 2447 Rust shadow corrected all five attachment records and mask bits, cleared unadvertised slots, and separated conditional and physical fields. There are still 16 additional stock engine IDs and many other private differences including memory records. Restored original absent scheduler setting. Retest independently.
+[VM plan] Verify clean stock guest, package and hash. Bind signed 2447 within 105 s and normal Windows reboot within 120 s. Verify dashboard, MTT, audio disabled, live hash, alerts, engine queries and mock self-check. No testing after any health incident.
+
+## Stock scheduler reference restoredTwin, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Stock default HW scheduling enabled, as verified by dxdiag and 8 hardware queues plus 6 hardware submissions from the bounded D3D12 workload with all 4096 pixels correct. R620 queue head and tail counters were stationary across this workload. The matching GSP firmware queue was unavailable. The earlier assumption of identical transport is withdrawn.
+This separate diagnostic comparison targets the software scheduling path. Completed direct D3DKMT comparison of the two core revisions under software scheduling. Restore original absent override before tests with 2447.. Guest-only temporary HwSchMode override. Original override absent, restore marker C:\Temp\lab_pair_sched_restore.json. Normal Windows VM restart, verify driver, MTT, no alert and disabled audio. Limits 120 s for sign-in, 65 s dxdiag. No performance measurements using modified settings.
+
+## Live versus mock metadata twinSoft447, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 signed image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe 50F5AD3C28AD7FE378C1AA0C4EE58337F5B321C5FA297CAED13C5408BFFFEECA, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## Adapter query during test process softwareQaiA, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 signed image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Compare the metadata delivered to the offscreen D3D12 test via win32u.D3DKMTQueryAdapterInfo with the standalone adapter comparison for that scheduler. Read only selected documented offsets and 621.01 fields verified in REA. User-mode debugger on lab_pair.exe 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 only. Exit before 30s and check all 4096 pixels. No gaming measurements.
+
+## Live versus mock metadata twinSoftB, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 signed image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe D65B17C9570F11A28835EBE840707406C494D078F99E576E351D408732894888, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## Live versus mock metadata twinSoft, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 signed image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe D65B17C9570F11A28835EBE840707406C494D078F99E576E351D408732894888, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## Stock scheduler reference softTwin, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Stock default HW scheduling enabled, as verified by dxdiag and 8 hardware queues plus 6 hardware submissions from the bounded D3D12 workload with all 4096 pixels correct. R620 queue head and tail counters were stationary across this workload. The matching GSP firmware queue was unavailable. The earlier assumption of identical transport is withdrawn.
+This separate diagnostic comparison targets the software scheduling path. Match 2446 scheduler and compare with compiled 2446 mock in real time. Guest-only temporary HwSchMode override. Original override absent, restore marker C:\Temp\lab_pair_sched_restore.json. Normal Windows VM restart, verify driver, MTT, no alert and disabled audio. Limits 120 s for sign-in, 65 s dxdiag. No performance measurements using modified settings.
+
+## Live versus mock metadata twinStock, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 signed image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe D65B17C9570F11A28835EBE840707406C494D078F99E576E351D408732894888, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## 621.01 live adapter shadow, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] 2446 passed all five node comparisons, clear/copy RGBA8 twice and all 262144 graphics, asynchronous compute and FP16 test pixels. Cyberpunk still has severely corrupted outdoor lighting. Reject timing. R620 integrity failed, despite matched final cursors. Request 2448 and reply 2070 had no partner. Do not attribute this to the driver. No new watchdog, display, hardware or kernel incident. 2446 paired live/core test compares 52728 private bytes incl node table + five public rows. Pass actual PnP bus and LUID to the mock, not fixture IDs. 6 comparisons, all zero differences with correct bus.
+[VM plan] Verify clean VM, no game, active SYS and package hashes and driver health, bind stock NVIDIA 32.0.16.2101 SHA256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 with 105s limit, normal Windows restart 120s, verify display and image. Query adapter with simultaneous Rust core comparison on stock.
+
+## Live versus mock metadata twin446bus, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2446 signed image 123A412AAA9F7910D96D708FCC875F0ACCA0BA43E633996182EA8B090D931A0F. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe D65B17C9570F11A28835EBE840707406C494D078F99E576E351D408732894888, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## Live versus mock metadata twin446, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+20.0.16.2446 signed image 123A412AAA9F7910D96D708FCC875F0ACCA0BA43E633996182EA8B090D931A0F. Read-only guest D3DKMT adapter info queries for 10DE:2B85 on the isolated win10 VM. In parallel, call the actual Rust core (same checkout, lab_twin.exe D65B17C9570F11A28835EBE840707406C494D078F99E576E351D408732894888, isolated process, no hardware access). Compare private metadata and per-engine public rows by role. Keep mismatches and totals only. Timeout 20s.
+
+## 2446 render446 repeated visual diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 123A412AAA9F7910D96D708FCC875F0ACCA0BA43E633996182EA8B090D931A0F. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Require fresh stock repeat before scoring, collect in-world images separately from clean measurements. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Preserve reports and stop on error.
+
+## Compute draw and copy color check math446A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 20.0.16.2446 123A412AAA9F7910D96D708FCC875F0ACCA0BA43E633996182EA8B090D931A0F. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## D3D12 comparison of request shapes custom446B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 20.0.16.2446 123A412AAA9F7910D96D708FCC875F0ACCA0BA43E633996182EA8B090D931A0F. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## Paired transport custom446, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2446 signed package 123A412AAA9F7910D96D708FCC875F0ACCA0BA43E633996182EA8B090D931A0F, guest boot 20261216-053853. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Readback metadata for 2446, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+SYS 123A412AAA9F7910D96D708FCC875F0ACCA0BA43E633996182EA8B090D931A0F. Verify exact signed image, check desktop and hardware health before QueryAdapterInfo calls on the RTX 5090 render adapter only. Compare the public and private node structures to software-scheduled stock 621.01 rows selected by engine ID. Limit 15 seconds.
+
+## 2446 Consistent software-scheduled node metadata, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2446 passed validate_all.ps1 6/6, 89 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS 2696A0C8949390DF04D74D016B20857046E9E0FA5F9429943B1ADC4A3BE8E3FE. Verified signed SYS 123A412AAA9F7910D96D708FCC875F0ACCA0BA43E633996182EA8B090D931A0F, CAT 3F49320F13824C751A2D862B7D2075D97D951C33EAAF601A717349C9C35DEA1E.
+
+[O,D] The driver and D3D user-mode library both index the private table by internal engine ID. Windows Codex REA verified the 621.01 writers and DDI ranges. QueryAdapterInfo 0 and 25 under software scheduling read the exact 40 byte private and 74 byte public rows for IDs 1,11,12,23,24 at ordinals 0,4,5,12,14. One table now provides both shapes. No unsupported additional queues. Hardware scheduling has been restored to stock default. Control with stock High, identical settings on entry, rendered normally under both schedulers. Three clean hardware-scheduled runs median 70.499. Reject 2445 timing due to red/blue corruption.
+[VM plan] Verify clean stock guest and bind signed 2446, allow 105 s, reboot and wait up to 120 s. Check active signature, MTT, log health, then verify both public and private output structures before further tests. No boot or policy changes. Inspect on first error.
+
+## goose gooseStockA open init, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Driver 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Guard MTT 1920x1080, audio, session, exact process and no other game before launch. No binary modification. Limit the session to nine minutes. Observe menus to enter the 3D scene, verify window size and check frame cap options before measuring. Three 15 second PresentMon samples by PID, verify active swap chain, SyncInterval and settings. No title screens as proof. Abort on error or timeout.
+
+## Stock scheduler reference restoredNodes, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Stock default HW scheduling enabled, as verified by dxdiag and 8 hardware queues plus 6 hardware submissions from the bounded D3D12 workload with all 4096 pixels correct. R620 queue head and tail counters were stationary across this workload. The matching GSP firmware queue was unavailable. The earlier assumption of identical transport is withdrawn.
+This separate diagnostic comparison targets the software scheduling path. Restore original absent scheduler override after software diagnostics and check default before testing other titles. Guest-only temporary HwSchMode override. Original override absent, restore marker C:\Temp\lab_pair_sched_restore.json. Normal Windows VM restart, verify driver, MTT, no alert and disabled audio. Limits 120 s for sign-in, 65 s dxdiag. No performance measurements using modified settings.
+
+## D3D12 comparison of request shapes software445Probe, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## Software scheduling diagnostic softvis445, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Software scheduling, no scores. 32.0.16.2101 SHA 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Driver and config guarded before launch. MTT uncapped High 1080p, input SHA 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498. Built-in benchmark on the unlocked guest session, 240 s deadline with 275 s outer limit. Check color and full output, no timing claims from this run.
+
+## Compute draw and copy color check mathsoftA, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Compare NVIDIA public and private node metadata Software445, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 621.01 active image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, current scheduler Software445. Filter physical render adapter 10de:2b85. Read QueryAdapterInfo type 0 (0xcdf8) and type 25 (packed WDK 0x4e), using ordinals below the advertised count only. Report layout differences, no input payloads or addresses. Bounded to 15 s, no setting change.
+
+## Stock scheduler reference softNodes, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Stock default HW scheduling enabled, as verified by dxdiag and 8 hardware queues plus 6 hardware submissions from the bounded D3D12 workload with all 4096 pixels correct. R620 queue head and tail counters were stationary across this workload. The matching GSP firmware queue was unavailable. The earlier assumption of identical transport is withdrawn.
+This separate diagnostic comparison targets the software scheduling path. Obtain software engine table with the same diagnostic setting as softA. Guest-only temporary HwSchMode override. Original override absent, restore marker C:\Temp\lab_pair_sched_restore.json. Normal Windows VM restart, verify driver, MTT, no alert and disabled audio. Limits 120 s for sign-in, 65 s dxdiag. No performance measurements using modified settings.
+
+## Compute draw and copy color check mathstockA, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+GPU driver 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Controlled lab_math.exe B3312A79CEF135B6DD7381FFB7E5CA4EEFE77E79D1873BF02995F3D8EB1D2A3F. Run independent dispatch and draw, either direct or async compute, with GPU waits across two further queues, then read back 64x64 RGBA8 and RGBA16F color targets across 16 frames per combination. Test every color component against CPU predictions. 5 s each fence, total 45 s. Stop on first mismatch, device error, hang or alert. No performance measurements.
+
+## Controlled FSR2 stock 621.01 Cyberpunk measurement 3 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SHA 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, default scheduling. High uncapped 1080p MTT input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498. Repeat after the visual reference. No graphics observer, recording, debugger, or overlays. Save the original file and only normalize the known FSR2 list index rewrite after exit. Require fresh full game result, active stock hash and direct settings agreement before and after. 240 s workload deadline, 275 s outer bound. Stop for any health or quality failures.
+
+## Controlled FSR2 stock 621.01 Cyberpunk measurement 2 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SHA 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, default scheduling. High uncapped 1080p MTT input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498. Repeat after the visual reference. No graphics observer, recording, debugger, or overlays. Save the original file and only normalize the known FSR2 list index rewrite after exit. Require fresh full game result, active stock hash and direct settings agreement before and after. 240 s workload deadline, 275 s outer bound. Stop for any health or quality failures.
+
+## Controlled FSR2 stock 621.01 Cyberpunk measurement 1 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SHA 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, default scheduling. High uncapped 1080p MTT input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498. Repeat after the visual reference. No graphics observer, recording, debugger, or overlays. Save the original file and only normalize the known FSR2 list index rewrite after exit. Require fresh full game result, active stock hash and direct settings agreement before and after. 240 s workload deadline, 275 s outer bound. Stop for any health or quality failures.
+
+## Current stock 621.01 Cyberpunk measurement 1 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SHA 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, default scheduling. High uncapped 1080p MTT input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498. Repeat after the visual reference. No graphics observer, recording, debugger, or overlays. Require fresh full game result, active stock hash and direct settings agreement before and after. 240 s workload deadline, 275 s outer bound. Stop for any health or quality failures.
+
+## Compare NVIDIA public and private node metadata Default445, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock 621.01 active image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, current scheduler Default445. Filter physical render adapter 10de:2b85. Read QueryAdapterInfo type 0 (0xcdf8) and type 25 (packed WDK 0x4e), using ordinals below the advertised count only. Report layout differences, no input payloads or addresses. Bounded to 15 s, no setting change.
+
+## Stock reference imagery stock445A, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+32.0.16.2101 SHA 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Driver and config guarded before launch. MTT uncapped High 1080p, input SHA 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498. Built-in benchmark on the unlocked guest session, 240 s deadline with 275 s outer limit. Check color and full output, no timing claims from this run.
+
+## Reference comparison with the current configuration after 2445, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] KMT type 15 confirmed exactly one render-only or physical render entry with ID 10de:2b85 and private table engine types 1,11,12,23,24. No new watchdog or driver alert.
+[VM plan] Verify health, WTS, service and signing status then rebind clean 2445 to 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, normal VM restart. Limits 105 s + 120 s. Query topology on the render adapter using the same type 0 read within 15 s. Separate visual test on default stock scheduling and the identical 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 Cyberpunk input.
+
+## Distinguish indirect display and render adapter in the table probe, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+2445 signed F864A3FBFAAE0403D9D745A4CF85D58F2449EF06EB8FECC8DB0A54ECC6D246A7. Both display and render entries returned the identical five rows. Filter the KMT render device with QueryAdapterInfo adapter type flags before checking the PCI IDs. Same guarded read, 15 s. No hardware state changes.
+
+## 2445 and 621.01 reported engine tables after fixed pixel test, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+2445 SHA256 F864A3FBFAAE0403D9D745A4CF85D58F2449EF06EB8FECC8DB0A54ECC6D246A7 completed two 64x64 tests with 0 pixel mismatches, and ran the 1280 frame Cyberpunk benchmark to completion. Reject the 18.303 diagnostic, outdoor colors are wrong, 569 TX paired with 569 RX, no cursor error, all 103 selected requests met the role model. KMT software comparison differences precisely identified by checking alternate fields with the stock digests. Stock/custom nodes 5/2, 4/1 and 12/3. At submissions 8..10 private +18 had 7/5, 3/1, 9/5.
+[VM plan] Bounded 15 s D3DKMTQueryAdapterInfo type 0 (0xcdf8) on the active 10de:2b85 using documented GDI32 calls. Compare the 621.01 table at 0x7327, count at 0x77ff. Retain differing metadata only. 0x1419578a4 -> 0x1419442a0.
+
+## 2445 render445 repeated visual diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS F864A3FBFAAE0403D9D745A4CF85D58F2449EF06EB8FECC8DB0A54ECC6D246A7. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Require fresh stock repeat before scoring, collect in-world images separately from clean measurements. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Compare the first 120 seconds of R620 object allocation traffic with the REA model in memory. Save differences and coverage only. Timeout at 240 seconds. Preserve reports and stop on error.
+
+## D3D12 comparison of request shapes custom445B, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 20.0.16.2445 F864A3FBFAAE0403D9D745A4CF85D58F2449EF06EB8FECC8DB0A54ECC6D246A7. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## Paired transport custom445, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2445 signed package F864A3FBFAAE0403D9D745A4CF85D58F2449EF06EB8FECC8DB0A54ECC6D246A7, guest boot 20261216-051151. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare R620 TX/RX against the REA role model in memory. Keep mismatch metadata, aggregate counts and capture integrity only. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## 2445 Role-specific graphics allocation and queue retirement, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2445 passed validate_all.ps1 6/6, 88 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS F9D9DC1EB7C6B5A43E10E608EE99CADB188C72C24B3AAE0CA995EE6EB4605FF0. Verified signed SYS F864A3FBFAAE0403D9D745A4CF85D58F2449EF06EB8FECC8DB0A54ECC6D246A7, CAT B65D5F02837FFC457E264087BA11F4DD35E0CC20256145E966AAE16BEC91A5A9.
+
+[VM] 2444 completed the direct/copy test fence and returned 4096 incorrect pixels. Matched 63 requests, 63 replies, 17 async events and zero cursor loss. First primary order difference at 1383, first rejected producer allocation CE97 at 1391. Stock 621.01 had all pixels correct on default scheduling and on both temporary software-scheduled repeats. The latter agreed for all 14 sampled Windows requests. Restored the original absence of HwSchMode and verified hardware scheduling enabled on boot 20261216-050428.
+[D] Guest Codex REA ranges and disassembly of 621.01 0x14196ca50, 0x14197fb8c, 0x141980a30, 0x141980d70, 0x1419820bf and 0x141983820. Select GR partners per runqueue, issue copy then I2M, 2D, 3D and compute on the ordinary graphics branch. Compute alone for producer, optional selected copy then compute for indexed child. Do not retire a missing channel with executable work. Verified flat V2 and partner control sizes at 0x140eb8820 and 0x140eb84e0 and firmware dispatch, respectively 0x154 and 0x90. The model includes one GB202 class profile, not all stock paths.
+[VM plan] Switch from verified signed stock on clean guest only, normal reboot. Check active SYS, MTT, telemetry, WTS, audio and watchdog before the isolated direct/copy test. Stop on initialization error, timeout or watchdog. Bounded install 105 s and guest restart 120 s. Do not measure game performance until readback is correct.
+
+## Stock scheduler reference restoredPair, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Stock default HW scheduling enabled, as verified by dxdiag and 8 hardware queues plus 6 hardware submissions from the bounded D3D12 workload with all 4096 pixels correct. R620 queue head and tail counters were stationary across this workload. The matching GSP firmware queue was unavailable. The earlier assumption of identical transport is withdrawn.
+This separate diagnostic comparison targets the software scheduling path. Remove temporary scheduler override, verify original absence and reboot. Guest-only temporary HwSchMode override. Original override absent, restore marker C:\Temp\lab_pair_sched_restore.json. Normal Windows VM restart, verify driver, MTT, no alert and disabled audio. Limits 120 s for sign-in, 65 s dxdiag. No performance measurements using modified settings.
+
+## D3D12 comparison of request shapes softRepeat, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## D3D12 comparison of request shapes softA, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## Stock scheduler reference softpair, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Stock default HW scheduling enabled, as verified by dxdiag and 8 hardware queues plus 6 hardware submissions from the bounded D3D12 workload with all 4096 pixels correct. R620 queue head and tail counters were stationary across this workload. The matching GSP firmware queue was unavailable. The earlier assumption of identical transport is withdrawn.
+This separate diagnostic comparison targets the software scheduling path. Set the temporary guest preference to software scheduling and verify before use. Guest-only temporary HwSchMode override. Original override absent, restore marker C:\Temp\lab_pair_sched_restore.json. Normal Windows VM restart, verify driver, MTT, no alert and disabled audio. Limits 120 s for sign-in, 65 s dxdiag. No performance measurements using modified settings.
+
+## D3D12 comparison of request shapes stockD, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## D3D12 comparison of request shapes stockC, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Image 32.0.16.2101 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Bounded user-mode debugger on our own 64x64 offscreen test process only (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Compare Windows graphics context and submission metadata via the SDK offsets and win32u exported D3DKMT calls. No game or driver debugger. Keep aggregate counts, normalized comparison data and mismatch details. Reject errors or timeout. No frame measurements.
+
+## Stock reference pair ETW and GSP counters, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Stock NVIDIA 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 04:53:21. The GSP-only observer rejected the layout before starting stockA. The supported management tool returns N/A for GSP firmware. No R620 VRPC pair in the shared RAM signature check. Do not infer firmware parity. Compare hardware queue counters, DxgKrnl and Direct3D12 events and pixel test using identical SHA 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 on the VFIO guest. Guarded, bounded to 20 seconds with automatic ETW teardown.
+
+## Paired transport stockA, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 32.0.16.2101 signed package 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261216-045321. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare passive R620 TX/RX before and after ring advances and capture interval for this workload. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## Stock 621.01 for the paired D3D12 trace, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] After the normal 04:49:19 boot with 2444 the control signaled fence 2 but failed all 4096 pixels (76efddc5, matching the all-zero digest). Both queue cursors reconcile. 63 requests, 63 replies, 17 additional GSP events of type 0x1020. For channel 0x77000210 after its 0xcec0 allocation, 0xce97, 0x902d and both 0xcd40 allocations failed with 0x31, and nine 0xcab5 attempts returned 0x40. No new watchdog, reset, kernel alert, display failure or device removal. No dump for this workload. Inspect via REA before patching.
+[VM plan] Verify desktop, audio disabled, clean boot log, no game, package hash and system health. Switch this VM to stock NVIDIA 32.0.16.2101 SHA256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 for paired recording, then normal VM restart and verify loaded image. No direct hardware reset. Test separately after sign-in.
+
+## Paired transport customA, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM plan] 20.0.16.2444 signed package 4B3260DB571FD0C1D4E5A37AEAD8ED4501B5CC1CC61DBBBE21DEE26B42D57A43, guest boot 20261216-044919. Bounded lab_pair.exe (SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3) on adapter 10de:2b85, 64x64 RGBA8 graphics clear and partial clear, direct queue release, copy queue wait and readback. Check 4096 pixels. Compare passive R620 TX/RX before and after ring advances and capture interval for this workload. Limits 15 s application, 45 s observer. No changes to GPU or guest policy. Reject unmatched counts, stop on timeout, bad health or application error.
+
+## 2444 restart for paired GSP control workload, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] Post-incident passive queue check on 2444 identified 63 valid request slots and 63 valid consumed reply slots. Matched BAR0 page counters 2121/2121 TX and 2284/2284 RX. The final three reply sequences matched requests. No assertion about transactions outside the surviving window. The watchdog and game dumps are analyzed above. No rebind at this stage.
+Restart only the Windows guest normally with current signed 2444 (SYS 4B3260DB571FD0C1D4E5A37AEAD8ED4501B5CC1CC61DBBBE21DEE26B42D57A43). Check boot identity, video driver, desktop, MTT, audio disabled, and absence of fresh dumps before preparing a bounded deterministic D3D12 workload. Stop for a new incident.
+
+## 2444 watchdog and passive GSP transport observation, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] All 15 eight-entry bindings on attach succeeded after restoring the FECS buffer, size 0x10000 aligned to 0x1000. Rebooted normally at 04:38:44 and verified 2444 SYS 4B3260DB571FD0C1D4E5A37AEAD8ED4501B5CC1CC61DBBBE21DEE26B42D57A43. Reject render444. No completed benchmark. The REDengine report at 04:39:46 shows 0x887a0005. DRED did not identify a faulting address. CDB identifies a game assert 0x80000003. WATCHDOG-20261216-0439.dmp SHA-256 8B0A3D929043FFC4EF7523F597939631F50406B1734DDFEFA09FD4D4C9622E8A shows 0x141 in VidSchiCheckHwProgress and VidSchiResetEngine, checksum 3F8DE timestamp 6B22861D. Node 0 had submitted 0xcde and reported 0xcdc. ResetEng returned 0xcde. The current implementation overwrites completion on reset. The dump has no driver-specific state.
+[A/D] REA verified the stock 0x1418a3790 reset dispatch and 0x140e55ed0, and confirmed the debug collector at 0x140dfabd0. Stock initializes LastAbortedFenceId from recorded completion at 0x140e55f71. This value can change during recovery. Do not infer completion from ResetEng.
+[VM plan] Passive R620 transport inspection on the existing VM using the 0x1401b8a20 argument layout and 0x140647c60 framing. Only driver-to-GSP command ring and GSP-to-driver response records. Limit observation to GPU queue metadata, corresponding validated packets, and read-only queue counters. Bound each probe. No BAR writes or guest changes, no workload or rebind in this step. Keep device-specific payloads outside the repository.
+
+## 2444 render444 repeated visual diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 4B3260DB571FD0C1D4E5A37AEAD8ED4501B5CC1CC61DBBBE21DEE26B42D57A43. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Require fresh stock repeat before scoring, collect in-world images separately from clean measurements. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Timeout at 240 seconds. Preserve reports and stop on error.
+
+## 2444 restore missing FECS event backing and context bindings, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2444 passed validate_all.ps1 6/6, 83 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS AEDDF021E310167BD2A1A39FCE5128891639B8B80EDF16BF98FE0CDF27D9DE2C. Verified signed SYS 4B3260DB571FD0C1D4E5A37AEAD8ED4501B5CC1CC61DBBBE21DEE26B42D57A43, CAT 9F803E0EF0F658B191C0E6DD7D6458121E2E7D74F214A028109E02E9B5482D12.
+
+[VM] 2443 isolated the 0x57 failures. All 15 VA requests logged the unique token 0x2e4068 at GSP 0x136ab38, after the call to 0x19f83d4. No fresh watchdog or DWM crashes observed in that failed attach. Restored the validated 2440 package and rebooted normally at 04:30:18.
+[A/D] REA verified the exact stock 621.01 PE ranges and GSP ELF identity. 0x19f844c uses array offset 0x388 for FECS (global index 6), passing the VAS key to 0x102b9d8. 0x102ba08 returns 0x57 on miss. Stock 0x1407738f2 reads engine 0x17 size and alignment and 0x140773957 specifies protected contiguous pages. 0x1404601c4, 0x14046022c and 0x1404600be select index 6 for ID 9, present in both compute and graphics candidates. 2444 restores all eight ordinary slots, validates alignment, commits each initialization bit after success, and protects engine pages separately from ordinary queues per public Ver3 PCF. The FECS path is active on this GB202 as demonstrated by the firmware trace. No unrestricted map. Removed 2443 numeric trace probe.
+[VM plan] Bounded PnP from signed 2440 in disposable guest, record transition and require PA then VA success with event backing. Stop and inspect on any alert, reset, dump or timeout. On clean transition perform a normal guest restart then verify package and desktop. No scoring or benchmark in this step.
+
+## Recover from 2443 to the verified 2440 desktop, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Reject 2443. 2443 phase two failed 15/15. All 15 new LOGRM regions contain 0x2e4068, emitted at GSP 136ab38 only on failure of 19f83d4. This resolves list +388, GR global index 6, ID 9 FECS_EVENT, omitted from both the initialization and virtual address lists. No new watchdog or compositor failure. Preserve the dump-free attach log and restore the desktop for offline work.
+Inspect GPU state and kernel logs and restore custom 2440 for desktop recovery only using the signed package 78958092EAACD9C9E51AA9A2C8697C1872E536C547BCE4969EEB2EB4E6FF81C5. No stock rebind. Normal guest restart, check desktop, loaded hash and new watchdog reports. No game test until corrected.
+
+## 2443 Bounded LibOS trace for failed context binding, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2443 passed validate_all.ps1 6/6, 80 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS F9C58152DC44608A1FDAF5A029EEB4010E71797B8CF573E2BF3ED5BAA502BD71. Verified signed SYS 54DB9D2A4B84BCAE9C7368325F6D8ED0AA7CEEF23E4059BB7EC21001BFE5C85E, CAT CD71C39E5A18BACC5995A26D521F2931C8B417B14C2B387F8A9E27B6841A4818.
+
+2442 disproved the direct return hypothesis for the privilege-map lookup. Its missing-entry handler rejoins the caller with a zero word at 139621a. Processor classification does not by itself solve 57. KD 0424 analysis and the recovery boot at 04:25:33 were checked. No new GPU alert on 2440. Investigate the actual propagated failure. Diagnostic only. Retain strict bind failure and no games. The RV64 firmware log writer 193e044..193e13c commits a cumulative word count, token header and timer in the LOGRM DMA ring. Observe just short numeric identifiers from up to 128 new words on failed binding to identify the actual path. No firmware changes, no payload capture. Bound PnP to 75 seconds with 9 seconds of attach logging. Stop the test on the first error, inspect any new KD dump and restore a verified custom desktop after checking the live state.
+
+## Recover from 2442 to the verified 2440 desktop, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Reject 2442. 13 VA bind failures 57 persisted even with ordinary map selection. One node 2 watchdog during attach. KD on WATCHDOG-20261216-0424.dmp SHA256 9F9832EB6C52963CF051BA9860EC6E87FF428379A11E1F06DD25831AA01DAA42 confirms 141 scheduler engine reset with 2442 (6B2282AE / 3596F). No new alert on latest device check. Locked session. Stop tests, restore the previous custom desktop and inspect the rest of the firmware call chain.
+Inspect GPU state and kernel logs and restore custom 2440 for desktop recovery only using the signed package 78958092EAACD9C9E51AA9A2C8697C1872E536C547BCE4969EEB2EB4E6FF81C5. No stock rebind. Normal guest restart, check desktop, loaded hash and new watchdog reports. No game test until corrected.
+
+## 2442 Match WDDM user queues to the ordinary map, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2442 passed validate_all.ps1 6/6, 80 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS 8B7A23A8C89FA9A67FF233FDE919676754140D22D92B2420A5E24F53569501D1. Verified signed SYS B6F8FEBD4A80BAAFD402DDEE80FA1C41C57F1C23B56FDA9A187634217F551D17, CAT 3F3DF3F4406CE26AFAF8668F0EA6ADC5234DDEB2A0E8B517A29993D3D0F14F2C.
+
+2441 PA succeeded 16/16 and VA binding failed 16/16, status 57. Restored the signed 2440 desktop and verified after reboot at 04:18:21. REA checked 621.01 1402b7398, 1402b63cd, 1402b644d and ELF identity. Static firmware 180fbd0, 136a440, 1395d46, 102ba08 confirms that the channel level can select a different map. Both WDDM allocation paths now select ordinary user level consistently with the supplied ordinary map. No privilege expansion. Retain the 2441 phase guards. Test a monitored guest PnP attach, normal guest restart only on clean transition, check image and state. Stop on bind error, driver alert, watchdog or system incident before any game. Treat the result as evidence on binding only.
+
+## Recover from 2441 to the verified 2440 desktop, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Reject 2441. All sixteen channel initialization calls succeeded, including MAIN + PATCH and first privilege map. All sixteen separate VA-only requests failed 0x57 for seven entries. No new watchdog or compositor failure in bootreport. WTS is locked.
+Inspect GPU state and kernel logs and restore custom 2440 for desktop recovery only using the signed package 78958092EAACD9C9E51AA9A2C8697C1872E536C547BCE4969EEB2EB4E6FF81C5. No stock rebind. Normal guest restart, check desktop, loaded hash and new watchdog reports. No game test until corrected.
+
+## 2441 External VAS context initialization and channel binding, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2441 passed validate_all.ps1 6/6, 79 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS 74FA4FACB11DA9C07B8A7763677A20AB540D87B50E5BAE5E54589DCFEBEA4527. Verified signed SYS F254DF7E2CC479D36278921B0244BF2197E58259AAF4C346561D2B62086058DD, CAT 58855F70E23C497B9C927F7C7E2B8106361188A157734CFA1AF9CF258A84FD84.
+
+After a normal guest recovery boot at 04:13:34, 2440 has a healthy desktop and no new watchdog. Its earlier failed repeat and anomalous color remain unresolved. Repeated GrProm 57 is NV_ERR_OBJECT_NOT_FOUND on MAIN even in prior AGY channel-targeted traces. Stock 621.01 REA and local matched disassembly 1405b38f0, 1405b3ad0, 14045ff0c, 140460355, 1405b2f07 with public RM kgrobjPromoteContext and nvGpuOpsBindChannelResources show that an externally owned VA space separates PA initialization from KMD binding. Do not substitute a group handle for the graphics object's parent channel. Initialize shared physical memory once per resource and send a separate VA-only list for the owning channel and each auxiliary, after engine construction and before scheduling. This order is a port-specific integration point, unverified live. Failure prevents scheduling. No assertions about the timeouts until proven.
+
+Bound the PnP install, record an 18-second attach trace, stop on GrCtxErr, missing route, watchdog or device incident. If clear, perform a normal guest restart, check identity, power and logs before any further work. Do not rebind to stock on failure.
+
+## 2440 rejected after repeat, recovery boot, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Signed DriverStore image 78958092EAACD9C9E51AA9A2C8697C1872E536C547BCE4969EEB2EB4E6FF81C5. The first diagnostic finished 1309 frames in 66.358 s. Exclude that run due to red pavement and blue shadows outdoors. A second launch stopped at 3.36 s. Main node 3 fence 5207 stayed at 5206, child 1 was already at 5207. KD WATCHDOG-20261216-0409.dmp confirms 0x141, dxgmms2 engine reset, image 6B227DC7 / 33ADA. The GSP event recorded after reset does not prove the triggering operation. Recovery only. Use a normal guest restart, inspect the device, session and logs and keep the stock binding unchanged until healthy. No games on this package pending further analysis.
+
+## 2440 render440 repeated visual diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 78958092EAACD9C9E51AA9A2C8697C1872E536C547BCE4969EEB2EB4E6FF81C5. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Require fresh stock repeat before scoring, collect in-world images separately from clean measurements. 19.726 FPS from diag440 is rejected for scoring due to abnormal color in the 70 s outdoor scene. Check determinism with additional cross-scene captures before isolating the source. Timeout at 240 seconds. Preserve reports and stop on error.
+
+## 2440 diag440 full benchmark diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 78958092EAACD9C9E51AA9A2C8697C1872E536C547BCE4969EEB2EB4E6FF81C5. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on uncapped High. Input 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498 changed after full438 (Reflex now off, FSR2 index 1). Require fresh stock repeat before scoring, collect in-world images separately from clean measurements. Check context roles and command progress. Timeout at 240 seconds. Preserve reports and stop on error.
+
+## 2440 full440 full benchmark diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore SYS 78958092EAACD9C9E51AA9A2C8697C1872E536C547BCE4969EEB2EB4E6FF81C5. Guard desktop, active hash, MTT, services, watchdog and driver alerts. Full benchmark on identical uncapped High settings, collect in-world images separately from clean measurements. Check context roles and command progress. Timeout at 240 seconds. Preserve reports and stop on error.
+
+## 2440 Device-local channel membership and transition capture, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2440 passed validate_all.ps1 6/6, 77 Rust tests and seven PE tests. Largest frame 776 bytes. Validated SYS 8ABAE4E797018890A707CFD1D32D3D2AF4663BDA33AEFEB22340B2CFE8699D2E. Verified signed SYS 78958092EAACD9C9E51AA9A2C8697C1872E536C547BCE4969EEB2EB4E6FF81C5, CAT A362AB344DF30C6F67EB445BB0E2B43B87406BD771D4EABB274867600BC761ED.
+
+[VM] 2439 clean boot 03:52:58 remained free of current-boot dumps, hardware errors and compositor events. 28 s obs439 startup trace (excluded) completed without driver alert. D3D12 created contexts 4→5, 7→8, 9→10 on node 3, mode 1 slot 0 plus mode 3 slot 1, before owner SetRootPT. Ordinary contexts used mode 0 slot 15. 2439 remains disqualified by the preceding PnP 141, reviewed with KD.
+[A/D] Read-only guest REA reg and owner plus exact 621.01 PE listings. 0x1419839dc..a93 chooses standalone list by zero role, +0x30 descriptors until zero (31 maximum). 0x1419832d2 resolves +d54 through device list 0x140e1cca0. 0x141985372 promotes an ordinary parent. 0x141983625 provisions producer, 0x1419836f8 attaches child. Keep 16 indexed slots distinct from 31 ordinary auxiliaries and producer. Control lifetime still owned by parent in this backend. 0x140e3c750 resolves context redirect by private ID. Reuse inline staging for exclusive resident packet path 0x140e3c72a. 2440a rejected for 1032-byte stack. Corrected image passed all gates.
+Plan: PnP 2439 → 2440, preserve transition klog, reject before reboot on watchdog, routing or hardware alert. If healthy, normal guest reboot and verify image, desktop and MTT. Stop on timeout. This investigates both routing and admission. It does not assign a cause to the earlier dump.
+
+## 2439 TDR evidence and bounded context observation, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+[VM] Reject 2439 for release. CACA6693A6C4311F251FC3F080327248DBDE35C11879059F4648D9657EF2B062 loaded during PnP. At guest 03:52:41.523 the driver generated a pre-reboot 0x141 (dump SHA256 9C192DDECD7194D2499A7A18E2A11CC187FB78E431B0E8992AC49E0A79AFC852). WinDbg confirmed PE timestamp 6B227B4E, image size 3A000 and checksum 36D34 match 2439. VidSchiCheckHwProgress → VidSchiResetEngine → TdrCollectDbgInfoStage1, no queue memory in the minidump. No game had run. The 03:52:58 boot has no further dumps, WHEA or DWM failures. No repeat of PnP. [D] 0x140e3cabd, 0x140e39ea7 and 0x141983301 select by actual context role and child slot. Current desktop logs show only mode 0. Need the actual D3D12 roles and ownership across nodes, particularly attached contexts.
+Only a bounded 28-second game startup observation with driver trace and alerts on the already booted image. Excluded from timings. Stop on any new fault. No reinstall, session changes, audio or stock switch.
+
+## 2439 Indexed queue and serial audit, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2439 passed validate_all.ps1 6/6, 74 Rust tests and seven PE tests. Largest frame 984 bytes. Validated SYS B6E3F22ED10C3D5461B66FEF1FFFBAD00B57F10CF3817607E53B321B189382DB. Verified signed SYS CACA6693A6C4311F251FC3F080327248DBDE35C11879059F4648D9657EF2B062, CAT 89AFDBE43F84B9085A9B3917A7D46D146C185392523D654AA2FA6D376D260874.
+
+[VM] 2438 st438 recorded zero 128/140 KiB retry allocations through the previously hot UMD path (2434 had 11,184). full438 wrote the first complete observed benchmark report in this series. 1,189 frames in 67.29 s at 17.67 FPS with screenshots. Excluded. All 58 nonvariable report fields match stock. GPU label, driver version and capacity differ. Fresh 2438 checks before upgrade required.
+[A/D] Read-only guest REA proof, seq, pub and init reports and matching 621.01 PE decode. The submission ring at 0x140e3a1b5 increments a DWORD per node*8+physical adapter. +2c is forwarded and +30 carries the OS fence. Ownership comes from +68 and +388 bit7 regardless of descriptor count. Queue +78 preserves the original GPU pushbuffer base with four 32-byte records (0x140e30628). GET release at 0x140e59525 and 0x140e38b91, strict free-space test at 0x140e303bf. Producer pair at 0x140e3b37d is RM client/object. The release is early, the prefix published with producer completion. The implementation still needs parent and high descriptor support, the shared predecessor timeline, capability exceptions and an audit of unmapped ranges. The PB record allocator and CPU mapping are port-specific.
+Plan: bounded guest-only 2438 → 2439 signed PnP update and normal guest reboot. Verify active image, MTT, silent desktop and no new fault. Inspect CtxRoute and command progress before accepting any timed results. Stop for KD on timeout, WHEA, display or watchdog alert.
+
+## 2438 full Cyberpunk diagnostic, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Verified 2438 signed SYS E4429B6E6720131B4206B1B86C5505B7E2241BB11B714A4937E857B914802862. Clean login, no watchdog, 28 s launch with no trace loss. The same 14 s event 33 trace went from 11,184 observed retries on 2434 to zero. 39 first-attempt allocations remained, versus two on stock. No ETA or FPS inference from call counts.
+
+Run the built-in benchmark at the same locked settings with frame cap disabled. Capture frames and kernel health. Stop at any new fault, app crash or 240 s. No debug session or changes to game state. Review in-world appearance and require a fresh summary.
+
+## 2438 separate producer and descriptor channels, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2438 passed validate_all.ps1 6/6, 70 Rust tests and seven PE tests. Largest frame 968 bytes. Validated SYS D2396E2FF4E1A4615C05C57455CD8251C92D6B933C9E1EF7119E1925D3E7F08A. Verified signed SYS E4429B6E6720131B4206B1B86C5505B7E2241BB11B714A4937E857B914802862, CAT 5BA6416E2A6F8139C5B07465EC5CD3BBA08C7943E29D795BC43F27A95472835A.
+
+2437 completed the bounded launch without new watchdogs. Its first indexed packet has a 96-byte prefix. It waits on progress at +8 and +0x20 and releases 64-bit values to +0 and to the mapped UMD completion location at page offset 0x5c0. Later prefixes contain multiple groups. Merging into the main stream makes the wait precede the work it depends on.
+
+2438 removes the temporary operation trace. REA and the concrete context vtable at 0x140e9f748 identify a separate producer and owner descriptor channels. Use a dedicated TSG sibling for the producer, a distinct signal at its +0x20, transition-dependent acquires, descriptor and main work and final producer publication. Track its actual hardware completion with the other channels. The two previous external submission paths now share routing. This is the single-owner projection. Device-specific transitions, recovery and wider descriptor sets remain unresolved.
+
+Verify the signed SYS, no new kernel dump or hardware errors on install and reboot. If healthy, repeat the guarded 28 s diagnostic and check the same allocation stacks. Stop at any fault. No timed benchmarking.
+
+## 2437 short indexed workload, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+DriverStore verified 574FD067A7F717576CBC72AD1188EBDF5262417AE1434367178D02D7A8A167F6. Healthy boot, no new dumps, no node 3 packet remained in the 16 KiB kernel log. Use a 16-second startup with simultaneous read-only semaphore observation. Same diagnostic image with indexed prefixes withheld. Abort on any alerts. This is not timed.
+
+## 2437 read-only semaphore operation sample, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2437 passed validate_all.ps1 6/6, 68 Rust tests and seven PE tests. Largest frame 968 bytes. Validated SYS 751D30C18981B07B09C6EA44F9BE448F8B5B87BE39B591F34B828606E1319100. Verified signed SYS 574FD067A7F717576CBC72AD1188EBDF5262417AE1434367178D02D7A8A167F6, CAT B8B83B3DD93C79CAB7FBAD0AFA4D079C9AA959274E02060F70CD943AF10CCFA5.
+
+Restored 2434 and confirmed the signed image, no watchdog since that boot, no compositor or system faults. 2437 leaves the failed combined-ring prefix route disabled on indexed work. Temporarily sample the first eight indexed submissions in the existing PASSIVE_LEVEL consumer. Inspect their prefix, main and descriptor stream semaphore operations without editing them. This is a desktop diagnostic. Install using PnP after checks, normal guest reboot, then inspect the log and any watchdog before further work. No game or performance claim.
+
+## Withdraw 2436 after two engine timeouts, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+The signed 2436 SYS EC5435D5871073E3601C9BAB011370B48A2625B6145C5801D429345E80066653 is unsuitable for use. KD on WATCHDOG-20261216-0317.dmp and -0318.dmp showed 0x141 nvdriver_wddm.sys in System during installation and after reboot. No game launch. The first retained stalled packet on node 3 contained the newly included prefix followed by main commands on one ring, GET 0 PUT 8. Its first sibling was also pending. Desktop queues then stopped advancing. The old port has no distinct producer channel, so correcting the decoder alone feeds a different stream from stock. Do not deploy that routing again.
+
+Verified active PnP, no WHEA or system bugcheck, no newer dump and no new kernel alert. Restore signed 2434 via the Windows driver selector, SHA256 2780161BE37BAE7AC2B0EBE2F3127511D549C441819222893BF50FC010E35773, previously validated 6/6. Reboot the guest and verify desktop health. Do not run a game until the producer and consumer streams have been examined.
+
+## 2436 indexed GPFIFO prefix, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2436 passed validate_all.ps1 6/6, 68 Rust tests and seven PE tests. Largest frame 968 bytes. Validated SYS 8CAD5308A21C532B001E47B69B40014D76EE161A41BBCF2713B59969186C103C. Verified signed SYS EC5435D5871073E3601C9BAB011370B48A2625B6145C5801D429345E80066653, CAT FAC689883DC4050B965A0D32BAF19E65CE0FC59563D1549F48E4B4978339F44D.
+
+2435 completed the bounded diagnostic with no watchdog. Every one of the 13 captured indexed packets set a nonzero first prefix word, last index zero, two channel descriptors and scalar flags clear. 621.01 translation 0x140e3cb77 and producer 0x140e59190 confirm these are separate operations. 2436 removes 2435 instrumentation and handles the inclusive prefix for both submission sizes, with tests covering every legal last index, invalid extents and overlap with the independent scalar bit. This does not establish channel identity or cover every context mode. A newly executed prefix can expose unresolved inter-channel dependencies.
+
+Upgrade and reboot only the Windows guest. Check image and graphics health, then repeat 28 s diagnostic with 14 s process-filtered allocation call stacks. Stop on a fresh timeout, GPU fault, desktop loss or application failure. Do not publish diagnostic FPS.
+
+## 2435 diagnostic submission descriptors, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+CDB on 2434 showed a native 64-bit single-source tracker. The two rejected candidates both required 12. The submitted value was 32288 and all three levels of completion including the mapped source were still 7. The first allocation returned 0x8007000e. The debug session ended with an application single-step exception at the final hardware breakpoint, confirmed by the 3944 dump. No kernel timeout or DWM failure. Discontinue breakpoint probes.
+
+2435 adds sparse diagnostic logging of existing command descriptor fields only. No change to command processing. validate_all.ps1 passed 6/6, 64 Rust tests, seven PE tests, largest frame 952. Validated SYS CA6F7A90123C18BE90471460EC6D1F9B94714246B65640052CFD5AD01B93DC0E. Signed SYS 637C9F8A0C0EC7AF4010FBCF95D79FD40B5A95C21A7A3376ABE85F678E60AB61, CAT D84079A2C1EC9B706B232603C50611FCCEE35127E357C6AA5CC5192DBF4F0187. Normal guest reboot, confirm image and desktop, then sample the first packets and intermittent submissions during a guarded 28 s launch. No performance claim. Stop on new errors.
+
+## 2434 queue completion and reuse probe, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+The same signed 2434 SYS 2780161be37bae7ac2b0ebe2f3127511d549c441819222893bf50fc010e35773 passed the guarded allocation sampler. REA of the shared 621.01 UMD shows an alternate allocation path after unsuccessful pool reuse. Stock only used the first attempt twice in 14 seconds. Collect the operands, active queues, completion values and allocator status in the UMD using CDB hardware execution breakpoints during a 28 s diagnostic. No changes to executable bytes or submitted work. End the sample on a crash, desktop loss, kernel error or guard violation. No timed result.
+
+## 2434 formatter, segment bookkeeping and allocation stack comparison, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2434 passes validate_all.ps1 6/6, 64 Rust tests plus seven PE tests, largest frame 952 bytes. Validated image 6ded78cb5e68a30a7ca1136e7f529449a0d1116120fb57260e758a34c2869162. SignTool verified signed SYS 2780161be37bae7ac2b0ebe2f3127511d549c441819222893bf50fc010e35773, CAT 38fee36f41fbb6c13e753b028f11375e2c874b397f0bc258842d01d0c64df897. Adds the history formatter and corrects five-node capacity checks and internal segment IDs. The live descriptors are unchanged. The [audit](analysis/closed-driver-621/wddm-submission-audit.md) describes the unresolved placement inputs and the explicit paired timestamp count difference.
+
+The paired 28 s stock diagnostic completed without event loss. Return from stock via normal Windows driver selection then reboot guest and verify. Repeat the process-filtered ETW allocation sample. 14 s call-stack window, 28 s launch, 55 s safety limit. Abort on kernel warnings, crash or desktop loss. This tests a diagnosis, not FPS.
+
+## Stock adapter allocation call sites, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Verified three separate game-written reports on NVIDIA 32.0.16.2101 (SYS 3f8d33495cabeb2fa11ebdcf0b12705e9ccfb4e53005324bcd86e9dea8ba2ab4). Median 70.04 FPS on High, FSR 2, uncapped. See perf/scoreboard.md for settings and spread. Capture only allocation event 33 for the benchmark process using the Windows ETW stack property. Collect 14 seconds after startup, 28 s diagnostic launch, hard limit 55 seconds. No timing claims from this run. Same audio, display, kernel and renderer guards.
+
+## Stock 621.01 clean Cyberpunk control 3 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+The traced stock control finished, excluded from timings. DriverStore nvlddmkm.sys 3f8d33495cabeb2fa11ebdcf0b12705e9ccfb4e53005324bcd86e9dea8ba2ab4, 32.0.16.2101. Repeat 3 with no lab tracing, screenshots or memory sampling. Check driver and UserSettings.json 090d1ec2acdb17ac149200fbe694b3c5255f3e46085dba6c149778b3fc3a91da, compare every quality field against the completed High control and reject unexpected settings. Use a new game-written summary for stock621clean3. Abort on error, new dump, DWM loss or 240 s.
+
+## Stock 621.01 clean Cyberpunk control 2 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+The traced stock control finished, excluded from timings. DriverStore nvlddmkm.sys 3f8d33495cabeb2fa11ebdcf0b12705e9ccfb4e53005324bcd86e9dea8ba2ab4, 32.0.16.2101. Repeat 2 with no lab tracing, screenshots or memory sampling. Check driver and UserSettings.json 090d1ec2acdb17ac149200fbe694b3c5255f3e46085dba6c149778b3fc3a91da, compare every quality field against the completed High control and reject unexpected settings. Use a new game-written summary for stock621clean2. Abort on error, new dump, DWM loss or 240 s.
+
+## Stock 621.01 clean Cyberpunk control 1 of 3, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+The traced stock control finished, excluded from timings. DriverStore nvlddmkm.sys 3f8d33495cabeb2fa11ebdcf0b12705e9ccfb4e53005324bcd86e9dea8ba2ab4, 32.0.16.2101. Repeat 1 with no lab tracing, screenshots or memory sampling. Check driver and UserSettings.json 090d1ec2acdb17ac149200fbe694b3c5255f3e46085dba6c149778b3fc3a91da, compare every quality field against the completed High control and reject unexpected settings. Use a new game-written summary for stock621clean1. Abort on error, new dump, DWM loss or 240 s.
+
+## Paired stock control for allocation lifetime, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+2433 signed SYS 852f0b23eb6e033c930720545b8451f3a9637c685cc15d93ce8ae6339ae68dc5 reached a verified in-world frame with the ETW HistoryBuffer keyword. Zero invalid history reports. MakeResident failed at 02:51:45.9998 with NumBytesToTrim 8905113. REDengine reported 0x887a0005. Its partial dump lacks a system info stream, CDB 0x80004005. The engine log and ETW identify the failure. No OS crash, new kernel dump, WHEA or display reset. DWM survived. No FPS result.
+
+With device health checked again immediately before the switch, use the installed NVIDIA 32.0.16.2101 package, SHA-256 3f8d33495cabeb2fa11ebdcf0b12705e9ccfb4e53005324bcd86e9dea8ba2ab4, through documented Windows driver selection. Normal guest reboot. Verify installed image and Cyberpunk UserSettings.json 090d1ec2acdb17ac149200fbe694b3c5255f3e46085dba6c149778b3fc3a91da. Repeat the memory control with identical game arguments, ETW keywords and memory counters, 240 s maximum. Abort on faults, desktop loss or new watchdog. This trace measures allocation lifetime, separate from clean timing.
+
+## 2433 history designation and visible access isolation, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Offline 6/6 passed including 60 Rust tests, all 7 module rejection tests, callback inventory and a 952-byte largest frame. Validated image 5ac074f4974fde526150760de6404774af1451f79867fa76e0fb9b041842d88e. SignTool verified SYS 852f0b23eb6e033c930720545b8451f3a9637c685cc15d93ce8ae6339ae68dc5 and catalog 5e53ca65117bf44f263244752ddc08621bc2332f6521896b0502ee2f21f38b01. Only policy change is the projection of attribute 59 in both placement branches. Rechecked the later CPU visibility clears at 0x1418d1b3c and 0x1418d1b95. No new capabilities.
+
+With 2432 and no ETW history keyword, the second memory control also failed MakeResident. ETW 339 logged three failures requesting 1,540,505 bytes to trim. CDB examined the game's breakpoint at 02:48:39. No new kernel dump, desktop loss or kernel fault. Rapidly increasing shared adapter memory needs an independent stock comparison. Deploy 2433 by normal PnP, reboot guest, verify installed hash and desktop, repeat the history-enabled ETW scenario with memory counters, maximum 240 seconds. Stop on any crash, driver alert or hardware error.
+
+## 2432 resident memory and budget measurements, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Fresh boot 02:45:39. DriverStore SYS 9410681bf58108216711b6301578300c0d9aebb1ee6f3ea2e4c878fabb187258, build 2432. A separate 2433 package was built offline only. With the history keyword off, 2432 reached gameplay and failed MakeResident (0xc0000017), followed 95 microseconds later by device removal. Game crash dump 024635-15172-10276 examined in CDB. No fresh kernel watchdog. Record system commit, adapter memory, allocation and residency ETW with unchanged settings and same 240 s limit. Stop on fault or hang. Keep this separate from history-enabled launch testing.
+
+## History-buffer control on an initial 2432 launch, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Signed SYS 9410681bf58108216711b6301578300c0d9aebb1ee6f3ea2e4c878fabb187258. The second traced launch on the existing boot (trace432a) hit DxgKrnl 494 at 02:38:36.920 and a Direct3D12 SubmitCommand failure and device removal by 02:38:36.943. CDB confirms an application watchdog breakpoint 120 s later, no new kernel watchdog. Inspection of Windows VidMmValidateHistoryBuffers at 0x140098c1e and NVIDIA 621.01 at 0x1418d5372 confirms the missing 0x4000 output flag. Reboot the guest normally to isolate cold vs subsequent launch with unchanged driver and settings. Collect only DxgKrnl triage, D3D12 journal and DXGI errors in a circular ETW session. Limit to 240 s, abort on any driver alert, crash, display loss or new watchdog.
+
+## Trace first device-removal event on 2432, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Build 20.0.16.2432 signed SYS 9410681bf58108216711b6301578300c0d9aebb1ee6f3ea2e4c878fabb187258. After inspecting the previous engine dump in the Windows debugger, capture the first failure and preceding submission events with bounded DxgKrnl, DXGI and Direct3D12 ETW. Keep the original settings and 240 s time limit. Stop on a renderer crash, new watchdog, compositor loss or hardware error. This is a diagnostic run only.
+
+## 2432 device removal in the benchmark scene, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+The installed 20.0.16.2432 SYS matches SHA-256 9410681bf58108216711b6301578300c0d9aebb1ee6f3ea2e4c878fabb187258. Windows signed in automatically at 01:28:26 guest time. DWM survived the game test and the console remained active. The user permits normal guest restarts when needed. Preserve audio and display settings.
+
+The monitored run rendered a verified 1920×1080 in-world frame at 30 seconds, C:\Temp\lab_cp432probe-30.png. REDengine then reported 0x887a0005 in Cyberpunk2077-20261216-013110-8844-16196. CDB confirmed the engine's GPU assertion. No fresh summary or watchdog dump. Keep the later CrashReporter.exe fault separate. See the [audit](analysis/closed-driver-621/wddm-submission-audit.md) for evidence and the next diagnostic step. Do not count this as a successful benchmark.
+
+## Instrumented Cyberpunk startup check on 2432, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+At 01:29:28 guest time, the original guard aborted after 1.18 seconds on LogonUI or the reporter process. WTS confirmed the desktop remained unlocked. No fresh game report, system failure, GPU reset or watchdog appeared. This was an inconclusive harness abort. Record the game and reporter process separately, check dialog state and fresh crash files, and preserve all driver health checks. Re-run the unscored 240-second control with the same settings and verified 2432 SYS SHA-256 9410681bf58108216711b6301578300c0d9aebb1ee6f3ea2e4c878fabb187258.
+
+## Cyberpunk stability control on 2432, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Windows installed oem328.inf. The session locked during installation even with no DWM exit. The guest restarted cleanly at 01:28:19. WTS confirmed an unlocked nvrdptest console. The active DriverStore 20.0.16.2432 SYS matches signed SHA-256 9410681bf58108216711b6301578300c0d9aebb1ee6f3ea2e4c878fabb187258. No new watchdog or WHEA report. DWM PID 1728 survived the 31-second control. ETW again recorded one contiguous DMA allocation failure and follow-on diagnostics, also observed on 2431. The invalid display source and pairing diagnostics remain open.
+
+Use the built-in Cyberpunk benchmark once as a correctness test, 240-second limit with capture and kernel logging. Settings SHA-256 090d1ec2acdb17ac149200fbe694b3c5255f3e46085dba6c149778b3fc3a91da, 1920×1080 windowed with VSync and frame cap off. Abort on compositor loss, a new GPU alert or error reporter. No performance score from this run.
+
+## VFIO 2432 installation and desktop check, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+Guest restarted cleanly on 2431 at 01:26:00 guest time. WTS confirmed automatic sign-in and an unlocked console. DWM PID 1732 remained healthy with zero crashes during the 31-second trace. Startup ETW recorded three invalid source ID and four pairing diagnostics plus one contiguous DMA allocation failure with two downstream messages. The earlier shared primary and managed-allocation rejections did not recur. These diagnostics require follow-up.
+
+Apply the validated package with normal PnP only. Build 20.0.16.2432 signed SYS SHA-256 9410681bf58108216711b6301578300c0d9aebb1ee6f3ea2e4c878fabb187258. Signed catalog SHA-256 aea83ebc1d2893de14e36cb2437974b21541c6a2d54f4253bb9a0352a7651d14. See the six-gate record below. Confirm automatic login after a normal guest restart, device status and the unlocked DWM trace. Stop on new watchdog dumps or DWM failures.
+
+## Restart and unlocked desktop control on 2431, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
+
+The user authorized normal guest restarts. Reboot win10 to exercise automatic login on installed build 20.0.16.2431, signed SYS SHA-256 4562aa68e563cebbd3a4ac5000137d2d6361926967d4f95512d27d277c450c70. Confirm a new boot, WTS unlock, PnP and DWM status, then a bounded 30-second ETW control. Stop if there is a new timeout, bugcheck or compositor failure. No forced resets.
+
+## RTX 5090 audit follow-up, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the inherited 2430 working tree. Read the [five-build audit](analysis/closed-driver-621/wddm-submission-audit.md) and [callback inventory](analysis/closed-driver-621/wddm-callback-inventory.csv) before changing queue ownership, credit accounting, completion or reset paths.
+
+- The signed 2431 package below loaded through PnP as oem327.inf with device status zero. DWM remained on PID 11848 from 00:38:47 through 00:50:56 local guest time. LogonUI remained present. The 31-second ETW control showed zero DWM errors and no repeated allocation rejections. This only covers the sign-in desktop.
+- Both 2430 and 2431 traces contained 34 invalid status records from DxgkDdiEscape. The staged 2432 changes include the stock escape return filter, allocation failure cleanup, corrected ACPI, interrupt and aperture records, plus 101 callback and signature checks in gate 5. All six offline gates passed with 59 Rust tests, seven PE tests, zero SIMD instructions and a largest frame of 952 bytes. The DriverEntry linker warning LNK4216 persists.
+- `C:\Temp\lab_pkg2432` is test-signed and catalog-verified. This package has not been installed. The live driver is 2431.
+- 2432 unsigned SYS SHA-256 `ec4b7d4fae6c04ed18ce734e79bbd1cd97fdd47f1fad3b2ea2d530deaf236b7e`.
+- 2432 signed SYS SHA-256 `9410681bf58108216711b6301578300c0d9aebb1ee6f3ea2e4c878fabb187258`.
+- 2432 signed catalog SHA-256 `aea83ebc1d2893de14e36cb2437974b21541c6a2d54f4253bb9a0352a7651d14`.
+- Keep Audiosrv stopped and disabled, MTT primary at 1920×1080 and VirtIO disabled. Wait for an unlocked nvrdptest session, verify desktop stability and repeat ETW before any game run. Do not score the inherited 2430 runs. Resolve pending producer synchronization, queue capacity and reset issues before claiming parity.
+
+## RTX 5090 VFIO desktop control, 2026-12-16
+
+Base `68aa96389186f754a3fac9a6402b93789fcdc965` with the inherited 2430 changes and the uncommitted 2431 candidate. The new test covers only normal Windows PnP installation and desktop allocation with MTT 1920x1080. Keep Audio stopped and disabled. Stop on a new watchdog report, driver load error, sign-in screen or DWM crash. No forced PCI reset. No game if the desktop fails.
+
+- 2430 Cyberpunk control failed. The driver recorded stalls on nodes 0, 2, 3, engine reset and a black render window. No benchmark summary. WinDbg reported `LKD_0x141_IMAGE_nvdriver_wddm.sys` in WATCHDOG reports from Dec 15 23:36 and Dec 16 00:01 and 00:02 guest time. The desktop also failed while idle. DxgKrnl ETW rejected CPU-visible shared memory that included a local segment and incompatible managed primary flags. See the submission audit for scope.
+- 2431 corrects DDI layout, completion accounting, virtual packet bounds and NVKM standard surfaces. Offline validation passed all six gates with 55 Rust tests, seven PE fixture tests and largest frame 952 bytes. No hardware or performance claim. PnP reports status OK, code zero. No new system display, WHEA or bugcheck event in the preceding 15 minutes.
+- Unsigned SYS SHA-256 `4f6813281f7cce297ff67f2a331566817c7c4a1f61f03641dcb819f73ad36a2b`.
+- Signed SYS SHA-256 `4562aa68e563cebbd3a4ac5000137d2d6361926967d4f95512d27d277c450c70`.
+- Signed catalog SHA-256 `8d324d09323995038108f8e08554ab43e735c513c8948d54cc57466a18608c85`. Catalog membership verified with SignTool.
+
+## RTX 5090 gaming verification (2026-12-16, VFIO Windows VM)
+
+Base 68aa96389186f754a3fac9a6402b93789fcdc965 plus the inherited 2430 driver changes.
+Signed 2430 package SHA-256 6c9a00f10740daa14f0abe57dcb152345bbe171e9bdd5fbbb3536158552f1a57.
+Run the built-in Cyberpunk benchmark with a 240 s limit and independent screenshots, then check the other three games on the 1920x1080 MTT display. Keep Windows Audio disabled. Compare against 621.01 only for verified matching scenes and settings.
+
+
 ## 0a. Latest Status (2026-12-07 - Waves 21-27 Full-Stack Vulkan 1.4, OpenGL 4.6, D3D12 3D, D3D11 Compute+3D, NVML, CUDA/WinML/strata & Linux PR Parity COMPLETE `[H]`)
 
 - **Current Driver Build:** `nvdriver_wddm.sys` **`v20.0.16.2155`** (`oem223.inf`, `6/6` validation gates PASS, `largest_stack = 616`, `simd_instructions = 0`, `47/47` unit tests PASS).

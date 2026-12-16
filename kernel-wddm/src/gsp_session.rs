@@ -33,10 +33,10 @@ use nv_win_core::gpu::gsp_image::GspElfImage;
 use nv_win_core::gpu::gsp_live::{ConfidentialComputeState, LibosLogCursor, NV_PFB_PRI_MMU_CC_CTL};
 use nv_win_core::gpu::gsp_rpc::{
     event, func, gmcapi_cmd, pack_gmcapi_620, pack_message_620, pack_rpc_chunk_620, unpack_raw_620,
-    BootPhase, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, RpcHeader, GMCAPI_HEADER_BYTES,
-    MCTP_MAGIC_SEEN, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
-    NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
-    RPC_HEADER_BYTES,
+    BootPhase, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, RecoveryEvent, RpcHeader,
+    GMCAPI_HEADER_BYTES, MCTP_MAGIC_SEEN, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES,
+    NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
+    NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0, RPC_HEADER_BYTES,
 };
 use nv_win_core::gpu::gsp_sequencer::{self, SequencerHost, REG_SAVE_AREA_LEN};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
@@ -152,6 +152,8 @@ pub struct GspRuntimeSession {
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
+    /// Startup snapshot for GR discovery on this internal subdevice.
+    pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
     pub internal_subdevice: u32,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
@@ -199,6 +201,7 @@ impl GspRuntimeSession {
         unsafe {
             ptr::write_bytes(ptr, 0, 1);
             (*ptr).phase = BootPhase::Reset;
+            (*ptr).r620_engines = None;
             (*ptr).queues = Queues::new(GSP_QUEUE_BYTES);
             (*ptr).log_cursor = LibosLogCursor::new();
             (*ptr).cc_state = ConfidentialComputeState::new();
@@ -228,31 +231,9 @@ impl GspRuntimeSession {
         let mut n = 0u32;
         while n < 16 && self.msgq_used(bar0) > 0 {
             match self.recv_msg_620(bar0, 0) {
-                Ok(Some(Msg620::Rpc(hdr, body_off))) => {
-                    let b = &self.scratch[body_off..];
-                    let w0 = if b.len() >= 4 {
-                        u32::from_le_bytes(b[0..4].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    let w1 = if b.len() >= 8 {
-                        u32::from_le_bytes(b[4..8].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    let w2 = if b.len() >= 12 {
-                        u32::from_le_bytes(b[8..12].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    klog::record(
-                        b"GspEvt",
-                        u64::from(hdr.function),
-                        u64::from(w0),
-                        u64::from(w1),
-                        u64::from(w2),
-                    );
-                }
+                // The common receive path observes exceptions before
+                // scratch reuse. The second tuple member is a length.
+                Ok(Some(Msg620::Rpc(_, _))) => {}
                 Ok(Some(Msg620::GmcApi(hdr, _))) => {
                     klog::record(
                         b"GspGmc",
@@ -471,6 +452,39 @@ impl GspRuntimeSession {
                     let plen = (rpc.length as usize)
                         .saturating_sub(RPC_HEADER_BYTES)
                         .min(body.len().saturating_sub(RPC_HEADER_BYTES));
+                    // All consumers, including intervening events received
+                    // while waiting for synchronous RM replies, pass here.
+                    match RecoveryEvent::decode(&rpc, body) {
+                        Ok(Some(fault)) => {
+                            klog::record(
+                                b"GspRc",
+                                u64::from(fault.engine),
+                                u64::from(fault.channel),
+                                u64::from(fault.exception),
+                                u64::from(rpc.sequence),
+                            );
+                            if fault.exception == 31 {
+                                klog::record(
+                                    b"GspFlt",
+                                    fault.address,
+                                    fault.address >> 32,
+                                    u64::from(fault.fault_type),
+                                    u64::from(fault.channel),
+                                );
+                            }
+                        }
+                        Err(_) => klog::record(
+                            b"GspRcBad",
+                            u64::from(rpc.sequence),
+                            u64::from(rpc.length),
+                            body.len() as u64,
+                            0,
+                        ),
+                        Ok(None) if rpc.function == event::MMU_FAULT_QUEUED => {
+                            klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0)
+                        }
+                        Ok(None) => {}
+                    }
                     Msg620::Rpc(rpc, plen)
                 }
                 Err(_) => {
@@ -1953,6 +1967,16 @@ impl GspRuntimeSession {
                             .try_into()
                             .unwrap(),
                     ) as usize;
+                    // Never publish a truncated or oversized inventory, even
+                    // if a valid-looking count survived a short reply.
+                    if matches!(
+                        cmd,
+                        nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+                            | nv_win_core::rmapi::engines::STUBBED_CE_CMD
+                    ) && rep_psize != params.len()
+                    {
+                        return Err(NvStatus::INVALID_DATA);
+                    }
                     expected_total = RM_CONTROL_HEADER_BYTES
                         .checked_add(rep_psize)
                         .ok_or(NvStatus::INVALID_DATA)?;
@@ -2267,31 +2291,6 @@ impl GspRuntimeSession {
                     {
                         klog::record_str(b"GspErr", &self.scratch[pstart + 0x10..pstart + plen]);
                     }
-                    if rpc.function == event::RC_TRIGGERED
-                        || rpc.function == event::MMU_FAULT_QUEUED
-                    {
-                        klog::record(
-                            b"GspEvt2",
-                            u64::from(rd(12)),
-                            u64::from(rd(16)),
-                            u64::from(rd(20)),
-                            u64::from(rd(24)),
-                        );
-                        klog::record(
-                            b"GspFlt",
-                            u64::from(rd(28)),
-                            u64::from(rd(32)),
-                            u64::from(rd(36)),
-                            u64::from(rd(48)),
-                        );
-                        klog::record(
-                            b"GspFlt2",
-                            u64::from(rd(52)),
-                            u64::from(rd(56)),
-                            u64::from(rd(40)),
-                            u64::from(rd(44)),
-                        );
-                    }
                 }
                 Ok(Some(Msg620::GmcApi(hdr, plen))) => {
                     klog::record(
@@ -2356,34 +2355,15 @@ impl GspRuntimeSession {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
                             match self.forward_rm_control_live(bar0, ch.cmd, params) {
                                 Ok(st) => {
-                                    // GSP-RM does not own the host OS GART/aperture size; patch
-                                    // `NV2080_CTRL_BUS_INFO_INDEX_GPU_GART_SIZE` (0x0d) when 0.
-                                    if ch.cmd == 0x2080_1823
-                                        && st == NvStatus::OK
-                                        && params.len() >= 12
-                                    {
-                                        let cnt =
-                                            u32::from_le_bytes(params[0..4].try_into().unwrap())
-                                                as usize;
-                                        let max_items = (params.len() - 4) / 8;
-                                        for i in 0..cnt.min(max_items) {
-                                            let base = 4 + i * 8;
-                                            let idx = u32::from_le_bytes(
-                                                params[base..base + 4].try_into().unwrap(),
-                                            );
-                                            let val = u32::from_le_bytes(
-                                                params[base + 4..base + 8].try_into().unwrap(),
-                                            );
-                                            if idx == 0x0d && val == 0 {
-                                                params[base + 4..base + 8]
-                                                    .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                                            } else if idx == 0x0f && val == 0 {
-                                                let pci_bus = (rm_server.gpu_id() >> 8) & 0xff;
-                                                params[base + 4..base + 8]
-                                                    .copy_from_slice(&pci_bus.to_le_bytes());
-                                            }
-                                        }
-                                    }
+                                    let st = if ch.cmd == 0x2080_1823 {
+                                        nv_win_core::rmapi::controls::finish_bus_info(
+                                            st,
+                                            rm_server.gpu_id(),
+                                            params,
+                                        )
+                                    } else {
+                                        st
+                                    };
                                     ch.status = st.0;
                                     let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                                     buf[0x2c..0x30]

@@ -327,6 +327,7 @@ const _: () = {
 
 #[link(name = "ntoskrnl")]
 unsafe extern "system" {
+    pub fn KeQueryActiveProcessorCountEx(group_number: u16) -> u32;
     pub fn ExAllocatePool2(flags: u64, number_of_bytes: usize, tag: u32) -> Pvoid;
     pub fn ExFreePoolWithTag(p: Pvoid, tag: u32);
 
@@ -409,6 +410,7 @@ unsafe extern "system" {
     pub fn KeAcquireSpinLockAtDpcLevel(spin_lock: *mut KSpinLock);
     pub fn KeReleaseSpinLockFromDpcLevel(spin_lock: *mut KSpinLock);
     pub fn KeGetCurrentIrql() -> Kirql;
+    pub fn PsGetCurrentProcessId() -> Handle;
 
     pub fn KeInitializeEvent(event: *mut KEvent, event_type: u32, state: u8);
     pub fn KeSetEvent(event: *mut KEvent, increment: i32, wait: u8) -> i32;

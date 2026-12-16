@@ -342,12 +342,11 @@ fn probe_d3dkmt_rm_control_inline(
     Some(out_params)
 }
 
-fn probe_nv_admin_device() -> Option<u32> {
-    println!(
-        "\n=== [4] \\\\.\\NvAdminDevice (IOCTL 0x{IOCTL_NV_ADMIN_ENUM_ADAPTERS:08X} & 0x{IOCTL_NV_ADMIN_ESCAPE:08X}) ==="
-    );
+mod compare;
+
+fn open_admin() -> Handle {
     let path: Vec<u16> = "\\\\.\\NvAdminDevice\0".encode_utf16().collect();
-    let h = unsafe {
+    unsafe {
         CreateFileW(
             path.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
@@ -357,7 +356,34 @@ fn probe_nv_admin_device() -> Option<u32> {
             0,
             core::ptr::null_mut(),
         )
+    }
+}
+
+fn enumerate(h: Handle, mode: u32) -> (i32, u32, [u8; 0x88]) {
+    let mut in_buf = [0u8; 0x88];
+    let mut out_buf = [0u8; 0x88];
+    in_buf[0..4].copy_from_slice(&mode.to_le_bytes());
+    let mut ret = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_NV_ADMIN_ENUM_ADAPTERS,
+            in_buf.as_mut_ptr().cast(),
+            in_buf.len() as u32,
+            out_buf.as_mut_ptr().cast(),
+            out_buf.len() as u32,
+            &mut ret,
+            core::ptr::null_mut(),
+        )
     };
+    (ok, ret, out_buf)
+}
+
+fn probe_nv_admin_device() -> Option<u32> {
+    println!(
+        "\n=== [4] \\\\.\\NvAdminDevice (IOCTL 0x{IOCTL_NV_ADMIN_ENUM_ADAPTERS:08X} & 0x{IOCTL_NV_ADMIN_ESCAPE:08X}) ==="
+    );
+    let h = open_admin();
     if h == INVALID_HANDLE_VALUE || h.is_null() {
         println!(
             "  CreateFileW(\\\\.\\NvAdminDevice) failed: GetLastError={}",
@@ -369,22 +395,7 @@ fn probe_nv_admin_device() -> Option<u32> {
     // 1. Enumerate adapters via IOCTL 0x08DE0004 (0x88 B in / 0x88 B out)
     let mut found_adapter_id = None;
     for mode in [1u32, 2u32] {
-        let mut in_buf = [0u8; 0x88];
-        let mut out_buf = [0u8; 0x88];
-        in_buf[0..4].copy_from_slice(&mode.to_le_bytes());
-        let mut ret = 0u32;
-        let ok = unsafe {
-            DeviceIoControl(
-                h,
-                IOCTL_NV_ADMIN_ENUM_ADAPTERS,
-                in_buf.as_mut_ptr().cast(),
-                in_buf.len() as u32,
-                out_buf.as_mut_ptr().cast(),
-                out_buf.len() as u32,
-                &mut ret,
-                core::ptr::null_mut(),
-            )
-        };
+        let (ok, ret, out_buf) = enumerate(h, mode);
         if ok != 0 {
             let count = u32::from_le_bytes(out_buf[4..8].try_into().unwrap());
             let first_id = u32::from_le_bytes(out_buf[8..12].try_into().unwrap());
@@ -548,8 +559,8 @@ fn probe_nv_admin_device() -> Option<u32> {
                             adapter_id,
                             h_client,
                             h_dev,
-                            0x0080_170d,
-                            &[0u8; 24],
+                            0x0080_1713,
+                            &[0u8; 2],
                             "NV0080_CTRL_CMD_FIFO_GET_CAPS_V2",
                         );
                     }
@@ -737,6 +748,17 @@ fn probe_nv_admin_device() -> Option<u32> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--compare-gb202")) {
+        let rc = match compare::run() {
+            Ok(n) => i32::from(n != 0),
+            Err(e) => {
+                eprintln!("Incomplete comparison. {e}");
+                2
+            }
+        };
+        std::process::exit(rc);
+    }
+
     println!("=== Wave 14 Live Read-Only Wire Probe v2 (Stock 621.01 RTX 5090) ===");
 
     // Probe NvAdminDevice first (also gives us live adapter_id)
