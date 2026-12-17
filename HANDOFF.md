@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Additional allocation and scheduler controls for 2468 · 2026-12-17 UTC
+
+The signed package and stock hashes, source revisions, reboot and failure rules in the plan below still apply. On 621.01 boot 20261216-184613 the bounded heap, compute/draw and direct/copy controls passed. GSP status is N/A and the R620 queue was unobservable. Do not infer a stock firmware transcript. The old boot checker saw a timestamp correction during restart. Confirmed the actual new boot, unlocked WTS session, running stock image, MTT, disabled audio, clean System log and dump checks independently. The previous driver was healthy.
+
+For 621.01 and 2468 use an in-memory DxgKrnl event session on the same direct/copy workload (lab_pair.exe SHA-256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Use a 15 s application timeout and a 45 s observer bound. Check allocation metadata, context and packet counts against a repeat before comparing drivers. Reject event loss. Retain only differences and aggregate counts. No ETL or raw event storage. Also repeat paired fixed NVDX, engine masks and apertures with live-wire-probe SHA-256 E944A20F9582DA00618D61E631DA028959F20A7A7C6959BDDAE5640D79B50139. Hold one reference in memory across restart, compare the local PID and LUID relationships, then discard. Allow 20 s per probe. No performance inference from these controls.
+
+---
+
 ## VFIO comparison of signed 2468 and NVIDIA 621.01 · 2026-12-17 UTC
 
 Driver source `8e8f5ca53b7b6fd5daa81f46bea55146aa44d88a`, INF and validated checkout `d71ebeeea667c399c3c0a6ff8c48ab442c42608b`. Offline 6/6 passed before signing, including 15 miniport tests. The following is a test plan. Record outcomes separately.
