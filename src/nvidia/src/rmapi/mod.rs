@@ -4,6 +4,7 @@
 
 mod capabilities;
 mod classes;
+mod dma;
 /// DXGKDDI_WDDMVERSION for our registered, unlinked adapter.
 /// This is distinct from the DDI registration interface number.
 pub const WDDM_VERSION: u32 = 0x2600;
@@ -44,6 +45,7 @@ pub mod rm_class {
     pub const NV01_ROOT_CLIENT: u32 = 0x0000_0041;
     pub const NV01_DEVICE_0: u32 = 0x0000_0080;
     pub const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
+    pub const FERMI_VASPACE_A: u32 = 0x0000_90f1;
 }
 
 const MAX_CLIENTS: usize = 128;
@@ -624,6 +626,13 @@ impl RmServer {
         }
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
+        }
+        if matches!(
+            cmd,
+            controls::cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS
+                | controls::cmd::NV0080_CTRL_CMD_DMA_GET_CAPS
+        ) {
+            return dma::control(identity, cmd, params, Some((self, h_client, h_object)));
         }
         if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
             return self.engines.write(params);

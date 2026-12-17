@@ -48,7 +48,8 @@ pub mod cmd {
     pub const NV0080_CTRL_CMD_HOST_GET_CAPS_V2: u32 = 0x0080_1402;
     pub const NV0080_CTRL_CMD_GR_GET_CAPS_V2: u32 = 0x0080_1109;
     pub const NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO: u32 = 0x2080_1315;
-    pub const NV0080_CTRL_CMD_DMA_GET_CAPS: u32 = 0x0080_1806;
+    pub const NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS: u32 = 0x0080_1806;
+    pub const NV0080_CTRL_CMD_DMA_GET_CAPS: u32 = 0x0080_180d;
 
     // NV2080_CTRL_GPU_*
     pub const NV2080_CTRL_CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
@@ -1059,13 +1060,8 @@ pub fn dispatch_rm_control_with_gpu_id(
                 NvStatus::NOT_SUPPORTED
             }
         }
-        cmd::NV0080_CTRL_CMD_DMA_GET_CAPS => {
-            if params.len() < 8 {
-                return NvStatus::INVALID_ARGUMENT;
-            }
-            params.fill(0);
-            wr32(params, 0, if specs.uses_gsp { 57 } else { 49 }); // GPU VA bits
-            NvStatus::OK
+        cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS | cmd::NV0080_CTRL_CMD_DMA_GET_CAPS => {
+            super::dma::control(identity, control_cmd, params, None)
         }
         cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING => handle_gpu_name(&specs, false, params),
         cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING => handle_gpu_name(&specs, true, params),

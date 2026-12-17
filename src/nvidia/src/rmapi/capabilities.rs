@@ -182,6 +182,174 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_dma_caps_are_local_in_both_r620_control_encodings() {
+        use crate::gpu::gsp_pointer_controls::{escape_forwards_flat, forwards_flat};
+        use nv_win_abi::wddm::esc_id;
+        for id in [0x0080_1806u32, 0x0080_180d] {
+            assert!(!forwards_flat(GspAbiVersion::R620, id));
+            for op in [esc_id::RM_CONTROL, esc_id::RM_CONTROL_INLINE] {
+                let mut head = [0; 20];
+                head[8..12].copy_from_slice(&id.to_le_bytes());
+                assert!(!escape_forwards_flat(GspAbiVersion::R620, op, &head));
+            }
+        }
+    }
+
+    #[test]
+    fn device_dma_caps_never_accept_partial_or_extended_records() {
+        for (cmd, n) in [(0x0080_1806, 0xc0), (0x0080_180d, 12)] {
+            for size in (0..=n + 1).filter(|&s| s != n) {
+                let mut buf = [0x88; 193];
+                buf[..4].copy_from_slice(&8u32.to_le_bytes());
+                buf[0xa4..0xa8].fill(0);
+                let original = buf;
+                assert_ne!(
+                    dispatch_rm_control(None, cmd, &mut buf[..size]),
+                    NvStatus::OK,
+                    "{cmd:x}, size={size}"
+                );
+                assert_eq!(buf, original);
+            }
+        }
+    }
+
+    #[test]
+    fn va_caps_lookup_distinguishes_missing_client_and_object() {
+        use super::super::RmServer;
+        // 1401c4ef3..f22 wraps the client error and propagates the
+        // missing-reference status from 14027bc87.
+        let mut server = RmServer::new();
+        let mut buf = [0; 0xc0];
+        assert_eq!(
+            server
+                .dispatch_control_params(None, 1, 2, 0x0080_1806, &mut buf)
+                .0,
+            0x23
+        );
+        let client = server.alloc_root(0).unwrap();
+        assert_eq!(
+            server
+                .dispatch_control_params(None, client, 2, 0x0080_1806, &mut buf)
+                .0,
+            0x57
+        );
+        assert_eq!(buf, [0; 0xc0]);
+    }
+
+    #[test]
+    fn va_caps_resolve_handle_by_class_and_client_before_any_write() {
+        use super::super::RmServer;
+        let mut server = RmServer::new();
+        let client = server.alloc_root(0).unwrap();
+        let device = server.alloc_object(client, client, 0x1001, 0x80).unwrap();
+        let other = server.alloc_root(0).unwrap();
+        let other_device = server.alloc_object(other, other, 0x1002, 0x80).unwrap();
+        let unrelated = server
+            .alloc_object(other, other_device, 0x3001, 0x90f1)
+            .unwrap();
+        for (space, expected) in [(device, 0x33), (unrelated, 0x57), (0x1234, 0x57)] {
+            let mut data = [0x5a; 0xc0];
+            data[0xa4..0xa8].copy_from_slice(&space.to_le_bytes());
+            let orig = data;
+            assert_eq!(
+                server
+                    .dispatch_control_params(None, client, device, 0x0080_1806, &mut data)
+                    .0,
+                expected
+            );
+            assert_eq!(data, orig);
+        }
+    }
+
+    // [VM/O] 621.01 implicit Device space, GB202. Compare the entire reply and
+    // the two guard regions, including the untouched 15 spare format entries.
+    #[test]
+    fn implicit_va_caps_match_stock_formats_and_masks() {
+        for fill in [0, 0x5a, 0xa5] {
+            let mut data = [fill; 0xc2];
+            data[0xa5..0xa9].fill(0);
+            let mut want = data;
+            for (i, v) in [
+                57u32, 21, 1, 65536, 65536, 1, 65536, 256, 2097152, 4096, 2097152,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                want[1 + i * 4..5 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            want[0xa9..0xb1].copy_from_slice(&65536u64.to_le_bytes());
+            want[0xb1..0xb5].fill(0);
+            want[0xb9..0xc1].copy_from_slice(&0x2021_1000u64.to_le_bytes());
+            for _ in 0..2 {
+                assert_eq!(
+                    dispatch_rm_control(None, 0x0080_1806, &mut data[1..0xc1]),
+                    NvStatus::OK
+                );
+                assert_eq!(data, want);
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_va_caps_keep_inline_spare_bytes_and_padding() {
+        use super::super::{RmControlInlineHeader, RmServer};
+        use nv_win_abi::Wire;
+        let mut server = RmServer::new();
+        let client = server.alloc_root(0).unwrap();
+        let device = server.alloc_object(client, client, 0x1001, 0x80).unwrap();
+        let mut data = [0x5a; RmControlInlineHeader::SIZE + 0xc0 + 8];
+        RmControlInlineHeader {
+            h_client: client,
+            h_object: device,
+            cmd: 0x0080_1806,
+            params_size: 0xc0,
+            status: 0x55,
+        }
+        .encode(&mut data[..RmControlInlineHeader::SIZE])
+        .unwrap();
+        data[RmControlInlineHeader::SIZE + 0xa4..RmControlInlineHeader::SIZE + 0xa8].fill(0);
+        server.handle_control_inline(None, &mut data).unwrap();
+        let status = RmControlInlineHeader::decode(&data[..RmControlInlineHeader::SIZE])
+            .unwrap()
+            .status;
+        assert_eq!(status, 0);
+        let payload = &data[RmControlInlineHeader::SIZE..];
+        assert_eq!(payload[0x2c..0xa4], [0x5a; 120]);
+        assert_eq!(payload[0xb4..0xb8], [0x5a; 4]);
+        assert_eq!(payload[0xc0..], [0x5a; 8]);
+        assert_eq!(payload[0xb8..0xc0], 0x2021_1000u64.to_le_bytes());
+        assert_eq!(server.free_object(client, client), NvStatus::OK);
+    }
+
+    #[test]
+    fn device_dma_caps_overwrite_only_the_inline_eight_bytes() {
+        for fill in [0, 0x5a, 0xa5] {
+            let mut data = [fill; 14];
+            data[1..5].copy_from_slice(&8u32.to_le_bytes());
+            assert_eq!(
+                dispatch_rm_control(None, 0x0080_180d, &mut data[1..13]),
+                NvStatus::OK
+            );
+            assert_eq!(data, [fill, 8, 0, 0, 0, 0x19, 0, 0, 0, 0, 0, 0, 0, fill]);
+        }
+    }
+
+    #[test]
+    fn device_dma_caps_reject_wrong_count_before_writing() {
+        // [D] 14040c554..582 validates the embedded length before clearing.
+        for count in [0u32, 1, 7, 9, 12, u32::MAX] {
+            let mut data = [0x5a; 12];
+            data[..4].copy_from_slice(&count.to_le_bytes());
+            let saved = data;
+            assert_eq!(
+                dispatch_rm_control(None, 0x0080_180d, &mut data),
+                NvStatus::INVALID_ARGUMENT
+            );
+            assert_eq!(data, saved);
+        }
+    }
+
+    #[test]
     fn cache_mode_requires_capability_and_successful_full_width_reply() {
         assert_eq!(cache_mode(3, |_| panic!("unexpected cache query")), 0);
         assert_eq!(cache_mode(8, |_| NvStatus::NOT_SUPPORTED), 0);

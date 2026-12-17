@@ -154,12 +154,17 @@ pub fn holds_user_pointer(abi: GspAbiVersion, cmd: u32) -> bool {
 
 /// Returns true if `cmd` may be forwarded flat to GSP-RM over `NV_RM_RPC_CONTROL`.
 pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
+    // R620 device VA and DMA controls read the caller's local VA space and
+    // per-GPU objects (14040c050, 14040c500). A GSP internal client does not
+    // own the caller's handles, even when the wire record contains no pointers.
     // R620 user escapes share the device inventory with compact KMT.
     // The internal kernel attribute provider is never a user GSP request.
     if abi == GspAbiVersion::R620
         && matches!(
             cmd,
-            crate::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+            crate::rmapi::controls::cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS
+                | crate::rmapi::controls::cmd::NV0080_CTRL_CMD_DMA_GET_CAPS
+                | crate::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
                 | crate::rmapi::engines::ATTR_CMD
                 | crate::rmapi::engines::STUBBED_CE_CMD
         )

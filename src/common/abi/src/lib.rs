@@ -36,13 +36,15 @@ pub struct NvStatus(pub u32);
 impl NvStatus {
     pub const OK: Self = Self(0);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0x1a);
-    pub const INVALID_CLIENT: Self = Self(0x1d);
     pub const INVALID_ARGUMENT: Self = Self(0x1f);
     pub const INVALID_CLASS: Self = Self(0x22);
+    // 621.01 1401c4efc and 1401c4d6e translate a client lookup failure.
+    pub const INVALID_CLIENT: Self = Self(0x23);
     pub const INVALID_DATA: Self = Self(0x25);
     pub const INVALID_LOCK_STATE: Self = Self(0x2f);
     pub const INVALID_OBJECT_HANDLE: Self = Self(0x33);
-    pub const OBJECT_NOT_FOUND: Self = Self(0x39);
+    // 14027bc87 returns this for a missing object, independently of class.
+    pub const OBJECT_NOT_FOUND: Self = Self(0x57);
     pub const NOT_SUPPORTED: Self = Self(0x56);
     pub const STATE_IN_USE: Self = Self(0x63);
     pub const TIMEOUT: Self = Self(0x65);
