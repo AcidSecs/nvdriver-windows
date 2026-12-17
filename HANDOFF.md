@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2472 postmortem · 2026-12-17 UTC
+
+New boot confirmed running signed 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB, device problem code zero. Read-only postmortem only. No new binding, recovery attempt or workloads. Keep all three dumps. KD found five global recoveries between the watchdogs and confirmed TdrIsRecoveryRequired escalated on the global limit. First node 0 reset at sent/completed/processed 1/0/0, second node 2 at 49/48/48. Driver accepted 84-byte paging submission at GPUVA 400000h with fence 49, flags 1 and zero private size. The owner address is the collector. It emitted no progress snapshot. See parity.md §8 for attribution and limits.
+
+Next reproduce this sequence including the shared queue, per-node tracking, preemption, context teardown and reset under offline tests. A missing channel or stale head can persist across resets and block later nodes. Establish the physical submission and reset paths from 621.01 before changing them. Capture both hardware progress and ownership on subsequent validated tests. No evidence yet of which request reached the card. No games until stable.
+
+---
+
+## 2472 incident · suspended-device switch, progress timeout and bugcheck
+
+Stop the 8ef090711833d03a0adbef2ad27edfbbe37b75b7 live plan. Stock control succeeded, Steam had closed, two sessions were present and PnP reported success without a required reboot. Before any candidate workload the health gate detected a watchdog dump. Two 141h live dumps (guest 00:23:45 and 00:24:00) and a 116h minidump (argument 4 = dh) implicate the signed 2472 miniport. First KD stack shows VidSchiSwitchFromSuspendedDevices waiting for preemption. Second shows VidSchiCheckHwProgress, followed by adapter escalation. Windows restarted automatically into 20261217-002410. The paired run was aborted and the reference discarded. No custom benchmark, identity probe or other result from that run. Preserve evidence. Inspect both scheduling and recovery in REA before any further live tests. Do not repeat hot PnP on this package, force a PCI reset or silently rebind.
+
+---
+
 ## 2472 package switch and session continuity · 2026-12-17 UTC
 
 From 919f208bbbc20a7839ea60d59cff83525513caa3, boot 20261216-224355 on stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. No new incidents. Wobbly Life now runs on the signed-in user desktop. See [stationary control](perf/optimization_status.md#2026-12-17--wobbly-life-stock-control). Keep the original user's data private. The guest game uses local play. A disconnected inactive Windows user has a separate logon screen. Match the active console, desktop state, Steam presence, session and target PID before measuring.
