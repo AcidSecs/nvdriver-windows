@@ -601,6 +601,12 @@ pub struct DxgkArgGetRootPageTableSize {
     pub physical_adapter_index: u32,
 }
 
+const _: () = {
+    assert!(size_of::<DxgkArgGetRootPageTableSize>() == 8);
+    assert!(offset_of!(DxgkArgGetRootPageTableSize, number_of_pte) == 0);
+    assert!(offset_of!(DxgkArgGetRootPageTableSize, physical_adapter_index) == 4);
+};
+
 /// WDDM `DXGKARG_SETROOTPAGETABLE` (`+0x00`: `hContext`, `+0x08`: `Address` phys/segment, `+0x18`: `NumEntries`).
 #[repr(C)]
 pub struct DxgkArgSetRootPageTable {
@@ -713,7 +719,7 @@ pub struct DxgkOpenAllocationInfo {
     pub h_device_specific_allocation: Pvoid,
 }
 
-/// Exact x64 WDK `DXGKARG_OPENALLOCATION` prefix (`0x28` B).
+/// Exact x64 WDK `DXGKARG_OPENALLOCATION` (`0x38` B).
 #[repr(C)]
 pub struct DxgkArgOpenAllocation {
     pub num_allocations: u32,
@@ -722,6 +728,11 @@ pub struct DxgkArgOpenAllocation {
     pub p_private_driver_data: Pvoid,
     pub private_driver_size: u32,
     pub flags: u32,
+    pub subresource_index: u32,
+    pub _pad1: u32,
+    pub subresource_offset: usize,
+    pub pitch: u32,
+    pub _pad2: u32,
 }
 
 const _: () = {
@@ -729,6 +740,10 @@ const _: () = {
     assert!(core::mem::offset_of!(DxgkArgDestroyAllocation, p_allocation_list) == 0x08);
     assert!(core::mem::offset_of!(DxgkOpenAllocationInfo, h_device_specific_allocation) == 0x18);
     assert!(size_of::<DxgkOpenAllocationInfo>() == 0x20);
+    assert!(size_of::<DxgkArgOpenAllocation>() == 0x38);
+    assert!(core::mem::offset_of!(DxgkArgOpenAllocation, subresource_index) == 0x20);
+    assert!(core::mem::offset_of!(DxgkArgOpenAllocation, subresource_offset) == 0x28);
+    assert!(core::mem::offset_of!(DxgkArgOpenAllocation, pitch) == 0x30);
 };
 
 /// WDDM `DXGKARG_DESCRIBEALLOCATION` subset (`+0x00`: `hAllocation`, `+0x08`: `Width`, `+0x0c`: `Height`, `+0x10`: `Format`).
@@ -2486,6 +2501,7 @@ unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(ctx.display.commit_mode(0, DisplayMode::UHD_4K_60)).raw()
 }
 
@@ -2519,40 +2535,57 @@ unsafe extern "system" fn dxgk_ddi_get_scan_line(
     }
 }
 
+// 621.01 14187bfcf, 14187c41f, 14187c8cf. V1 uses a BOOLEAN.
+// V2/V3 encode DXGK_INTERRUPT_ENABLE as zero. Only V3 names a source.
+unsafe fn control_crtc_interrupt(
+    adapter: Pvoid,
+    interrupt_type: u32,
+    source: u32,
+    enable: bool,
+) -> NtStatusRaw {
+    const CRTC_VSYNC: u32 = 3;
+    if adapter.is_null() || interrupt_type != CRTC_VSYNC {
+        return NtStatus::NOT_IMPLEMENTED.raw();
+    }
+    let ctx = adapter.cast::<WddmAdapterContext>();
+    let _guard = unsafe { (*ctx).state_lock.lock_raise_to_dpc() };
+    let display = unsafe { &mut (*ctx).display };
+    if display.control_vsync(source, enable) != nv_win_abi::NvStatus::OK {
+        return NtStatus::NOT_IMPLEMENTED.raw();
+    }
+    let state = unsafe { &mut (*ctx).wddm_state };
+    NtStatus::from_nv_status(state.control_interrupt(CRTC_VSYNC, display.any_vsync_enabled())).raw()
+}
+
 unsafe extern "system" fn dxgk_ddi_control_interrupt2(
     miniport_device_context: Pvoid,
     arg: DxgkArgControlInterrupt2,
 ) -> NtStatusRaw {
-    klog::record(
-        b"CtrlInt2",
-        arg.interrupt_type as u64,
-        arg.interrupt_state as u64,
-        0,
-        0,
-    );
-    if miniport_device_context.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+    unsafe {
+        control_crtc_interrupt(
+            miniport_device_context,
+            arg.interrupt_type,
+            DisplayEngine::ALL_SOURCES,
+            arg.interrupt_state == 0,
+        )
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let enable = arg.interrupt_state != 0;
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let _ = ctx.display.control_vsync(0, enable);
-    NtStatus::from_nv_status(ctx.wddm_state.control_interrupt(arg.interrupt_type, enable)).raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_control_interrupt3(
     miniport_device_context: Pvoid,
     args: *const DxgkArgControlInterrupt3,
 ) -> NtStatusRaw {
-    if miniport_device_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+    let Some(arg) = (unsafe { args.as_ref() }) else {
+        return NtStatus::NOT_IMPLEMENTED.raw();
+    };
+    unsafe {
+        control_crtc_interrupt(
+            miniport_device_context,
+            arg.interrupt_type,
+            arg.vid_pn_source_id,
+            arg.interrupt_state == 0,
+        )
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let arg = unsafe { &*args };
-    let enable = arg.interrupt_state != 0;
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let _ = ctx.display.control_vsync(arg.vid_pn_source_id, enable);
-    NtStatus::from_nv_status(ctx.wddm_state.control_interrupt(arg.interrupt_type, enable)).raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_set_power_state(
@@ -2577,10 +2610,10 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
 
 unsafe extern "system" fn dxgk_ddi_reset_device(_miniport_device_context: Pvoid) {}
 unsafe extern "system" fn dxgk_ddi_query_dependent_engine_group(
-    _miniport_device_context: Pvoid,
+    miniport_device_context: Pvoid,
     p_args: Pvoid,
 ) -> NtStatusRaw {
-    if !p_args.is_null() {
+    if !miniport_device_context.is_null() && !p_args.is_null() {
         let args = unsafe { &mut *p_args.cast::<QueryDependentEngineGroup>() };
         // Our reset path currently handles only the requested node.
         args.dependent_node_ordinal_mask = 1u64.checked_shl(args.node_ordinal).unwrap_or(0);
@@ -2588,10 +2621,10 @@ unsafe extern "system" fn dxgk_ddi_query_dependent_engine_group(
     NtStatus::SUCCESS.raw()
 }
 unsafe extern "system" fn dxgk_ddi_query_engine_status(
-    _miniport_device_context: Pvoid,
+    miniport_device_context: Pvoid,
     p_args: Pvoid,
 ) -> NtStatusRaw {
-    if !p_args.is_null() {
+    if !miniport_device_context.is_null() && !p_args.is_null() {
         // DXGKARG_QUERYENGINESTATUS: +0x00 NodeOrdinal, +0x04 EngineOrdinal, +0x08 EngineStatus (bit 0 = Responsive)
         let w = p_args.cast::<u32>();
         unsafe { *w.add(2) = 1 };
@@ -2603,52 +2636,52 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     p_args: Pvoid,
 ) -> NtStatusRaw {
     // DXGKARG_RESETENGINE: +0x00 NodeOrdinal, +0x04 EngineOrdinal, +0x08 LastAbortedFenceId
-    if !p_args.is_null() {
-        let w = p_args.cast::<u32>();
-        let node = unsafe { *w.add(0) };
-        let eng = unsafe { *w.add(1) };
-        let mut last_fence = 0u32;
-        if !miniport_device_context.is_null() {
-            let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
-            if !ctx.hw_exec.is_null() {
-                let hw = unsafe { &*ctx.hw_exec };
-                for ch in &hw.channels {
-                    if ch.in_use && ch.node_ordinal == node {
-                        let sub = ch.submitted_fence.load(Ordering::Acquire);
-                        let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
-                        if sem_va != 0 && sub > 0 {
-                            unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
-                        }
-                        ch.notified_fence.fetch_max(sub, Ordering::AcqRel);
-                        if sub > last_fence {
-                            last_fence = sub;
-                        }
+    if miniport_device_context.is_null() || p_args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let w = p_args.cast::<u32>();
+    let node = unsafe { *w.add(0) };
+    let eng = unsafe { *w.add(1) };
+    let mut last_fence = 0u32;
+    {
+        let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+        if !ctx.hw_exec.is_null() {
+            let hw = unsafe { &*ctx.hw_exec };
+            for ch in &hw.channels {
+                if ch.in_use && ch.node_ordinal == node {
+                    let sub = ch.submitted_fence.load(Ordering::Acquire);
+                    let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
+                    if sem_va != 0 && sub > 0 {
+                        unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
                     }
-                }
-                if (node as usize) < 8 {
-                    PENDING_PREEMPT_FENCE[node as usize].store(0, Ordering::Release);
-                    let sub_max = LAST_SUBMITTED_NODE_FENCE[node as usize].load(Ordering::Acquire);
-                    if sub_max > last_fence {
-                        last_fence = sub_max;
-                    }
-                    if last_fence > 0 {
-                        LAST_NOTIFIED_NODE_FENCE[node as usize]
-                            .fetch_max(last_fence, Ordering::AcqRel);
-                        LAST_PREEMPTED_NODE_FENCE[node as usize]
-                            .fetch_max(last_fence, Ordering::AcqRel);
+                    ch.notified_fence.fetch_max(sub, Ordering::AcqRel);
+                    if sub > last_fence {
+                        last_fence = sub;
                     }
                 }
             }
+            if (node as usize) < 8 {
+                PENDING_PREEMPT_FENCE[node as usize].store(0, Ordering::Release);
+                let sub_max = LAST_SUBMITTED_NODE_FENCE[node as usize].load(Ordering::Acquire);
+                if sub_max > last_fence {
+                    last_fence = sub_max;
+                }
+                if last_fence > 0 {
+                    LAST_NOTIFIED_NODE_FENCE[node as usize].fetch_max(last_fence, Ordering::AcqRel);
+                    LAST_PREEMPTED_NODE_FENCE[node as usize]
+                        .fetch_max(last_fence, Ordering::AcqRel);
+                }
+            }
         }
-        unsafe { *w.add(2) = last_fence };
-        klog::record(
-            b"ResetEng",
-            u64::from(node),
-            u64::from(eng),
-            u64::from(last_fence),
-            0,
-        );
     }
+    unsafe { *w.add(2) = last_fence };
+    klog::record(
+        b"ResetEng",
+        u64::from(node),
+        u64::from(eng),
+        u64::from(last_fence),
+        0,
+    );
     NtStatus::SUCCESS.raw()
 }
 
@@ -3525,14 +3558,26 @@ unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid)
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let arg = unsafe { &*args.cast::<DxgkArgOpenAllocation>() };
-    if arg.num_allocations > 0 && !arg.p_open_allocation.is_null() {
+    if arg.p_open_allocation.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    if arg.num_allocations > 0 {
         let list = unsafe {
             core::slice::from_raw_parts_mut(arg.p_open_allocation, arg.num_allocations as usize)
         };
+        // 621.01 1418d38de–3927. Check lengths for the whole array
+        // before publishing any handles or touching the private buffers.
+        if arg.subresource_index > 1
+            || list.iter().any(|item| {
+                item.p_private_driver_data.is_null() || item.private_driver_data_size != 0x24a
+            })
+        {
+            return NtStatus::INVALID_PARAMETER.raw();
+        }
         for item in list.iter_mut() {
             item.h_device_specific_allocation =
                 (0x4F50_0000_0000usize | (item.h_allocation as usize)) as Pvoid;
-            if !item.p_private_driver_data.is_null() && item.private_driver_data_size >= 0x120 {
+            if arg.flags & 1 != 0 {
                 let pdata = unsafe {
                     core::slice::from_raw_parts_mut(
                         item.p_private_driver_data.cast::<u8>(),
@@ -3674,12 +3719,22 @@ unsafe extern "system" fn dxgk_ddi_get_root_page_table_size(
     args: *mut DxgkArgGetRootPageTableSize,
 ) -> usize {
     if miniport_device_context.is_null() || args.is_null() {
-        return 0x1000;
+        // The wrapper initializes its size output to zero. Do not read a
+        // missing argument for diagnostics.
+        return 0;
     }
-    let n_pte = unsafe { (*args).number_of_pte };
-    let sz = ((n_pte as usize).saturating_mul(8)).max(0x1000);
-    klog::record(b"RootPtSz", sz as u64, u64::from(n_pte), 0, 0);
-    sz
+    // WDK DXGKARG_GETROOTPAGETABLESIZE is in/out at PASSIVE_LEVEL.
+    let arg = unsafe { &mut *args };
+    let requested = arg.number_of_pte;
+    let bytes = nv_win_core::mmu::root_table_bytes(&mut arg.number_of_pte);
+    klog::record(
+        b"RootPtSz",
+        bytes as u64,
+        u64::from(requested),
+        u64::from(arg.number_of_pte),
+        u64::from(arg.physical_adapter_index),
+    );
+    bytes
 }
 
 #[repr(C)]
@@ -4491,6 +4546,9 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     }
     let ctx = unsafe { &mut *cw.adapter };
     let arg = unsafe { &mut *args };
+    // The runtime handle is an input, never a valid output on failure.
+    // 621.01 1419093DF-3F9 writes the constructor result even when null.
+    arg.h_hw_queue = core::ptr::null_mut();
     let handle = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         match ctx
@@ -4545,11 +4603,20 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    let hwq_h = if arg.h_hw_queue.is_null() {
-        0
-    } else {
-        unsafe { (*arg.h_hw_queue.cast::<WddmHwQueueWrapper>()).handle }
-    };
+    // 621.01 140E3B6EB-71F. Reject before changing queue state,
+    // ringing a doorbell or publishing progress.
+    if arg.dma_buffer_private_data.is_null()
+        || arg.h_hw_queue.is_null()
+        || arg.dma_buffer_virtual_address == 0
+        || arg.dma_buffer_size == 0
+    {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let hwq = unsafe { &*arg.h_hw_queue.cast::<WddmHwQueueWrapper>() };
+    if hwq.adapter.cast() != miniport_device_context {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let hwq_h = hwq.handle;
     let family = ctx
         .adapter
         .identity
@@ -4577,6 +4644,11 @@ unsafe extern "system" fn dxgk_ddi_signal_monitored_fence(
     args: *mut DxgkArgSignalMonitoredFence,
 ) -> NtStatusRaw {
     if h_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    // 621.01 14188FAC5-FB19 checks the queue before any buffer or
+    // fence state. A context alone does not authorize a signal.
+    if unsafe { (*args).h_hw_queue.is_null() } {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let cw = unsafe { &*h_context.cast::<WddmContextWrapper>() };
@@ -5425,7 +5497,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     args: *const DxgkArgSubmitCommand,
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        // 621.01 140DE272E-27BA, no submission and no notification.
+        return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
@@ -5493,10 +5566,19 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     args: *const DxgkArgSubmitCommandVirtual,
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() || args.is_null() {
+        // This wrapper has a different contract from legacy submit.
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let arg = unsafe { &*args };
+    // 621.01 1418A39CF -> 140E3BD96-BE2C. Check presence before
+    // interpreting the reusable private block or reserving a GP sequence.
+    if arg.dma_buffer_private_data.is_null() {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    if arg.h_context.is_null() && arg.flags & 0x40 == 0 {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let arg = unsafe { &*args };
     let (mut ch, node_ord, physical) = if arg.h_context.is_null() {
         (0, arg.node_ordinal, arg.engine_ordinal)
     } else {
@@ -5905,7 +5987,8 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
     args: *const DxgkArgPreemptCommand,
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        // Suppressed at the outer DDI. No command, reset or callback.
+        return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
@@ -5952,22 +6035,14 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt(
     interrupt_type: u32,
     enable: u8,
 ) -> NtStatusRaw {
-    klog::record(
-        b"CtrlInt",
-        u64::from(interrupt_type),
-        u64::from(enable),
-        0,
-        0,
-    );
-    if miniport_device_context.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+    unsafe {
+        control_crtc_interrupt(
+            miniport_device_context,
+            interrupt_type,
+            DisplayEngine::ALL_SOURCES,
+            enable != 0,
+        )
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    NtStatus::from_nv_status(
-        ctx.wddm_state
-            .control_interrupt(interrupt_type, enable != 0),
-    )
-    .raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_escape(
@@ -6338,7 +6413,8 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     miniport_device_context: Pvoid,
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        // Suppressed at the outer DDI. No command, reset or callback.
+        return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     klog::record(b"TdrRst", 0, 0, 0, 0);
@@ -6373,7 +6449,8 @@ unsafe extern "system" fn dxgk_ddi_restart_from_timeout(
     miniport_device_context: Pvoid,
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        // Suppressed at the outer DDI. No command, reset or callback.
+        return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -6852,3 +6929,7 @@ unsafe extern "system" fn dxgk_ddi_get_post_composition_caps(
     }
     NtStatus::SUCCESS.raw()
 }
+
+#[cfg(test)]
+#[path = "../../tests/miniport/contracts.rs"]
+mod contracts;

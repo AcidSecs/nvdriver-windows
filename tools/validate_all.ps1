@@ -29,8 +29,10 @@ try {
         cargo clippy --workspace --all-targets -- -D warnings
     }
 
-    Invoke-Step "4/6 cargo test (workspace: nv-win-abi + nv-win-core)" {
+    Invoke-Step "4/6 cargo test (workspace and offline miniport callbacks)" {
         cargo test --workspace
+        if ($LASTEXITCODE -ne 0) { return }
+        cargo test --release --locked --manifest-path (Join-Path $RepoRoot "tests\miniport\Cargo.toml")
     }
 
     Invoke-Step "5/6 build pure-Rust WDDM .sys (kernel-wddm)" {

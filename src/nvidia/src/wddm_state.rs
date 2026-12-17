@@ -1558,7 +1558,9 @@ impl WddmState {
 
     #[inline(never)]
     pub fn control_interrupt(&mut self, interrupt_type: u32, enable: bool) -> NvStatus {
-        let bit = 1u32.checked_shl(interrupt_type & 31).unwrap_or(0);
+        let Some(bit) = 1u32.checked_shl(interrupt_type) else {
+            return NvStatus::INVALID_ARGUMENT;
+        };
         if enable {
             self.interrupt_mask |= bit;
         } else {
@@ -1606,7 +1608,7 @@ impl WddmState {
         NvStatus::OBJECT_NOT_FOUND
     }
 
-    /// Returns root PDB byte size for `family` (`DxgkDdiGetRootPageTableSize`).
+    /// Internal PDB storage for `family`. WDK sizing uses [`mmu::root_table_bytes`].
     pub const fn get_root_page_table_size(family: ArchFamily) -> u32 {
         match Architecture::from_arch_family(family).capability().format {
             1 | 2 => 0x1000,
@@ -2885,6 +2887,8 @@ mod tests {
         assert_eq!(st.last_completed_fence, 42);
 
         assert_eq!(st.control_interrupt(1, true), NvStatus::OK);
+        assert_eq!(st.interrupt_mask, 1 << 1);
+        assert_eq!(st.control_interrupt(33, false), NvStatus::INVALID_ARGUMENT);
         assert_eq!(st.interrupt_mask, 1 << 1);
         assert_eq!(st.control_interrupt(1, false), NvStatus::OK);
         assert_eq!(st.interrupt_mask, 0);

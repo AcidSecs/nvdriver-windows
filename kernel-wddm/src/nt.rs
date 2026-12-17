@@ -325,7 +325,7 @@ const _: () = {
     assert!(offset_of!(CmResourceList, list) == 0x04);
 };
 
-#[link(name = "ntoskrnl")]
+#[cfg_attr(not(test), link(name = "ntoskrnl"))]
 unsafe extern "system" {
     pub fn KeQueryActiveProcessorCountEx(group_number: u16) -> u32;
     pub fn ExAllocatePool2(flags: u64, number_of_bytes: usize, tag: u32) -> Pvoid;
@@ -508,7 +508,7 @@ unsafe extern "system" {
     ) -> NtStatusRaw;
 }
 
-#[link(name = "ntoskrnl")]
+#[cfg_attr(not(test), link(name = "ntoskrnl"))]
 unsafe extern "C" {
     pub fn DbgPrintEx(component_id: u32, level: u32, format: *const u8, ...) -> NtStatusRaw;
 }
@@ -588,7 +588,7 @@ pub unsafe fn copy_to_user(user_va: u64, src: &[u8]) -> bool {
     st >= 0 && copied == src.len()
 }
 
-#[link(name = "hal")]
+#[cfg_attr(not(test), link(name = "hal"))]
 unsafe extern "system" {
     pub fn KeStallExecutionProcessor(microseconds: u32);
     pub fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64;

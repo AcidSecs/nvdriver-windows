@@ -6,7 +6,7 @@
 
 Baseline on 2026-12-16, x64 Windows guest, MTT 1920×1080. NVIDIA 32.0.16.2101 (621.01) and [nvdriver-windows 20.0.16.2467](https://github.com/nvdriver/nvdriver-windows/tree/87b0d5c2f1aa2bb060c30740a173f93bfe40c58d) ran on the same physical RTX 5090 on separate boots. The [paired probe](tools/observe_private.md#compare-the-same-full-nvdx-query-across-boots) sent each driver an independently built KMT type 0 NVDX request of size `0xcdf8` with input flag `+0x14` clear. Both calls succeeded. The reference stayed in a pipe and host RAM across the change of driver. The ledger retains differences and aggregate coverage. It contains no complete replies, personal identifiers or vendor payloads.
 
-[Writer map](#writer-map-and-decisions) · [Scheduler](#2-scheduler-architecture) · [Submission](#3-command-submission) · [Synchronization](#4-synchronization-and-recovery) · [Power](#5-power-management) · [Whole-driver sweep](#6-whole-driver-sweep) · [Second pass](#second-pass-through-shared-callbacks) · [Coverage and open RVAs](#second-image-coverage-pass) · [Third pass](#third-pass-through-the-83-residual-routines) · [Verification order](#verification-order) · [Evidence and maintenance](#7-evidence-and-maintenance)
+[Writer map](#writer-map-and-decisions) · [Scheduler](#2-scheduler-architecture) · [Submission](#3-command-submission) · [Synchronization](#4-synchronization-and-recovery) · [Power](#5-power-management) · [Whole-driver sweep](#6-whole-driver-sweep) · [Second pass](#second-pass-through-shared-callbacks) · [Coverage and open RVAs](#second-image-coverage-pass) · [Third pass](#third-pass-through-the-83-residual-routines) · [Verification order](#verification-order) · [Evidence and maintenance](#7-evidence-and-maintenance) · [Implementation log](#8-implementation-and-validation-log)
 
 ### How to read the ledger
 
@@ -1693,3 +1693,93 @@ The order prioritizes experiments. Record newly found differences immediately ev
 | 2467 · C16 / Y11 | No backlog and only M +340 requests deferral | Stock can queue submission and immediately dispatch preemption | [Port](kernel-wddm/src/dxgk.rs#L5903) tracks preemption separately | Power-dependent ordering needs a paired check | [D/E/V] [128 route combinations](#power-manager-queue-selection-and-components) | C02, P15–17 | Trace the real manager state, backlog and both dispatch times. |
 | 2467 · P15 | Eligible manager, sparse component set | `141890580` builds ordered records with source identities | [Port](kernel-wddm/src/dxgk.rs#L2736) returns zero | Fixed count and rejected descriptors | [D/E/V] [3,072 layouts](#power-component-construction) | P16–17, QAI 6–7 | Pair count with all descriptor queries, state requests, callback and clock evidence. |
 | 2467 · P10 | Second or third entry call fails in isolation | `1400e7310` can preserve success while skipping the operation | [Port](src/nvidia/src/wddm_state.rs#L1571) stores software state | No comparable transition evidence | [D/E/V] [367 trials](#device-power-transition-results) | P06–09 | Distinguish return status from phase, actual work, restore and measured hardware state. |
+
+## 8. Implementation and validation log
+
+Sections 1–7 preserve the 2467 comparison. Entries here track changes and testing on later revisions. Source line references in the original inventory use [the 2467 tree](https://github.com/nvdriver/nvdriver-windows/tree/87b0d5c2f1aa2bb060c30740a173f93bfe40c58d). Reproduce a difference on the current revision before declaring it open or fixed in a later build.
+
+### C09a · root table sizing · 2026-12-17 UTC
+
+**[A/D]** Rechecked 621.01 on the guest via REA. The width of the operations matters. At `1419a03bf–3db` count 1ffffe01h gives 4 GiB and 20000000h entries after rounding. Input 20000000h itself gives zero for both outputs because the byte conversion wraps at 32 bits first. Build 2467 gives 0xfffff008 and 0x100000000 bytes respectively, leaving both counts unchanged. These are arithmetic boundary tests only.
+
+**[D]** The wrapper initializes a zero size, checks the adapter and obtains a memory service before using its +30 method. A missing service can leave zero with no writeback. An invalid adapter with readable arguments can return zero via diagnostics. With a null argument pointer the diagnostic path itself reads +4 at `141881505`, so a safe stock return is unproved. Use a defensive zero with no dereference for that case. `1419a2334–237d` passes SetRoot's entry count onward without repeating the rounding. Keep the internal architecture-specific PDB storage calculation separate from this WDK in/out query.
+
+### Y01–02 and 198/1a0 · callback guards
+
+- **[D/V]** The new host test target compiled the actual callback bodies on x64 Linux and Windows. Before driver edits, all three initial tests failed on both hosts. A zero-entry request returned 4096. A missing adapter left the input count intact but returned 4096. V2 state 0 left source zero disabled. V1 passed the Boolean control. V3 needs an independent test because the first V2 failure stopped that loop.
+- **[A/D]** The 621.01 interrupt wrappers normalize a negative result to C0000002. V3 accepts the all-source sentinel FFFFFFFDh even if the source predicate fails. The normal worker at `14170e160` rejects non-vsync types. The alternate at `14170dfd0` can succeed without action when +3275 is clear. The 2467 mask aliases type numbers modulo 32 and any request can change it. V1 never updates the display. Clearing one source can also clear the aggregate bit while another source is still enabled.
+- **[A/D]** Open at `141882dde` can clear just the first device-specific handle and return C0000017 when not ready. Close at `14187b326` can run a device method, then mask a negative result at `14187b39e`. In 2467 two devices given the same numeric input receive the same tag and close performs no work. Check the concrete device +18 and +20 methods before deciding what state should survive an open or close. Keep the caller's handle, allocation object and per-device opening distinct.
+
+### C04–05 / Y08–09 · output ownership on failure
+
+**[A/D/V]** Three more baseline failures in the offline callback target. Each test uses a fresh synthetic adapter with no hardware mapping.
+
+| Test | Stock contract on 621.01 | 2467 callback |
+|---|---|---|
+| C04 force failure allocating the queue wrapper | `1419093df–3f9` writes the null creation result before returning C000009A. | Same status, incoming handle remains visible. Test core storage exhaustion as a separate failure. |
+| C05 pass private data and valid DMA but no queue | `140e3b6eb–71f` checks private pointer, queue, GPU address, then size. All are required before publication. Missing input returns C000000D. | Success and a hardware queue submission counted with no queue. Test each missing input, doorbell and pending events separately. |
+| Y08 null queue, 31 bytes | `14188fac5–fb19` rejects the missing +48 queue before measuring available bytes. | C01E0001. The context alone passes validation. |
+
+**Y09 [D]** The queue owns the operational context through +38. The worker caches CPU and GPU fence addresses before dispatch. Submission type 0 calls the paging service and copies back cursor, remaining size and multipass even on failure. Types 1 and 2 share the direct builder. Other types fail. For direct work, page-aligned DMA with private storage starts a 590h-byte record before testing that at least 11 DWORDs remain. A mode selected by the queue and a capability bit then select the emitter. End-on-page padding counts toward the cursor advance, private byte total and decrease in remaining size. No immediate host signal or pending-completion publication was found in that construction path. Separate emitter tests, actual queue execution and fence visibility are required.
+
+### 198 / 1a0 · allocation opening lifetime
+
+**[A/D]** Device creation `1418a33f0 → 141920f00` calls `14191e510`. The store at `14191e54b` sets table `140e9dac0`. Open +18 resolves to `1418d37b0`, close +20 to `1418cc7d0`. The port's tagged numeric value has no equivalent of this lifetime.
+
+1. Translate each per-device KMT handle using `1418c3310`, type 1 and flags zero. Adapter +1980 comes from `1418c34df → 1419b1070`. Its table `140e98030` dispatches +208 and +210 to `140dece80` and `140deddb0`. The WDK interface starts eight bytes into this object. The x64 callback slots are +120 and +128 within the interface. `1418c2050` releases successful acquisitions in order on exit. The 2467 adapter saves only the first a0h bytes of the interface.
+2. At `1418d38de–395a`, subresource index must be 0 or 1. Index 1 needs an allocation predicate. Private storage must be present and exactly 24ah bytes. Another consistency check combines two private flags with device +e0. A private pointer alone cannot establish a valid opening.
+3. The record at `1418d3ae2–3b8f` retains input handle, backing allocation and owning device. The allocation and device each have a list and a counter. Publication writes the record pointer at item +18. Failure at `1418d4229–429d` closes earlier openings and clears their output handles.
+4. With open flag bit 0 set, `1418d5a30` receives the private buffer **plus 10h**. Its bulk copy at `1418d5c71–c94` supplies bytes +ce through +d5 from allocation +1b0. A separate +ce relative write therefore targets payload +de. The 2467 fallback to size or 4 KiB at +ce is ungrounded. Locate the backing fields at creation and preserve unrelated input.
+5. `1418cc877` takes 8-byte entries. Incoming device +178 performs conditional accounting. The stored owner handles detach. The cleanup flag gates final destruction. Cover duplicate opens, different owners, deferred free, partial failure and close order.
+
+**[V]** Guest WDK 10.0.28000.0 x64 offset probes compiled for B004h and the current header default. Acquire takes a 12-byte request by pointer and writes an opaque token. Release takes a 16-byte structure by value. The full open structure is 38h bytes and close is 10h. ControlInterrupt3 appears only on the newer of these two profiles. Source presence cannot prove registration.
+
+### C02–05 · separate forms of private data
+
+**[A/D]** In 621.01, validation at interface slot +490 is distinct from submission. Build 2467 reserves that slot. At `140e3f4a0` bit 0 of the **validation** flags delegates to `140e3fb00`. The ordinary path checks context state and a 10h-byte minimum header. The header is a DWORD 4e564441h, WORDs 4 and 1, a zero DWORD and a final DWORD at least 10h. A larger last value still selects payload at +10h. Preparation at or above selector 4502h increments counters before conversion. On success it copies back 590h bytes, sets +53c to one and +540 to the magic. Conversion failure leaves the record uncopied. A safe port needs proven capacity before copy-back.
+
+- `140e38ee0` checks prepared reuse with **virtual** flags bit 7 and a matching address at +38. `140e39290` checks both endpoints for the nonempty span. Zero UMD bytes can select control processing. Ordinary work needs a nonzero size within capacity. Substituting capacity, clamping the length or recognizing only a magic value loses those distinctions.
+- `140e3c6a0` has context redirection, prefix and subchannel counting, and independent **payload** flags. A nonzero aggregate needs a 354h source offset and strictly more than eight bytes per entry after the 590h record. `140e3d115` can write a failed context comparison back to payload +0. The port's alternate 30h offset needs independent evidence.
+- Queue creation at `14190d130` permits absent private storage. Present storage requires exactly b4h bytes, a different header, counts up to 64 and conditional checks in `14190df30`. Bits 8 and 9 are mutually exclusive. Nonzero counts require bit 9. Bit 10 needs a nonempty list. Bit 11 adds address, capability, engine, size and handle conditions. `14190d2c0` selects mode 1 or 2 from bits 8 or 9, otherwise mode 4 for engine types b–10h or 1dh, else zero. Without storage it selects 1 only for context field +8c equal to one. The queue retains count, flags, selected operands and a nonzero service result. The port retains too little state. Check factory linkage through `141909410`, the service and engine descriptors, and the origin of mode 3 before relying on a mode for a real queue.
+
+### Y01–02 · per-source interrupt state
+
+**[D/V]** Separate failing tests on the offline miniport reproduce the V1 display omission, V2 and V3 state reversal, and aliasing of interrupt 35 to 3. `14000de40` requires an unsigned source below four with a nonzero mapping count. V3 allows FFFFFFFDh separately. V1 and V2 select all sources. In the normal type-3 path the source state at +ab49 and the head reason bitmap at +52f8 are separate. `14170e8d0/14170e510` visit all sources and heads. `14170e610/14170e380` set or clear reason 1 under lock. Verify mapping changes, hardware enablement, alternate mode and delivery separately.
+
+### 098 / 198 · create, open and private-data origin
+
+**[D]** At `1418c7c9d/1418c7e97` the ordinary allocation path validates 58h-stride entries. Private storage must have the 4e564441h signature, WORD +6 equal to one, nonzero DWORD +c, and matching supplied and embedded sizes of 24ah. There is an additional adapter predicate. Build 2467 accepts a much shorter minimum and can continue with defaults. Constructor `1418ca268–2b4` copies 84 bytes from full private data +ba to allocation +19c. Serializer `1418d5c48–c94` performs the reverse copy. Both the port's Create and Open can overwrite +ce with an inferred allocation size. Look for later writers before removing those overrides. The stock serializer separately modifies flags at +de and +10a.
+
+**[D]** The constructor uses bit 50 at +10 to select the QWORD at +116 or DWORD at +112. It also considers a wrapping 32-bit product of +10e and +6a. An override depends on allocation +94 bit 17. Build 2467 prioritizes a nonzero high value and falls back to several other fields. The constructor alone does not establish the final WDDM size or all smaller private-data routes.
+
+### C04 · queue registration and rollback
+
+**[D]** `14190942e` directly calls `14190d130`. Malformed private storage diagnoses C000000D inside the factory. The public result on a null factory return is **C000009A with a cleared handle**. The context slot at queue +dc0 is reserved under synchronization and stored one-based. The manager's nonzero ID at +70 is independent. `140e11660` must succeed and queue +40 must exist. Registration then visits `141907dc0`, `140e10b20` and `140df5b50`. Private fields +40, +48, +4c, +50, +54, +5c, +78, +7c, +84 and +a0 can change before a later failure invokes `140e12a50` and destruction. No restoration of those fields is evident. The port's slot and wrapper omit the manager, registration and private effects.
+
+### C09a / Y01–02 · offline revision checks
+
+**[E/V]** The revised root callback and the 621.01 instruction range above agree for 12,295 trials (12,294 distinct counts). This covers 0 through 4096, six boundary vectors and 8192 values generated as the low 32 bits of i × 9e3779b9h starting at zero. Compared the returned size, entry count, adapter-index sentinel 55aah and adjacent bytes on the emulator. This checks the arithmetic path only. The miniport tests for V1–3 now pass for the normal type-3 software state, source isolation and invalid requests. Windows execution on a GPU remains open.
+
+### 098 / 198 · intervening write found
+
+**[D]** Following beyond the constructor changed the conclusion. At `1418d09e8`, `1418d20e0` computes placement outputs. On the succeeding path `1418d0a00–a29` records the returned size at allocation +68, copies pitch +58 to +1ac, copies +68 to +1b0 and stores size minus one at +1b8. Thus full private +ca, +ce and +d6 are related outputs on this path. Do **not** merely preserve the input bytes. The same +68 supplies the full WDDM size. The separate serialized +112/+116 uses the low 32 bits of +60. Trace the branches that bypass this placement and downstream writes.
+
+**[D]** `1418d5260` clears the 58h-byte descriptor and publishes the allocation pointer at +38. +48 points to allocation +120 and +50 uses allocation +1f0 (initial default 78100000h). Build 2467 uses a fixed 78000000h and leaves the hint without an equivalent owner. Bits 26,21,27,16,28,29,30,22,23 of object +e8 and bits 59,10 of +d8 map to output flag bits 0,2,3,4,7,8,9,15,16 and 14,17 respectively before provider and capability overrides. The subresource predicate `1400a61e0` is allocation +d8 bit 51. The device condition `1400a97f0` reads +c0.
+
+### C04 · queue manager and cleanup
+
+**[D]** The final manager table at 140e9dfd0 selects `14193e400` and `14193e850`. Candidate generation happens before locking. A collision in the ordered DWORD list unlocks and retries. The queue requires a nonzero ID. Membership in the context and adapter is independent, with separate link fields +18 and +28, separate locks and count changes only on insertion. `140e12a50` can perform flagged cleanup even if the underlying object is absent. The deleting destructor calls `14190c700` before releasing storage. The port cannot model all of these obligations with one slot index.
+
+### First offline milestone · 2026-12-17 UTC
+
+**[V]** On 60999a7, the first 11 callback tests reproduced failures on both Linux and Windows. Splitting the three interrupt entry points and adding malformed-array cases brings the suite to 15 tests. [Callback contracts](tests/miniport/contracts.rs) exercise the actual kernel source without its entry point. Host pool, timing and spinlock primitives are test-only. Step 4 of [validation](tools/validate_all.ps1) now runs this target as well. The Windows run passed all six gates, 8 ABI, 115 core, 15 miniport and 7 PE self-tests. The callback checker matched 101 assignments. Largest measured kernel stack frame was 824 bytes.
+
+| Scope | Revised contract under test | Still open |
+|---|---|---|
+| C09a | Root byte count and entry-count writeback, including zero, 4 GiB round-up and wrap | Real VidMm call, binding and lifetime |
+| C01 / C02 / C04 / C05 / Y08 | Missing legacy inputs skip work with zero, virtual missing private storage returns C00000BB before reservations, failed queue construction clears output, incomplete queue submissions and null-queue signals fail before publication | Actual registration, packet conversion, submission and fence delivery. Wrong-adapter rejection is a defensive check. |
+| Y01–02 | V1 Boolean, V2/V3 zero enables, normal type-3 broadcast, per-source fan-out, invalid-source check, preservation of other reasons and aggregate enablement | Live topology, routing predicate, hardware registration, IRQ and vblank |
+| Y11–15 | Null-adapter query outputs preserved. Preempt and timeout wrappers can return zero without dispatch. Reset rejects missing inputs. | Real progress, reset and recovery. The tests neither execute work nor advance any fence. |
+| 198 | WDK x64 tail, missing list, unsupported index and missing or wrong-size private storage. Preflight protects against publishing a partial array. Flag bit 0 gates serialization. | Translation, valid openings, precise per-item failure order, rollback, private-data provenance and close. |
+
+All results here are offline. The VM still runs 2467. These checks do not establish valid-path parity or approve a hardware switch.

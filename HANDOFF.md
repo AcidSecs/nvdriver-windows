@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Offline callback contracts and root page table arithmetic · 2026-12-17 UTC
+
+Base `60999a7b91e63b30604db6ada2fbb8e8ceeead14`. The last live package remains 2467. No driver was installed for these tests. Keep Audiosrv stopped and disabled. Before changing the live configuration, record the validated revision, package hashes and bounded VM test here.
+
+- See [the implementation log](parity.md#8-implementation-and-validation-log) for stock 621.01 REA provenance, current contracts and gaps. The revised root sizing path agrees with offline emulation for 12,295 inputs. Validation passes 6/6 with a new [offline miniport suite](tests/miniport/contracts.rs) in step 4.
+- Continue with allocation creation, per-device opens and closes. In particular `1418d0a1f` is the intervening writer of size after placement. Follow `1418d20e0` before inferring any policy from the constructor. Callback translation and release at interface +120/+128 must run outside the state spinlock. Ensure successful acquisitions and persistent opening records have separate lifetimes.
+- Queue registration, direct fence construction, scheduler coverage, clock sampling, differential GPU communication and the four live games all remain open. No new benchmark or screenshot claim.
+
+---
+
 ## 2467 verified caller identity, clock and scheduler differences remain, 2026-12-16
 
 Base `68aa96389186f754a3fac9a6402b93789fcdc965` plus the local changes. RTX 5090 on the Windows VFIO guest, MTT 1920×1080 with VirtIO disabled. Audiosrv must remain stopped and disabled.
