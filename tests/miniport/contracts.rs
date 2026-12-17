@@ -27,6 +27,9 @@ fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
                     storage.assume_init()
                 };
                 unsafe { ctx.dispatch_mutex.init() };
+                // Most contracts exercise callbacks after negotiation. Tests of
+                // early queries explicitly start from an unselected model.
+                ctx.model = driver_settings::DeviceModel::existing(0x2600, 0x2600);
                 f(&mut ctx);
             })
             .unwrap()
@@ -3598,6 +3601,21 @@ fn describe_allocation_updates_exactly_seven_words_and_uses_owned_surface() {
                 0
             );
             assert_eq!((q.width, q.height, q.format), (0, height, expected));
+            if usage == 0x8015 {
+                for (adapter_version, provider_version, format) in
+                    [(0x2600, 0x2106, 31), (0x2106, 0x2200, 21)]
+                {
+                    ctx.model =
+                        driver_settings::DeviceModel::existing(adapter_version, provider_version);
+                    let adapter = from_mut(ctx).cast();
+                    assert_eq!(
+                        unsafe { dxgk_ddi_describe_allocation(adapter, from_mut(&mut q).cast()) },
+                        0
+                    );
+                    assert_eq!(q.format, format);
+                }
+                ctx.model = driver_settings::DeviceModel::existing(0x2600, 0x2600);
+            }
             assert_eq!(
                 (q.multisample_method, q.refresh_rate),
                 ([3, 0], [60000, den])
@@ -3753,4 +3771,74 @@ fn allocation_concurrent_opens_keep_unregistered_storage_until_last_close() {
         assert_eq!(ctx.allocations.count, 0);
         assert_eq!(workers_balance + crate::host::pool_balance(), 0);
     })
+}
+
+#[test]
+fn early_model_query_caches_the_actual_request_and_driver_caps_use_that_choice() {
+    with_adapter(|ctx| {
+        driver_settings::with_model(0x3200, || {
+            ctx.platform.os = crate::dma::policy::Windows {
+                major: 10,
+                minor: 0,
+                build: 26300,
+            };
+            ctx.physical_device_object = core::ptr::dangling_mut();
+            for (v, expected) in [
+                (None, 0x2000),
+                (Some(0u32), 0x1000),
+                (Some(0x6011), 0x2106),
+                (Some(0x11007), 0x2600),
+            ] {
+                ctx.model = driver_settings::DeviceModel::default();
+                let mut input = [0xafu8; 6];
+                input[1..5].copy_from_slice(&v.unwrap_or_default().to_le_bytes());
+                let mut output = [0xccu8; 6];
+                let mut q = DxgkArgQueryAdapterInfo {
+                    r#type: 29,
+                    _pad0: 0,
+                    input_data: if v.is_none() {
+                        null_mut()
+                    } else {
+                        input[1..].as_mut_ptr().cast()
+                    },
+                    input_data_size: 4,
+                    _pad1: 0,
+                    output_data: output[1..].as_mut_ptr().cast(),
+                    output_data_size: 3,
+                    flags: 0,
+                    h_kmd_process_handle: null_mut(),
+                };
+                let mut query = |q: &mut DxgkArgQueryAdapterInfo| unsafe {
+                    dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), q)
+                };
+                assert_eq!(query(&mut q), NtStatus::INVALID_PARAMETER.raw());
+                assert_eq!(output, [0xcc; 6]);
+                q.output_data_size = 4;
+                if v.is_some() {
+                    q.input_data_size = 3;
+                    assert_eq!(query(&mut q), NtStatus::INVALID_PARAMETER.raw());
+                    q.input_data_size = 4;
+                }
+                assert_eq!(query(&mut q), 0);
+                assert_eq!(allocation_word(&output, 1), expected);
+                input[1..5].copy_from_slice(&0x9006u32.to_le_bytes());
+                q.input_data = input[1..].as_mut_ptr().cast();
+                output[1..5].fill(0);
+                assert_eq!(query(&mut q), 0);
+                assert_eq!(allocation_word(&output, 1), expected);
+                assert_eq!((output[0], output[5]), (0xcc, 0xcc));
+                let mut caps = [0u8; 0x200];
+                q.r#type = 1;
+                q.output_data = caps.as_mut_ptr().cast();
+                q.output_data_size = caps.len() as u32;
+                assert_eq!(query(&mut q), 0);
+                assert_eq!(allocation_word(&caps, 0x150), expected);
+                assert_eq!(ctx.model.adapter(), expected);
+                assert_eq!(
+                    ctx.model.provider(),
+                    if expected == 0x1000 { 0 } else { expected }
+                );
+            }
+        });
+    });
 }

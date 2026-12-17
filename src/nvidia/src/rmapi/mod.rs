@@ -2036,16 +2036,20 @@ pub fn native_preemption(
     identity: ProbedIdentity,
     settings: crate::settings::PreemptionSettings,
 ) -> crate::scheduler::capabilities::Capabilities {
+    native_preemption_for_model(identity, settings, WDDM_VERSION)
+}
+
+/// 1418B35CD reads the adapter model, independent of the callback
+/// provider's model used for page descriptors.
+pub fn native_preemption_for_model(
+    identity: ProbedIdentity,
+    settings: crate::settings::PreemptionSettings,
+    model: u32,
+) -> crate::scheduler::capabilities::Capabilities {
     let mut caps = crate::scheduler::capabilities::Capabilities::default();
     if capabilities::gb202(Some(identity)) {
         caps.update_architecture(identity.boot_id.architecture);
-        caps.update(
-            settings,
-            WDDM_VERSION,
-            capabilities::bus_entry(0, 0),
-            false,
-            0,
-        );
+        caps.update(settings, model, capabilities::bus_entry(0, 0), false, 0);
     }
     caps
 }
@@ -2064,6 +2068,16 @@ pub fn fill_driver_caps(
     out: &mut [u8],
     caps: crate::scheduler::capabilities::Capabilities,
     type_one_flags: Option<u32>,
+) -> Result<(), NvStatus> {
+    fill_driver_caps_for_model(out, caps, type_one_flags, WDDM_VERSION)
+}
+
+/// 1419512AF. Report the same negotiated value as WDDMDEVICECAPS.
+pub fn fill_driver_caps_for_model(
+    out: &mut [u8],
+    caps: crate::scheduler::capabilities::Capabilities,
+    type_one_flags: Option<u32>,
+    model: u32,
 ) -> Result<(), NvStatus> {
     if out.len() < 0x154 {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -2090,8 +2104,8 @@ pub fn fill_driver_caps(
     out[0x048..0x04C].copy_from_slice(&crate::wddm_state::PAGING_NODE.to_le_bytes());
     // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 5
     out[0x04C..0x050].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
-    // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
-    out[0x150..0x154].copy_from_slice(&WDDM_VERSION.to_le_bytes());
+    // +0x150: WDDMVersion
+    out[0x150..0x154].copy_from_slice(&model.to_le_bytes());
     if out.len() >= 0x218 {
         // 141951702 checks both the capability and a live, mapped
         // role-1 descriptor. Missing descriptor => DMA boundary.

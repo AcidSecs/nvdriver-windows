@@ -1,11 +1,11 @@
-//! Read-only driver settings. All registry and version calls run in
-//! DriverEntry at PASSIVE_LEVEL. No key or DriverEntry pointer survives
-//! the call. Per-adapter copies are immutable after AddDevice.
-use crate::dma::policy::{Isolation, Models, Platform, Windows};
+//! Read-only access to global DriverEntry settings and the per-device
+//! DriverModel value. Registry calls require PASSIVE_LEVEL. Queries keep
+//! no key, PDO, borrowed string or DriverEntry pointer beyond the call.
+use crate::dma::policy::{Interface, Isolation, Models, Platform, Windows};
 use crate::nt::{
-    DriverObject, Handle, IoOpenDriverRegistryKey, ObjectAttributes, OsVersionInfoEx,
-    RtlGetVersion, UnicodeString, ZwClose, ZwOpenKey, ZwQueryValueKey, OBJ_CASE_INSENSITIVE,
-    OBJ_KERNEL_HANDLE,
+    DeviceObject, DriverObject, Handle, IoOpenDeviceRegistryKey, IoOpenDriverRegistryKey,
+    ObjectAttributes, OsVersionInfoEx, RtlGetVersion, UnicodeString, ZwClose, ZwOpenKey,
+    ZwQueryValueKey, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
 };
 use core::{
     mem::size_of,
@@ -58,67 +58,156 @@ impl DriverRegistry for Registry<'_> {
                     &mut key,
                 )
             },
-            DriverKey::Service => {
-                let mut path = *self.path;
-                if path.buffer.is_null() || path.length == 0 {
-                    return None;
-                }
-                let attrs = ObjectAttributes {
-                    length: size_of::<ObjectAttributes>() as u32,
-                    root_directory: null_mut(),
-                    object_name: &mut path,
-                    attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                    security_descriptor: null_mut(),
-                    security_quality_of_service: null_mut(),
-                };
-                unsafe { ZwOpenKey(&mut key, KEY_READ, &attrs) }
-            }
+            DriverKey::Service => unsafe { open_path(self.path, &mut key)? },
         };
         (status >= 0 && !key.is_null()).then_some(key)
     }
 
     #[inline(never)]
     fn query(&self, key: &Handle, name: &str) -> Option<Value> {
-        let mut buf = [0u16; 64];
-        let mut count = 0;
-        for c in name.encode_utf16() {
-            *buf.get_mut(count)? = c;
-            count += 1;
-        }
-        let len = (count * 2) as u16;
-        let name = UnicodeString {
-            length: len,
-            maximum_length: len,
-            buffer: buf.as_mut_ptr(),
-        };
-        let mut data = PartialValue::default();
-        let mut used = 0;
-        // 141959a60 uses a 20-byte partial value. The buffer and
-        // counted name stay live until ZwQueryValueKey returns.
-        let status = unsafe {
-            ZwQueryValueKey(
-                *key,
-                &name,
-                KEY_VALUE_PARTIAL_INFORMATION,
-                from_mut(&mut data).cast(),
-                size_of::<PartialValue>() as u32,
-                &mut used,
-            )
-        };
-        if status != 0 || !(16..=20).contains(&used) || data.len > used - 12 {
-            return None;
-        }
-        Some(Value {
-            kind: data.kind,
-            len: data.len,
-            bytes: data.data[..4].try_into().unwrap(),
-        })
+        // SAFETY: the registry walker supplies our successfully opened key.
+        unsafe { query_value(*key, name) }
     }
 
     fn close(&self, key: Handle) {
         // The caller transfers the single successful open here.
         unsafe { ZwClose(key) };
     }
+}
+
+unsafe fn open_path(path: &UnicodeString, key: &mut Handle) -> Option<i32> {
+    let mut path = *path;
+    if path.length == 0
+        || path.buffer.is_null()
+        || path.length > path.maximum_length
+        || path.length & 1 != 0
+    {
+        return None;
+    }
+    let attrs = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: null_mut(),
+        object_name: &mut path,
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        security_descriptor: null_mut(),
+        security_quality_of_service: null_mut(),
+    };
+    Some(unsafe { ZwOpenKey(key, KEY_READ, &attrs) })
+}
+
+#[inline(never)]
+unsafe fn query_value(key: Handle, name: &str) -> Option<Value> {
+    let mut buf = [0u16; 64];
+    let mut count = 0;
+    for c in name.encode_utf16() {
+        *buf.get_mut(count)? = c;
+        count += 1;
+    }
+    let len = (count * 2) as u16;
+    let name = UnicodeString {
+        length: len,
+        maximum_length: len,
+        buffer: buf.as_mut_ptr(),
+    };
+    let mut data = PartialValue::default();
+    let mut used = 0;
+    // 141959a60 uses a 20-byte partial value. The buffer and
+    // counted name stay live until ZwQueryValueKey returns.
+    let status = unsafe {
+        ZwQueryValueKey(
+            key,
+            &name,
+            KEY_VALUE_PARTIAL_INFORMATION,
+            from_mut(&mut data).cast(),
+            size_of::<PartialValue>() as u32,
+            &mut used,
+        )
+    };
+    if status != 0 || !(16..=20).contains(&used) || data.len > used - 12 {
+        return None;
+    }
+    Some(Value {
+        kind: data.kind,
+        len: data.len,
+        bytes: data.data[..4].try_into().unwrap(),
+    })
+}
+
+/// DriverModel is the only consumer of the mutable driver-wide choice.
+/// 141939D40 and 14193A623 publish to the same global. Each device
+/// retains its own adapter choice across subsequent StartDevice calls.
+#[derive(Default)]
+pub(super) struct DeviceModel {
+    adapter: AtomicU32,
+    provider: AtomicU32,
+}
+
+impl DeviceModel {
+    pub(super) fn adapter(&self) -> u32 {
+        self.adapter.load(Ordering::Acquire)
+    }
+
+    pub(super) fn provider(&self) -> u32 {
+        self.provider.load(Ordering::Acquire)
+    }
+
+    /// # Safety
+    /// Run at PASSIVE_LEVEL with adapter startup or query serialization.
+    /// The PDO and any supplied registry path must be live for this call.
+    /// No borrowed string or handle escapes the call.
+    #[inline(never)]
+    pub(super) unsafe fn select(
+        &self,
+        os: Windows,
+        pdo: *mut DeviceObject,
+        path: &UnicodeString,
+        version: u32,
+        start: bool,
+    ) -> u32 {
+        let interface = Interface(version);
+        let models = Models {
+            global: MODEL.load(Ordering::Acquire),
+            ..Models::default()
+        };
+        // Rebuilding the provider at StartDevice precedes the cached
+        // adapter check. An early query does not rebuild that provider.
+        let seed = if start {
+            interface.initial_model(models)
+        } else {
+            self.provider()
+        };
+        let chosen = interface.negotiate(models, seed, self.adapter(), || unsafe {
+            device_model(os, pdo, path)
+        });
+        self.provider.store(chosen.provider, Ordering::Release);
+        if chosen.publish {
+            self.adapter.store(chosen.adapter, Ordering::Release);
+            MODEL.store(chosen.adapter, Ordering::Release);
+        }
+        chosen.adapter
+    }
+}
+
+/// 14195C7C0, 141959590 and 141959F70. Ordinary unlinked device, before
+/// the optional external override service is initialized. A failed PDO
+/// lookup on newer systems never retries through the legacy path.
+unsafe fn device_model(os: Windows, pdo: *mut DeviceObject, path: &UnicodeString) -> Option<u32> {
+    let mut key = null_mut();
+    let status = if os.major >= 10 && os.build >= 25850 {
+        if pdo.is_null() {
+            return None;
+        }
+        const PLUGPLAY_REGKEY_DRIVER: u32 = 2;
+        unsafe { IoOpenDeviceRegistryKey(pdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ, &mut key) }
+    } else {
+        unsafe { open_path(path, &mut key)? }
+    };
+    if status < 0 || key.is_null() {
+        return None;
+    }
+    let value = unsafe { query_value(key, settings::DRIVER_MODEL) };
+    unsafe { ZwClose(key) };
+    value?.dword()
 }
 
 /// Called once with the non-null DriverEntry arguments before
@@ -188,6 +277,26 @@ pub(super) fn vpr_setting() -> u8 {
 }
 
 #[cfg(test)]
+impl DeviceModel {
+    pub(super) fn existing(adapter: u32, provider: u32) -> Self {
+        Self {
+            adapter: AtomicU32::new(adapter),
+            provider: AtomicU32::new(provider),
+        }
+    }
+}
+
+#[cfg(test)]
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub(super) fn with_model(value: u32, f: impl FnOnce()) {
+    let _lock = SETTINGS_LOCK.lock().unwrap();
+    let previous = MODEL.swap(value, Ordering::AcqRel);
+    f();
+    MODEL.store(previous, Ordering::Release);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::ffi::c_void;
@@ -216,6 +325,22 @@ mod tests {
         }
         unsafe {
             *out = 1usize as Handle;
+        }
+        0
+    }
+    #[unsafe(no_mangle)]
+    unsafe extern "system" fn IoOpenDeviceRegistryKey(
+        pdo: *mut DeviceObject,
+        ty: u32,
+        access: u32,
+        out: *mut Handle,
+    ) -> i32 {
+        event(7, access);
+        if pdo.is_null() || ty != 2 || access != KEY_READ || pdo as usize == 2 {
+            return -1;
+        }
+        unsafe {
+            *out = 3usize as Handle;
         }
         0
     }
@@ -293,6 +418,7 @@ mod tests {
 
     #[test]
     fn driver_entry_reads_the_low_byte_and_releases_both_handles() {
+        let _lock = SETTINGS_LOCK.lock().unwrap();
         let mut name = [65u16];
         let path = UnicodeString {
             length: 2,
@@ -354,6 +480,64 @@ mod tests {
                 ]);
             }
             assert_eq!(*s.borrow(), expected);
+        });
+    }
+
+    #[test]
+    fn device_key_and_legacy_path_are_exclusive_and_restart_preserves_the_adapter() {
+        with_model(0x3200, || {
+            let mut name = [65u16];
+            let path = UnicodeString {
+                length: 2,
+                maximum_length: 2,
+                buffer: name.as_mut_ptr(),
+            };
+            let os = Windows {
+                major: 10,
+                minor: 0,
+                build: 25850,
+            };
+            for (build, pdo, model, events) in [
+                (
+                    25849,
+                    1usize,
+                    0x2900,
+                    &[(2, KEY_READ), (3, 2), (6, 8), (4, 2)][..],
+                ),
+                (
+                    25850,
+                    1,
+                    0x2900,
+                    &[(7, KEY_READ), (3, 3), (6, 8), (4, 3)][..],
+                ),
+                (25850, 2, 0x3200, &[(7, KEY_READ)][..]),
+            ] {
+                MODEL.store(0x3200, Ordering::Release);
+                let m = DeviceModel::default();
+                let adapter = unsafe {
+                    m.select(
+                        Windows { build, ..os },
+                        pdo as *mut DeviceObject,
+                        &path,
+                        0x11007,
+                        true,
+                    )
+                };
+                assert_eq!(
+                    (adapter, m.adapter(), m.provider(), platform().models.global),
+                    (model, model, model, model)
+                );
+                EVENTS.with(|s| assert_eq!(s.take(), events));
+                // Another adapter can lower the global while this one is stopped.
+                MODEL.store(0x2106, Ordering::Release);
+                let restart =
+                    unsafe { m.select(os, pdo as *mut DeviceObject, &path, 0xb004, true) };
+                assert_eq!(
+                    (restart, m.adapter(), m.provider(), platform().models.global),
+                    (model, model, 0x2106, 0x2106)
+                );
+                EVENTS.with(|s| assert!(s.take().is_empty()));
+            }
         });
     }
 }

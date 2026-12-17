@@ -34,6 +34,7 @@ EXPORTS
     MmUnmapIoSpace
     ObfDereferenceObject
     RtlInitUnicodeString
+    IoOpenDeviceRegistryKey
     IoOpenDriverRegistryKey
     RtlGetVersion
     ZwOpenKey

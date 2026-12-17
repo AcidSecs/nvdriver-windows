@@ -521,6 +521,13 @@ unsafe extern "system" {
         key: *const u32,
     ) -> NtStatusRaw;
 
+    /// WDK wdm.h, PASSIVE_LEVEL in system thread context.
+    pub fn IoOpenDeviceRegistryKey(
+        pdo: *mut DeviceObject,
+        key_type: u32,
+        access: u32,
+        key: *mut Handle,
+    ) -> NtStatusRaw;
     pub fn IoOpenDriverRegistryKey(
         driver_object: *mut DriverObject,
         key_type: u32,

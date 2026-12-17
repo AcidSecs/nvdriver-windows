@@ -84,7 +84,7 @@ use nv_win_core::mmu::{
 };
 use nv_win_core::paging;
 use nv_win_core::rmapi::{
-    dispatch_escape, fill_driver_caps, fill_gpu_mmu_caps, fill_node_metadata,
+    dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
     fill_umdriver_private_with_inventory, RmServer,
 };
@@ -302,6 +302,7 @@ pub struct WddmAdapterContext {
     pub adapter_luid: u64,
     emulator: bool,
     platform: crate::dma::policy::Platform,
+    model: driver_settings::DeviceModel,
     vpr_setting: u8,
     preemption_settings: nv_win_core::settings::PreemptionSettings,
     preemption_caps: scheduler::capabilities::Capabilities,
@@ -1553,13 +1554,18 @@ const _: () = {
     assert!(offset_of!(DxgkArgSubmitCommandVirtual, node_ordinal) == 0x3c);
 };
 
+// The 621.01 negotiation table includes versions beyond the set of
+// DDIs registered by this miniport. Use the actual registration as the
+// upper bound until the higher-version contracts are implemented.
+const REGISTERED_INTERFACE: u32 = nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_6;
+
 impl DriverInitializationData {
     /// Initializes a zeroed NonPagedPool `DriverInitializationData` in-place (zero stack footprint).
     pub unsafe fn init_in_place(dst: *mut Self) {
         unsafe {
             core::ptr::write_bytes(dst, 0, 1);
             let table = &mut *dst;
-            table.version = nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_6;
+            table.version = REGISTERED_INTERFACE;
             table.dxgk_ddi_add_device = Some(dxgk_ddi_add_device);
             table.dxgk_ddi_start_device = Some(dxgk_ddi_start_device);
             table.dxgk_ddi_stop_device = Some(dxgk_ddi_stop_device);
@@ -1877,6 +1883,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.physical_device_object = physical_device_object;
         c.emulator = driver_settings::emulator();
         c.platform = driver_settings::platform();
+        c.model = driver_settings::DeviceModel::default();
         c.vpr_setting = driver_settings::vpr_setting();
         c.preemption_settings = driver_settings::preemption();
         c.dxgk_interface = DxgkInterface::empty();
@@ -2007,6 +2014,18 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     };
     ctx.bar0_map = mapped;
+    // 1418B4965 initializes the provider. 14193A623 then preserves
+    // the adapter choice if a type-29 query already published one.
+    // StartDevice owns the context exclusively at PASSIVE_LEVEL.
+    unsafe {
+        ctx.model.select(
+            ctx.platform.os,
+            ctx.physical_device_object,
+            &dev_info.device_registry_path,
+            ctx.dxgk_interface.version.min(REGISTERED_INTERFACE),
+            true,
+        );
+    }
 
     let identity = match ctx
         .adapter
@@ -2281,7 +2300,11 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     }
 
-    ctx.preemption_caps = nv_win_core::rmapi::native_preemption(identity, ctx.preemption_settings);
+    ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
+        identity,
+        ctx.preemption_settings,
+        ctx.model.adapter(),
+    );
     set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
     unsafe { start_hw_completion_poller(ctx) };
 
@@ -2995,7 +3018,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 // No verified mid-buffer role-1 descriptor in this topology.
-                match fill_driver_caps(out, ctx.preemption_caps, None) {
+                match fill_driver_caps_for_model(
+                    out,
+                    ctx.preemption_caps,
+                    None,
+                    ctx.model.adapter(),
+                ) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
@@ -3066,7 +3094,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 nodes: SCHEDULER_NODES,
                 paging: PAGING_NODE,
                 handle: ctx.dxgk_interface.device_handle as u64,
-                version: nv_win_core::rmapi::WDDM_VERSION,
+                version: ctx.model.adapter(),
                 vpr_setting: ctx.vpr_setting,
                 vpr_node: PAGING_NODE,
             };
@@ -3295,13 +3323,40 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             }
         }
         Some(QueryAdapterInfoType::WddmDeviceCaps) => {
-            if q.output_data.is_null() || q.output_data_size < 4 {
-                NtStatus::INVALID_PARAMETER.raw()
-            } else {
-                // Match DXGK_DRIVERCAPS.WDDMVersion (DXGKDDI_WDDMv2_6 = 0x2600).
-                unsafe { *q.output_data.cast::<u32>() = nv_win_core::rmapi::WDDM_VERSION };
-                NtStatus::SUCCESS.raw()
+            // 141952016. A missing input and an explicit zero have
+            // different defaults. Do not dereference short buffers.
+            if q.output_data.is_null()
+                || q.output_data_size < 4
+                || (!q.input_data.is_null() && q.input_data_size < 4)
+            {
+                return NtStatus::INVALID_PARAMETER.raw();
             }
+            let requested = if q.input_data.is_null() {
+                0x1052
+            } else {
+                unsafe { q.input_data.cast::<u32>().read_unaligned() }
+            };
+            let cached = ctx.model.adapter();
+            let selected = if cached != 0 {
+                cached
+            } else {
+                let Some(_guard) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+                    return NtStatus::UNSUCCESSFUL.raw();
+                };
+                // Before StartDevice the legacy device path has not
+                // been populated. The modern path uses the AddDevice PDO.
+                unsafe {
+                    ctx.model.select(
+                        ctx.platform.os,
+                        ctx.physical_device_object,
+                        &UnicodeString::empty(),
+                        requested.min(REGISTERED_INTERFACE),
+                        false,
+                    )
+                }
+            };
+            unsafe { q.output_data.cast::<u32>().write_unaligned(selected) };
+            NtStatus::SUCCESS.raw()
         }
         Some(QueryAdapterInfoType::GpupCaps) => {
             if q.output_data.is_null() || q.output_data_size < 4 {
@@ -3739,7 +3794,7 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let adapter = miniport_device_context.cast::<WddmAdapterContext>();
-    let version = nv_win_core::rmapi::WDDM_VERSION;
+    let version = unsafe { (*adapter).model.adapter() };
     let arg = unsafe { &mut *args };
     arg.h_kmd_process = core::ptr::null_mut();
     let os = arg.h_dxgk_process as u64;

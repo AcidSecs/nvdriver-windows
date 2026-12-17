@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · device model selection, 2026-12-17
+
+After 10c525b, early QAI 29 and StartDevice share a cached per-adapter choice. The independently initialized provider drives DescribeAllocation. DriverCaps, physical adapter caps, process admission and preemption now consume the adapter model. Traced PDO versus device-path policy. 5,400 startup emulations agree. Of 2,400 early cases, 190 differ above B004h until registration and dependent capabilities can be upgraded. Zero mismatches with the same interface bound. 146 release miniport tests on each OS and Windows 6/6, stack 952, LNK4216. No deployment.
+
+Next reproduce translated resource and path ownership including partial startup rollback, all groups, ports and long lists. Trace PCI ownership before changing any config access. Then connect DMA allocation, mapping and firmware lifetimes. See parity.md §8 and retain the 2472 crash investigation, cross-boot comparison, sweep and benchmark goals. No blind rebind.
+
+---
+
 ## W02 · ordered global setting reads, 2026-12-17
 
 Routing policy 5e1a361 is followed by the DriverEntry and AddDevice input change. Twelve global settings now follow the traced order, including the width retry, with results checked against 648 offline emulations. Adapter configuration has a single OS version record, used by the existing private capacity calculation as well. Windows 6/6, maximum frame 952, 144 release miniport cases on both hosts. Existing LNK4216. No new hardware work.

@@ -268,7 +268,7 @@ pub(super) unsafe fn describe(ctx: *mut WddmAdapterContext, arg: &mut DxgkArgDes
         let alternate = ((*a).input.flags & ((1 << 26) | (1 << 52)) != 0).then_some((*a).rows);
         (*a).metadata
             .surface
-            .describe(alternate, nv_win_core::rmapi::WDDM_VERSION)
+            .describe(alternate, (*ctx).model.provider())
     };
     arg.width = d.width;
     arg.height = d.height;
