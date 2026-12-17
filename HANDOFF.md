@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Stock default restored · boot 20261216-193513 guest time
+
+c5cd3d9f9fb29120044b165fd2d197af40bc1a3e completed the scheduler controls. Software boot 20261216-193401 had scheduling disabled, the same context sizes on affected rows and one fewer MiB local commit. The guest override has been removed, original absent state verified, dxdiag enabled again and all 24 indexed fields agree with the initial stock boot. No new alerts. Follow the 2469 procedure above for default controls and the 2469 comparison, with current signed packages and rollback identities unchanged. The 2468 preflight matched the RX descriptor. Do not conflate the fixed-size paging private record and the build-dependent context private allocation.
+
+---
+
 ## Stock scheduler control · boot 20261216-193218 guest time
 
 Continuing the [2469 procedure](#r620-transfer-and-matched-scheduler-controls--2026-12-17-utc) from 6a4fb2c296e8ea365622b0a9f750087edcb5d560. Active stock 621.01 hash matches. No alerts. Hardware scheduling enabled in dxdiag. The 2468 RX descriptor check passed. The indexed segment probe found the reversed order and a 1,467 MiB local capacity gap, recorded in parity.md. Proceed with stock default and temporary software scheduler controls, restore, then candidate. Guard guest settings and recheck health after each restart. The original override must be absent before creating the restore marker. If interrupted during the diagnostic, check the guest marker and the actual scheduling state before resuming.
