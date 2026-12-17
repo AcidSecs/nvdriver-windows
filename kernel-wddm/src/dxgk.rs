@@ -348,6 +348,8 @@ struct WddmDeviceWrapper {
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hContext` from `DxgkDdiCreateContext`.
 #[repr(C)]
 struct WddmContextWrapper {
+    device: usize,
+    factory: nv_win_core::wddm_state::context::Factory,
     policy: nv_win_core::wddm_state::context::Policy,
     adapter: *mut WddmAdapterContext,
     handle: u32,
@@ -4845,6 +4847,8 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     // SAFETY: one fresh allocation, published only after all fallible steps.
     unsafe {
         raw.cast::<WddmContextWrapper>().write(WddmContextWrapper {
+            device: h_device as usize,
+            factory: Factory::Ordinary,
             adapter: dev.adapter,
             handle,
             node_ordinal: arg.node_ordinal,
@@ -4997,7 +5001,7 @@ fn paging_result(arg: &DxgkArgBuildPagingBuffer, before: Pvoid, i: usize, valid:
 unsafe fn build_page_dma(
     ctx: &mut WddmAdapterContext,
     arg: &mut DxgkArgBuildPagingBuffer,
-    cmd: paging::Command,
+    cmd: Option<paging::Command>,
 ) -> Result<(), NtStatusRaw> {
     if arg.p_dma_buffer.is_null()
         || arg.p_dma_buffer_private_data.is_null()
@@ -5013,7 +5017,24 @@ unsafe fn build_page_dma(
         );
         return Err(NtStatus::INVALID_PARAMETER.raw());
     }
-    let cap = arg.dma_size.min(paging::DMA_SIZE) as usize;
+    // VidMm retains the system context and private block throughout the
+    // call. Context creation records the factory separately from class.
+    let Some(system) = (unsafe { arg.h_system_context.cast::<WddmContextWrapper>().as_ref() })
+    else {
+        return Err(NtStatus::INVALID_PARAMETER.raw());
+    };
+    if !core::ptr::eq(system.adapter, ctx) || system.physical_adapter != 0 {
+        return Err(NtStatus::INVALID_PARAMETER.raw());
+    }
+    let Some((_, paging_flags)) = nv_win_core::rmapi::context_descriptor(
+        nv_win_core::wddm_state::PAGING_NODE,
+        ctx.preemption_caps,
+    ) else {
+        return Err(NtStatus::NOT_SUPPORTED.raw());
+    };
+    let cap = arg
+        .dma_size
+        .min(paging::DMA_SIZE.saturating_sub(arg.dma_buffer_write_offset)) as usize;
     let cursor = arg.p_dma_buffer as usize;
     let dma = unsafe { core::slice::from_raw_parts_mut(arg.p_dma_buffer.cast::<u32>(), cap / 4) };
     let private = unsafe {
@@ -5027,10 +5048,21 @@ unsafe fn build_page_dma(
         private: arg.p_dma_buffer_private_data as usize,
         base: arg.dma_buffer_gpu_va,
     };
+    let mut packet = paging::builder::Packet {
+        device: system.device,
+        cursor,
+        offset: arg.dma_buffer_write_offset,
+        capacity: arg.dma_size,
+        engine: paging::builder::Engine {
+            member: system.physical_adapter,
+            virtual_context: system.factory == nv_win_core::wddm_state::context::Factory::Virtual,
+            paging_flags,
+            wide_signal: ctx.preemption_caps.wide_signal,
+        },
+    };
     let result = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.paging_batches
-            .append(id, arg.dma_buffer_write_offset, cmd, cursor, dma, private)
+        ctx.paging_batches.issue(id, &mut packet, cmd, dma, private)
     };
     let n = match result {
         Ok(n) => n,
@@ -5049,6 +5081,7 @@ unsafe fn build_page_dma(
     // Each supported request is atomic. If it does not fit, retry it
     // unchanged on the next buffer. Preserve the WDK private cursor.
     core::sync::atomic::fence(Ordering::Release);
+    arg.dma_size = packet.capacity;
     arg.p_dma_buffer = unsafe { arg.p_dma_buffer.cast::<u8>().add(n).cast() };
     Ok(())
 }
@@ -5114,7 +5147,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     bytes: total,
                     pattern: pat,
                 };
-                if let Err(e) = unsafe { build_page_dma(ctx, arg, cmd) } {
+                if let Err(e) = unsafe { build_page_dma(ctx, arg, Some(cmd)) } {
                     return e;
                 }
             }
@@ -5140,7 +5173,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     bytes: total,
                     direction: tv.transfer_direction,
                 };
-                if let Err(e) = unsafe { build_page_dma(ctx, arg, cmd) } {
+                if let Err(e) = unsafe { build_page_dma(ctx, arg, Some(cmd)) } {
                     return e;
                 }
             }
@@ -5161,6 +5194,10 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
         PagingOperation::NotifyResidency => {
+            // 1419977c0 starts the builder even on the CPU-only route.
+            if let Err(status) = unsafe { build_page_dma(ctx, arg, None) } {
+                return status;
+            }
             if let Err(status) = unsafe { allocation::notify(ctx, arg) } {
                 return status.raw();
             }
@@ -5170,7 +5207,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 dst: arg.payload[0],
                 value: arg.payload[1],
             };
-            if let Err(e) = unsafe { build_page_dma(ctx, arg, cmd) } {
+            if let Err(e) = unsafe { build_page_dma(ctx, arg, Some(cmd)) } {
                 return e;
             }
             paging_result(arg, before, 2, true);

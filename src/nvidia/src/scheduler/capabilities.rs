@@ -16,6 +16,8 @@ pub struct Capabilities {
     pub bits: u64,
     /// Bit 52h of the 96-bit bitmap. Set for architectures from 1b0h.
     pub architecture_1b0: bool,
+    /// C90, 64-bit value in 140e1ec40 semaphore releases.
+    pub wide_signal: bool,
     /// Bits 53h and 54h of the 96-bit bitmap.
     pub virtual_mid: bool,
     pub virtual_async: bool,
@@ -62,8 +64,9 @@ impl Capabilities {
         self.bits |= CONTEXT_TIMEOUT;
     }
 
-    /// 1418b3724..3742. Like the low bits, this is a set-only update.
-    pub fn update_architecture(&mut self, architecture: u32) {
+    /// 1418b2b2c..b51 and 1418b3724..3742. Both updates are set-only.
+    pub fn update_architecture(&mut self, architecture: u32, implementation: u32) {
+        self.wide_signal |= architecture > 0x170 || (architecture == 0x170 && implementation >= 2);
         self.architecture_1b0 |= architecture >= 0x1b0;
     }
 
@@ -129,10 +132,10 @@ mod tests {
         assert!(!c.virtual_mid && c.virtual_async);
         c.update(cfg, 0x2600, 8, true, 0);
         assert_eq!(c.bits, CONTEXT_TIMEOUT);
-        c.update_architecture(0x1af);
+        c.update_architecture(0x1af, 0);
         assert!(!c.architecture_1b0);
-        c.update_architecture(0x1b0);
-        c.update_architecture(0);
+        c.update_architecture(0x1b0, 0);
+        c.update_architecture(0, 0);
         assert!(c.architecture_1b0);
         c.virtual_response(0x4000);
         c.update(cfg, 0x2100, 8, true, 0x80);

@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 20:42 UTC · P511 · paging packet state
+
+- Base fa824da. BuildPagingBuffer now preserves per-call deltas and manager sequence, uses independent context and reservation inputs, honors both semaphore formats and checks continuation ownership before writing. Private memory contains no raw callback or mapping addresses. Two synthetic regressions, including three signals → 84 bytes → virtual submit → rejected missing-channel cleanup, pass. The existing queue fixtures now run their fills through Build.
+- 12,288 signal calls and 2,144 architecture-setter cases match the compared fields offline. Seven new core tests and 182 callbacks on Linux and Windows. Windows 6/6, 952 maximum frame and existing LNK4216. No install, GPU probe or causal assignment to the old crash.
+- Next follow class-zero paging from 140E3A550 through 140E405C0, 140E400C0, 140E50410 and 1419329AA. Distinguish issued/observed paging sequences, tracking tickets, actual hardware channel progress and OS fences. Do not signal a synthetic completion. Continue the Fill and Transfer work in §8 including the distinct null-allocation packet, 32 MiB transfer limit and option path. Preserve the 2472 stop until supported by evidence, and use only Eric's interactive desktop for Steam.
+
+---
+
 ## 2026-12-17 20:27 UTC · P510 · residency and descriptor ownership
 
 - Base 2320042. Replaced operation 15's unconditional resident flush for the bounded ordinary profile. Verified registration and eviction under a pinned backing and serialization of the retained address into a new Open destination. See parity.md §8 C10a for unsupported providers and differences. Never enable new notification flags on the strength of these tests.

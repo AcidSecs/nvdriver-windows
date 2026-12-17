@@ -174,6 +174,8 @@ fn non_vsync_does_not_alias_the_vsync_mask() {
 
 fn context(ctx: &mut WddmAdapterContext) -> WddmContextWrapper {
     WddmContextWrapper {
+        device: 1,
+        factory: nv_win_core::wddm_state::context::Factory::Ordinary,
         policy: nv_win_core::wddm_state::context::Policy {
             class: 1,
             primary_flags: 4,
@@ -1575,31 +1577,21 @@ fn enqueue_paging_fill(
 ) -> NtStatusRaw {
     // VFIO 2472 DdiSubmitCommandVirtual WDLOG has the shape below.
     // The original bytes were absent, so exercise a synthetic GB202 fill.
-    let mut words = [0u32; 512];
-    let id = paging::Identity {
-        context: from_mut(c) as usize,
-        private: private.as_mut_ptr() as usize,
-        base: 0x400000,
-    };
-    let size = ctx
-        .paging_batches
-        .append(
-            id,
-            0,
-            paging::Command::Fill {
-                dst: 0x1_0040_0000,
-                bytes: 4096,
-                pattern: 0,
-            },
-            4096,
-            &mut words,
-            private,
-        )
-        .unwrap();
+    let mut page = PagingBytes([0; 1024]);
+    let mut q = build_args(&mut page, private, c, 9);
+    let mut allocation_data = private_allocation([2; 3]);
+    let a = registered_surface(ctx, &mut allocation_data);
+    q.payload[0] = a as u64;
+    q.payload[2] = 4096;
+    q.payload[4] = 0x1_0040_0000;
+    let status = build_paging_callback(ctx, &mut q);
+    unsafe { release_allocation_record(ctx, a) };
+    assert_eq!(status, 0);
+    let size = q.p_dma_buffer as usize - page.0.as_ptr() as usize;
     assert_eq!(size, 84);
     let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
     a.h_context = from_mut(c).cast();
-    a.dma_buffer_virtual_address = id.base;
+    a.dma_buffer_virtual_address = q.dma_buffer_gpu_va;
     a.dma_buffer_size = size as u32;
     a.dma_buffer_private_data = private.as_mut_ptr().cast();
     a.dma_buffer_private_data_size = 0;
@@ -4360,7 +4352,7 @@ fn allocation_placement_uses_provider_instead_of_adapter_version() {
     });
 }
 
-fn residency_call(ctx: &mut WddmAdapterContext, q: &mut DxgkArgBuildPagingBuffer) -> i32 {
+fn build_paging_callback(ctx: &mut WddmAdapterContext, q: &mut DxgkArgBuildPagingBuffer) -> i32 {
     unsafe { dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(q).cast()) }
 }
 
@@ -4398,9 +4390,9 @@ fn residency_case(run: impl FnOnce(&mut WddmAdapterContext, &mut DxgkArgBuildPag
 fn residency_followup_consumes_pages_even_without_dma() {
     residency_case(|ctx, q| {
         q.multipass_offset = 6;
-        assert_eq!(residency_call(ctx, q), 0);
+        assert_eq!(build_paging_callback(ctx, q), 0);
         assert_eq!(q.multipass_offset, 11);
-        assert_eq!(residency_call(ctx, q), 0);
+        assert_eq!(build_paging_callback(ctx, q), 0);
         assert_eq!(q.multipass_offset, 11);
     });
 }
@@ -4425,13 +4417,13 @@ fn residency_registration_survives_eviction_in_reopened_descriptor() {
         q.payload[3] = 1;
         let p = q.p_dma_buffer;
         let capacity = q.dma_size;
-        let reg = residency_call(ctx, q);
+        let reg = build_paging_callback(ctx, q);
         let active = unsafe { allocation::registration(ctx, a) }.unwrap();
         let registered = reopened_address(ctx, a);
         let mid = q.multipass_offset;
         q.multipass_offset = 0;
         q.payload[3] = 0;
-        let release = residency_call(ctx, q);
+        let release = build_paging_callback(ctx, q);
         let evicted = reopened_address(ctx, a);
         let inactive = unsafe { allocation::registration(ctx, a) }.unwrap();
         assert_eq!(
@@ -4463,7 +4455,7 @@ fn residency_rejection_drops_lookup_pin_without_publishing_state() {
         q.multipass_offset = 1;
         q.payload[3] = 1;
         crate::host::set_irql(2);
-        let failed = residency_call(ctx, q);
+        let failed = build_paging_callback(ctx, q);
         crate::host::set_irql(0);
         assert_eq!(failed, NtStatus::UNSUCCESSFUL.raw());
         assert_eq!(unsafe { (*b).refs.count() }, 2);
@@ -4472,12 +4464,15 @@ fn residency_rejection_drops_lookup_pin_without_publishing_state() {
         let mut p = [[0; 0x24a]];
         let mut items = open_items(&mut p);
         assert_eq!(try_open(d, &mut items, 0, 0), 0);
-        assert_eq!(residency_call(ctx, q), NtStatus::NOT_SUPPORTED.raw());
+        assert_eq!(build_paging_callback(ctx, q), NtStatus::NOT_SUPPORTED.raw());
         assert_eq!(q.multipass_offset, 1);
         assert_eq!(unsafe { allocation::registration(ctx, a) }, Some(initial));
         assert_eq!(unsafe { (*b).refs.count() }, 3);
         unsafe { release_allocation_record(ctx, a) };
-        assert_eq!(residency_call(ctx, q), NtStatus::INVALID_PARAMETER.raw());
+        assert_eq!(
+            build_paging_callback(ctx, q),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
         assert_eq!(q.multipass_offset, 1);
         assert_eq!(unsafe { (*b).refs.count() }, 1);
         try_close(d, &[items[0].h_device_specific_allocation]);
@@ -4501,11 +4496,139 @@ fn residency_registration_rejects_foreign_context_before_lookup() {
             };
             other.physical_adapter = member;
             q.h_system_context = from_mut(&mut other).cast();
-            assert_eq!(residency_call(ctx, q), NtStatus::INVALID_PARAMETER.raw());
+            assert_eq!(
+                build_paging_callback(ctx, q),
+                NtStatus::INVALID_PARAMETER.raw()
+            );
             assert_eq!(q.multipass_offset, 0);
         }
         q.h_system_context = original;
-        assert_eq!(residency_call(ctx, q), 0);
+        assert_eq!(build_paging_callback(ctx, q), 0);
         assert_eq!(q.multipass_offset, 10);
     });
+}
+
+#[repr(align(4096))]
+struct PagingBytes([u32; 1024]);
+
+fn build_args(
+    dma: &mut PagingBytes,
+    data: &mut [u8; paging::PRIVATE_SIZE],
+    c: &mut WddmContextWrapper,
+    op: u32,
+) -> DxgkArgBuildPagingBuffer {
+    let mut q: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+    q.h_system_context = from_mut(c).cast();
+    q.p_dma_buffer = dma.0.as_mut_ptr().cast();
+    q.dma_size = 4096;
+    q.p_dma_buffer_private_data = data.as_mut_ptr().cast();
+    q.dma_buffer_private_data_size = data.len() as u32;
+    q.dma_buffer_gpu_va = 0x400000;
+    q.operation = op;
+    q
+}
+
+fn private_word(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+}
+
+#[test]
+fn paging_signals_cross_both_callbacks_with_zero_private_used() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        ctx.preemption_caps.update_architecture(0x1b0, 2);
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        c.policy.class = 0;
+        let mut page = PagingBytes([0; 1024]);
+        let mut data = [0xa5; paging::PRIVATE_SIZE];
+        let mut q = build_args(&mut page, &mut data, &mut c, 16);
+        let mut writes = [[0u32; 4]; 3];
+        for (i, write) in writes.iter_mut().enumerate() {
+            // VidMm supplies the same origin with a new cursor.
+            q.dma_buffer_write_offset = i as u32 * 28;
+            q.dma_size = 4096 - q.dma_buffer_write_offset;
+            q.payload[0] = 0x1_0040_0000 + 8 * i as u64;
+            q.payload[1] = 0x2_0000_0001 + i as u64;
+            assert_eq!(build_paging_callback(ctx, &mut q), 0);
+            assert_eq!(q.dma_size, 4096 - i as u32 * 28);
+            assert_eq!(
+                q.p_dma_buffer as usize - page.0.as_ptr() as usize,
+                (i + 1) * 28
+            );
+            assert_eq!(q.p_dma_buffer_private_data, data.as_mut_ptr().cast());
+            assert_eq!(q.dma_buffer_private_data_size, paging::PRIVATE_SIZE as u32);
+            *write = [4, 0xf0, 0x388, 0x39c].map(|at| private_word(&data, at));
+        }
+        let mut s: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+        s.h_context = q.h_system_context;
+        s.dma_buffer_virtual_address = q.dma_buffer_gpu_va;
+        s.dma_buffer_size = 84;
+        s.dma_buffer_private_data = q.p_dma_buffer_private_data;
+        s.flags = 1;
+        s.submission_fence_id = 49;
+        s.node_ordinal = 2;
+        let lane = gp_lane(2, 0).unwrap();
+        ctx.lanes[lane].submitted.store(48, Ordering::Release);
+        ctx.lanes[lane].completed.store(48, Ordering::Release);
+        let submit = unsafe {
+            dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), from_mut(&mut s).cast())
+        };
+        let record = ctx.d3d_q[0].pre_n;
+        let entries: [u64; 3] = ctx.d3d_q[0].pre_gp[..3].try_into().unwrap();
+        unsafe { service_deferred_submissions(ctx) };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(submit, 0);
+        assert_eq!(record, 3);
+        assert_eq!(entries, [0, 28, 56].map(|i| (7u64 << 42) | (0x400000 + i)));
+        assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 48);
+        assert!(trace.packets.is_empty());
+        assert_eq!(
+            writes,
+            [[28, 1, 0x4000, 1], [28, 2, 0x4000, 2], [28, 3, 0x4000, 3]]
+        );
+        for (i, words) in page.0[..21].chunks_exact(7).enumerate() {
+            assert_eq!(
+                words,
+                [
+                    0x20048090,
+                    1,
+                    0x400000 + 8 * i as u32,
+                    1 + i as u32,
+                    2,
+                    0x200180c0,
+                    0x0800004c
+                ]
+            );
+        }
+    })
+}
+
+#[test]
+fn paging_failed_first_signal_initializes_private_state_without_advancing_sequence() {
+    with_adapter(|ctx| {
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut page = PagingBytes([0xa5; 1024]);
+        let mut data = [0x5a; paging::PRIVATE_SIZE];
+        let mut q = build_args(&mut page, &mut data, &mut c, 16);
+        q.payload[0] = 0x800000;
+        q.payload[1] = 7;
+        let start = q.p_dma_buffer;
+        q.dma_size = 40;
+        assert_eq!(build_paging_callback(ctx, &mut q) as u32, 0xc01e0001);
+        assert_eq!(q.p_dma_buffer, start);
+        assert_eq!(page.0, [0xa5; 1024]);
+        assert_eq!(
+            [0, 4, 0x38, 0xf0, 0x388, 0x39c].map(|i| private_word(&data, i)),
+            [0, 0, 0x400000, 0, 0x4000, 1]
+        );
+        q.dma_size = 44;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(private_word(&data, 0x39c), 1);
+    })
 }

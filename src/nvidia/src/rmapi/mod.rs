@@ -2143,7 +2143,10 @@ pub fn native_preemption_for_model(
 ) -> crate::scheduler::capabilities::Capabilities {
     let mut caps = crate::scheduler::capabilities::Capabilities::default();
     if capabilities::gb202(Some(identity)) {
-        caps.update_architecture(identity.boot_id.architecture);
+        caps.update_architecture(
+            identity.boot_id.architecture,
+            identity.boot_id.implementation,
+        );
         caps.update(settings, model, capabilities::bus_entry(0, 0), false, 0);
     }
     caps
