@@ -4,6 +4,17 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Verified 2471 and matched game plan · 2026-12-17 UTC
+
+Installed verified source 3dcf212aeeda7f9e0f7cb72894f5c5d9259cab39, package 19bbe468bc513331fcd759d36cec7a07a0ab686b, SYS SHA-256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB, boot 20261216-215832. All checks under 100469d passed on 2471. Four quiet counter queries, eight implicit controls and fourteen explicit VA controls, object creation and teardown matched stock. Measured differences remain in [parity.md](parity.md), including 71 DxgKrnl event groups. Verified rollback 2470. Keep the host running, MTT 1920×1080, guest VFIO RTX 5090, console unlocked and Audiosrv disabled and stopped.
+
+- Guard the signed image, desktop, compositor, event log, dumps, kernel alerts and foreground game before and after runs. Stop each experiment on timeout, unexpected response or health alert and diagnose before proceeding. No recording during sign-in. A Steam session is required for Wobbly Life.
+- Run Cyberpunk 2077 2.51 built-in benchmark with unchanged High configuration SHA-256 80C95F0DDD581E75897242A4D3A8FA8CF84E17591A01D53FF60C4D725F5D7498. Bound each launch to 240 s. Check the new summary, all visual controls, resolution, clamp and VSync every time. Separate in-world capture and timing runs. Collect three clean repeats and examine frame pacing with bounded PresentMon. Do not use loading frames.
+- For Togges D3D12, Untitled Goose Game and Wobbly Life D3D11, inspect launch and settings before each timed scene. Preserve existing saves and avoid destructive menu choices. Use matching in-world viewpoints, natural title settings and no graphics DLL or executable changes. Bound UI calls to 90 s, sessions to 540 s, three 15 s PresentMon samples per scene. Reject capped, occluded, paused or inconsistent cases. Verify screenshots, sync interval and process identity. Keep diagnostic runs, mock data and confirmed uncapped scores separate.
+- Investigate performance through the actual stock domain and power providers, GPU workload counters and matched submission evidence. Treat synthetic telemetry as unavailable for measurement. Do not count unverified card state as a result.
+
+---
+
 ## 2471 verification · 2026-12-17 UTC
 
 Validated RM, allocation, envelope and recovery source 3dcf212aeeda7f9e0f7cb72894f5c5d9259cab39. Package revision 19bbe468bc513331fcd759d36cec7a07a0ab686b. Stock 32.0.16.2101 running from boot 20261216-204247 with default hardware scheduling, SYS SHA-256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Signed fallback 2470 from 1698f23681361e1ec099e2813536067ba80aef4f, SYS EA30F6F02E1C21DEE60411051541DD897E83183AD09328D899F5BA56C0BB7046. No stock scheduling override.
