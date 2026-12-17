@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 18:52 UTC · CPU page-table update milestone after d94f3aa
+
+Read goal-prompt.md, AGENTS.md, parity.md §8 and perf/perf.md. The WDDM CPU writer now consumes progress and both banks, handles validity/zero precedence and GB202 attributes and protects the private fourth level. 3,840 no-allocation callbacks and 6,000 supplied-state traces match. The latter are offline and do not cover the production placement producer. 174 release callbacks on host and Windows, 9 added core tests, all Windows gates pass, stack 952 with LNK4216. Host evidence in mission/{orpage506,fx506,alloc506}.py, a506.rs, rerun506 and guest REA reports through window534 / b1534. Two defensive differences reject unimplemented GPU modes and unsupported large batches before writes.
+
+Next connect real B1 allocation state from 14015D260 / 140554D80 to the CPU writer. Follow 140307480, 1406E31F0, V1B8 and descriptor lifetime. Trace role-2 device info 224FCh/22800h onward to live class filtering. Continue GPU-ordered updates, root replacement, 2472 and recovery, W02 readiness and the broad sweep. No package installed. Keep the previous crash constraints and validation rules. The last guest console check showed only nvrdptest, use Eric's interactive session for games. No benchmark or TDR clearance here.
+
+---
+
 ## Identity / W02 · physical instance versus device membership
 
 Based on d1f8eae. The active-device mask now comes from device membership. The Windows path keeps an E0h nonpaged owner across probe, attachment and release, and withdraws it on early failure. With an allocation failure the port propagates 51h without publishing. See parity §8 for the deliberate safety difference. Synthetic 8,960 five-query snapshots and 8,192 paired ID-information replies match stock. P504 still matches. 171 release miniport tests on the host and guest. Six Windows validation gates passed. No hardware run.

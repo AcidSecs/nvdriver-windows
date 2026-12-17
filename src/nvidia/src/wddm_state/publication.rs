@@ -92,6 +92,7 @@ pub(super) struct Registration {
     ranges: ProcessRanges,
     handles: u32,
     listed: bool,
+    system: bool,
     pins: u32,
 }
 impl Registration {
@@ -101,6 +102,7 @@ impl Registration {
         ranges: ProcessRanges::new(0),
         handles: 0,
         listed: false,
+        system: false,
         pins: 0,
     };
 }
@@ -186,6 +188,7 @@ impl WddmState {
             token,
             dxgk,
             ranges: ProcessRanges::new((flags & 3) as u8),
+            system: flags & 1 != 0,
             ..Registration::EMPTY
         };
         self.pin_process(index, flags & 1 != 0)
@@ -229,6 +232,16 @@ impl WddmState {
             .find_map(|(r, p)| {
                 (r.token == token && r.handles != 0 && p.in_use).then_some(p.process_handle)
             })
+    }
+
+    /// 14191cb90 copies SYSTEM into the process at +20 bit 0. A
+    /// concurrent second system registration need not occupy the cache.
+    pub fn system_mapping(&self, token: usize) -> bool {
+        token != 0
+            && self
+                .registration
+                .iter()
+                .any(|r| r.token == token && r.handles != 0 && r.system)
     }
 
     pub fn process_ranges(&self, handle: u32) -> Option<ProcessRanges> {

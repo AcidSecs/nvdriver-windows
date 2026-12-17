@@ -1,0 +1,141 @@
+//! CPU-virtual UpdatePageTable. Keep Windows pointer handling here and
+//! hardware encoding in the OS-independent core.
+use super::*;
+use nv_win_core::mmu::update::{Entry, Error, Level, Policy, Segment, Tables, Update};
+
+struct CpuTable<'a> {
+    request: &'a DxgkBuildPagingUpdatePageTable,
+    dst: *mut u64,
+    ctx: &'a WddmAdapterContext,
+}
+
+impl Tables for CpuTable<'_> {
+    fn source(&self, secondary: bool, index: u32) -> Entry {
+        let ptr = if secondary {
+            // Our current 47-bit four-level profile advertises a 4 KiB
+            // source only. A missing 64 KiB bank is inactive in this layout.
+            if self.request.p_page_table_entries_64kb.is_null() {
+                return Entry::default();
+            }
+            self.request.p_page_table_entries_64kb
+        } else {
+            self.request.p_page_table_entries
+        };
+        // SAFETY: Windows supplies a DXGK_PTE per source entry, or only
+        // entry zero when Repeat is set. The writer bounds the index.
+        unsafe { ptr.add(index as usize).read() }
+    }
+
+    fn segment(&self, id: u32) -> Segment {
+        // Same two roles and GPU base addresses as fill_segment_descriptor4.
+        // BAR1's CPU translated resource is not a GPU page-table base.
+        Segment::resolve(
+            id,
+            segments::COUNT,
+            15,
+            u32::from(id == segments::APERTURE),
+            0,
+        )
+    }
+
+    fn load(&self, word: usize) -> u64 {
+        // SAFETY: only called on an entry already emitted into this table.
+        unsafe { self.dst.add(word).read_volatile() }
+    }
+
+    fn store(&mut self, word: usize, value: u64) {
+        // Keep the private mapping and its lock scope while this adapter
+        // still uses a single hardware page as its level-three root.
+        if self.request.page_table_level == 3 && word == crate::hw_exec::KMD_PD2_INDEX {
+            // SAFETY: this CPU table must be resident throughout the DDI.
+            let root = unsafe { MmGetPhysicalAddress(self.dst.cast()) };
+            let _guard = unsafe { self.ctx.state_lock.lock_raise_to_dpc() };
+            let bound = self
+                .ctx
+                .wddm_state
+                .private_root_entry(root)
+                .unwrap_or(value);
+            unsafe { self.dst.add(word).write_volatile(bound) };
+        } else {
+            // SAFETY: the writer validates word capacity against the published
+            // level geometry before issuing any write.
+            unsafe { self.dst.add(word).write_volatile(value) };
+        }
+    }
+
+    fn track(&mut self, _address: u64, _bytes: u64) {
+        // 14199b600 requires adapter +1A50 bit 4 and a resident range
+        // bitmap. This adapter has no such bitmap enabled.
+    }
+}
+
+/// Called with the WDK BuildPagingBuffer update union live. No stored
+/// pointer survives this call. Do not acknowledge GPU modes on this path.
+pub(super) unsafe fn apply(
+    ctx: &WddmAdapterContext,
+    arg: &mut DxgkArgBuildPagingBuffer,
+) -> Result<(), NtStatus> {
+    let u = unsafe {
+        &*arg
+            .payload
+            .as_ptr()
+            .cast::<DxgkBuildPagingUpdatePageTable>()
+    };
+    let level = match u.page_table_level {
+        0 => Level::Leaf,
+        1 => Level::Middle,
+        2 | 3 => Level::Upper,
+        _ => return Err(NtStatus::INVALID_PARAMETER),
+    };
+    if u.update_mode != 0 {
+        return Err(NtStatus::NOT_SUPPORTED);
+    }
+    if arg.multipass_offset >= u.num_page_table_entries {
+        return Ok(());
+    }
+    let dst = u.page_table_address_lo as *mut u64;
+    if dst.is_null()
+        || !dst.is_aligned()
+        || u.p_page_table_entries.is_null()
+        || !u.p_page_table_entries.is_aligned()
+        || (level == Level::Middle && !u.p_page_table_entries_64kb.is_aligned())
+    {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let system = if u.h_process.is_null() {
+        false
+    } else {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.system_mapping(u.h_process as usize)
+    };
+    let request = Update {
+        level,
+        start: u.start_index,
+        count: u.num_page_table_entries,
+        progress: arg.multipass_offset,
+        flags: u.flags,
+        protection: u.driver_protection,
+        allocation_offset: u.allocation_offset_in_bytes,
+        first_va: u.first_pte_virtual_address,
+    };
+    let mut tables = CpuTable {
+        request: u,
+        dst,
+        ctx,
+    };
+    let policy = Policy {
+        system,
+        ..Policy::default()
+    };
+    // fill_page_table_level_desc currently publishes 4096 bytes for every
+    // level. The 44-bit OS root spans multiple hardware pages on stock.
+    let result = request
+        .write(&mut tables, 4096 / size_of::<u64>(), policy, None)
+        .map_err(|e| match e {
+            Error::Bounds => NtStatus::INVALID_PARAMETER,
+            Error::MissingAllocation => NtStatus::NOT_SUPPORTED,
+        })?;
+    core::sync::atomic::fence(Ordering::SeqCst);
+    arg.multipass_offset = result.progress;
+    Ok(())
+}

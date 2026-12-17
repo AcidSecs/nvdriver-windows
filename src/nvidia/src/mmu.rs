@@ -5,6 +5,7 @@
 
 pub mod process;
 pub mod root;
+pub mod update;
 pub mod wddm;
 
 use crate::gpu::chip_arch::ArchFamily;

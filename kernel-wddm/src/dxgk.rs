@@ -5,6 +5,8 @@
 
 #[path = "dxgk/allocation.rs"]
 mod allocation;
+#[path = "dxgk/page_table.rs"]
+mod page_table;
 
 #[path = "cpu_sample.rs"]
 mod cpu_sample;
@@ -82,10 +84,7 @@ use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::process::{Reservation, ReservationPolicy};
-use nv_win_core::mmu::{
-    encode_dual_pde0_v3, encode_pde_v3, encode_pte_v3_with_kind, Aperture, Protection, Pte,
-    V3_PDE_INVALID,
-};
+use nv_win_core::mmu::{update::Entry as DxgkPte, Aperture};
 use nv_win_core::paging;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
@@ -804,14 +803,6 @@ pub struct DxgkArgDescribeAllocation {
     pub private_driver_format_attribute: u32,
     pub flags: u32,
     pub rotation: u32,
-}
-
-/// Exact x64 WDK `DXGK_PTE` (`0x10` B, `PageAddress` is byte-addressed PA/segment offset).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DxgkPte {
-    pub flags: u64,
-    pub page_address: u64,
 }
 
 /// Exact x64 WDK `DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE` (`0x68` B, starts at `+0x28` of `DXGKARG_BUILDPAGINGBUFFER`).
@@ -5081,123 +5072,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     };
     match operation {
         PagingOperation::UpdatePageTable => {
-            // DXGK_OPERATION_UPDATE_PAGE_TABLE: write native Blackwell Ver3 PDEs/dual-PDE0s/PTEs.
-            let upd = unsafe {
-                &*(arg
-                    .payload
-                    .as_ptr()
-                    .cast::<DxgkBuildPagingUpdatePageTable>())
-            };
-            let pt_cpu = upd.page_table_address_lo as *mut u8;
-            let repeat = (upd.flags & 1) != 0;
-            if upd.update_mode == 0 && !pt_cpu.is_null() && !upd.p_page_table_entries.is_null() {
-                let count = upd.num_page_table_entries as usize;
-                let start = upd.start_index as usize;
-                let mut i = 0usize;
-                while i < count {
-                    let src = unsafe { *upd.p_page_table_entries.add(if repeat { 0 } else { i }) };
-                    let zero_pte = (src.flags & 2) != 0;
-                    let valid = (src.flags & 1) != 0 && !zero_pte;
-                    // Only the local range is GPU L2 cached. Both
-                    // implicit and aperture PFNs require CPU coherency.
-                    let seg = ((src.flags >> 5) & 0x1f) as u32;
-                    let ap = segments::gmmu_aperture(seg);
-                    let cached = ap == Aperture::Video;
-                    let ro = (src.flags & 8) != 0;
-                    let pa = src.page_address << 12;
-                    let idx = start + i;
-                    // Exact Blackwell GMMU Ver3 sparse/zero encodings (gh100/gb100 dev_mmu.h):
-                    // - PTE sparse: VALID=0, PCF=NV_MMU_VER3_PTE_PCF_SPARSE (1 << 3 = 0x08)
-                    // - PDE sparse: IS_PTE=0, APERTURE=0, PCF=SPARSE_ATS_NOT_ALLOWED (3 << 3 = 0x18)
-                    const V3_PTE_SPARSE: u64 = 0x08;
-                    const V3_PDE_SPARSE: u64 = 0x18;
-                    match upd.page_table_level {
-                        0 if idx < 512 => {
-                            let val = if valid {
-                                encode_pte_v3_with_kind(
-                                    Pte {
-                                        address: pa,
-                                        aperture: ap,
-                                        protection: if ro {
-                                            Protection::ReadOnly
-                                        } else {
-                                            Protection::ReadWriteAtomic
-                                        },
-                                        cached,
-                                        access_counters_disabled: true,
-                                    },
-                                    6, // NV_MMU_PTE_KIND_GENERIC_MEMORY (required on GB202 VID_MEM)
-                                )
-                                .unwrap_or(0)
-                            } else if zero_pte {
-                                V3_PTE_SPARSE
-                            } else {
-                                0
-                            };
-                            unsafe {
-                                core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
-                            };
-                        }
-                        1 if idx < 256 => {
-                            let [lo, hi] = if valid {
-                                encode_dual_pde0_v3(None, Some((pa, ap, !cached)))
-                                    .unwrap_or([V3_PDE_INVALID, V3_PDE_INVALID])
-                            } else if zero_pte {
-                                [V3_PDE_SPARSE, V3_PDE_SPARSE]
-                            } else {
-                                [V3_PDE_INVALID, V3_PDE_INVALID]
-                            };
-                            unsafe {
-                                let dst = pt_cpu.cast::<u64>().add(idx * 2);
-                                core::ptr::write_volatile(dst, lo);
-                                core::ptr::write_volatile(dst.add(1), hi);
-                            }
-                        }
-                        2 | 3 if idx < 512 => {
-                            if upd.page_table_level == 3 && idx == crate::hw_exec::KMD_PD2_INDEX {
-                                let root = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
-                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                if let Some(pde) = ctx.wddm_state.private_root_entry(root) {
-                                    unsafe {
-                                        core::ptr::write_volatile(
-                                            pt_cpu.cast::<u64>().add(idx),
-                                            pde,
-                                        )
-                                    };
-                                    i += 1;
-                                    continue;
-                                }
-                                // VidMm initializes the whole PD2 before SetRoot.
-                                // Complete the store under the publication lock.
-                                let val = if valid {
-                                    encode_pde_v3(pa, ap, !cached).unwrap_or(V3_PDE_INVALID)
-                                } else if zero_pte {
-                                    V3_PDE_SPARSE
-                                } else {
-                                    V3_PDE_INVALID
-                                };
-                                unsafe {
-                                    core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
-                                };
-                                i += 1;
-                                continue;
-                            }
-                            let val = if valid {
-                                encode_pde_v3(pa, ap, !cached).unwrap_or(V3_PDE_INVALID)
-                            } else if zero_pte {
-                                V3_PDE_SPARSE
-                            } else {
-                                V3_PDE_INVALID
-                            };
-                            unsafe {
-                                core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
-                            };
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                core::sync::atomic::fence(Ordering::SeqCst);
+            if let Err(status) = unsafe { page_table::apply(ctx, arg) } {
+                return status.raw();
             }
         }
         PagingOperation::FlushTlb => {

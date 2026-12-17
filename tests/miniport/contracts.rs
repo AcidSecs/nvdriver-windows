@@ -506,39 +506,157 @@ fn descriptor_writes_preserve_caller_flags_and_unused_fields() {
 #[test]
 fn paging_table_levels_use_the_provider_roles_and_keep_implicit_system_memory() {
     with_adapter(|ctx| {
-        let entries = [0u64, 1, 2].map(|id| DxgkPte {
-            flags: 1 | (id << 5),
-            page_address: 0x820,
-        });
-        for level in [0, 1, 2, 3] {
-            let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 8];
-            let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
-            arg.operation = 11;
+        for (id, leaf, parent) in [(0, 0x60f, 0x1e), (1, 0x60f, 0x1e), (2, 0x601, 0x12)] {
+            let entries = [DxgkPte {
+                flags: 1 | (id << 5),
+                page_address: 0x820,
+            }; 3];
+            for level in [0, 1, 2, 3] {
+                let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 8];
+                let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+                arg.operation = 11;
+                let u = unsafe {
+                    &mut *arg
+                        .payload
+                        .as_mut_ptr()
+                        .cast::<DxgkBuildPagingUpdatePageTable>()
+                };
+                u.page_table_level = level;
+                u.page_table_address_lo = out.as_mut_ptr() as u64;
+                u.p_page_table_entries = entries.as_ptr();
+                u.num_page_table_entries = 3;
+                assert_eq!(
+                    unsafe {
+                        dxgk_ddi_build_paging_buffer(
+                            from_mut(ctx).cast(),
+                            from_mut(&mut arg).cast(),
+                        )
+                    },
+                    0
+                );
+                let bits = if level == 0 { leaf } else { parent };
+                assert_eq!(arg.multipass_offset, 3);
+                for i in 0..3 {
+                    let index = if level == 1 { 2 * i + 1 } else { i };
+                    assert_eq!(out[index], 0x820000 | bits, "level {level} segment {id}");
+                    if level == 1 {
+                        assert_eq!(out[index - 1], 0x10);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn paging_progress_is_a_logical_entry_count_and_complete_reentry_touches_nothing() {
+    with_adapter(|ctx| {
+        let primary = [DxgkPte {
+            flags: 3,
+            page_address: 0,
+        }];
+        let secondary = [DxgkPte {
+            flags: 0x41,
+            page_address: 0x124,
+        }];
+        let mut words = [0x55u64; 12];
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 11;
+        arg.multipass_offset = 1;
+        let u = unsafe {
+            &mut *arg
+                .payload
+                .as_mut_ptr()
+                .cast::<DxgkBuildPagingUpdatePageTable>()
+        };
+        u.page_table_level = 1;
+        u.flags = 1;
+        u.start_index = 2;
+        u.num_page_table_entries = 3;
+        u.p_page_table_entries = primary.as_ptr();
+        u.p_page_table_entries_64kb = secondary.as_ptr();
+        u.page_table_address_lo = words.as_mut_ptr() as u64;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            0
+        );
+        assert_eq!(arg.multipass_offset, 3);
+        assert_eq!(
+            words,
+            [0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 8, 0, 8, 0, 0x55, 0x55]
+        );
+        words.fill(0x44);
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            0
+        );
+        assert_eq!(words, [0x44; 12]);
+    });
+}
+
+#[test]
+fn paging_declines_an_unimplemented_gpu_update_before_reporting_progress() {
+    with_adapter(|ctx| {
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 11;
+        for mode in [1, 2] {
             let u = unsafe {
                 &mut *arg
                     .payload
                     .as_mut_ptr()
                     .cast::<DxgkBuildPagingUpdatePageTable>()
             };
-            u.page_table_level = level;
-            u.page_table_address_lo = out.as_mut_ptr() as u64;
-            u.p_page_table_entries = entries.as_ptr();
-            u.num_page_table_entries = 3;
+            u.update_mode = mode;
+            u.num_page_table_entries = 2;
             assert_eq!(
                 unsafe {
                     dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
                 },
-                0
+                NtStatus::NOT_SUPPORTED.raw()
             );
-            let low = match level {
-                0 => [0x68d, 0x68d, 0x681],
-                _ => [0x1c, 0x1c, 0x12],
-            };
-            for (i, bits) in low.into_iter().enumerate() {
-                let index = if level == 1 { 2 * i + 1 } else { i };
-                assert_eq!(out[index], 0x820000 | bits, "level {level} segment {i}");
-            }
+            assert_eq!(arg.multipass_offset, 0);
         }
+    });
+}
+
+#[test]
+fn paging_missing_large_allocation_rejects_before_updating_either_bank() {
+    with_adapter(|ctx| {
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 11;
+        let primary = [
+            DxgkPte {
+                flags: 0x41,
+                page_address: 0x100,
+            },
+            DxgkPte {
+                flags: 0x441,
+                page_address: 0x400,
+            },
+        ];
+        let mut words = [0x44u64; 4];
+        let u = unsafe {
+            &mut *arg
+                .payload
+                .as_mut_ptr()
+                .cast::<DxgkBuildPagingUpdatePageTable>()
+        };
+        u.page_table_level = 1;
+        u.p_page_table_entries = primary.as_ptr();
+        u.page_table_address_lo = words.as_mut_ptr() as u64;
+        u.num_page_table_entries = 2;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            NtStatus::NOT_SUPPORTED.raw()
+        );
+        assert_eq!(arg.multipass_offset, 0);
+        assert_eq!(words, [0x44; 4]);
     });
 }
 
