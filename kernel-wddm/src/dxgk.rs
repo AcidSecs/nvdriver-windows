@@ -15,6 +15,8 @@ use crate::admin::{
 };
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[path = "boot_registry.rs"]
+pub mod boot_registry;
 #[path = "driver_settings.rs"]
 mod driver_settings;
 
@@ -1815,6 +1817,9 @@ pub unsafe fn initialize_miniport_driver(
     if !driver_object.is_null() && !registry_path.is_null() {
         unsafe {
             driver_settings::init(driver_object, &*registry_path);
+            if let Err(status) = boot_registry::publish(driver_object, &*registry_path) {
+                return status;
+            }
         }
     }
     let raw = unsafe {
@@ -1825,6 +1830,7 @@ pub unsafe fn initialize_miniport_driver(
         )
     };
     if raw.is_null() {
+        unsafe { boot_registry::unpublish() };
         return NtStatus::INSUFFICIENT_RESOURCES;
     }
 
@@ -1854,6 +1860,8 @@ pub unsafe fn initialize_miniport_driver(
     if status.is_success() {
         let hook_st = unsafe { hook_major_functions(driver_object) };
         klog::record(b"HookMJ", u64::from(hook_st.raw() as u32), 0, 0, 0);
+    } else {
+        unsafe { boot_registry::unpublish() };
     }
     status
 }
@@ -2928,6 +2936,7 @@ unsafe extern "system" fn dxgk_ddi_unload() {
     klog::record(b"Unload", 0, 0, 0, 0);
     unsafe { klog::flush_to_file() };
     unsafe { destroy_admin_device() };
+    unsafe { boot_registry::unpublish() };
 }
 
 /// Caller provides the header and, for the second pass, NbSegment

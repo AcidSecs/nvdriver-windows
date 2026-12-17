@@ -40,6 +40,8 @@ EXPORTS
     IoOpenDriverRegistryKey
     RtlGetVersion
     ZwOpenKey
+    ZwQueryKey
+    ZwEnumerateValueKey
     ZwQueryValueKey
     ZwClose
     ZwCreateFile

@@ -22,7 +22,7 @@ static ISOLATION: AtomicU8 = AtomicU8::new(1);
 static BUILD: AtomicU32 = AtomicU32::new(0);
 static PREEMPTION: AtomicU8 = AtomicU8::new(0);
 static VPR_SETTING: AtomicU8 = AtomicU8::new(0);
-const KEY_READ: u32 = 0x20019;
+pub(super) const KEY_READ: u32 = 0x20019;
 const DRIVER_REG_KEY_PARAMETERS: u32 = 0;
 const KEY_VALUE_PARTIAL_INFORMATION: u32 = 2;
 
@@ -76,6 +76,16 @@ impl DriverRegistry for Registry<'_> {
 }
 
 unsafe fn open_path(path: &UnicodeString, key: &mut Handle) -> Option<i32> {
+    unsafe { open_name(path, null_mut(), KEY_READ, key) }
+}
+
+/// PASSIVE_LEVEL. Caller holds the backing name and optional root handle.
+pub(super) unsafe fn open_name(
+    path: &UnicodeString,
+    root: Handle,
+    access: u32,
+    key: &mut Handle,
+) -> Option<i32> {
     let mut path = *path;
     if path.length == 0
         || path.buffer.is_null()
@@ -86,13 +96,13 @@ unsafe fn open_path(path: &UnicodeString, key: &mut Handle) -> Option<i32> {
     }
     let attrs = ObjectAttributes {
         length: size_of::<ObjectAttributes>() as u32,
-        root_directory: null_mut(),
+        root_directory: root,
         object_name: &mut path,
         attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
         security_descriptor: null_mut(),
         security_quality_of_service: null_mut(),
     };
-    Some(unsafe { ZwOpenKey(key, KEY_READ, &attrs) })
+    Some(unsafe { ZwOpenKey(key, access, &attrs) })
 }
 
 #[inline(never)]
@@ -193,7 +203,7 @@ impl DeviceModel {
 /// lookup on newer systems never retries through the legacy path.
 unsafe fn device_model(os: Windows, pdo: *mut DeviceObject, path: &UnicodeString) -> Option<u32> {
     let mut key = null_mut();
-    let status = if os.major >= 10 && os.build >= 25850 {
+    let status = if modern(os) {
         if pdo.is_null() {
             return None;
         }
@@ -247,6 +257,10 @@ pub(super) fn emulator() -> bool {
     EMULATOR.load(Ordering::Acquire) != 0
 }
 
+pub(super) fn modern(os: Windows) -> bool {
+    os.major >= 10 && os.build >= 25850
+}
+
 pub(super) fn platform() -> Platform {
     // DriverEntry completes all stores before registering AddDevice.
     let bits = ISOLATION.load(Ordering::Acquire);
@@ -298,6 +312,7 @@ pub(super) fn with_model(value: u32, f: impl FnOnce()) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::boot_registry::tests as boot;
     use super::*;
     use core::ffi::c_void;
     use std::cell::RefCell;
@@ -319,6 +334,9 @@ mod tests {
         flags: u32,
         out: *mut Handle,
     ) -> i32 {
+        if boot::active() {
+            return unsafe { boot::driver(driver, ty, access, flags, out) };
+        }
         event(1, access);
         if driver.is_null() || ty != 0 || flags != 0 {
             return -1;
@@ -335,6 +353,9 @@ mod tests {
         access: u32,
         out: *mut Handle,
     ) -> i32 {
+        if boot::active() {
+            return unsafe { boot::device(pdo, ty, access, out) };
+        }
         event(7, access);
         if pdo.is_null() || ty != 2 || access != KEY_READ || pdo as usize == 2 {
             return -1;
@@ -350,6 +371,9 @@ mod tests {
         access: u32,
         attrs: *const ObjectAttributes,
     ) -> i32 {
+        if boot::active() {
+            return unsafe { boot::named(out, access, attrs) };
+        }
         event(2, access);
         if attrs.is_null() {
             return -1;
@@ -372,6 +396,9 @@ mod tests {
         size: u32,
         used: *mut u32,
     ) -> i32 {
+        if boot::active() {
+            return unsafe { boot::query(key, name, class, out, size, used) };
+        }
         event(3, key as u32);
         if size != 20 || class != 2 || name.is_null() {
             return -1;
@@ -403,6 +430,9 @@ mod tests {
     }
     #[unsafe(no_mangle)]
     unsafe extern "system" fn ZwClose(key: Handle) -> i32 {
+        if boot::active() {
+            return unsafe { boot::close(key) };
+        }
         event(4, key as u32);
         0
     }

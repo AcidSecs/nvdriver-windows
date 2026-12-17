@@ -542,6 +542,21 @@ unsafe extern "system" {
         key: *mut Handle,
     ) -> NtStatusRaw;
     pub fn ZwOpenKey(key: *mut Handle, access: u32, attrs: *const ObjectAttributes) -> NtStatusRaw;
+    pub fn ZwQueryKey(
+        key: Handle,
+        class: u32,
+        buffer: Pvoid,
+        size: u32,
+        used: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn ZwEnumerateValueKey(
+        key: Handle,
+        index: u32,
+        class: u32,
+        buffer: Pvoid,
+        size: u32,
+        used: *mut u32,
+    ) -> NtStatusRaw;
     pub fn ZwQueryValueKey(
         key: Handle,
         name: *const UnicodeString,

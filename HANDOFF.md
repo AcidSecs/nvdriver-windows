@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · startup registry sources, 2026-12-17
+
+DriverEntry publishes an owned copy of the service path. The new dxgk::boot_registry::Provider resolves the adapter path and PDO at PASSIVE_LEVEL, supports registry::prepare and reads tag 0060h. 1,320 simulated provisioning lookups and 156 path cases agreed, 156 release miniport tests on both hosts. Windows validation 6/6 with the existing DriverEntry export warning. No deployment.
+
+Next implement the two bus-interface lifetimes and startup PCI snapshot. Use 1419375D0, 1418C3480, 141936B20, 141937590 and parity §8. The OS owns command/header writes. Trace the dispatch and optional fields for GSP_INIT, including 140170A80 before the GB202 92000h mirror. Integrate the registry and machine producers at the preparation point after confirming caller synchronization and lifetime. The unverified reset attempts, W02 DMA backing and 2472 investigation still precede hardware rollout.
+
+---
+
 ## W02 · registry materialization, 2026-12-17
 
 The portable registry builder takes typed Windows roots, Zw query responses and owned scratch/table allocations. It agrees on 2,392 emulations of 1400F1B90 including the 40h churn path, failure order, output and all sampled resource lifetimes. Six new tests, Windows 6/6, 151 miniport tests on both systems. This remains offline. No boot or performance claim.
