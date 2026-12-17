@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Device and explicit VA comparison · 2026-12-17 UTC
+
+Validated Rust source a529286dee1eb09db179ebed46e6c7292d12724d. Existing boot 20261216-204247 on the Windows VFIO guest, NVIDIA 32.0.16.2101, SHA-256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Keep MTT 1920×1080, unlocked console, Audiosrv disabled and stopped. The last verified custom rollback remains 20.0.16.2470. No switch during this run.
+
+- Compare a529286 with the installed driver using probe SHA-256 94EDC0D242936F8C2FFA4490232F9F1D5F179D6B73CAEEDADC676CBF8A0E9433. Request seven ordinary 90f1h allocations and frees under a temporary Device. Repeat the previous four cases, add one explicit 128 KiB layout, then two default layouts with automatic handles. Check success, counts, full allocation headers and updated parameters. Make two 00801806h queries per object with different buffer fills and compare every byte. Close the root. Retain counts and differences.
+- Bound the probe to 20 s, each guest health check to 16 s. Inspect any failed call, timeout, GPU event or dump before continuing. Observe CPU-side controls only. No user mappings, firmware changes or driver switch.
+
+---
+
 ## Explicit VA probe length correction · 2026-12-17 UTC
 
 The live implicit control comparison matched all eight cases. Explicit allocation succeeded, returning 140 bytes. The harness stopped on comparing that count to the inner length alone. Root cleanup completed, no new alert. Compare all subsequent response lengths including the 12-byte outer header. Repeat the explicit probe below with fixed harness SHA-256 30DB7BE2019EF1C547DCD05BB69DF8FDE534A40E8ECDFC52011F8F9FCD3D774A, same source a543a868bea53e7913f4153081a4c7380fc4d1c8, stock boot 20261216-204247 and bounds.
