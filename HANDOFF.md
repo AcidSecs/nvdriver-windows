@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## VA and DMA probes on 621.01 · 2026-12-17 UTC
+
+VM boot 20261216-204247 with 32.0.16.2101, verified SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, default scheduling enabled on the same RTX 5090 and MTT display. Current Rust implementation a543a868bea53e7913f4153081a4c7380fc4d1c8 has passed the Windows 6/6 gate. See [parity.md](parity.md#8-implementation-and-validation-log) for CPU-only emulation and regression counts.
+
+- Repeat eight matched inline VA and DMA controls on the stock device with the updated Rust helper (probe SHA-256 9277E62AEF9B716A5A1831ECC232C9A32612DC8104996E195A7FC7EF51D46BFA).
+- Check the caller's own 90f1h objects using probe F0A61F17E4AC81C73FCF3BD38A805344516CBE2F40C794697B71F437A5D0AFE3 on the same stock boot. Allocate a default VA space, a 64 KiB layout with an explicit 4 GiB range starting at 4 GiB, a reference to the Device VA and a repeated default. For each successful allocation, query only 00801806h with the live handle twice. Compare returned allocation fields, status and content against the offline Rust server, then free the object and finally the root. Retain differences and counts. No mapped pages or firmware writes.
+- Bound each probe to 20 s and health checks to 16 s. Keep the console unlocked with audio stopped/disabled. Inspect any timeout, error, new GPU event, watchdog or dump before proceeding. Keep 2470 as rollback. No driver switch for these probes.
+
+---
+
 ## VA control status follow-up · 2026-12-17 UTC
 
 On 2470 boot 20261216-203604, four 0080180dh calls returned unsupported with successful root cleanup. No new dump. Trace only the same lab probe with CDB at its DeviceIoControl calls (35 s) to retain the call path, then obtain the matching stock results using the plan, SHA-256 values and stop conditions below. Inspect the fallback against the Device record 140eb2de0 and 14040c500. Do not count unsupported controls as passes.
