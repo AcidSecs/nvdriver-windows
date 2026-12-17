@@ -93,6 +93,13 @@ impl Packet {
         Ok(count)
     }
 
+    /// Enter and finalize an operation that needs no DMA. Only the
+    /// private initialization and sequence candidate are observable.
+    pub fn empty(&self, base: u64, sequence: u32, private: &mut [u8]) -> Result<usize, Error> {
+        self.begin(false, base, sequence, private)?;
+        Ok(0)
+    }
+
     /// 14194b1a0. Only operation 16 may consume the reserved entry.
     pub fn available(self, count: usize, signal: bool) -> usize {
         let reserve = usize::from(!signal && self.engine.paging_flags & 0x0208_0000 != 0);
@@ -111,8 +118,22 @@ impl Packet {
         out: &mut [u32],
         p: &mut [u8],
     ) -> Result<usize, Error> {
+        self.write_with(command, base, sequence, out, p, || {})
+    }
+
+    #[inline(never)]
+    pub(super) fn write_with(
+        &mut self,
+        command: Command,
+        base: u64,
+        sequence: &mut u32,
+        out: &mut [u32],
+        p: &mut [u8],
+        enter: impl FnOnce(),
+    ) -> Result<usize, Error> {
         let signal = matches!(command, Command::Signal { .. });
         let count = self.begin(signal, base, *sequence, p)?;
+        enter();
         if self.available(count, signal) == 0 {
             return Err(Error::Full);
         }

@@ -5012,6 +5012,11 @@ unsafe fn build_page_dma(
     ctx: &mut WddmAdapterContext,
     arg: &mut DxgkArgBuildPagingBuffer,
     cmd: Option<paging::Command>,
+    accounting: Option<(
+        &mut paging::accounting::Charge,
+        paging::accounting::Mode,
+        u32,
+    )>,
 ) -> Result<(), NtStatusRaw> {
     if arg.p_dma_buffer.is_null()
         || arg.p_dma_buffer_private_data.is_null()
@@ -5072,7 +5077,12 @@ unsafe fn build_page_dma(
     };
     let result = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.paging_batches.issue(id, &mut packet, cmd, dma, private)
+        ctx.paging_batches
+            .issue_with(id, &mut packet, cmd, dma, private, || {
+                if let Some((charge, mode, size)) = accounting {
+                    charge.update(mode, size, &mut ctx.allocations.bytes, None);
+                }
+            })
     };
     let n = match result {
         Ok(n) => n,
@@ -5151,15 +5161,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             if arg.dma_buffer_gpu_va == 0 {
                 pg_hit(27);
             }
-            if total != 0 {
-                let cmd = paging::Command::Fill {
-                    dst: dst_base,
-                    bytes: total,
-                    pattern: pat,
-                };
-                if let Err(e) = unsafe { build_page_dma(ctx, arg, Some(cmd)) } {
-                    return e;
-                }
+            if let Err(e) = unsafe { allocation::fill(ctx, arg, &fv) } {
+                return e;
             }
             paging_result(arg, before, 1, dst_base != 0 && total >= 4);
         }
@@ -5183,14 +5186,16 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     bytes: total,
                     direction: tv.transfer_direction,
                 };
-                if let Err(e) = unsafe { build_page_dma(ctx, arg, Some(cmd)) } {
+                if let Err(e) = unsafe { build_page_dma(ctx, arg, Some(cmd), None) } {
                     return e;
                 }
             }
             paging_result(arg, before, 0, src_base != 0 && dst_base != 0 && total != 0);
         }
         PagingOperation::Discard => {
-            // DXGK_OPERATION_DISCARD_CONTENT (stock 0x14194adb5): hint only.
+            if let Err(e) = unsafe { allocation::discard(ctx, arg) } {
+                return e.raw();
+            }
         }
         PagingOperation::MapAperture | PagingOperation::UnmapAperture => {
             // Aperture map/unmap. WDDM 2.6 does not expose MAP_APERTURE_SEGMENT2.
@@ -5205,7 +5210,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
         }
         PagingOperation::NotifyResidency => {
             // 1419977c0 starts the builder even on the CPU-only route.
-            if let Err(status) = unsafe { build_page_dma(ctx, arg, None) } {
+            if let Err(status) = unsafe { build_page_dma(ctx, arg, None, None) } {
                 return status;
             }
             if let Err(status) = unsafe { allocation::notify(ctx, arg) } {
@@ -5217,7 +5222,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 dst: arg.payload[0],
                 value: arg.payload[1],
             };
-            if let Err(e) = unsafe { build_page_dma(ctx, arg, Some(cmd)) } {
+            if let Err(e) = unsafe { build_page_dma(ctx, arg, Some(cmd), None) } {
                 return e;
             }
             paging_result(arg, before, 2, true);

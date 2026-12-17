@@ -10,6 +10,7 @@ const SIGNAL: Command = Command::Signal {
     value: 0x2_9911_3355,
 };
 const FILL: Command = Command::Fill {
+    format: nv_win_core::paging::fill::Format::RAW32,
     dst: 0x1_0000_4000,
     bytes: 4096,
     pattern: 1,

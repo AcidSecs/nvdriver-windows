@@ -34,7 +34,37 @@ pub struct Descriptor {
     pub rows: u32,
 }
 
+fn prebuilt_unit(primary: u32) -> Result<u8, NtStatus> {
+    [1u8, 1, 2, 3, 4, 8, 16]
+        .get((primary & 7) as usize)
+        .copied()
+        .ok_or(NtStatus::INVALID_PARAMETER)
+}
+
 impl Metadata {
+    /// 1418ce636, 1418ce9f1, 1418d0a00. An ordinary registered object
+    /// owns the original descriptor and the selected size and extent.
+    /// Reconstruct the normalized unit even after caller bytes are reused.
+    pub fn fill_surface(
+        &self,
+        input: &AllocationInput,
+    ) -> Result<crate::paging::fill::Surface, NtStatus> {
+        use crate::paging::fill::{Format, Surface};
+        let width = if self.record_word(0x34) != 0 {
+            prebuilt_unit(self.record_word(0x24))?
+        } else {
+            self.selectors[0].max(1)
+        };
+        Ok(Surface {
+            format: Format {
+                width,
+                selector: (self.surface.words[2] & 0xfff) as u16,
+            },
+            extent: input.extent as u32,
+            size: input.size as u32,
+        })
+    }
+
     fn prebuilt(
         &mut self,
         input: &mut AllocationInput,
@@ -52,9 +82,7 @@ impl Metadata {
 
         // Jump table 1418cec14. Invalid low bits fail after copying
         // the descriptor and replacing the working row count.
-        let Some(&unit) = [1u8, 1, 2, 3, 4, 8, 16].get((desc.primary & 7) as usize) else {
-            return Err(NtStatus::INVALID_PARAMETER);
-        };
+        let unit = prebuilt_unit(desc.primary)?;
         self.selectors[0] = unit;
         if desc.primary & 0x3000 != 0 {
             self.packing[0] = (self.packing[0] & !0x3000) | (desc.primary & 0x3000);

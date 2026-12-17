@@ -4,7 +4,7 @@
 
 use super::*;
 use core::ptr::{addr_of_mut, null_mut};
-use nv_win_core::paging::residency;
+use nv_win_core::paging::{accounting, residency};
 use nv_win_core::wddm_state::{allocation as model, AllocationInput, WddmAllocationEntry};
 
 type Private = [u8; AllocationInput::PRIVATE_BYTES];
@@ -74,6 +74,7 @@ const _: () = {
 // supplied by a callback until the registry has established ownership.
 const BUCKETS: usize = 256;
 pub(super) struct Store {
+    pub(super) bytes: accounting::Counters,
     buckets: [*mut Backing; BUCKETS],
     pub count: usize,
     devices: *mut WddmDeviceWrapper,
@@ -116,6 +117,7 @@ pub(super) struct Backing {
     input: AllocationInput,
     metadata: model::Metadata,
     residency: residency::Resident,
+    charge: accounting::Charge,
     rows: u32,
     // state_lock protects next. The resident mutex protects the
     // per-allocation list and retirement against a pinned concurrent Open.
@@ -179,6 +181,7 @@ pub(super) unsafe fn register(
         addr_of_mut!((*a).input).write(input);
         addr_of_mut!((*a).entry).write(entry);
         addr_of_mut!((*a).metadata).write(model::Metadata::capture(p));
+        addr_of_mut!((*a).charge).write(accounting::Charge::default());
         addr_of_mut!((*a).residency).write((*a).metadata.initial_residency());
         (*a).rows = u32::from_le_bytes(p[0x6a..0x6e].try_into().unwrap());
         (*a).metadata.publish(&(*a).input, p);
@@ -198,11 +201,21 @@ pub(super) unsafe fn register(
 // A temporary pin covers the interval between registry lookup and
 // publishing an opening. Success transfers this reference to H. On
 // rejection the pin is released before the OS release list is drained.
-struct Pin(*mut Backing);
+struct Pin(*mut Backing, *mut WddmAdapterContext);
 impl Drop for Pin {
     fn drop(&mut self) {
         unsafe {
             if (*self.0).refs.release() {
+                // 140dfc3c0 -> 140dfecec. Unregister may precede the
+                // last opening release. The pin retains its adapter via
+                // the owning callback or device for this entire scope.
+                if (*self.0).charge.active {
+                    let _guard = (*self.1).state_lock.lock_raise_to_dpc();
+                    (*self.0).charge.finalize(
+                        (*self.0).input.size as u32,
+                        &mut (*self.1).allocations.bytes,
+                    );
+                }
                 free(self.0);
             }
         }
@@ -215,11 +228,100 @@ unsafe fn lookup(ctx: *mut WddmAdapterContext, value: Pvoid) -> Option<Pin> {
         let mut a = (*ctx).allocations.buckets[bucket(value)];
         while !a.is_null() {
             if a.cast() == value {
-                return (*a).refs.retain().then(|| Pin(a));
+                return (*a).refs.retain().then(|| Pin(a, ctx));
             }
             a = (*a).next;
         }
         None
+    }
+}
+
+/// Operation 9, ordinary local allocations. The backing and per-allocation
+/// mutex stay live through the manager transaction. Null has its own
+/// sixteen-byte remap layout and no accounting owner.
+#[inline(never)]
+pub(super) unsafe fn fill(
+    ctx: *mut WddmAdapterContext,
+    q: &mut DxgkArgBuildPagingBuffer,
+    fv: &DxgkBuildPagingFillVirtual,
+) -> Result<(), NtStatusRaw> {
+    let request = paging::fill::Request {
+        offset: fv.allocation_offset_in_bytes,
+        bytes: fv.fill_size_in_bytes,
+        dst: fv.destination_virtual_address,
+        pattern: fv.fill_pattern,
+        progress: q.multipass_offset,
+    };
+    // SAFETY: VidMm retains the adapter and the request. Only a validated
+    // registration can yield an object, even on a late paging call.
+    unsafe {
+        let enabled = (*ctx).access.active_phase();
+        if fv.h_allocation.is_null() {
+            let plan = request.ordinary(None, enabled);
+            build_page_dma(&mut *ctx, q, plan.command, None)?;
+            q.multipass_offset = plan.progress;
+            return Ok(());
+        }
+        let pin = lookup(ctx, fv.h_allocation).ok_or(NtStatus::INVALID_PARAMETER.raw())?;
+        let a = pin.0;
+        let _guard = (*a).mutex.acquire().ok_or(NtStatus::UNSUCCESSFUL.raw())?;
+        if (*a).retired {
+            return Err(NtStatus::INVALID_PARAMETER.raw());
+        }
+        let surface = (*a)
+            .metadata
+            .fill_surface(&(*a).input)
+            .map_err(|e| e.raw())?;
+        let plan = request.ordinary(Some(surface), enabled);
+        let charge =
+            plan.account
+                .then_some((&mut (*a).charge, accounting::Mode::Fill, surface.size));
+        build_page_dma(&mut *ctx, q, plan.command, charge)?;
+        q.multipass_offset = plan.progress;
+        Ok(())
+    }
+}
+
+/// Operation 2, 14194adb5 -> 1419945f0. Only a registered allocation
+/// can supply a live handle. This adapter has one physical member,
+/// no capture object and no secondary notification provider.
+pub(super) unsafe fn discard(
+    ctx: *mut WddmAdapterContext,
+    q: &DxgkArgBuildPagingBuffer,
+) -> Result<(), NtStatus> {
+    unsafe {
+        let value = q.payload[0] as Pvoid;
+        if value.is_null() || !(*ctx).access.active_phase() {
+            return Ok(());
+        }
+        let Some(pin) = lookup(ctx, value) else {
+            return Ok(());
+        };
+        let system = q
+            .h_system_context
+            .cast::<WddmContextWrapper>()
+            .as_ref()
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
+        if system.adapter != ctx || system.physical_adapter != 0 {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let a = pin.0;
+        let _guard = (*a).mutex.acquire().ok_or(NtStatus::UNSUCCESSFUL)?;
+        if (*a).retired {
+            return Ok(());
+        }
+        {
+            let _state = (*ctx).state_lock.lock_raise_to_dpc();
+            (*a).charge.update(
+                accounting::Mode::Discard,
+                (*a).input.size as u32,
+                &mut (*ctx).allocations.bytes,
+                None,
+            );
+        }
+        (*a).residency
+            .discard(0, |resident, pair| resident.address = pair);
+        Ok(())
     }
 }
 
@@ -455,7 +557,7 @@ unsafe fn close_one(d: *mut WddmDeviceWrapper, value: Pvoid, sweep: bool) -> boo
             (*dev).count -= 1;
         }
         (*h).mappings = [null_mut(); 2];
-        drop(Pin(a));
+        drop(Pin(a, (*d).adapter));
         free(h);
         true
     }

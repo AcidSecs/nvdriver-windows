@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 21:26 UTC · P514 · ordinary FillVirtual and Discard
+
+- Base 1a85626. Implemented the fill surface, pattern conversion, packet lengths, independent size and extent, pass advancement and first-pass charging. Discard and final release now retire the adapter charge at their distinct lifetimes. See parity.md §8 for excluded optional services and owner providers.
+- Matched 19,200 controlled fills, 12,288 accounting cases, 4,096 ordinary discards. 191 callbacks per OS. Windows 6/6, maximum 904 bytes and existing LNK4216. No installation or hardware verification. 2472 remains open.
+- Next compare 14194AC50 dispatch, M+58 clear, counters, guard and 1419944A0 stop lifetime. Continue TransferVirtual, owner constructors and IRQ recovery. Do not assume the earlier 84-byte dump identifies the command type. Keep the guest on its existing driver pending diagnosis and use Eric's desktop for games.
+
+---
+
 ## 2026-12-17 21:04 UTC · P513 · registered DPC handoff
 
 - Base 09d9022. Pending publication after NotifyInterrupt, DPC admission, activity across callback and clear before NotifyDpc now follow registered 621.01 1400BD4A0 → 140DF52C0 → 140E25280. The V48 private routine has different ordering. See parity.md §8.

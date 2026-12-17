@@ -37,8 +37,13 @@ impl Access {
         self.bound.load(Ordering::Acquire)
     }
 
+    /// 14199ec34 checks the phase separately from wrapper admission.
+    pub fn active_phase(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == 0
+    }
+
     pub fn running(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == 0 && self.bound()
+        self.active_phase() && self.bound()
     }
 
     /// 140e252a0..2d9. Linked adapter state is independent of the

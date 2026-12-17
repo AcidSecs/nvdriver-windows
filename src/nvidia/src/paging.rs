@@ -1,8 +1,10 @@
 //! WDDM paging DMA for the GB202 copy engine. Build uses the CPU cursor.
 //! Relative descriptors acquire their GPU base at SubmitCommandVirtual.
 //! 621.01 141994e80, 14194ab60, 141995660, 140e3807c and 140e2ff30.
+pub mod accounting;
 pub mod builder;
 pub mod completion;
+pub mod fill;
 pub mod residency;
 use builder::Packet;
 
@@ -25,9 +27,8 @@ pub enum Error {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Command {
-    /// Ordinary 4-byte raw memory. This also represents the all-zero
-    /// bit pattern independent of pixel interpretation.
     Fill {
+        format: fill::Format,
         dst: u64,
         bytes: u64,
         pattern: u32,
@@ -64,56 +65,8 @@ fn encode(command: Command, wide_signal: bool, out: &mut [u32]) -> Result<usize,
             dst,
             bytes,
             pattern,
-        } => {
-            checked_range(dst, bytes)?;
-            if out.len() <= 256 {
-                return Err(Error::Full);
-            }
-            let rows = u32::try_from(bytes / STRIDE).map_err(|_| Error::Invalid)?;
-            let tail = (bytes % STRIDE) as u32;
-            let address = |va: u64| {
-                [
-                    0x2004_8100,
-                    (va >> 32) as u32,
-                    va as u32,
-                    (va >> 32) as u32,
-                    va as u32,
-                ]
-            };
-            // 1419999d0..141999b7d, remap one 32-bit component from
-            // CONST_A. The full row and the remainder have separate launches.
-            out[..5].copy_from_slice(&address(dst));
-            out[5..9].copy_from_slice(&[0x2003_81c0, pattern, 0, 0x0003_0004]);
-            let mut n = 9;
-            if rows != 0 {
-                let stride = STRIDE as u32;
-                out[n..n + 7].copy_from_slice(&[
-                    0x2004_8104,
-                    stride,
-                    stride,
-                    stride / 4,
-                    rows,
-                    0x2001_80c0,
-                    0x0400_0786,
-                ]);
-                n += 7;
-            }
-            if tail != 0 {
-                out[n..n + 5].copy_from_slice(&address(dst + bytes - u64::from(tail)));
-                n += 5;
-                out[n..n + 7].copy_from_slice(&[
-                    0x2004_8104,
-                    tail,
-                    tail,
-                    tail / 4,
-                    1,
-                    0x2001_80c0,
-                    0x0400_0586,
-                ]);
-                n += 7;
-            }
-            Ok(n)
-        }
+            format,
+        } => fill::encode(dst, bytes, pattern, format, out),
         Command::Transfer {
             src,
             dst,
@@ -297,6 +250,21 @@ impl<const N: usize> Batches<N> {
         out: &mut [u32],
         private: &mut [u8],
     ) -> Result<usize, Error> {
+        self.issue_with(id, packet, command, out, private, || {})
+    }
+
+    /// The first-pass accounting entry runs after private validation
+    /// but before testing descriptor/word space. It survives a retry.
+    #[inline(never)]
+    pub fn issue_with(
+        &mut self,
+        id: Identity,
+        packet: &mut Packet,
+        command: Option<Command>,
+        out: &mut [u32],
+        private: &mut [u8],
+        enter: impl FnOnce(),
+    ) -> Result<usize, Error> {
         let offset = packet.offset;
         let origin = packet.origin()?;
         if id.context == 0
@@ -340,7 +308,8 @@ impl<const N: usize> Batches<N> {
             }
         }
         let Some(command) = command else {
-            packet.begin(false, id.base, *sequence, private)?;
+            packet.empty(id.base, *sequence, private)?;
+            enter();
             if offset != 0 {
                 self.batches[existing.ok_or(Error::Invalid)?].sequence = get32(private, 0x39c);
             }
@@ -353,7 +322,7 @@ impl<const N: usize> Batches<N> {
         if offset == 0 {
             batch.submitted.fill(0);
         }
-        let result = packet.write(command, id.base, sequence, out, private);
+        let result = packet.write_with(command, id.base, sequence, out, private, enter);
         // begin writes the next candidate before checking room. A short
         // continuation can still be followed by a flush of the prefix.
         if result.is_ok() || (offset != 0 && result == Err(Error::Full)) {
@@ -503,6 +472,7 @@ mod tests {
     }
 
     const FILL: Command = Command::Fill {
+        format: fill::Format::RAW32,
         dst: 0x1_0040_0000,
         bytes: 4096,
         pattern: 0,
@@ -596,6 +566,7 @@ mod tests {
         assert_eq!(
             build(
                 Command::Fill {
+                    format: fill::Format::RAW32,
                     dst: u64::MAX - 3,
                     bytes: 4,
                     pattern: 0
@@ -655,6 +626,7 @@ mod tests {
         let mut p = [0; PRIVATE_SIZE];
         let mut w = [42; 300];
         let cmd = Command::Fill {
+            format: fill::Format::RAW32,
             dst: 0x2_0000,
             bytes: STRIDE + 4096,
             pattern: 0,
@@ -763,6 +735,7 @@ mod tests {
             let mut gp = [0; DESCRIPTORS];
             let mut w = [0; 512];
             let fill = Command::Fill {
+                format: fill::Format::RAW32,
                 dst: 0x440000,
                 bytes: 0x100000,
                 pattern: 0,

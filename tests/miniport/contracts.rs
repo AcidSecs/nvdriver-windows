@@ -1584,6 +1584,7 @@ fn enqueue_paging_fill(
     let mut page = PagingBytes([0; 1024]);
     let mut q = build_args(&mut page, private, c, 9);
     let mut allocation_data = private_allocation([2; 3]);
+    allocation_data[0x6e] = 4;
     let a = registered_surface(ctx, &mut allocation_data);
     q.payload[0] = a as u64;
     q.payload[2] = 4096;
@@ -4788,5 +4789,183 @@ fn dpc_suppression_retains_the_pending_report_for_an_eligible_pass() {
         ctx.access = Access::new(true, 3, 2, 0);
         invoke_dpc(ctx);
         assert_eq!((suppressed, trace.delivered), (0, 1));
+    });
+}
+
+#[test]
+fn virtual_fill_null_allocation_emits_two_passes_and_advances_only_once() {
+    with_adapter(|ctx| {
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut page = PagingBytes([0x5a5a5a5a; 1024]);
+        let mut p = [0xa5; paging::PRIVATE_SIZE];
+        let mut q = build_args(&mut page, &mut p, &mut c, 9);
+        q.payload[2] = 4096;
+        q.payload[3] = 0x44332211;
+        q.payload[4] = 0x1_0040_0000;
+        let start = q.p_dma_buffer;
+        let result = build_paging_callback(ctx, &mut q);
+        let used = q.p_dma_buffer as usize - start as usize;
+        assert_eq!((result, used, q.multipass_offset), (0, 168, 2));
+        assert_eq!(&page.0[6..9], &[0x3e088889, 0x3e4ccccd, 0x03336654]);
+        assert_eq!(&page.0[27..30], &[0x3e888889, 0x3d888889, 0x03335466]);
+        assert_eq!((page.0[17], page.0[38], page.0[42]), (256, 256, 0x5a5a5a5a));
+        assert_eq!((private_word(&p, 4), private_word(&p, 0xf0)), (168, 1));
+        q.dma_buffer_write_offset = 168;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(
+            (q.p_dma_buffer as usize - start as usize, q.multipass_offset),
+            (168, 2)
+        );
+        assert_eq!((private_word(&p, 0x39c), private_word(&p, 0xf0)), (2, 1));
+    });
+}
+
+#[test]
+fn virtual_fill_uses_the_normalized_unit_and_stored_private_format() {
+    with_adapter(|ctx| {
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut page = PagingBytes([0; 1024]);
+        let mut p = [0u8; paging::PRIVATE_SIZE];
+        for (width, fmt, constant, control, columns) in [
+            (0, 0, 0, 4, 4096),
+            (2, 0, 0, 0x10004, 2048),
+            (4, 10, 0x44332200, 0x30004, 1024),
+            (8, 0x2a, 0x33002200, 0x1130054, 512),
+        ] {
+            let mut input = private_allocation([2; 3]);
+            input[0x6e] = width;
+            input[0x28] = fmt;
+            let a = registered_surface(ctx, &mut input);
+            input.fill(0xee);
+            let mut q = build_args(&mut page, &mut p, &mut c, 9);
+            q.payload[0] = a as u64;
+            q.payload[2] = 4096;
+            q.payload[3] = 0x44332211;
+            q.payload[4] = 0x100400000;
+            let status = build_paging_callback(ctx, &mut q);
+            unsafe { release_allocation_record(ctx, a) };
+            assert_eq!(
+                (status, page.0[6], page.0[8], page.0[17], q.multipass_offset),
+                (0, constant, control, columns, 2)
+            );
+        }
+    });
+}
+
+#[test]
+fn virtual_fill_uses_allocated_span_and_distinct_raw_extent_across_retry() {
+    with_adapter(|ctx| {
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut page = PagingBytes([0; 1024]);
+        let mut p = [0u8; paging::PRIVATE_SIZE];
+        let mut input = private_allocation([2; 3]);
+        input[0x6e] = 4;
+        input[0x112..0x116].copy_from_slice(&0x1800u32.to_le_bytes());
+        let a = registered_surface(ctx, &mut input);
+        let mut q = build_args(&mut page, &mut p, &mut c, 9);
+        q.payload[0] = a as u64;
+        q.payload[1] = 0x2000;
+        q.payload[2] = 0x2000;
+        q.payload[4] = 0x100400000;
+        q.dma_size = 1024;
+        let start = q.p_dma_buffer;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0xc01e0001u32 as i32);
+        assert_eq!(
+            (q.p_dma_buffer, q.multipass_offset, private_word(&p, 0x39c)),
+            (start, 0, 1)
+        );
+        q.dma_size = 4096;
+        let status = build_paging_callback(ctx, &mut q);
+        unsafe { release_allocation_record(ctx, a) };
+        assert_eq!(
+            (
+                status,
+                q.multipass_offset,
+                page.0[2],
+                page.0[15],
+                page.0[17]
+            ),
+            (0, 4, 0x400000, 0x1800, 0x600)
+        );
+    });
+}
+
+#[test]
+fn virtual_fill_discard_releases_both_charge_and_active_pair_once() {
+    residency_case(|ctx, q| {
+        let a = q.payload[0] as Pvoid;
+        q.payload[3] = 1;
+        assert_eq!(build_paging_callback(ctx, q), 0);
+        let start = q.p_dma_buffer;
+        let active = unsafe { allocation::registration(ctx, a) }.unwrap();
+        q.operation = 9;
+        q.payload[1] = 0;
+        q.payload[2] = 4096;
+        q.payload[3] = 0;
+        q.payload[4] = 0x100400000;
+        q.multipass_offset = 0;
+        q.dma_size = 1024;
+        for _ in 0..2 {
+            assert_eq!(build_paging_callback(ctx, q), 0xc01e0001u32 as i32);
+            assert_eq!((q.p_dma_buffer, q.multipass_offset), (start, 0));
+            assert_eq!(ctx.allocations.bytes.current, 0x5000);
+        }
+        q.operation = 2;
+        q.multipass_offset = 19;
+        for _ in 0..2 {
+            assert_eq!(build_paging_callback(ctx, q), 0);
+            assert_eq!(q.multipass_offset, 19);
+            let r = unsafe { allocation::registration(ctx, a) }.unwrap();
+            assert_eq!(
+                (
+                    ctx.allocations.bytes.current,
+                    r.members,
+                    r.segment,
+                    r.address,
+                    r.cached
+                ),
+                (0, 0, 15, [0; 2], active.cached)
+            );
+        }
+        assert_eq!(ctx.allocations.bytes.outgoing_count, 0);
+    });
+}
+
+#[test]
+fn virtual_fill_debit_waits_for_the_last_open_reference() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let a = registered_surface(ctx, &mut private_allocation([2; 3]));
+        resolve_to(ctx, a, 0);
+        let mut p = [[0u8; 0x24a]; 2];
+        let mut items = open_items(&mut p);
+        assert_eq!(try_open(d, &mut items, 0, 0), 0);
+        expect_events(2, 2, 2, 2);
+        let handles = items.map(|v| v.h_device_specific_allocation);
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut page = PagingBytes([0; 1024]);
+        let mut private = [0; paging::PRIVATE_SIZE];
+        let mut q = build_args(&mut page, &mut private, &mut c, 9);
+        q.payload[0] = a as u64;
+        q.payload[2] = 4096;
+        q.payload[4] = 0x100400000;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(ctx.allocations.bytes.current, 4096);
+        unsafe { release_allocation_record(ctx, a) };
+        assert_eq!(
+            (ctx.allocations.count, ctx.allocations.bytes.current),
+            (0, 4096)
+        );
+        try_close(d, &handles[..1]);
+        assert_eq!(ctx.allocations.bytes.current, 4096);
+        try_close(d, &handles[1..]);
+        assert_eq!(ctx.allocations.bytes.current, 0);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
     });
 }

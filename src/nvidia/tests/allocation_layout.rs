@@ -547,3 +547,29 @@ fn prior_instance_count_and_topology_produce_separate_extent_and_storage() {
         assert_eq!(c.project(0x4c), if requested.is_some() { 7 } else { 0 });
     }
 }
+
+#[test]
+fn paging_reads_the_captured_unit_even_before_a_transient_query() {
+    for (primary, width) in [1, 1, 2, 3, 4, 8, 16].into_iter().enumerate() {
+        let case = Case::new(&[
+            (0xee, 4),
+            (0xde, 0x800 | primary as u32),
+            (0x6e, 12),
+            (0x28, 0xf02a),
+        ]);
+        let fmt = case.m.fill_surface(&case.input).unwrap().format;
+        assert_eq!((fmt.width, fmt.selector), (width, 0x2a));
+    }
+    let invalid = Case::new(&[(0xee, 4), (0xde, 7)]);
+    assert_eq!(
+        invalid.m.fill_surface(&invalid.input).unwrap_err(),
+        NtStatus::INVALID_PARAMETER
+    );
+    for (stored, width) in [(0, 1), (1, 1), (4, 4), (12, 12)] {
+        let case = Case::new(&[(0x6e, stored)]);
+        assert_eq!(
+            case.m.fill_surface(&case.input).unwrap().format.width,
+            width
+        );
+    }
+}

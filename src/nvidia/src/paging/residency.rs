@@ -254,6 +254,14 @@ impl Resident {
         self.members |= 1u32.wrapping_shl(index) as u8;
     }
 
+    /// 1419945f0. After mode 8 and any capture or release service,
+    /// evict just the selected member. Preserve the cached address.
+    pub fn discard(&mut self, index: u32, write_pair: impl FnOnce(&mut Self, [u64; 2])) {
+        if self.members & (1u32.wrapping_shl(index) as u8) != 0 {
+            self.evict(index, write_pair);
+        }
+    }
+
     fn evict(&mut self, index: u32, write_pair: impl FnOnce(&mut Self, [u64; 2])) {
         self.members &= !(1u32.wrapping_shl(index) as u8);
         self.segment = EVICTED as u8;
