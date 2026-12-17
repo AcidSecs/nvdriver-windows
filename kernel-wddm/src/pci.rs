@@ -1,15 +1,14 @@
 //! PCIe BAR0/BAR1 resource translation and volatile MMIO implementation of `nv_win_core::gpu::MmioAccess`.
 
+pub(crate) mod resources;
 use crate::klog;
 use crate::nt::{
-    CmResourceList, DeviceBusSpecificResetInfo, DeviceObject, DeviceResetInterfaceStandardV2,
+    DeviceBusSpecificResetInfo, DeviceObject, DeviceResetInterfaceStandardV2,
     FunctionLevelDeviceResetParameters, IoAllocateIrp, IoFreeIrp, IoStackLocationQueryInterface,
-    IofCallDriver, Irp, KEvent, KeInitializeEvent, KeSetEvent, KeWaitForSingleObject,
-    MmMapIoSpaceEx, MmUnmapIoSpace, NtStatusRaw, Pvoid, CM_RESOURCE_TYPE_MEMORY,
-    CM_RESOURCE_TYPE_MEMORY_LARGE, GUID_DEVICE_RESET_INTERFACE_STANDARD, IRP_MJ_PNP,
-    IRP_MN_QUERY_INTERFACE, PAGE_NOCACHE, PAGE_READWRITE, SL_INVOKE_ON_CANCEL, SL_INVOKE_ON_ERROR,
-    SL_INVOKE_ON_SUCCESS, STATUS_MORE_PROCESSING_REQUIRED, STATUS_NOT_SUPPORTED_RAW,
-    STATUS_PENDING,
+    IofCallDriver, Irp, KEvent, KeInitializeEvent, KeSetEvent, KeWaitForSingleObject, MmMapIoSpace,
+    MmUnmapIoSpace, NtStatusRaw, Pvoid, GUID_DEVICE_RESET_INTERFACE_STANDARD, IRP_MJ_PNP,
+    IRP_MN_QUERY_INTERFACE, SL_INVOKE_ON_CANCEL, SL_INVOKE_ON_ERROR, SL_INVOKE_ON_SUCCESS,
+    STATUS_MORE_PROCESSING_REQUIRED, STATUS_NOT_SUPPORTED_RAW, STATUS_PENDING,
 };
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_core::gpu::MmioAccess;
@@ -18,6 +17,8 @@ use nv_win_core::gpu::MmioAccess;
 pub struct MappedBar0 {
     base: *mut u8,
     size: usize,
+    secondary: Pvoid,
+    secondary_size: usize,
 }
 
 impl MappedBar0 {
@@ -25,34 +26,81 @@ impl MappedBar0 {
         Self {
             base: core::ptr::null_mut(),
             size: 0,
+            secondary: core::ptr::null_mut(),
+            secondary_size: 0,
         }
     }
 
-    /// Maps a PCI memory BAR uncached via `MmMapIoSpaceEx`.
-    /// Live RTX 5090 (`GB202`, `621.01` `[O]`) exposes a 64 MiB (`0x0400_0000`) BAR0 register space.
+    /// # Safety
+    /// The caller owns this translated memory range at PASSIVE_LEVEL
+    /// until unmap. 1419368B0 uses its entire length noncached.
     pub unsafe fn map(bar: PciResourceBar) -> Option<Self> {
-        let map_len = (bar.size as usize).min(0x0400_0000);
-        if map_len < 0x1000 || bar.physical_address == 0 {
-            return None;
-        }
-        let va: Pvoid =
-            unsafe { MmMapIoSpaceEx(bar.physical_address, map_len, PAGE_READWRITE | PAGE_NOCACHE) };
+        const NONCACHED: u32 = 0;
+        let map_len = valid_length(bar.physical_address, bar.size)?;
+        let va = unsafe { MmMapIoSpace(bar.physical_address, map_len, NONCACHED) };
         if va.is_null() {
             return None;
         }
         Some(Self {
-            base: va.cast::<u8>(),
+            base: va.cast(),
             size: map_len,
+            ..Self::unmapped()
         })
     }
 
+    /// # Safety
+    /// StartDevice owns both translated memory ranges. A failed second
+    /// map leaves the first owned until common StartDevice cleanup.
+    pub(crate) unsafe fn map_ranges(
+        &mut self,
+        first: PciResourceBar,
+        second: PciResourceBar,
+        limit: u64,
+    ) -> bool {
+        if !self.base.is_null() || !self.secondary.is_null() {
+            return false;
+        }
+        let Some(first) = (unsafe { Self::map(first) }) else {
+            return false;
+        };
+        *self = first;
+        let length = second.size.min(limit);
+        if length == 0 {
+            return true;
+        }
+        let Some(n) = valid_length(second.physical_address, length) else {
+            return false;
+        };
+        const WRITE_COMBINED: u32 = 2;
+        let ptr = unsafe { MmMapIoSpace(second.physical_address, n, WRITE_COMBINED) };
+        if ptr.is_null() {
+            return false;
+        }
+        self.secondary = ptr;
+        self.secondary_size = n;
+        true
+    }
+
+    /// # Safety
+    /// Exclusive owner, after quiescing all users. 141937530 releases
+    /// the optional second mapping before the register mapping.
     pub unsafe fn unmap(&mut self) {
+        if !self.secondary.is_null() {
+            unsafe { MmUnmapIoSpace(self.secondary, self.secondary_size) };
+            self.secondary = core::ptr::null_mut();
+            self.secondary_size = 0;
+        }
         if !self.base.is_null() && self.size != 0 {
             unsafe { MmUnmapIoSpace(self.base.cast(), self.size) };
             self.base = core::ptr::null_mut();
             self.size = 0;
         }
     }
+}
+
+fn valid_length(base: u64, len: u64) -> Option<usize> {
+    base.checked_add(len.checked_sub(1)?)?;
+    (base != 0 && len <= isize::MAX as u64).then_some(len as usize)
 }
 
 impl MmioAccess for MappedBar0 {
@@ -71,70 +119,6 @@ impl MmioAccess for MappedBar0 {
         }
         unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u32>(), value) }
     }
-}
-
-/// Extracts the first three PCI memory BARs (BAR0 MMIO registers, BAR1 framebuffer aperture,
-/// BAR2/BAR3 instance memory aperture) from a Windows PnP `CM_RESOURCE_LIST`.
-pub unsafe fn extract_all_bars_from_cm_resource_list(
-    list: *const CmResourceList,
-) -> (PciResourceBar, PciResourceBar, PciResourceBar) {
-    let mut bar0 = PciResourceBar::default();
-    let mut bar1 = PciResourceBar::default();
-    let mut bar2 = PciResourceBar::default();
-    if list.is_null() {
-        return (bar0, bar1, bar2);
-    }
-
-    let full_count = unsafe { (*list).count };
-    if full_count == 0 {
-        return (bar0, bar1, bar2);
-    }
-
-    let partial_list = unsafe { &(*list).list[0].partial_resource_list };
-    let count = partial_list.count.min(32) as usize;
-    let base_ptr = partial_list.partial_descriptors.as_ptr();
-
-    let mut found = 0u32;
-    for i in 0..count {
-        let desc = unsafe { core::ptr::read_unaligned(base_ptr.add(i)) };
-        let is_mem =
-            desc.r#type == CM_RESOURCE_TYPE_MEMORY || desc.r#type == CM_RESOURCE_TYPE_MEMORY_LARGE;
-        if !is_mem {
-            continue;
-        }
-        let size = if desc.r#type == CM_RESOURCE_TYPE_MEMORY_LARGE {
-            // WDK CM_RESOURCE_MEMORY_LARGE_{40,48,64} scaling bits (flags bits 9..11).
-            if (desc.flags & 0x0200) != 0 {
-                u64::from(desc.length) << 8
-            } else if (desc.flags & 0x0400) != 0 {
-                u64::from(desc.length) << 16
-            } else if (desc.flags & 0x0800) != 0 {
-                u64::from(desc.length) << 32
-            } else {
-                u64::from(desc.length)
-            }
-        } else {
-            u64::from(desc.length)
-        };
-
-        let bar = PciResourceBar {
-            bar_index: found,
-            flags: u32::from(desc.flags),
-            physical_address: desc.start,
-            size,
-        };
-        if found == 0 {
-            bar0 = bar;
-        } else if found == 1 {
-            bar1 = bar;
-        } else if found == 2 {
-            bar2 = bar;
-            break;
-        }
-        found += 1;
-    }
-
-    (bar0, bar1, bar2)
 }
 
 unsafe extern "system" fn sync_query_iface_completion(
@@ -392,13 +376,4 @@ pub unsafe fn try_function_level_reset(pdo: *mut DeviceObject) -> NtStatusRaw {
         unsafe { deref_fn(iface.context) };
     }
     reset_status
-}
-
-/// Extracts the first two PCI memory BARs (BAR0 MMIO registers, BAR1 framebuffer aperture)
-/// from a Windows PnP `CM_RESOURCE_LIST`.
-pub unsafe fn extract_bars_from_cm_resource_list(
-    list: *const CmResourceList,
-) -> (PciResourceBar, PciResourceBar) {
-    let (bar0, bar1, _bar2) = unsafe { extract_all_bars_from_cm_resource_list(list) };
-    (bar0, bar1)
 }

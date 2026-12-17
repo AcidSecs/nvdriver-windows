@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · device information ownership and BAR ranges, 2026-12-17
+
+After fc5e84e, StartDevice owns copies of the complete translated resource list and registry path. It decodes the first six port/memory ranges in order and maps the entire first memory range. Rollback, stop and removal free copied data before unmapping. 1,872 capture and 384 mapping simulations passed. 151 release miniport tests per host, Windows 6/6, stack 952, LNK4216. Synthetic results only.
+
+Next follow W02 GSP_INIT from the missing host records and registry table to its producer and its users. Trace the PCI location and bus interface lifetimes before changing the startup system identity. Windows owns PCI Command. Keep any simulated writes confined to tests. Two auto-reset triggers in the old GSP retry path have no demonstrated stock counterpart yet. Do not deploy or blindly retry 2472. Continue the full sweep, DMA and firmware integration, and crash investigation in parity.md.
+
+---
+
 ## W02 · device model selection, 2026-12-17
 
 After 10c525b, early QAI 29 and StartDevice share a cached per-adapter choice. The independently initialized provider drives DescribeAllocation. DriverCaps, physical adapter caps, process admission and preemption now consume the adapter model. Traced PDO versus device-path policy. 5,400 startup emulations agree. Of 2,400 early cases, 190 differ above B004h until registration and dependent capabilities can be upgraded. Zero mismatches with the same interface bound. 146 release miniport tests on each OS and Windows 6/6, stack 952, LNK4216. No deployment.

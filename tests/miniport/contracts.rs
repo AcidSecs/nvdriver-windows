@@ -3842,3 +3842,51 @@ fn early_model_query_caches_the_actual_request_and_driver_caps_use_that_choice()
         });
     });
 }
+
+#[test]
+fn device_info_preserves_callback_status_and_unwinds_startup_resources() {
+    struct Info {
+        status: i32,
+        list: [u32; 10],
+        name: [u16; 2],
+    }
+    unsafe extern "system" fn provide(handle: Handle, out: *mut DxgkDeviceInfo) -> i32 {
+        let data = unsafe { &mut *handle.cast::<Info>() };
+        let info = unsafe { &mut *out };
+        info.device_registry_path = UnicodeString {
+            length: 2,
+            maximum_length: 4,
+            buffer: data.name.as_mut_ptr(),
+        };
+        info.translated_resource_list = data.list.as_ptr().cast();
+        info.system_memory_size = 0x10_0000_0000;
+        data.status
+    }
+    with_adapter(|ctx| {
+        let mut input = Info {
+            status: NtStatus::INVALID_PARAMETER.raw(),
+            list: [1, 5, 7, 1, 1, 3, 0x10000, 0, 0x1000, 0],
+            name: [65, 0],
+        };
+        ctx.dxgk_interface.device_handle = from_mut(&mut input).cast();
+        ctx.dxgk_interface.dxgk_cb_get_device_information = Some(provide);
+        assert_eq!(unsafe { capture_device_info(ctx) }, input.status);
+        assert_eq!(crate::host::pool_balance(), 0);
+        input.status = 0x4000_0001;
+        assert_eq!(unsafe { capture_device_info(ctx) }, input.status);
+        input.list.fill(0);
+        input.name.fill(0);
+        assert_eq!(ctx.rm_server.system_memory_bytes, 0x10_0000_0000);
+        unsafe { ctx.resources.decode() }.unwrap();
+        let bar = ctx.resources.memory(0);
+        assert_eq!((bar.physical_address, bar.size), (0x10000, 0x1000));
+        assert!(unsafe { ctx.bar0_map.map_ranges(bar, Default::default(), 0) });
+        assert_eq!(crate::host::pool_balance(), 3);
+        unsafe {
+            release_device_info(ctx);
+            release_device_info(ctx)
+        };
+        assert_eq!(crate::host::pool_balance(), 0);
+        assert!(!ctx.resources.active());
+    });
+}

@@ -30,7 +30,9 @@ EXPORTS
     MmFreeContiguousMemory
     MmFreeContiguousMemorySpecifyCache
     MmGetPhysicalAddress
+    MmMapIoSpace
     MmMapIoSpaceEx
+    RtlCmDecodeMemIoResource
     MmUnmapIoSpace
     ObfDereferenceObject
     RtlInitUnicodeString

@@ -114,6 +114,33 @@ extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
 // Only the queue tests use these mappings. The addresses are synthetic
 // identifiers and every read/write goes to ordinary test process memory.
 #[unsafe(no_mangle)]
+unsafe extern "system" fn RtlCmDecodeMemIoResource(
+    desc: *const crate::nt::CmPartialResourceDescriptor,
+    start: *mut u64,
+) -> u64 {
+    let d = unsafe { desc.read_unaligned() };
+    if !start.is_null() {
+        unsafe { start.write(d.start) }
+    };
+    let shift = if d.r#type == 7 {
+        match d.flags & 0xe00 {
+            0x200 => 8,
+            0x400 => 16,
+            0x800 => 32,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    u64::from(d.length) << shift
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn MmMapIoSpace(_: u64, n: usize, _: u32) -> crate::nt::Pvoid {
+    unsafe { ExAllocatePool2(0, n, 0) }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "system" fn MmMapIoSpaceEx(_: u64, n: usize, _: u32) -> crate::nt::Pvoid {
     unsafe { ExAllocatePool2(0, n, 0) }
 }

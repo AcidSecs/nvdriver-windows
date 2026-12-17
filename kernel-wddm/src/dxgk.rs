@@ -61,7 +61,7 @@ use crate::nt::{
     RtlInitUnicodeString, UnicodeString, ZwClose, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
     NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
-use crate::pci::{extract_all_bars_from_cm_resource_list, try_function_level_reset, MappedBar0};
+use crate::pci::{resources::DeviceResources, try_function_level_reset, MappedBar0};
 use crate::sync::SpinLock;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
@@ -299,6 +299,7 @@ pub struct WddmAdapterContext {
     dispatch_mutex: crate::sync::DispatchMutex,
     pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
+    resources: DeviceResources,
     pub adapter_luid: u64,
     emulator: bool,
     platform: crate::dma::policy::Platform,
@@ -1891,6 +1892,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.state_lock.init();
         c.dispatch_mutex.init();
         c.bar0_map = MappedBar0::unmapped();
+        c.resources = DeviceResources::empty();
         c.bar1_pa = 0;
         c.bar1_size = 0;
         // Queue and per-engine records are zero-valid in the cleared pool.
@@ -1910,6 +1912,67 @@ unsafe extern "system" fn dxgk_ddi_add_device(
     NtStatus::SUCCESS.raw()
 }
 
+const _: () = {
+    assert!(size_of::<DxgkDeviceInfo>() == 0x50);
+    assert!(core::mem::offset_of!(DxgkDeviceInfo, device_registry_path) == 0x10);
+    assert!(core::mem::offset_of!(DxgkDeviceInfo, translated_resource_list) == 0x20);
+};
+
+/// 1419361F0. PASSIVE_LEVEL, exclusive StartDevice with a live
+/// DXGKRNL_INTERFACE. Return the original successful callback status.
+#[inline(never)]
+unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
+    let mut dev_info = DxgkDeviceInfo {
+        miniport_device_context: core::ptr::null_mut(),
+        physical_device_object: core::ptr::null_mut(),
+        device_registry_path: UnicodeString::empty(),
+        translated_resource_list: core::ptr::null(),
+        system_memory_size: 0,
+        highest_physical_address: 0,
+        agp_aperture_base: 0,
+        agp_aperture_size: 0,
+        docking_state: 0,
+        _pad: 0,
+    };
+
+    let Some(get_info) = ctx.dxgk_interface.dxgk_cb_get_device_information else {
+        return NtStatus::INSUFFICIENT_RESOURCES.raw();
+    };
+    let st = unsafe { get_info(ctx.dxgk_interface.device_handle, &mut dev_info) };
+    klog::record(
+        b"GetDevInf",
+        u64::from(st as u32),
+        dev_info.translated_resource_list as u64,
+        0,
+        0,
+    );
+    if st < 0 {
+        return st;
+    }
+    if let Err(err) = unsafe {
+        ctx.resources.capture(
+            dev_info.translated_resource_list,
+            &dev_info.device_registry_path,
+        )
+    } {
+        return err.raw();
+    }
+    ctx.rm_server.system_memory_bytes = dev_info.system_memory_size;
+    st
+}
+
+/// 141938158 -> 141937530. PASSIVE_LEVEL after users have stopped,
+/// including unwind of partial StartDevice initialization.
+unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
+    unsafe {
+        ctx.resources.release();
+        ctx.bar0_map.unmap();
+    }
+    ctx.bar1_pa = 0;
+    ctx.bar1_size = 0;
+}
+
+/// PASSIVE_LEVEL. The caller serializes adapter start and stop.
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -1923,6 +1986,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     if unsafe { (*dxgk_interface).size } < size_of::<DxgkInterface>() as u32 {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    if ctx.resources.active() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     ctx.dxgk_interface = unsafe { *dxgk_interface };
@@ -1960,37 +2026,25 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     });
     ctx.rm_server.set_cpu_info(cpu);
 
-    // Query translated PCI BAR resources via `DXGKRNL_INTERFACE::DxgkCbGetDeviceInformation` (`+0x18`).
-    let mut dev_info = DxgkDeviceInfo {
-        miniport_device_context: core::ptr::null_mut(),
-        physical_device_object: core::ptr::null_mut(),
-        device_registry_path: UnicodeString::empty(),
-        translated_resource_list: core::ptr::null(),
-        system_memory_size: 0,
-        highest_physical_address: 0,
-        agp_aperture_base: 0,
-        agp_aperture_size: 0,
-        docking_state: 0,
-        _pad: 0,
-    };
-    if let Some(get_info) = ctx.dxgk_interface.dxgk_cb_get_device_information {
-        let st = unsafe { get_info(ctx.dxgk_interface.device_handle, &mut dev_info) };
-        klog::record(
-            b"GetDevInf",
-            u64::from(st as u32),
-            dev_info.translated_resource_list as u64,
-            0,
-            0,
-        );
-        if st < 0 {
-            return st;
-        }
+    let st = unsafe { capture_device_info(ctx) };
+    if st < 0 {
+        return st;
     }
-
-    ctx.rm_server.system_memory_bytes = dev_info.system_memory_size;
-    let (bar0, bar1, bar2) =
-        unsafe { extract_all_bars_from_cm_resource_list(dev_info.translated_resource_list) };
-    klog::record_u64x2(b"StartBAR0", bar0.physical_address, bar0.size);
+    if let Err(err) = unsafe { ctx.resources.decode() } {
+        unsafe { release_device_info(ctx) };
+        return err.raw();
+    }
+    let bar0 = ctx.resources.memory(0);
+    let bar1 = ctx.resources.memory(1);
+    let bar2 = ctx.resources.memory(2);
+    let (ports, shared) = ctx.resources.attributes();
+    klog::record(
+        b"StartBAR0",
+        bar0.physical_address,
+        bar0.size,
+        u64::from(ports),
+        u64::from(shared),
+    );
     ctx.bar1_pa = bar1.physical_address;
     ctx.bar1_size = bar1.size;
     klog::record_u64x2(b"StartBAR1", bar1.physical_address, bar1.size);
@@ -2010,10 +2064,12 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             bar2.size,
         );
     }
-    let Some(mapped) = (unsafe { MappedBar0::map(bar0) }) else {
+    // 1419365A9 starts with a zero limit on the optional second
+    // mapping. There is no proven nonzero override on this path.
+    if !unsafe { ctx.bar0_map.map_ranges(bar0, bar1, 0) } {
+        unsafe { release_device_info(ctx) };
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
-    };
-    ctx.bar0_map = mapped;
+    }
     // 1418B4965 initializes the provider. 14193A623 then preserves
     // the adapter choice if a type-29 query already published one.
     // StartDevice owns the context exclusively at PASSIVE_LEVEL.
@@ -2021,7 +2077,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         ctx.model.select(
             ctx.platform.os,
             ctx.physical_device_object,
-            &dev_info.device_registry_path,
+            ctx.resources.path(),
             ctx.dxgk_interface.version.min(REGISTERED_INTERFACE),
             true,
         );
@@ -2043,7 +2099,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                         .cast(),
                     nv_err.0,
                 );
-                ctx.bar0_map.unmap();
+                release_device_info(ctx);
             }
             return NtStatus::from_nv_status(nv_err).raw();
         }
@@ -2161,16 +2217,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             }
         }
         if !sbr_restart_pending {
-            let pci_bus = if !dev_info.translated_resource_list.is_null() {
-                let rl = unsafe { &*dev_info.translated_resource_list };
-                if rl.count > 0 {
-                    rl.list[0].bus_number
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
+            let pci_bus = unsafe { ctx.resources.first_bus() };
             if pci_bus != 0 {
                 ctx.rm_server.set_gpu_id(pci_bus << 8);
             }
@@ -2350,7 +2397,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
-    unsafe { ctx.bar0_map.unmap() };
+    unsafe { release_device_info(ctx) };
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
 }
@@ -2376,7 +2423,7 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     }
     unsafe { allocation::drain(ctx) };
     ctx.adapter.remove();
-    unsafe { ctx.bar0_map.unmap() };
+    unsafe { release_device_info(ctx) };
     unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
     if LIVE_ADAPTER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
         unsafe { destroy_admin_device() };

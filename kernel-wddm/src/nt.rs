@@ -29,6 +29,7 @@ pub const PASSIVE_LEVEL: Kirql = 0;
 pub const APC_LEVEL: Kirql = 1;
 pub const DISPATCH_LEVEL: Kirql = 2;
 
+pub const POOL_FLAG_PAGED: u64 = 0x100;
 pub const POOL_FLAG_NON_PAGED: u64 = 0x0000_0000_0000_0040;
 pub const PAGE_READWRITE: u32 = 0x04;
 pub const PAGE_NOCACHE: u32 = 0x200;
@@ -364,6 +365,11 @@ unsafe extern "system" {
     pub fn ExAllocatePool2(flags: u64, number_of_bytes: usize, tag: u32) -> Pvoid;
     pub fn ExFreePoolWithTag(p: Pvoid, tag: u32);
 
+    pub fn RtlCmDecodeMemIoResource(
+        desc: *const CmPartialResourceDescriptor,
+        start: *mut u64,
+    ) -> u64;
+    pub fn MmMapIoSpace(physical_address: u64, number_of_bytes: usize, cache_type: u32) -> Pvoid;
     pub fn MmMapIoSpaceEx(physical_address: u64, number_of_bytes: usize, protect: u32) -> Pvoid;
     pub fn MmUnmapIoSpace(base_address: Pvoid, number_of_bytes: usize);
 
