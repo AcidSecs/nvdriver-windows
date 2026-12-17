@@ -4,6 +4,22 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2472 package switch and session continuity · 2026-12-17 UTC
+
+From 919f208bbbc20a7839ea60d59cff83525513caa3, boot 20261216-224355 on stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. No new incidents. Wobbly Life now runs on the signed-in user desktop. See [stationary control](perf/optimization_status.md#2026-12-17--wobbly-life-stock-control). Keep the original user's data private. The guest game uses local play. A disconnected inactive Windows user has a separate logon screen. Match the active console, desktop state, Steam presence, session and target PID before measuring.
+
+After clean-tree validation, compare the verified stock and signed 2472 packages from a9100c84149177519d35199753a4b59802ee16fe. Kernel 3dcf212aeeda7f9e0f7cb72894f5c5d9259cab39. Candidate SYS 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. Catalog 203BAEC927FB40E973DE60B984D8F0D0329A13D18F2876775378F0F7ADFCB39D. 2471 rollback and full hashes below. Use the standard PnP update with no application, capture, debugger, Steam client or REA agent running on the card. Reject unexpected changes or alerts. If and only if PnP succeeds with no reboot required, verify version, active image hash, ready state, driver health, MTT and audio before briefly resuming the same signed-in local game session. Reopen Steam normally without changing any sign-in settings. Confirm VSync, quality and local world, 1920×1080 foreground capture and repeat controls. Restore settings and exit the game cleanly. Any pre-restart measurement remains separate from clean-boot comparisons.
+
+Complete the ordinary guest restart and repeat the health, matched query, ETW, control and game gates below. Hold the bounded stock comparison inputs in RAM only. Persist differences and coverage. Stop and diagnose unexpected failures, timeouts or resets, never force a PCI reset. The CPU identity changes remain in a separate offline tree.
+
+---
+
+## Interactive stock control · 2026-12-17 UTC
+
+Same validated main 919f208bbbc20a7839ea60d59cff83525513caa3, stock 32.0.16.2101, SHA-256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 on boot 20261216-224355. A remote session change interrupted a Cyberpunk repeat. Discard this sample. No new dumps, GPU, power or compositor events. With the user's approval the existing signed-in Steam session now runs on the console. Confirmed MTT primary 1920×1080 at 60 Hz. Test Wobbly Life build 26808143 under that same session with original graphics quality, local play only and no existing slots overwritten. Check foreground, target process, exact client area, display and audio guards throughout. Record and restore changed test settings, use bounded windows, keep monitoring separate from clean captures. No new miniport installed.
+
+---
+
 ## Stock control repeat and 2472 comparison · 2026-12-17 UTC
 
 Docs follow d91b4a21225a14184f17db0b65680a29c3240fb9. Still on stock 32.0.16.2101, boot 20261216-224355, image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. No new alerts. Goose DRS and Togges config restored and verified. See [repeat controls](perf/optimization_status.md) and [decoder findings](parity.md#8-implementation-and-validation-log). No fair speedup estimate yet. Steam has no signed-in test session.

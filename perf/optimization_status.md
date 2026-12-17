@@ -137,3 +137,16 @@ Stock 621.01, original GB202, MTT 1920×1080. Each series contains three whole b
 | Togges, same scene, same PID and swap chain | 127.371, 134.124, 129.032 | 129.032 | 35.050 | 5.233% |
 
 Cyberpunk still exceeds the 10% limit. Goose requested interval 1 in both conditions. The VSync override lifted the plateau at the refresh rate. The original setting was absent before and after the test. Togges used interval 0, flags 0 in both series. The second series coincided with 44–49 runnable tasks and 1% idle on the 32-thread host. Post-window samples changed from P0 at 2895/14001 MHz to a mix including P3 and P5. The within-series spread alone misses this change. Exclude both series from performance comparisons pending stable controls. Recheck host CPU pressure and repeat the stock baseline under comparable load. No optimization applied.
+
+## 2026-12-17 · Wobbly Life stock control
+
+On 621.01, build 26808143 reached a new local world in the signed-in Steam session. Primary MTT1337 1920×1080 at 60 Hz, fullscreen window, Ultra, CTAA, all shadows, medium shadow resolution, high rain quality, HDR allowed and reflections on. Native VSync switched from On to Off, verified again after play. All 29,082 rows across the four sets used one DXGI chain, interval 0 and flags 512. Three approximately 15 s windows per set. The first set moved in traffic. Use the [sidewalk by the white fence](../assets/wobbly-62101.png) for a stationary comparison. In-game time advances even when the camera is stationary.
+
+| Stock scene | Averages (FPS) | Median | Slowest 1% | Spread | Post-run MHz (graphics / memory) | Post-run GPU busy | Post-run W |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Street | 170.332, 157.392, 157.210 | 157.392 | 109.066 | 8.337% | — | — | — |
+| Sidewalk A | 161.416, 166.142, 161.386 | 161.416 | 96.417 | 2.946% | 2565 / 7001 | 16% | 108.64 |
+| Sidewalk B | 144.930, 157.930, 161.182 | 157.930 | 108.524 | 10.291% | 2392 / 7001 | 15% | 104.12 |
+| Sidewalk C | 167.794, 172.749, 160.808 | 167.794 | 116.970 | 7.117% | 2565 / 7001 | 17% | 108.34 |
+
+Each telemetry column reports the median of nine samples after the last timed window. No sampling during scoring. Exclude B by the 10% rule. The longest interval in A was 30.78 ms, with 0.13 ms in the Present API and 30.55 ms reported CPU busy. In C the longest interval was 13.73 ms. VSync and the original display settings were restored. No candidate ratio or optimization claim. A third Cyberpunk stock repeat was interrupted by a desktop session change and discarded.
