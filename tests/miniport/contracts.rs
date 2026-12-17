@@ -358,6 +358,7 @@ fn missing_allocation_private_data_cannot_publish_an_opening() {
     with_adapter(|ctx| {
         ctx.access.bind();
         let mut device = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -383,6 +384,7 @@ fn open_allocation_rejects_a_bad_second_item_and_out_of_range_subresource() {
     with_adapter(|ctx| {
         ctx.access.bind();
         let mut device = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -564,7 +566,8 @@ fn check_placement(selectors: [u8; 3], explicit: u8, kind: u32, expected: [u32; 
         info.private_driver_data_size = private.len() as u32;
         let id =
             unsafe { create_allocation_record(ctx, &mut info) }.expect("valid ordinary placement");
-        let stored = ctx.wddm_state.describe_allocation(id).unwrap();
+        let stored = unsafe { (*info.h_allocation.cast::<allocation::Backing>()).entry };
+        assert_eq!(stored.handle, id);
         let output = [
             info.supported_read_segment_set,
             info.supported_write_segment_set,
@@ -1902,6 +1905,7 @@ fn context_info_example(flags: u32, expected: u32) {
         ctx.os_build = 26300;
         ctx.preemption_caps.bits = (1 << 0x2d) | (1 << 0x32);
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -1946,6 +1950,7 @@ fn ordinary_payload() -> [u8; 0xdf5] {
 fn private_creation_never_manufactures_channel_identifiers() {
     with_adapter(|ctx| {
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -1974,6 +1979,7 @@ fn private_creation_never_manufactures_channel_identifiers() {
 fn context_shape_fails_before_publishing_a_handle_or_channel() {
     with_adapter(|ctx| {
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -2007,6 +2013,7 @@ fn private_context_capability_choice_belongs_to_the_device() {
     with_adapter(|ctx| {
         for first in [false, true] {
             let mut dev = WddmDeviceWrapper {
+                opens: allocation::Device::new(0),
                 adapter: from_mut(ctx),
                 handle: ctx.wddm_state.create_device(0).unwrap(),
             };
@@ -2043,6 +2050,7 @@ fn private_context_capability_choice_belongs_to_the_device() {
 fn ordinary_virtual_addressing_preserves_dma_capacity_and_clears_lists() {
     with_adapter(|ctx| {
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -2081,6 +2089,7 @@ fn ordinary_virtual_addressing_preserves_dma_capacity_and_clears_lists() {
 fn context_dispatch_rejection_keeps_the_callers_handle() {
     with_adapter(|ctx| {
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -2105,6 +2114,7 @@ fn context_dispatch_rejection_keeps_the_callers_handle() {
 fn system_context_uses_physical_not_logical_ownership() {
     with_adapter(|ctx| {
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -2135,6 +2145,7 @@ fn system_context_uses_physical_not_logical_ownership() {
 fn ordinary_context_honors_legacy_build_and_unmodified_caps() {
     with_adapter(|ctx| {
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -2159,6 +2170,7 @@ fn ordinary_private_peer_lookup_is_independent_of_group_mode() {
         let device = ctx.wddm_state.create_device(0).unwrap();
         let other = ctx.wddm_state.create_device(0).unwrap();
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: device,
         };
@@ -2209,6 +2221,7 @@ fn ordinary_private_peer_lookup_is_independent_of_group_mode() {
 fn private_role_and_source_rejections_do_not_publish_or_latch() {
     with_adapter(|ctx| {
         let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -2754,22 +2767,18 @@ fn publication_allocation_distinguishes_pool_and_adapter_failures() {
 }
 
 #[test]
-fn publication_allocation_owns_storage_independent_of_the_model_table() {
+fn publication_allocation_storage_survives_more_than_8192_live_allocations() {
     with_adapter(|ctx| {
         ctx.access.bind();
-        let desc = WddmAllocationDesc {
-            device_handle: 0,
-            size: 4096,
-            alignment: 4096,
-            prefer_vram: false,
-            width: 1,
-            height: 1,
-            pitch: 4,
-            format: 0,
-        };
-        for _ in 0..nv_win_core::wddm_state::MAX_WDDM_ALLOCATIONS {
-            ctx.wddm_state.create_allocation(&desc).unwrap();
+        let start = crate::host::pool_balance();
+        let mut live = std::vec::Vec::new();
+        for _ in 0..8193 {
+            let mut private = private_allocation([1; 3]);
+            let mut info = from_private(&mut private);
+            unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+            live.push(info.h_allocation);
         }
+        assert_eq!(ctx.allocations.count, 8193);
         for flags in [0, 1] {
             for resource in [0, 0x6789usize] {
                 let mut private = private_allocation([1; 3]);
@@ -2796,6 +2805,11 @@ fn publication_allocation_owns_storage_independent_of_the_model_table() {
                 assert_eq!(a.h_resource as usize, resource);
             }
         }
+        for a in live.into_iter().rev() {
+            unsafe { release_allocation_record(ctx, a) };
+        }
+        assert_eq!(ctx.allocations.count, 0);
+        assert_eq!(crate::host::pool_balance(), start);
     });
 }
 
@@ -3081,6 +3095,7 @@ fn publication_recovery_latch_is_consumed_only_by_eligible_operations() {
 fn publication_open_rejection_clears_only_the_first_output_before_validation() {
     with_adapter(|ctx| {
         let mut device = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
             adapter: ctx,
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
@@ -3100,4 +3115,642 @@ fn publication_open_rejection_clears_only_the_first_output_before_validation() {
             assert_eq!(items[1].h_device_specific_allocation as usize, 0xdef);
         }
     });
+}
+
+#[test]
+fn allocation_os_id_without_acquisition_is_never_a_device_handle() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let mut device = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
+            adapter: ctx,
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        let mut p = private_allocation([1; 3]);
+        let mut item = DxgkOpenAllocationInfo {
+            h_allocation: 0x1234,
+            p_private_driver_data: p.as_mut_ptr().cast(),
+            private_driver_data_size: 0x24a,
+            h_device_specific_allocation: 0x4567usize as Pvoid,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let mut args: DxgkArgOpenAllocation = unsafe { core::mem::zeroed() };
+        args.p_open_allocation = &mut item;
+        args.num_allocations = 1;
+        let st = unsafe {
+            dxgk_ddi_open_allocation(from_mut(&mut device).cast(), from_mut(&mut args).cast())
+        };
+        assert_eq!(
+            (st, item.h_device_specific_allocation as usize),
+            (NtStatus::INVALID_PARAMETER.raw(), 0x4567)
+        );
+    });
+}
+
+#[test]
+fn allocation_open_array_allocation_precedes_item_validation() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let mut device = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
+            adapter: ctx,
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        let mut item: DxgkOpenAllocationInfo = unsafe { core::mem::zeroed() };
+        let mut args: DxgkArgOpenAllocation = unsafe { core::mem::zeroed() };
+        args.p_open_allocation = &mut item;
+        args.num_allocations = 1;
+        crate::host::fail_next_allocation();
+        let st = unsafe {
+            dxgk_ddi_open_allocation(from_mut(&mut device).cast(), from_mut(&mut args).cast())
+        };
+        assert_eq!(st, NtStatus::NO_MEMORY.raw());
+    });
+}
+
+#[test]
+fn allocation_describe_null_outer_arguments_follow_the_wrapper_contract() {
+    assert_eq!(
+        unsafe { dxgk_ddi_describe_allocation(null_mut(), null_mut()) },
+        0
+    );
+}
+
+#[test]
+fn allocation_open_inactive_zero_count_never_writes_past_the_list() {
+    with_adapter(|ctx| {
+        let mut device = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
+            adapter: ctx,
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        let mut item: DxgkOpenAllocationInfo = unsafe { core::mem::zeroed() };
+        item.h_device_specific_allocation = 0x123usize as Pvoid;
+        let mut args: DxgkArgOpenAllocation = unsafe { core::mem::zeroed() };
+        args.p_open_allocation = &mut item;
+        let st = unsafe {
+            dxgk_ddi_open_allocation(from_mut(&mut device).cast(), from_mut(&mut args).cast())
+        };
+        assert_eq!(st, NtStatus::NO_MEMORY.raw());
+        // A non-null pointer with no WDK elements grants no writable storage.
+        assert_eq!(item.h_device_specific_allocation as usize, 0x123);
+    });
+}
+
+// Synthetic dxgkrnl service. Use different address spaces for the OS
+// object ID, driver backing pointer, release cookie and per-device handle.
+#[derive(Default)]
+struct HandleTrace {
+    value: Pvoid,
+    reject: u32,
+    retire_at: u32,
+    adapter: *mut WddmAdapterContext,
+    events: std::vec::Vec<(u32, usize, isize)>,
+    malformed: bool,
+}
+
+std::thread_local! {
+    static HANDLES:core::cell::RefCell<HandleTrace>=core::cell::RefCell::new(HandleTrace::default());
+}
+const COOKIE: usize = 0x101_00000000;
+unsafe extern "system" fn acquire_probe(req: *const allocation::Request, out: *mut Pvoid) -> Pvoid {
+    let req = unsafe { &*req };
+    let id = req.id;
+    crate::host::trace_event(5, id as usize);
+    // Even a failed resolution may have touched the cookie output.
+    unsafe {
+        *out = (COOKIE | id as usize) as Pvoid;
+    }
+    let (ptr, retire) = HANDLES.with_borrow_mut(|t| {
+        t.malformed |= req.kind != 1 || req.flags != 0 || SpinLock::current_irql() != 0;
+        t.events.push((0, id as usize, crate::host::pool_balance()));
+        (
+            if id == t.reject { null_mut() } else { t.value },
+            if id == t.retire_at {
+                t.adapter
+            } else {
+                null_mut()
+            },
+        )
+    });
+    if !retire.is_null() {
+        unsafe { release_allocation_record(retire, ptr) }
+    }
+    ptr
+}
+unsafe extern "system" fn release_probe(rel: allocation::Release) {
+    crate::host::trace_event(6, rel.cookie as usize);
+    HANDLES.with_borrow_mut(|t| {
+        t.malformed |= rel.kind != 1 || SpinLock::current_irql() != 0;
+        t.events
+            .push((1, rel.cookie as usize, crate::host::pool_balance()));
+    });
+}
+fn handle_probes() -> allocation::Callbacks {
+    allocation::Callbacks {
+        acquire: Some(acquire_probe),
+        release: Some(release_probe),
+    }
+}
+fn resolve_to(ctx: &mut WddmAdapterContext, value: Pvoid, reject: u32) {
+    ctx.handles = handle_probes();
+    HANDLES.with_borrow_mut(|t| {
+        *t = HandleTrace {
+            value,
+            reject,
+            adapter: ctx,
+            ..Default::default()
+        }
+    });
+}
+fn expect_events(acq: usize, release: usize, base: isize, surviving: usize) {
+    HANDLES.with_borrow(|t| {
+        assert!(!t.malformed);
+        assert_eq!(t.events.len(), acq + release);
+        for i in 0..acq {
+            // Array, current tracking node, and two records for
+            // each previously successful opening.
+            assert_eq!(t.events[i], (0, i + 1, base + 2 + 2 * i as isize));
+        }
+        for i in 0..release {
+            // Scratch and any failed batch's published H are gone.
+            // The tracking node itself is freed after each callback.
+            assert_eq!(
+                t.events[acq + i],
+                (
+                    1,
+                    COOKIE | (i + 1),
+                    base + (surviving + release - i) as isize
+                )
+            );
+        }
+    });
+}
+fn registered_surface(ctx: &mut WddmAdapterContext, p: &mut [u8; 0x24a]) -> Pvoid {
+    let mut info = from_private(p);
+    unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+    info.h_allocation
+}
+fn open_items<const N: usize>(p: &mut [[u8; 0x24a]; N]) -> [DxgkOpenAllocationInfo; N] {
+    core::array::from_fn(|i| DxgkOpenAllocationInfo {
+        h_allocation: i as u32 + 1,
+        _pad0: 0,
+        p_private_driver_data: p[i].as_mut_ptr().cast(),
+        private_driver_data_size: 0x24a,
+        _pad1: 0,
+        h_device_specific_allocation: (i + 1) as Pvoid,
+    })
+}
+fn try_open(device: Pvoid, items: &mut [DxgkOpenAllocationInfo], mode: u32, flags: u32) -> i32 {
+    let mut args: DxgkArgOpenAllocation = unsafe { core::mem::zeroed() };
+    args.num_allocations = items.len() as u32;
+    args.p_open_allocation = items.as_mut_ptr();
+    args.flags = flags;
+    args.subresource_index = mode;
+    unsafe { dxgk_ddi_open_allocation(device, from_mut(&mut args).cast()) }
+}
+fn try_close(device: Pvoid, items: &[Pvoid]) {
+    let mut args = allocation::Close {
+        count: items.len() as u32,
+        pad: 0,
+        list: items.as_ptr(),
+    };
+    assert_eq!(
+        unsafe { dxgk_ddi_close_allocation(device, from_mut(&mut args).cast()) },
+        0
+    );
+}
+
+#[test]
+fn acquisition_requires_complete_versioned_callback_pair() {
+    let mut ext: allocation::Interface = unsafe { core::mem::zeroed() };
+    ext.handles = handle_probes();
+    for (ver, size, expect) in [
+        (0x500f, 0x130, false),
+        (0x5010, 0x128, false),
+        (0x5010, 0x12f, false),
+        (0x5010, 0x130, true),
+        (0xb004, 0x800, true),
+    ] {
+        ext.prefix.prefix.version = ver;
+        ext.prefix.prefix.size = size;
+        let cb = unsafe { allocation::Callbacks::load(&ext.prefix.prefix) };
+        assert_eq!(
+            (cb.acquire.is_some(), cb.release.is_some()),
+            (expect, expect)
+        );
+    }
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        resolve_to(ctx, 0x123usize as Pvoid, 0);
+        ctx.handles.release = None;
+        let mut p = [[0; 0x24a]];
+        let mut items = open_items(&mut p);
+        assert_eq!(
+            try_open(d, &mut items, 0, 0),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        expect_events(0, 0, 1, 0);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
+    })
+}
+
+#[test]
+fn allocation_same_id_multiple_openings_outlive_registration_and_close_once() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let adapter = from_mut(ctx).cast();
+        let d = create_owner_device(adapter, null_mut(), 0).unwrap();
+        let d2 = create_owner_device(adapter, null_mut(), 2).unwrap();
+        let a = registered_surface(ctx, &mut private_allocation([1; 3]));
+        let b = a.cast::<allocation::Backing>();
+        resolve_to(ctx, a, 0);
+        let mut p = [[0; 0x24a]; 3];
+        let mut items = open_items(&mut p);
+        assert_eq!(try_open(d, &mut items[..2], 0, 0), 0);
+        expect_events(2, 2, 3, 2);
+        items[2].h_allocation = 1;
+        resolve_to(ctx, a, 0);
+        assert_eq!(try_open(d2, &mut items[2..], 0, 0), 0);
+        expect_events(1, 1, 5, 1);
+        let h = items.each_ref().map(|i| i.h_device_specific_allocation);
+        assert!(h[2] != h[0] && h[0] != h[1]);
+        for (i, v) in h.iter().enumerate() {
+            let opening = unsafe { &*v.cast::<allocation::Opening>() };
+            assert_eq!(
+                (opening.backing, opening.id, opening.flags),
+                (b, [1, 2, 1][i], 0x3ffc)
+            );
+        }
+        assert_eq!(unsafe { ((*b).refs.count(), (*b).count) }, (5, 3));
+        try_close(d2, &[h[0], null_mut()]);
+        assert_eq!(unsafe { (*b).refs.count() }, 5);
+        try_close(d, &[h[1], h[1]]);
+        assert_eq!(unsafe { (*b).refs.count() }, 4);
+        unsafe {
+            release_allocation_record(ctx, a);
+            release_allocation_record(ctx, a);
+        }
+        assert_eq!(ctx.allocations.count, 0);
+        assert_eq!(unsafe { ((*b).refs.count(), (*b).count) }, (2, 2));
+        assert_eq!(
+            unsafe { (*h[0].cast::<allocation::Opening>()).flags },
+            0xbffc
+        );
+        // A retired pointer is no longer eligible for a new Open.
+        resolve_to(ctx, a, 0);
+        assert_eq!(
+            try_open(d, &mut items[..1], 0, 0),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        expect_events(1, 1, 5, 0);
+        ctx.access.unbind();
+        let list = [null_mut(), h[0]];
+        try_close(d, &list);
+        assert_eq!(list, [null_mut(), h[0]]);
+        assert_eq!(unsafe { (*b).refs.count() }, 1);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d2) }, 0);
+        assert_eq!(crate::host::pool_balance(), 1);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn allocation_open_failure_order_and_rollback_are_per_entry() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let a = registered_surface(ctx, &mut private_allocation([1; 3]));
+        let b = a.cast::<allocation::Backing>();
+        let base = crate::host::pool_balance();
+        let invalid = NtStatus::INVALID_PARAMETER.raw();
+        let oom = NtStatus::NO_MEMORY.raw();
+        // (failed allocation attempt, bad OS ID, bad private record, status,
+        //  acquire calls, release calls, published then withdrawn)
+        for (fail, id, short, status, acquires, releases, cleared) in [
+            (1, 0, 0, oom, 0, 0, 0),
+            (2, 0, 0, invalid, 0, 0, 0),
+            (3, 0, 0, oom, 1, 1, 0),
+            (4, 0, 0, invalid, 1, 1, 1),
+            (5, 0, 0, oom, 2, 2, 1),
+            (6, 0, 0, invalid, 2, 2, 2),
+            (7, 0, 0, oom, 3, 3, 2),
+            (0, 1, 0, invalid, 1, 0, 0),
+            (0, 2, 0, invalid, 2, 1, 1),
+            (0, 3, 0, invalid, 3, 2, 2),
+            (0, 0, 3, invalid, 3, 3, 2),
+            (0, 0, 2, invalid, 2, 2, 1),
+        ] {
+            let mut p = [[0; 0x24a]; 3];
+            let mut items = open_items(&mut p);
+            if short != 0 {
+                items[short - 1].private_driver_data_size -= 1;
+            }
+            resolve_to(ctx, a, id);
+            crate::host::fail_allocation(fail);
+            assert_eq!(try_open(d, &mut items, 0, 0), status);
+            expect_events(acquires, releases, base, 0);
+            for (i, item) in items.iter().enumerate() {
+                assert_eq!(
+                    item.h_device_specific_allocation as usize,
+                    if i < cleared { 0 } else { i + 1 }
+                );
+            }
+            assert_eq!(unsafe { ((*b).refs.count(), (*b).count) }, (2, 0));
+            assert_eq!(crate::host::pool_balance(), base);
+        }
+        unsafe { allocation::drain(ctx) };
+        assert_eq!((ctx.allocations.count, crate::host::pool_balance()), (0, 0));
+    })
+}
+
+#[test]
+fn allocation_registry_checks_resolved_identity_after_reentrant_destruction() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let a = registered_surface(ctx, &mut private_allocation([1; 3]));
+        let mut p = [[0; 0x24a]; 2];
+        let mut items = open_items(&mut p);
+        resolve_to(ctx, usize::MAX as Pvoid, 0);
+        assert_eq!(
+            try_open(d, &mut items, 0, 0),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        expect_events(1, 1, 2, 0);
+        // Reenter DestroyAllocation at the second callback while the
+        // first H is live. It must unpublish A without freeing H's A.
+        resolve_to(ctx, a, 0);
+        HANDLES.with_borrow_mut(|t| t.retire_at = 2);
+        assert_eq!(
+            try_open(d, &mut items, 0, 0),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert!(items[0].h_device_specific_allocation.is_null());
+        assert_eq!(items[1].h_device_specific_allocation as usize, 2);
+        HANDLES.with_borrow(|t| {
+            assert!(!t.malformed);
+            assert_eq!(
+                &t.events,
+                &[(0, 1, 4), (0, 2, 6), (1, COOKIE | 1, 3), (1, COOKIE | 2, 2)]
+            );
+        });
+        assert_eq!((ctx.allocations.count, crate::host::pool_balance()), (0, 1));
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
+    })
+}
+
+#[test]
+fn allocation_reconstruction_uses_original_width_and_validates_before_mutation() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 2).unwrap();
+        let mut source = private_allocation([1; 3]);
+        source[0x16] = 8;
+        source[0x120] = 2;
+        source[0x30..0x34].copy_from_slice(&1920u32.to_le_bytes());
+        source[0x112..0x116].copy_from_slice(&12345u32.to_le_bytes());
+        let a = registered_surface(ctx, &mut source);
+        let mut p = [[0x57u8; 0x24a]];
+        p[0][0x21] |= 0x80;
+        p[0][0x16] |= 0x84;
+        let mut items = open_items(&mut p);
+        resolve_to(ctx, a, 0);
+        for mode in [1, 2, u32::MAX] {
+            let before = p;
+            assert_eq!(
+                try_open(d, &mut items, mode, 1),
+                NtStatus::INVALID_PARAMETER.raw()
+            );
+            assert_eq!(p, before);
+        }
+        p[0][0x21] &= 0x7f;
+        let before = p;
+        assert_eq!(try_open(d, &mut items, 1, 0), 0);
+        assert_eq!(p, before);
+        try_close(d, &[items[0].h_device_specific_allocation]);
+        assert_eq!(try_open(d, &mut items, 1, 1), 0);
+        let h = items[0]
+            .h_device_specific_allocation
+            .cast::<allocation::Opening>();
+        assert_eq!(unsafe { (*h).flags }, 0x3ffd);
+        assert_eq!(&p[0][..0x10], &before[0][..0x10]);
+        assert_eq!(allocation_word(&p[0], 0x30), 1920);
+        assert_eq!(allocation_word(&p[0], 0x112), 0x57575757);
+        assert_eq!(allocation_word(&p[0], 0x116), 12345);
+        assert_eq!(allocation_word(&p[0], 0x11a), 0);
+        assert_eq!(p[0][0x16], 8);
+        assert_eq!(&p[0][0x222..], &before[0][0x222..]);
+        // Leave H and A open to test adapter-level cleanup.
+        unsafe { allocation::drain(ctx) };
+        assert_eq!(crate::host::pool_balance(), 0);
+    })
+}
+
+#[test]
+fn describe_allocation_updates_exactly_seven_words_and_uses_owned_surface() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        for (usage, selector, alternate, flags, expected, height, den) in [
+            (5u32, 0x2au32, 0u32, 0u64, 21u32, 1080u32, u32::MAX),
+            (0x8015, 0x36, 0, 1 << 26, 21, 123, 0),
+            (0, 0x25, 40, 1 << 52, 40, 123, 0),
+            (0, 0, 129, 0, 129, 1080, 0),
+            (0, 0x800, 21, 0, 0, 1080, 0),
+        ] {
+            let mut p = private_allocation([1; 3]);
+            p[0x10..0x18].copy_from_slice(&flags.to_le_bytes());
+            for (o, v) in [
+                (0x20, usage),
+                (0x28, selector),
+                (0x2c, alternate),
+                (0x30, 0),
+                (0x34, 1080),
+                (0x50, 60000),
+                (0x54, 0),
+                (0x58, 35),
+                (0x5c, 16),
+                (0x6a, 123),
+            ] {
+                p[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let a = registered_surface(ctx, &mut p);
+            p.fill(0xcc);
+            let adapter = from_mut(ctx).cast();
+            let mut q = DxgkArgDescribeAllocation {
+                h_allocation: a,
+                width: 1,
+                height: 2,
+                format: 3,
+                multisample_method: [4, 5],
+                refresh_rate: [6, 7],
+                private_driver_format_attribute: 8,
+                flags: 9,
+                rotation: 10,
+            };
+            assert_eq!(
+                unsafe { dxgk_ddi_describe_allocation(adapter, from_mut(&mut q).cast()) },
+                0
+            );
+            assert_eq!((q.width, q.height, q.format), (0, height, expected));
+            assert_eq!(
+                (q.multisample_method, q.refresh_rate),
+                ([3, 0], [60000, den])
+            );
+            assert_eq!(
+                (
+                    q.h_allocation,
+                    q.private_driver_format_attribute,
+                    q.flags,
+                    q.rotation
+                ),
+                (a, 8, 9, 10)
+            );
+            unsafe { release_allocation_record(ctx, a) };
+            for bad in [null_mut(), a, usize::MAX as Pvoid] {
+                q.h_allocation = bad;
+                q.width = 55;
+                q.height = 7;
+                q.format = 0;
+                assert_eq!(
+                    unsafe { dxgk_ddi_describe_allocation(adapter, from_mut(&mut q).cast()) },
+                    0
+                );
+                assert_eq!((q.width, q.height, q.format), (55, 7, 0));
+            }
+        }
+        assert_eq!(crate::host::pool_balance(), 0);
+    })
+}
+
+#[test]
+fn allocation_link_lock_order_and_callback_boundaries() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let a = registered_surface(ctx, &mut private_allocation([1; 3]));
+        resolve_to(ctx, a, 0);
+        let mut p = [[0; 0x24a]];
+        let mut items = open_items(&mut p);
+        crate::host::trace_begin();
+        assert_eq!(try_open(d, &mut items, 0, 0), 0);
+        let t = crate::host::trace_end();
+        assert_eq!(t.len(), 8, "{t:x?}");
+        let (backing, device, queue) = (t[1].1, t[2].1, t[3].1);
+        assert!(backing != device && queue != device && queue != backing);
+        assert_eq!(
+            t,
+            [
+                (5, 1, 0),
+                (1, backing, 0),
+                (1, device, 0),
+                (3, queue, 2),
+                (4, queue, 2),
+                (2, device, 0),
+                (2, backing, 0),
+                (6, COOKIE | 1, 0)
+            ]
+        );
+        crate::host::trace_begin();
+        try_close(d, &[items[0].h_device_specific_allocation]);
+        let t = crate::host::trace_end();
+        assert!(
+            t.ends_with(&[
+                (1, backing, 0),
+                (2, backing, 0),
+                (1, device, 0),
+                (3, queue, 2),
+                (4, queue, 2),
+                (2, device, 0)
+            ]),
+            "{t:x?}"
+        );
+        assert_eq!(SpinLock::current_irql(), 0);
+        unsafe { allocation::drain(ctx) };
+        assert_eq!(crate::host::pool_balance(), 0);
+    })
+}
+
+#[test]
+fn allocation_concurrent_opens_keep_unregistered_storage_until_last_close() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    const WORKERS: usize = 8;
+    const WAIT: Duration = Duration::from_secs(10);
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let adapter = from_mut(ctx).cast();
+        let devices = [
+            create_owner_device(adapter, null_mut(), 0).unwrap() as usize,
+            create_owner_device(adapter, null_mut(), 0).unwrap() as usize,
+        ];
+        let a = registered_surface(ctx, &mut private_allocation([1; 3])) as usize;
+        resolve_to(ctx, a as Pvoid, 0);
+        // Share only the opaque handles. All participants have their
+        // own caller buffers and dxgkrnl mock, never a Rust &mut ctx.
+        let workers_balance = std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let mut go = std::vec::Vec::new();
+            let mut workers = std::vec::Vec::new();
+            for i in 0..WORKERS {
+                let (tx, rx) = mpsc::channel();
+                go.push(tx);
+                let ready = ready_tx.clone();
+                let device = devices[i % 2];
+                workers.push(scope.spawn(move || {
+                    let d = device as Pvoid;
+                    HANDLES.with_borrow_mut(|t| t.value = a as Pvoid);
+                    let mut p = [[0; 0x24a]; 2];
+                    let mut items = open_items(&mut p);
+                    for _ in 0..128 {
+                        assert_eq!(try_open(d, &mut items, 0, 1), 0);
+                        try_close(
+                            d,
+                            &[
+                                items[1].h_device_specific_allocation,
+                                items[0].h_device_specific_allocation,
+                            ],
+                        );
+                    }
+                    assert_eq!(try_open(d, &mut items, 0, 0), 0);
+                    ready.send(()).unwrap();
+                    rx.recv_timeout(WAIT).unwrap();
+                    try_close(
+                        d,
+                        &[
+                            items[0].h_device_specific_allocation,
+                            items[1].h_device_specific_allocation,
+                        ],
+                    );
+                    HANDLES.with_borrow(|t| assert!(!t.malformed));
+                    crate::host::pool_balance()
+                }));
+            }
+            drop(ready_tx);
+            for _ in 0..WORKERS {
+                ready_rx.recv_timeout(WAIT).unwrap();
+            }
+            let b = a as *mut allocation::Backing;
+            assert_eq!(unsafe { (*b).count }, 2 * WORKERS);
+            unsafe { release_allocation_record(ctx, a as Pvoid) };
+            assert_eq!(unsafe { (*b).refs.count() as usize }, 2 * WORKERS);
+            for tx in go {
+                tx.send(()).unwrap();
+            }
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .sum::<isize>()
+        });
+        for d in devices {
+            assert_eq!(unsafe { dxgk_ddi_destroy_device(d as Pvoid) }, 0);
+        }
+        assert_eq!(ctx.allocations.count, 0);
+        assert_eq!(workers_balance + crate::host::pool_balance(), 0);
+    })
 }

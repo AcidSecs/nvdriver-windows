@@ -12,6 +12,19 @@ pub type Pvoid = *mut c_void;
 pub type KSpinLock = usize;
 pub type Kirql = u8;
 
+/// WDK x64 KLOCK_QUEUE_HANDLE. The kernel holds a pointer to this
+/// stack slot for the entire period that a queued lock is owned.
+#[repr(C)]
+pub struct KLockQueueHandle {
+    pub next: Pvoid,
+    pub lock: *mut KSpinLock,
+    pub old_irql: Kirql,
+}
+const _: () = {
+    assert!(core::mem::size_of::<KLockQueueHandle>() == 0x18);
+    assert!(offset_of!(KLockQueueHandle, old_irql) == 0x10);
+};
+
 pub const PASSIVE_LEVEL: Kirql = 0;
 pub const APC_LEVEL: Kirql = 1;
 pub const DISPATCH_LEVEL: Kirql = 2;
@@ -425,6 +438,8 @@ unsafe extern "system" {
     pub fn IoDeleteSymbolicLink(symbolic_link_name: *const UnicodeString) -> NtStatusRaw;
 
     pub fn KeInitializeSpinLock(spin_lock: *mut KSpinLock);
+    pub fn KeAcquireInStackQueuedSpinLock(lock: *mut KSpinLock, handle: *mut KLockQueueHandle);
+    pub fn KeReleaseInStackQueuedSpinLock(handle: *mut KLockQueueHandle);
     pub fn KeAcquireSpinLockRaiseToDpc(spin_lock: *mut KSpinLock) -> Kirql;
     pub fn KeReleaseSpinLock(spin_lock: *mut KSpinLock, new_irql: Kirql);
     pub fn KeAcquireSpinLockAtDpcLevel(spin_lock: *mut KSpinLock);

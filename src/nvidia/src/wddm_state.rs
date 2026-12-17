@@ -4,6 +4,7 @@
 //! Backed in-place inside `WddmAdapterContext` (NonPagedPool) in `kernel-wddm/src/dxgk.rs`
 //! with zero kernel stack allocation.
 
+pub mod allocation;
 pub mod context;
 pub mod publication;
 
@@ -17,7 +18,6 @@ use crate::mmu::{self, Aperture, Architecture, VaSpace, K4};
 use nv_win_abi::NvStatus;
 
 pub const MAX_WDDM_DEVICES: usize = 64;
-pub const MAX_WDDM_ALLOCATIONS: usize = 8192;
 pub const MAX_WDDM_CONTEXTS: usize = 128;
 pub const MAX_WDDM_PROCESSES: usize = 64;
 pub const MAX_WDDM_HW_QUEUES: usize = 64;
@@ -421,7 +421,7 @@ pub struct AllocationInput {
     pub policy: AllocationPolicy,
     // A+60 is the surface extent. A+68 includes page rounding.
     extent: u64,
-    wide: bool,
+    pub flags: u64,
     pub size: u64,
     pub width: u32,
     pub height: u32,
@@ -494,7 +494,7 @@ impl AllocationInput {
         Ok(Self {
             policy: allocation_policy(attrs, usage, selectors, nvgl),
             extent: raw,
-            wide,
+            flags: attrs,
             size,
             width,
             height,
@@ -510,7 +510,7 @@ impl AllocationInput {
         // zero-extends the same 32-bit getter. Preserve the other field.
         p[0x10e..0x112].copy_from_slice(&self.pitch.to_le_bytes());
         let extent = self.extent as u32;
-        if self.wide {
+        if p[0x16] & 4 != 0 {
             p[0x116..0x11e].copy_from_slice(&u64::from(extent).to_le_bytes());
         } else {
             p[0x112..0x116].copy_from_slice(&extent.to_le_bytes());
@@ -1109,7 +1109,7 @@ impl WddmDeviceEntry {
     }
 }
 
-/// Publish a resource handle only after every allocation succeeds. The
+/// Return the first internal ID only after every allocation succeeds. The
 /// successful prefix identifies exactly the records this call owns. As in
 /// 621.01 at 0x1418c823f, release these in ascending allocation order.
 /// The failing creator must clean up any unpublished state of its own.
@@ -1160,23 +1160,6 @@ pub struct WddmAllocationEntry {
     pub height: u32,
     pub pitch: u32,
     pub format: u32,
-}
-
-impl WddmAllocationEntry {
-    const fn empty() -> Self {
-        Self {
-            in_use: false,
-            handle: 0,
-            device_handle: 0,
-            size: 0,
-            alignment: 0x1000,
-            segment_id: WDDM_SEGMENT_VRAM,
-            width: 0,
-            height: 0,
-            pitch: 0,
-            format: 0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1257,7 +1240,6 @@ pub struct WddmState {
     pub watchdog: RcWatchdog,
     pub sync_timeline: SyncTimeline,
     devices: [WddmDeviceEntry; MAX_WDDM_DEVICES],
-    allocations: [WddmAllocationEntry; MAX_WDDM_ALLOCATIONS],
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
@@ -1292,7 +1274,6 @@ impl WddmState {
             watchdog: RcWatchdog::new(),
             sync_timeline: SyncTimeline::new(),
             devices: [WddmDeviceEntry::empty(); MAX_WDDM_DEVICES],
-            allocations: [WddmAllocationEntry::empty(); MAX_WDDM_ALLOCATIONS],
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
@@ -1373,11 +1354,6 @@ impl WddmState {
         {
             self.system_process = 0;
         }
-        for a in &mut self.allocations {
-            if a.in_use && a.device_handle == device_handle {
-                *a = WddmAllocationEntry::empty();
-            }
-        }
         for c in &mut self.contexts {
             if c.in_use && c.device_handle == device_handle {
                 if c.system {
@@ -1423,29 +1399,9 @@ impl WddmState {
             pitch: desc.pitch,
             format: desc.format,
         };
-        if let Some(slot) = self.allocations.iter_mut().find(|a| !a.in_use) {
-            *slot = entry;
-        }
+        // The caller keeps this record in the nonpaged allocation itself.
+        // Device teardown does not own the adapter's allocation reference.
         Ok(entry)
-    }
-
-    #[inline(never)]
-    pub fn describe_allocation(&self, alloc_handle: u32) -> Option<WddmAllocationEntry> {
-        self.allocations
-            .iter()
-            .find(|a| a.in_use && a.handle == alloc_handle)
-            .copied()
-    }
-
-    #[inline(never)]
-    pub fn destroy_allocation(&mut self, alloc_handle: u32) -> NvStatus {
-        for a in &mut self.allocations {
-            if a.in_use && a.handle == alloc_handle {
-                *a = WddmAllocationEntry::empty();
-                return NvStatus::OK;
-            }
-        }
-        NvStatus::OBJECT_NOT_FOUND
     }
 
     #[inline(never)]
@@ -3170,7 +3126,9 @@ mod tests {
         assert_eq!(alloc.size, 0x2_0000);
         assert_eq!(alloc.segment_id, 2);
         assert_eq!(WDDM_SEGMENT_APERTURE, 1);
-        assert_eq!(st.describe_allocation(alloc.handle), Some(alloc));
+        let refs = allocation::References::construction();
+        assert!(refs.retain()); // adapter
+        assert!(refs.retain()); // open
 
         let ctx = st.create_context(dev, 0, 1).unwrap();
         st.record_paging_op();
@@ -3205,9 +3163,13 @@ mod tests {
         assert_eq!(st.set_power_state(9), NvStatus::INVALID_ARGUMENT);
 
         assert_eq!(st.destroy_context(ctx), NvStatus::OK);
-        assert_eq!(st.destroy_allocation(alloc.handle), NvStatus::OK);
+        assert!(!refs.release()); // unregister
+        assert!(!refs.release()); // destroy leaves the open reference
+        assert_eq!(refs.count(), 1);
+        assert!(refs.release());
+        assert!(!refs.retain());
         assert_eq!(st.destroy_device(dev), NvStatus::OK);
-        assert_eq!(st.describe_allocation(alloc.handle), None);
+        assert_eq!(refs.count(), 0);
     }
 
     #[test]

@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 12:56 UTC · WDDM allocation references and ordinary bindings
+
+Parent ed2086b0c3a33695f748ba0125f197582b32e237. See parity.md §8 for exact limits. VidMm Open now resolves the OS ID through the size/version-checked Acquire/Release pair. Each device opening retains its backing until Close or device sweep. Allocations own metadata and usage hints. Describe and Open consume the saved surface. Stock emulation with mock providers matched 1,320 batch sequences, 2,048 writer pairs and 19,446 format/Describe cases. Host and guest passed 138 callback tests and guest validation passed 6/6 with largest stack 952 bytes. These are offline results. No new installation or hardware run.
+
+Next trace action 12h and control 20801342h, the allocation page selector and the two unique token managers. Resolve all remaining special paths. Continue W02 startup and Y15 recovery investigation before any new live test after the 2472 incident. Preserve crash evidence. Log the exact validated commit and test plan here before loading. For gaming use the Eric desktop with Steam and verify the active session and MTT 1920×1080 display. Keep audio disabled.
+
+---
+
 ## S06, W01, W02 · 2026-12-17 12:21 UTC
 
 The current milestone covers process and device admission, reservations through DxgkCbReserveGpuVirtualAddress, publication lifetime, allocation admission and R620 startup. GSP_INIT matches the 64-bit ID, checks capacity and status, decodes 47 tags, selects interface versions and publishes only after success. See parity.md §8 for addresses, independent synthetic replays and open work. Windows validation 6/6, largest frame 952, 126 callback tests. No new driver load or FPS result.

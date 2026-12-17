@@ -3,6 +3,9 @@
 //! Registration uses WDDM 2.6. The allocation includes later slots so its layout
 //! can be checked against the full WDK 10.0.28000.0 table as well.
 
+#[path = "dxgk/allocation.rs"]
+mod allocation;
+
 #[path = "cpu_sample.rs"]
 mod cpu_sample;
 
@@ -289,6 +292,8 @@ pub struct WddmAdapterContext {
     pub physical_device_object: *mut DeviceObject,
     pub dxgk_interface: DxgkInterface,
     reserve_range: Option<ReserveRange>,
+    handles: allocation::Callbacks,
+    allocations: allocation::Store,
     reservation_extra: u64,
     access: Access,
     dispatch_mutex: crate::sync::DispatchMutex,
@@ -328,6 +333,7 @@ pub struct WddmAdapterContext {
 struct WddmDeviceWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
+    opens: allocation::Device,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hContext` from `DxgkDdiCreateContext`.
@@ -345,22 +351,6 @@ struct WddmContextWrapper {
 struct WddmProcessWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
-}
-
-/// NonPagedPool wrapper handed back to `dxgkrnl` as `hAllocation` from `DxgkDdiCreateAllocation`.
-#[repr(C)]
-struct WddmAllocationWrapper {
-    adapter: *mut WddmAdapterContext,
-    handle: u32,
-    width: u32,
-    size: u64,
-    height: u32,
-    format: u32,
-    pitch: u32,
-    _pad: u32,
-    // DXGK_ALLOCATIONUSAGEHINT is allocation-owned. 1418ca311 zeros
-    // 0x28 bytes. 1418d5477 publishes its address, never a stack copy.
-    usage_hint: [u64; 5],
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hHwQueue` from `DxgkDdiCreateHwQueue`.
@@ -1930,6 +1920,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
     ctx.dxgk_interface = unsafe { *dxgk_interface };
     ctx.reserve_range = unsafe { DxgkInterface::reserve_callback(dxgk_interface) };
+    ctx.handles = unsafe { allocation::Callbacks::load(dxgk_interface) };
     ctx.reservation_extra = 0;
     ctx.access = Access::default();
     if !dxgk_start_info.is_null() {
@@ -2360,6 +2351,7 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
         unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
         ctx.gsp_session = core::ptr::null_mut();
     }
+    unsafe { allocation::drain(ctx) };
     ctx.adapter.remove();
     unsafe { ctx.bar0_map.unmap() };
     unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
@@ -3469,8 +3461,12 @@ unsafe extern "system" fn dxgk_ddi_create_device(
         };
         if let Some(handle) = handle {
             unsafe {
-                raw.cast::<WddmDeviceWrapper>()
-                    .write(WddmDeviceWrapper { adapter, handle })
+                raw.cast::<WddmDeviceWrapper>().write(WddmDeviceWrapper {
+                    adapter,
+                    handle,
+                    opens: allocation::Device::new(arg.flags),
+                });
+                allocation::add_device(raw.cast())
             };
             arg.h_device = raw;
             arg.h_kmd_process = owner;
@@ -3488,14 +3484,14 @@ unsafe extern "system" fn dxgk_ddi_destroy_device(h_device: Pvoid) -> NtStatusRa
     if h_device.is_null() {
         return NtStatus::SUCCESS.raw();
     }
-    let w = unsafe { &*h_device.cast::<WddmDeviceWrapper>() };
-    if w.adapter.is_null() {
-        return NtStatus::SUCCESS.raw();
-    }
-    {
-        let ctx = unsafe { &mut *w.adapter };
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_device(w.handle);
+    let d = h_device.cast::<WddmDeviceWrapper>();
+    unsafe {
+        let adapter = (*d).adapter;
+        if adapter.is_null() || !allocation::remove_device(d) {
+            return NtStatus::SUCCESS.raw();
+        }
+        let _guard = (*adapter).state_lock.lock_raise_to_dpc();
+        let _ = (*adapter).wddm_state.destroy_device((*d).handle);
     }
     unsafe { ExFreePoolWithTag(h_device, NVWIN_POOL_TAG) };
     NtStatus::SUCCESS.raw()
@@ -3595,7 +3591,7 @@ unsafe fn create_allocation_record(
     let raw = unsafe {
         ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
-            size_of::<WddmAllocationWrapper>(),
+            size_of::<allocation::Backing>(),
             NVWIN_POOL_TAG,
         )
     };
@@ -3615,8 +3611,8 @@ unsafe fn create_allocation_record(
             format: input.format,
         })
     };
-    let handle = match entry {
-        Ok(value) => value.handle,
+    let entry = match entry {
+        Ok(value) => value,
         Err(e) => {
             unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
             klog::record(
@@ -3629,18 +3625,6 @@ unsafe fn create_allocation_record(
             return Err(NtStatus::from_nv_status(e));
         }
     };
-    unsafe {
-        let w = raw.cast::<WddmAllocationWrapper>();
-        (*w).adapter = adapter_ptr;
-        (*w).handle = handle;
-        (*w).width = input.width;
-        (*w).size = input.size;
-        (*w).height = input.height;
-        (*w).format = input.format;
-        (*w).pitch = input.pitch;
-        (*w)._pad = 0;
-        (*w).usage_hint = [0; 5];
-    }
     // 1418d5291 starts publication with a clean 0x58-byte entry.
     // Do not clear the pointer or any outputs on an earlier failure.
     *info = unsafe { core::mem::zeroed() };
@@ -3653,22 +3637,17 @@ unsafe fn create_allocation_record(
     info.flags = policy.flags;
     info.h_allocation = raw;
     // SAFETY: the nonpaged wrapper remains live until DestroyAllocation.
-    info.p_allocation_usage_hint = unsafe {
-        core::ptr::addr_of_mut!((*raw.cast::<WddmAllocationWrapper>()).usage_hint).cast()
-    };
+    info.p_allocation_usage_hint =
+        unsafe { core::ptr::addr_of_mut!((*raw.cast::<allocation::Backing>()).usage_hint).cast() };
     info.allocation_priority = input.priority;
-    input.write_back(pdata);
-    Ok(handle)
+    unsafe {
+        allocation::register(adapter_ptr, raw.cast(), entry, input, pdata);
+    }
+    Ok(entry.handle)
 }
 
-/// h_alloc must be a live allocation wrapper owned by this adapter.
-unsafe fn release_allocation_record(ctx: &mut WddmAdapterContext, h_alloc: Pvoid) {
-    let w = unsafe { &*h_alloc.cast::<WddmAllocationWrapper>() };
-    {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_allocation(w.handle);
-    }
-    unsafe { ExFreePoolWithTag(h_alloc, NVWIN_POOL_TAG) };
+unsafe fn release_allocation_record(ctx: *mut WddmAdapterContext, h_alloc: Pvoid) {
+    unsafe { allocation::retire(ctx, h_alloc) }
 }
 
 unsafe extern "system" fn dxgk_ddi_destroy_allocation(
@@ -3697,28 +3676,8 @@ unsafe extern "system" fn dxgk_ddi_describe_allocation(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
-    if miniport_device_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
-    }
-    let arg = unsafe { &mut *args.cast::<DxgkArgDescribeAllocation>() };
-    if !arg.h_allocation.is_null() {
-        let w = unsafe { &*arg.h_allocation.cast::<WddmAllocationWrapper>() };
-        if w.width != 0 {
-            arg.width = w.width;
-        }
-        if w.height != 0 {
-            arg.height = w.height;
-        }
-        if w.format != 0 {
-            arg.format = w.format;
-        }
-    }
-    if arg.width == 0 {
-        arg.width = 1;
-        arg.height = 1;
-    }
-    if arg.format == 0 {
-        arg.format = 21; // D3DDDIFMT_A8R8G8B8
+    if !miniport_device_context.is_null() && !args.is_null() {
+        unsafe { allocation::describe(miniport_device_context.cast(), &mut *args.cast()) };
     }
     NtStatus::SUCCESS.raw()
 }
@@ -3727,73 +3686,10 @@ unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid)
     if h_device.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let arg = unsafe { &*args.cast::<DxgkArgOpenAllocation>() };
-    let device = unsafe { &*h_device.cast::<WddmDeviceWrapper>() };
-    if arg.p_open_allocation.is_null() || device.adapter.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+    match unsafe { allocation::open(h_device.cast(), args.cast()) } {
+        Ok(()) => NtStatus::SUCCESS.raw(),
+        Err(e) => allocation_status(e).raw(),
     }
-    if !unsafe { (*device.adapter).access.running() } {
-        // 141882c57 clears just the first output. Never dereference an empty list.
-        if arg.num_allocations != 0 {
-            unsafe {
-                (*arg.p_open_allocation).h_device_specific_allocation = core::ptr::null_mut()
-            };
-        }
-        return NtStatus::NO_MEMORY.raw();
-    }
-    if arg.num_allocations > 0 {
-        let list = unsafe {
-            core::slice::from_raw_parts_mut(arg.p_open_allocation, arg.num_allocations as usize)
-        };
-        // 621.01 1418d38de–3927. Check lengths for the whole array
-        // before publishing any handles or touching the private buffers.
-        if arg.subresource_index > 1
-            || list.iter().any(|item| {
-                item.p_private_driver_data.is_null() || item.private_driver_data_size != 0x24a
-            })
-        {
-            return NtStatus::INVALID_PARAMETER.raw();
-        }
-        for item in list.iter_mut() {
-            item.h_device_specific_allocation =
-                (0x4F50_0000_0000usize | (item.h_allocation as usize)) as Pvoid;
-            if arg.flags & 1 != 0 {
-                let pdata = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        item.p_private_driver_data.cast::<u8>(),
-                        item.private_driver_data_size as usize,
-                    )
-                };
-                let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
-                let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
-                if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE
-                    && (sub_magic == 0x4e56_4458
-                        || sub_magic == 0x4e56_474c
-                        || sub_magic == 0x4e56_4b4d)
-                {
-                    let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
-                    let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
-                    let s30 = u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
-                    let s112 =
-                        u64::from(u32::from_le_bytes(pdata[0x112..0x116].try_into().unwrap()));
-                    let raw = if sz_hi != 0 {
-                        sz_hi
-                    } else if sz_lo != 0 {
-                        sz_lo
-                    } else {
-                        s30.max(s112)
-                    };
-                    let aligned = if raw != 0 {
-                        (raw + 0xfff) & !0xfff
-                    } else {
-                        0x1000
-                    };
-                    pdata[0xce..0xd6].copy_from_slice(&aligned.to_le_bytes());
-                }
-            }
-        }
-    }
-    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_render(h_context: Pvoid, args: Pvoid) -> NtStatusRaw {
@@ -6871,7 +6767,8 @@ unsafe extern "system" fn dxgk_ddi_recommend_vid_pn_topology(
     NtStatus::SUCCESS.raw()
 }
 
-unsafe extern "system" fn dxgk_ddi_close_allocation(_device: Pvoid, _args: Pvoid) -> NtStatusRaw {
+unsafe extern "system" fn dxgk_ddi_close_allocation(device: Pvoid, args: Pvoid) -> NtStatusRaw {
+    unsafe { allocation::close(device.cast(), args.cast()) };
     NtStatus::SUCCESS.raw()
 }
 
