@@ -5,6 +5,9 @@
 mod capabilities;
 mod classes;
 mod dma;
+mod va;
+#[cfg(test)]
+mod va_tests;
 /// DXGKDDI_WDDMVERSION for our registered, unlinked adapter.
 /// This is distinct from the DDI registration interface number.
 pub const WDDM_VERSION: u32 = 0x2600;
@@ -79,22 +82,41 @@ impl DmaMappingEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RmClient {
+    handle: u32,
+    counter: u32,
+}
+
+impl RmClient {
+    const EMPTY: Self = Self {
+        handle: 0,
+        counter: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RmObjectEntry {
     in_use: bool,
+    depth: u8,
     h_client: u32,
     h_parent: u32,
     h_object: u32,
     class_id: u32,
+    device: va::Device,
+    va: Option<va::Reference>,
 }
 
 impl RmObjectEntry {
     const fn empty() -> Self {
         Self {
+            depth: 0,
             in_use: false,
             h_client: 0,
             h_parent: 0,
             h_object: 0,
             class_id: 0,
+            device: va::Device::EMPTY,
+            va: None,
         }
     }
 }
@@ -109,8 +131,9 @@ pub struct RmServer {
     vram_total: u64,
     vram_used: u64,
     gpu_id: u32,
-    clients: [u32; MAX_CLIENTS],
+    clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
+    spaces: va::Spaces,
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
 }
 
@@ -125,8 +148,9 @@ impl RmServer {
             vram_total: DEFAULT_VRAM_BYTES,
             vram_used: 0,
             gpu_id: 0x0100,
-            clients: [0; MAX_CLIENTS],
+            clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
+            spaces: va::Spaces::new(),
             dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
         }
     }
@@ -169,45 +193,31 @@ impl RmServer {
         }
     }
 
-    fn free_client_objects(&mut self, h_client: u32) {
-        if h_client == 0 {
-            return;
-        }
-        for obj in &mut self.objects {
-            if obj.in_use && obj.h_client == h_client {
-                obj.in_use = false;
-            }
-        }
-        for m in &mut self.dma_mappings {
-            if m.in_use && m.h_client == h_client {
-                m.in_use = false;
-            }
-        }
-    }
-
     fn has_client(&self, h_client: u32) -> bool {
-        h_client != 0 && self.clients.contains(&h_client)
+        h_client != 0 && self.clients.iter().any(|c| c.handle == h_client)
     }
 
     fn alloc_root(&mut self, requested: u32) -> Result<u32, NvStatus> {
-        let slot_idx = if let Some(i) = self.clients.iter().position(|c| *c == 0) {
-            i
-        } else {
-            // Recycle slot 0 (oldest client) when crashed processes leak RM handles.
-            let stale = self.clients[0];
-            self.free_client_objects(stale);
-            self.clients[0] = 0;
-            0
-        };
-        let slot = &mut self.clients[slot_idx];
-        let handle = if requested != 0 {
-            requested
-        } else {
-            let h = self.next_client_handle;
-            self.next_client_handle = self.next_client_handle.wrapping_add(1);
-            h
-        };
-        *slot = handle;
+        if self.has_client(requested) {
+            return Err(NvStatus::STATE_IN_USE);
+        }
+        // Exhaustion must never invalidate another live client's references.
+        let slot = self
+            .clients
+            .iter()
+            .position(|c| c.handle == 0)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let mut handle = requested;
+        if handle == 0 {
+            loop {
+                handle = self.next_client_handle;
+                self.next_client_handle = self.next_client_handle.wrapping_add(1);
+                if handle != 0 && !self.has_client(handle) {
+                    break;
+                }
+            }
+        }
+        self.clients[slot] = RmClient { handle, counter: 0 };
         Ok(handle)
     }
 
@@ -224,89 +234,190 @@ impl RmServer {
         ) {
             return self.alloc_root(h_new);
         }
-        if !self.has_client(h_root) {
-            return Err(NvStatus::INVALID_CLIENT);
-        }
-        if h_new == 0 {
-            return Err(NvStatus::INVALID_OBJECT_HANDLE);
-        }
-        if self
-            .objects
-            .iter()
-            .any(|o| o.in_use && o.h_client == h_root && o.h_object == h_new)
-        {
-            return Err(NvStatus::STATE_IN_USE);
-        }
-        let slot_idx = if let Some(i) = self.objects.iter().position(|o| !o.in_use) {
-            i
-        } else {
-            // Recycle objects belonging to the oldest other client if crashed processes leaked handles.
-            if let Some(ci) = self.clients.iter().position(|&c| c != 0 && c != h_root) {
-                let stale = self.clients[ci];
-                self.free_client_objects(stale);
-                self.clients[ci] = 0;
-            }
-            self.objects
-                .iter()
-                .position(|o| !o.in_use)
-                .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?
-        };
-        let slot = &mut self.objects[slot_idx];
-        *slot = RmObjectEntry {
-            in_use: true,
-            h_client: h_root,
-            h_parent,
-            h_object: h_new,
-            class_id,
-        };
-        Ok(h_new)
+        let index = self.insert_object(h_root, h_parent, h_new, class_id)?;
+        self.finish_object(index)
     }
 
+    // 14027adf0 initializes the ordinary client search interval. 14027ac80
+    // advances even on collision. Only explicit requests use +78's range
+    // exclusion set by the derived constructor at 1401cde99.
+    fn select_handle(&mut self, client: u32, requested: u32) -> Result<u32, NvStatus> {
+        let i = self
+            .clients
+            .iter()
+            .position(|c| c.handle == client && client != 0)
+            .ok_or(NvStatus::INVALID_CLIENT)?;
+        if requested != 0 {
+            if requested == client || (0xc9f0_0000..=0xc9f7_ffff).contains(&requested) {
+                return Err(NvStatus::INVALID_OBJECT_HANDLE);
+            }
+            if self.has_object(client, requested) {
+                return Err(NvStatus(0x19));
+            }
+            return Ok(requested);
+        }
+        // At most MAX_OBJECTS handles and the client's own handle are
+        // occupied. One more distinct candidate must be free.
+        const COUNT: u32 = 0x8_0000;
+        const {
+            assert!(MAX_OBJECTS + 2 <= COUNT as usize);
+        }
+        for _ in 0..MAX_OBJECTS + 2 {
+            let cursor = self.clients[i].counter;
+            self.clients[i].counter = cursor.wrapping_add(1);
+            let handle = 0xcaf0_0000 + cursor % COUNT;
+            if !self.has_object(client, handle) {
+                return Ok(handle);
+            }
+        }
+        Err(NvStatus::INSUFFICIENT_RESOURCES)
+    }
+
+    fn insert_object(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+    ) -> Result<usize, NvStatus> {
+        if !self.has_client(client) {
+            return Err(NvStatus::INVALID_CLIENT);
+        }
+        // 1402c5d22 performs ordinary parent lookup before consuming a
+        // candidate. The later zero substitution is after this lookup.
+        let depth = if parent == client {
+            1
+        } else {
+            self.objects[self.object_index(client, parent)?].depth + 1
+        };
+        let object = self.select_handle(client, object)?;
+        let index = self
+            .objects
+            .iter()
+            .position(|o| !o.in_use)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        self.objects[index] = RmObjectEntry {
+            in_use: true,
+            depth,
+            h_client: client,
+            h_parent: parent,
+            h_object: object,
+            class_id: class,
+            ..RmObjectEntry::empty()
+        };
+        Ok(index)
+    }
+
+    // The stock check occurs after construction. Unwind the new object's
+    // own reference without disturbing existing children of a sibling.
+    fn finish_object(&mut self, index: usize) -> Result<u32, NvStatus> {
+        if self.objects[index].depth >= 7 {
+            self.release_object(index);
+            return Err(NvStatus(0x16));
+        }
+        Ok(self.objects[index].h_object)
+    }
+
+    fn release_object(&mut self, index: usize) {
+        if let Some(r) = self.objects[index].va.take() {
+            self.spaces.release(r);
+        }
+        self.objects[index] = RmObjectEntry::empty();
+    }
+
+    #[inline(never)]
     fn free_object(&mut self, h_root: u32, h_object: u32) -> NvStatus {
         if !self.has_client(h_root) {
             return NvStatus::INVALID_CLIENT;
         }
-        if h_object == h_root {
+        if h_object != h_root && !self.has_object(h_root, h_object) {
+            return NvStatus::OBJECT_NOT_FOUND;
+        }
+        // 14026f8e0 collects children before the requested reference. Walk
+        // back through parents instead of recursing on the kernel stack.
+        // insert_object requires a live parent and a unique handle.
+        let mut handle = h_object;
+        loop {
+            if let Some(child) = self
+                .objects
+                .iter()
+                .find(|o| o.in_use && o.h_client == h_root && o.h_parent == handle)
+            {
+                handle = child.h_object;
+                continue;
+            }
+            if handle == h_root {
+                for m in &mut self.dma_mappings {
+                    if m.in_use && m.h_client == h_root {
+                        *m = DmaMappingEntry::empty();
+                    }
+                }
+                for c in &mut self.clients {
+                    if c.handle == h_root {
+                        *c = RmClient::EMPTY;
+                        break;
+                    }
+                }
+                break;
+            }
+            let Ok(index) = self.object_index(h_root, handle) else {
+                return NvStatus::OBJECT_NOT_FOUND;
+            };
+            let parent = self.objects[index].h_parent;
             for m in &mut self.dma_mappings {
-                if m.in_use && m.h_client == h_root {
+                if m.in_use && m.h_client == h_root && m.h_memory == handle {
                     *m = DmaMappingEntry::empty();
                 }
             }
-            for o in &mut self.objects {
-                if o.in_use && o.h_client == h_root {
-                    *o = RmObjectEntry::empty();
-                }
+            self.release_object(index);
+            if handle == h_object {
+                break;
             }
-            for c in &mut self.clients {
-                if *c == h_root {
-                    *c = 0;
-                    return NvStatus::OK;
-                }
-            }
-            return NvStatus::INVALID_CLIENT;
+            handle = parent;
         }
-        for o in &mut self.objects {
-            if o.in_use && o.h_client == h_root && o.h_object == h_object {
-                *o = RmObjectEntry::empty();
-                return NvStatus::OK;
-            }
-        }
-        NvStatus::OBJECT_NOT_FOUND
+        NvStatus::OK
     }
 
-    fn dup_object(&mut self, dup: &RmDupObject) -> NvStatus {
+    fn dup_object(&mut self, dup: &mut RmDupObject) -> NvStatus {
         if !self.has_client(dup.h_client) || !self.has_client(dup.h_client_src) {
             return NvStatus::INVALID_CLIENT;
         }
-        let src_class =
-            match self.objects.iter().find(|o| {
-                o.in_use && o.h_client == dup.h_client_src && o.h_object == dup.h_object_src
-            }) {
-                Some(o) => o.class_id,
-                None => return NvStatus::OBJECT_NOT_FOUND,
-            };
-        match self.alloc_object(dup.h_client, dup.h_parent, dup.h_object, src_class) {
-            Ok(_) => NvStatus::OK,
+        let Ok(src) = self.object_index(dup.h_client_src, dup.h_object_src) else {
+            return NvStatus::OBJECT_NOT_FOUND;
+        };
+        if !self.has_object(dup.h_client, dup.h_parent) {
+            return NvStatus::OBJECT_NOT_FOUND;
+        }
+        let class = self.objects[src].class_id;
+        if class == rm_class::FERMI_VASPACE_A {
+            if let Err(e) = self.device_index(dup.h_client, dup.h_parent) {
+                return e;
+            }
+            if self.objects[src].va.is_none() {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+        }
+        let dst = match self.insert_object(dup.h_client, dup.h_parent, dup.h_object, class) {
+            Ok(dst) => dst,
+            Err(e) => return e,
+        };
+        // 1405659ba retains the source VA independently of the source
+        // handle. The destination can subsequently outlive the source.
+        if let Some(r) = self.objects[src].va {
+            match self.spaces.retain(r) {
+                Ok(r) => self.objects[dst].va = Some(r),
+                Err(e) => {
+                    self.release_object(dst);
+                    return e;
+                }
+            }
+        }
+        self.objects[dst].device = self.objects[src].device;
+        match self.finish_object(dst) {
+            Ok(h) => {
+                dup.h_object = h;
+                NvStatus::OK
+            }
             Err(e) => e,
         }
     }
@@ -535,7 +646,10 @@ impl RmServer {
             req.h_object_new,
             req.h_class,
         ) {
-            Ok(_) => NvStatus::OK.0,
+            Ok(h) => {
+                req.h_object_new = h;
+                NvStatus::OK.0
+            }
             Err(st) => st.0,
         };
         req.encode(payload)
@@ -567,7 +681,10 @@ impl RmServer {
             req.h_object_new,
             req.h_class,
         ) {
-            Ok(_) => NvStatus::OK.0,
+            Ok(h) => {
+                req.h_object_new = h;
+                NvStatus::OK.0
+            }
             Err(st) => st.0,
         };
         req.encode(payload)
@@ -576,7 +693,11 @@ impl RmServer {
     }
 
     #[inline(never)]
-    fn handle_alloc_inline(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+    fn handle_alloc_inline(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        payload: &mut [u8],
+    ) -> Result<(), NvStatus> {
         if payload.len() < RmAllocInlineHeader::SIZE {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -588,22 +709,50 @@ impl RmServer {
         if need > payload.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        match self.alloc_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class) {
-            Ok(h) => {
-                if matches!(
-                    hdr.class,
-                    rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
-                ) {
-                    hdr.h_root = h;
-                    hdr.h_new = h;
-                    if hdr.params_size >= 4 {
-                        payload[RmAllocInlineHeader::SIZE..RmAllocInlineHeader::SIZE + 4]
-                            .copy_from_slice(&h.to_le_bytes());
+        if capabilities::gb202(identity)
+            && matches!(
+                hdr.class,
+                rm_class::NV01_DEVICE_0 | rm_class::FERMI_VASPACE_A
+            )
+        {
+            let result = self
+                .insert_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class)
+                .and_then(|index| {
+                    if let Err(error) =
+                        self.bind_va(index, &mut payload[RmAllocInlineHeader::SIZE..need])
+                    {
+                        self.release_object(index);
+                        return Err(error);
                     }
+                    self.finish_object(index)
+                });
+            hdr.status = match result {
+                Ok(h) => {
+                    hdr.h_new = h;
+                    NvStatus::OK.0
                 }
-                hdr.status = NvStatus::OK.0;
+                Err(e) => e.0,
+            };
+        } else {
+            match self.alloc_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class) {
+                Ok(h) => {
+                    hdr.h_new = h;
+                    if matches!(
+                        hdr.class,
+                        rm_class::NV01_ROOT
+                            | rm_class::NV01_ROOT_NON_PRIV
+                            | rm_class::NV01_ROOT_CLIENT
+                    ) {
+                        hdr.h_root = h;
+                        if hdr.params_size >= 4 {
+                            payload[RmAllocInlineHeader::SIZE..RmAllocInlineHeader::SIZE + 4]
+                                .copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    hdr.status = NvStatus::OK.0;
+                }
+                Err(st) => hdr.status = st.0,
             }
-            Err(st) => hdr.status = st.0,
         }
         hdr.encode(&mut payload[..RmAllocInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -614,7 +763,7 @@ impl RmServer {
     /// slice after validating `(h_client, h_object)`.
     #[inline(never)]
     pub fn dispatch_control_params(
-        &self,
+        &mut self,
         identity: Option<ProbedIdentity>,
         h_client: u32,
         h_object: u32,
@@ -1127,9 +1276,9 @@ impl RmServer {
                         RmAlloc::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                     match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
                         Ok(h) => {
+                            req.h_new = h;
                             if req.h_root == 0 {
                                 req.h_root = h;
-                                req.h_new = h;
                             }
                             req.status = NvStatus::OK.0;
                         }
@@ -1142,9 +1291,9 @@ impl RmServer {
                         RmAlloc21::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                     match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
                         Ok(h) => {
+                            req.h_new = h;
                             if req.h_root == 0 {
                                 req.h_root = h;
-                                req.h_new = h;
                             }
                             req.status = NvStatus::OK.0;
                         }
@@ -1173,9 +1322,9 @@ impl RmServer {
                 let mut req = RmAlloc::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
                     Ok(h) => {
+                        req.h_new = h;
                         if req.h_root == 0 {
                             req.h_root = h;
-                            req.h_new = h;
                         }
                         req.status = NvStatus::OK.0;
                     }
@@ -1193,11 +1342,11 @@ impl RmServer {
             esc_id::RM_DUP_OBJECT => {
                 let mut req =
                     RmDupObject::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                req.status = self.dup_object(&req).0;
+                req.status = self.dup_object(&mut req).0;
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             }
-            esc_id::RM_ALLOC_INLINE => self.handle_alloc_inline(payload)?,
+            esc_id::RM_ALLOC_INLINE => self.handle_alloc_inline(identity, payload)?,
             esc_id::RM_CONTROL_INLINE => self.handle_control_inline(identity, payload)?,
             esc_id::RM_SHARE => self.handle_share(payload)?,
             id => {

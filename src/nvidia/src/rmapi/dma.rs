@@ -1,7 +1,7 @@
 //! R620 Device DMA controls. The format of a selected VA space is distinct
 //! from the list of physical page sizes in the architecture descriptor.
 
-use super::{capabilities, controls::cmd, rm_class, RmServer};
+use super::{capabilities, controls::cmd, va::Space, RmServer};
 use crate::{
     gpu::ProbedIdentity,
     mmu::{Architecture, G256, K4, K64, M2, M512},
@@ -79,6 +79,7 @@ impl DeviceDma {
 }
 
 const GB202: DeviceDma = DeviceDma::from_selector(0x41);
+pub(super) const GB202_BIG_PAGE: u64 = GB202.large_page;
 
 #[derive(Clone, Copy)]
 struct Table {
@@ -165,7 +166,7 @@ pub(super) fn control(
     identity: Option<ProbedIdentity>,
     command: u32,
     params: &mut [u8],
-    owner: Option<(&RmServer, u32, u32)>,
+    owner: Option<(&mut RmServer, u32, u32)>,
 ) -> NvStatus {
     if !capabilities::gb202(identity) {
         return NvStatus::NOT_SUPPORTED;
@@ -177,36 +178,22 @@ pub(super) fn control(
         return NvStatus::INVALID_ARGUMENT;
     }
     let space = u32::from_le_bytes([params[0xa4], params[0xa5], params[0xa6], params[0xa7]]);
-    if space != 0 {
-        // 1403d6d29 resolves an explicit reference in the calling client's
-        // namespace. A valid explicit object cannot use the implicit layout.
-        let Some((server, client, _)) = owner else {
-            return NvStatus::OBJECT_NOT_FOUND;
-        };
-        if space == client {
-            return NvStatus::INVALID_OBJECT_HANDLE;
-        }
-        let Some(object) = server
-            .objects
-            .iter()
-            .find(|o| o.in_use && o.h_client == client && o.h_object == space)
-        else {
-            return NvStatus::OBJECT_NOT_FOUND;
-        };
-        if object.class_id != rm_class::FERMI_VASPACE_A {
-            return NvStatus::INVALID_OBJECT_HANDLE;
-        }
-        return NvStatus::NOT_SUPPORTED;
-    }
-    if matches!(owner, Some((_, _, 0))) {
-        return NvStatus::INVALID_OBJECT_HANDLE;
-    }
+    let selected = match owner {
+        Some((server, client, device)) => match server.resolve_va(client, device, space) {
+            Ok(space) => space,
+            Err(e) => return e,
+        },
+        None if space == 0 => Space::DEFAULT,
+        None => return NvStatus::OBJECT_NOT_FOUND,
+    };
+    let mut tables = GB202_TABLES;
+    tables[0].low = selected.page.trailing_zeros() as u8;
     let layout = VaLayout {
         va_bits: u32::from(Architecture::Blackwell.capability().va_bits),
-        big_page: GB202.large_page,
-        tables: &GB202_TABLES,
+        big_page: selected.page,
+        tables: &tables,
         compression: K64 as u32,
-        low: 0x1_0000,
+        low: selected.low,
         id: 0,
     };
     layout.write(GB202, params)
