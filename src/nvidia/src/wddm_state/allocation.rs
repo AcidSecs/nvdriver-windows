@@ -1,6 +1,8 @@
 //! R620 WDDM allocation ownership (621.01). The OS reference returned
 //! by AcquireHandleData and the persistent references here are independent.
 
+pub mod placement;
+
 use super::AllocationInput;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::NtStatus;

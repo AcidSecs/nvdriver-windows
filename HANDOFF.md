@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 19:19 UTC · P507 · post-query placement and retirement
+
+- Base 403acc8. Read parity.md §8 C10a and W02. Guest REA on 621.01, 1418CABB0, 141994550, 1418CDA20 and 1418D0DE4. Added an explicit action 13h provider boundary and allocation state to nv-win-core. It consumes real prior query results when supplied. No production RM callbacks installed.
+- Offline emulated stock with supplied query seeds, RM replies and storage compared to Rust. 2,048 previously differing private records now match, along with every B8h request. Another 6,144 lifecycle cases match at the provider boundary. Seven core regressions, 174 release miniport tests guest and host. Windows 6/6, largest frame 952, LNK4216 persists.
+- Next follow 1418CE5C0 and 1418D20E0 from ordinary constructor into 12h, including prebuilt layout and failure branches, page selection and mutations. Trace B1, W02 and 2472 paging incident in parallel. No fabricated placement IDs or inferred aperture sizes. No new hardware test. Keep Eric's interactive Windows desktop for Steam. Check session before use.
+
+---
+
 ## 2026-12-17 18:52 UTC · CPU page-table update milestone after d94f3aa
 
 Read goal-prompt.md, AGENTS.md, parity.md §8 and perf/perf.md. The WDDM CPU writer now consumes progress and both banks, handles validity/zero precedence and GB202 attributes and protects the private fourth level. 3,840 no-allocation callbacks and 6,000 supplied-state traces match. The latter are offline and do not cover the production placement producer. 174 release callbacks on host and Windows, 9 added core tests, all Windows gates pass, stack 952 with LNK4216. Host evidence in mission/{orpage506,fx506,alloc506}.py, a506.rs, rerun506 and guest REA reports through window534 / b1534. Two defensive differences reject unimplemented GPU modes and unsupported large batches before writes.
