@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2470 verified, VA controls next · 2026-12-17 UTC
+
+Boot 20261216-203604 on the VFIO RTX 5090, MTT 1920×1080. 2470 passed the matched segment, ETW and pixel probes with the outstanding differences recorded in [parity.md](parity.md#8-implementation-and-validation-log). Indexed segment roles agree. The local VRAM budget is still distinct. Event categories differing went from 159 to 71. Private query still differs at 402 ranges. No new compositor, GPU, WHEA or watchdog alerts. The 73 paired R620 request/replies belong only to the custom driver.
+
+Next compare read-only 00801806h (implicit) and 0080180dh with correct input widths and four output initializations on each boot, including nonzero sentinels. Use probe SHA-256 3383EE8514C21747202C63B399DD84F2C5061D7C27BD4624EA5540F862837847 built against d1d6163a483e405c4b6c0beca64ade6768f5599f. Check response status, changes, cleanup and alerts (probe timeout 20 s). Begin on package 1698f23681361e1ec099e2813536067ba80aef4f, SYS EA30F6F02E1C21DEE60411051541DD897E83183AD09328D899F5BA56C0BB7046. Compare indexed memory, then guarded SetupAPI rebind (105 s) and normal guest restart (120 s) into stock 32.0.16.2101 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Recheck default scheduling, indexed memory and the same controls. Retain the same checks and stop conditions as below. 2470 is now a verified rollback.
+
+---
+
 ## Matched stock control · 2026-12-17 UTC
 
 Boot 20261216-202917 on 32.0.16.2101, SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Two 00801806h reads reproduced 14 byte differences vs the 2469 core. The same probe matched the installed 2469 twice. Stock readback, graphics and cross-queue probes passed. See the updated [evidence log](parity.md#8-implementation-and-validation-log) for corrected RM routing. Next follow the comparison plan below, preserving the stock reference in memory across a normal guest restart into 2470 (d1d6163a483e405c4b6c0beca64ade6768f5599f, packaging 1698f23681361e1ec099e2813536067ba80aef4f, SYS EA30F6F02E1C21DEE60411051541DD897E83183AD09328D899F5BA56C0BB7046). Verify indexed KMT, DxgKrnl, VA query, workload and transport results against the current stock controls. Use the same timeouts and stop conditions.
