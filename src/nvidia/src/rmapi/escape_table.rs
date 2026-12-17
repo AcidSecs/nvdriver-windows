@@ -5,8 +5,68 @@
 pub struct StockEscapeDescriptor {
     pub escape_id: u32,
     pub family: u8,
-    pub min_size: u16,
+    /// Total byte count at descriptor +8. A nonzero value is exact
+    /// unless the stock size mode selects a variable packet.
+    pub min_size: u32,
     pub access_flags: u32,
+}
+
+impl StockEscapeDescriptor {
+    /// 14192d623..65c. A zero descriptor size defers to its validator.
+    /// The only nonzero mode-zero sizes in 621.01 are header-only.
+    pub fn accepts_size(&self, bytes: u32) -> bool {
+        if self.min_size == 0 || self.min_size == bytes {
+            return true;
+        }
+        bytes > self.min_size
+            && matches!(
+                self.escape_id,
+                0x01000003
+                    | 0x01000004
+                    | 0x01000007
+                    | 0x01000008
+                    | 0x01000009
+                    | 0x0100000a
+                    | 0x0100000b
+                    | 0x0100000c
+                    | 0x01000072
+                    | 0x01000073
+                    | 0x01000083
+                    | 0x0100009f
+                    | 0x010000a4
+                    | 0x010000b5
+                    | 0x010000cf
+                    | 0x010000d6
+                    | 0x0500002a
+                    | 0x0500002b
+                    | 0x06000001
+                    | 0x06000002
+                    | 0x06000003
+                    | 0x06000007
+                    | 0x06000008
+                    | 0x06000009
+                    | 0x0600000c
+                    | 0x0600000d
+                    | 0x0600000e
+                    | 0x0600000f
+                    | 0x06000011
+                    | 0x06000012
+                    | 0x07000017
+                    | 0x0700005e
+                    | 0x07000137
+                    | 0x0700013a
+                    | 0x0700013d
+                    | 0x0700013e
+                    | 0x0700014b
+                    | 0x07000176
+                    | 0x0700017f
+                    | 0x07000180
+                    | 0x0700019a
+                    | 0x070001a7
+                    | 0x0c000004
+                    | 0x0c000005
+            )
+    }
 }
 
 pub const STOCK_ESCAPE_COUNT: usize = 666;
@@ -1713,7 +1773,7 @@ pub static STOCK_ESCAPES: [StockEscapeDescriptor; STOCK_ESCAPE_COUNT] = [
     StockEscapeDescriptor {
         escape_id: 0x01000163,
         family: 0x01,
-        min_size: 0xffff,
+        min_size: 0x1004c,
         access_flags: 0x00000025,
     },
     StockEscapeDescriptor {
@@ -2697,7 +2757,7 @@ pub static STOCK_ESCAPES: [StockEscapeDescriptor; STOCK_ESCAPE_COUNT] = [
     StockEscapeDescriptor {
         escape_id: 0x07000090,
         family: 0x07,
-        min_size: 0xffff,
+        min_size: 0x35bb8,
         access_flags: 0x00000000,
     },
     StockEscapeDescriptor {
@@ -3033,13 +3093,13 @@ pub static STOCK_ESCAPES: [StockEscapeDescriptor; STOCK_ESCAPE_COUNT] = [
     StockEscapeDescriptor {
         escape_id: 0x07000124,
         family: 0x07,
-        min_size: 0xffff,
+        min_size: 0x3060b8,
         access_flags: 0x00000000,
     },
     StockEscapeDescriptor {
         escape_id: 0x07000125,
         family: 0x07,
-        min_size: 0xffff,
+        min_size: 0x3060b8,
         access_flags: 0x00000000,
     },
     StockEscapeDescriptor {
@@ -3405,7 +3465,7 @@ pub static STOCK_ESCAPES: [StockEscapeDescriptor; STOCK_ESCAPE_COUNT] = [
     StockEscapeDescriptor {
         escape_id: 0x0700019e,
         family: 0x07,
-        min_size: 0xffff,
+        min_size: 0x40070,
         access_flags: 0x00000000,
     },
     StockEscapeDescriptor {
@@ -3741,7 +3801,7 @@ pub static STOCK_ESCAPES: [StockEscapeDescriptor; STOCK_ESCAPE_COUNT] = [
     StockEscapeDescriptor {
         escape_id: 0x07000208,
         family: 0x07,
-        min_size: 0xffff,
+        min_size: 0x1adf8,
         access_flags: 0x00000014,
     },
     StockEscapeDescriptor {
@@ -3903,7 +3963,7 @@ pub static STOCK_ESCAPES: [StockEscapeDescriptor; STOCK_ESCAPE_COUNT] = [
     StockEscapeDescriptor {
         escape_id: 0x07000236,
         family: 0x07,
-        min_size: 0xffff,
+        min_size: 0x75500,
         access_flags: 0x00000000,
     },
     StockEscapeDescriptor {
@@ -3915,7 +3975,7 @@ pub static STOCK_ESCAPES: [StockEscapeDescriptor; STOCK_ESCAPE_COUNT] = [
     StockEscapeDescriptor {
         escape_id: 0x0700023c,
         family: 0x07,
-        min_size: 0xffff,
+        min_size: 0x26348,
         access_flags: 0x00000000,
     },
     StockEscapeDescriptor {

@@ -508,6 +508,11 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
     }
+    // METHOD_BUFFERED, 14198aef0. Screen lengths before constructing a
+    // slice. The output may be larger than the initialized input.
+    if ioctl == IOCTL_NV_ADMIN_ESCAPE && (in_len < 0x3c || out_len < in_len) {
+        return unsafe { complete_irp(irp, NtStatus::BUFFER_TOO_SMALL, 0) };
+    }
     let buf_len = in_len.min(out_len);
     if sys_buf.is_null() || buf_len == 0 {
         klog::record(
@@ -521,6 +526,25 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 
     let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), buf_len) };
+    let mode = unsafe { (*irp).requestor_mode };
+    if ioctl == IOCTL_NV_ADMIN_ESCAPE {
+        // Pointer controls take a fast path below. They must pass the
+        // same preflight before decoding or marshaling any parameters.
+        let proceed = match nv_win_core::rmapi::check_admin_escape(buf, out_len, mode) {
+            Ok(v) => v,
+            Err(st) => return unsafe { complete_irp(irp, st, 0) },
+        };
+        // A successful 08de0008 reports OutputBufferLength. Initialize
+        // any suffix that did not come from the I/O manager's input.
+        if out_len > in_len {
+            unsafe {
+                core::ptr::write_bytes(sys_buf.cast::<u8>().add(in_len), 0, out_len - in_len);
+            }
+        }
+        if !proceed {
+            return unsafe { complete_irp(irp, NtStatus::SUCCESS, out_len) };
+        }
+    }
     let ctx_ptr = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
     let (esc_id, esc_sub) = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 0x3c {
         // NvAdminIoctlHeader is 12 bytes (0x00..0x0c); NvlEscapeHeader starts at +0x0c:
@@ -549,7 +573,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
         } else {
-            ctx.rm_server.dispatch_admin_ioctl(identity, buf)
+            ctx.rm_server.dispatch_admin_mode(identity, buf, mode)
         }
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
@@ -561,7 +585,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             srv.dispatch_admin_enum_adapters(buf)
         } else {
-            srv.dispatch_admin_ioctl(None, buf)
+            srv.dispatch_admin_mode(None, buf, mode)
         }
     };
 
@@ -596,6 +620,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 
     match res {
+        Ok(_) if ioctl == IOCTL_NV_ADMIN_ESCAPE => unsafe {
+            complete_irp(irp, NtStatus::SUCCESS, out_len)
+        },
         Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
         Err(nv_err) => unsafe { complete_irp(irp, NtStatus::from_nv_status(nv_err), 0) },
     }

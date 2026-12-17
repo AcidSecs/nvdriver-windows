@@ -2,9 +2,14 @@
 //! core `NV0000`/`NV0080`/`NV2080` RM controls, and `KMTQAITYPE_UMDRIVERPRIVATE` serializer.
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
+mod allocation;
+#[cfg(test)]
+mod allocation_tests;
 mod capabilities;
 mod classes;
 mod dma;
+mod packet;
+pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
 mod va_tests;
@@ -234,7 +239,18 @@ impl RmServer {
         ) {
             return self.alloc_root(h_new);
         }
-        let index = self.insert_object(h_root, h_parent, h_new, class_id)?;
+        self.check_class(h_root, h_parent, h_new, class_id)?;
+        self.alloc_reference(h_root, h_parent, h_new, class_id)
+    }
+
+    fn alloc_reference(
+        &mut self,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> Result<u32, NvStatus> {
+        let index = self.insert_object(client, parent, handle, class)?;
         self.finish_object(index)
     }
 
@@ -640,7 +656,7 @@ impl RmServer {
     fn handle_alloc_context_dma2(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
         let mut req =
             RmAllocContextDma2::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        req.status = match self.alloc_object(
+        req.status = match self.alloc_reference(
             req.h_object_parent,
             req.h_object_parent,
             req.h_object_new,
@@ -675,7 +691,7 @@ impl RmServer {
     #[inline(never)]
     fn handle_alloc_memory64(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
         let mut req = RmAllocMemory64::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        req.status = match self.alloc_object(
+        req.status = match self.alloc_reference(
             req.h_root,
             req.h_object_parent,
             req.h_object_new,
@@ -697,66 +713,43 @@ impl RmServer {
         &mut self,
         identity: Option<ProbedIdentity>,
         payload: &mut [u8],
-    ) -> Result<(), NvStatus> {
-        if payload.len() < RmAllocInlineHeader::SIZE {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let mut hdr = RmAllocInlineHeader::decode(&payload[..RmAllocInlineHeader::SIZE])
+        format: packet::Inline,
+    ) -> Result<NvStatus, NvStatus> {
+        let h = RmAllocInlineHeader::decode(&payload[..RmAllocInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let need = RmAllocInlineHeader::SIZE
-            .checked_add(hdr.params_size as usize)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if need > payload.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        if capabilities::gb202(identity)
-            && matches!(
-                hdr.class,
-                rm_class::NV01_DEVICE_0 | rm_class::FERMI_VASPACE_A
-            )
+        let params = &mut payload[format.parameters..];
+        let result = if capabilities::gb202(identity)
+            && matches!(h.class, rm_class::NV01_DEVICE_0 | rm_class::FERMI_VASPACE_A)
         {
-            let result = self
-                .insert_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class)
+            self.check_class(h.h_root, h.h_parent, h.h_new, h.class)
+                .and_then(|()| self.insert_object(h.h_root, h.h_parent, h.h_new, h.class))
                 .and_then(|index| {
-                    if let Err(error) =
-                        self.bind_va(index, &mut payload[RmAllocInlineHeader::SIZE..need])
-                    {
+                    if let Err(error) = self.bind_va(index, params) {
                         self.release_object(index);
                         return Err(error);
                     }
                     self.finish_object(index)
-                });
-            hdr.status = match result {
-                Ok(h) => {
-                    hdr.h_new = h;
-                    NvStatus::OK.0
-                }
-                Err(e) => e.0,
-            };
+                })
         } else {
-            match self.alloc_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class) {
-                Ok(h) => {
-                    hdr.h_new = h;
-                    if matches!(
-                        hdr.class,
-                        rm_class::NV01_ROOT
-                            | rm_class::NV01_ROOT_NON_PRIV
-                            | rm_class::NV01_ROOT_CLIENT
-                    ) {
-                        hdr.h_root = h;
-                        if hdr.params_size >= 4 {
-                            payload[RmAllocInlineHeader::SIZE..RmAllocInlineHeader::SIZE + 4]
-                                .copy_from_slice(&h.to_le_bytes());
-                        }
-                    }
-                    hdr.status = NvStatus::OK.0;
+            self.alloc_object(h.h_root, h.h_parent, h.h_new, h.class)
+        };
+        // 1418c4af6..4bb7 preserves hRoot and hParent, including zeros.
+        // The status location moves in the extended form. Never overwrite
+        // its marker, requested rights or the optional four-byte prefix.
+        let status = match result {
+            Ok(handle) => {
+                if h.class == rm_class::NV01_ROOT_CLIENT && params.len() >= 4 {
+                    params[..4].copy_from_slice(&handle.to_le_bytes());
                 }
-                Err(st) => hdr.status = st.0,
+                if h.h_new == 0 || h.class == rm_class::NV01_ROOT_CLIENT {
+                    payload[8..12].copy_from_slice(&handle.to_le_bytes());
+                }
+                NvStatus::OK
             }
-        }
-        hdr.encode(&mut payload[..RmAllocInlineHeader::SIZE])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
+            Err(status) => status,
+        };
+        payload[format.status..format.status + 4].copy_from_slice(&status.0.to_le_bytes());
+        Ok(status)
     }
 
     /// Dispatches one RM control command (`NVOS54` or inline) against a caller-marshaled parameter
@@ -1167,20 +1160,21 @@ impl RmServer {
         identity: Option<ProbedIdentity>,
         buf: &mut [u8],
     ) -> Result<usize, NvStatus> {
-        if buf.len() < NVL_ESC_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let hdr = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        if !hdr.is_valid_signature() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let total_size = hdr.size as usize;
-        if total_size < NVL_ESC_HEADER_BYTES || total_size > buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
+        self.dispatch_nvl_mode(identity, buf, 1)
+    }
 
-        let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
+    // Raw packets have no DXGKARG_ESCAPE. The WDK entry points check
+    // caller handles before entering pointer or GSP paths.
+    fn dispatch_nvl_mode(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        buf: &mut [u8],
+        mode: i8,
+    ) -> Result<usize, NvStatus> {
+        let (hdr, format) = packet::prepare(buf, mode, None)?;
+        let total_size = buf.len();
+        let mut alloc_failed = false;
+        let payload = &mut buf[NVL_ESC_HEADER_BYTES..];
         match hdr.escape_id {
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::KMD_GET_REGISTRY_DWORD => {
@@ -1277,13 +1271,11 @@ impl RmServer {
                     match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
                         Ok(h) => {
                             req.h_new = h;
-                            if req.h_root == 0 {
-                                req.h_root = h;
-                            }
                             req.status = NvStatus::OK.0;
                         }
                         Err(st) => req.status = st.0,
                     }
+                    alloc_failed = req.status != 0;
                     req.encode(payload)
                         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 } else {
@@ -1291,14 +1283,15 @@ impl RmServer {
                         RmAlloc21::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                     match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
                         Ok(h) => {
-                            req.h_new = h;
-                            if req.h_root == 0 {
-                                req.h_root = h;
+                            // NVOS21 copies back a generated handle only for a root.
+                            if req.class == rm_class::NV01_ROOT_CLIENT {
+                                req.h_new = h;
                             }
                             req.status = NvStatus::OK.0;
                         }
                         Err(st) => req.status = st.0,
                     }
+                    alloc_failed = req.status != 0;
                     req.encode(payload)
                         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 }
@@ -1346,7 +1339,13 @@ impl RmServer {
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             }
-            esc_id::RM_ALLOC_INLINE => self.handle_alloc_inline(identity, payload)?,
+            esc_id::RM_ALLOC_INLINE => {
+                alloc_failed = self.handle_alloc_inline(
+                    identity,
+                    payload,
+                    format.ok_or(NvStatus::INVALID_ARGUMENT)?,
+                )? != NvStatus::OK;
+            }
             esc_id::RM_CONTROL_INLINE => self.handle_control_inline(identity, payload)?,
             esc_id::RM_SHARE => self.handle_share(payload)?,
             id => {
@@ -1366,7 +1365,10 @@ impl RmServer {
                 }
             }
         }
-        // Mark `NvlEscapeHeader+0x2c` = 1 (`NVL_ESC_STATUS_SUCCESS`) checked by `nvcuda64.dll`.
+        if alloc_failed {
+            packet::failure(buf, -1);
+            return Ok(total_size);
+        }
         buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         Ok(total_size)
     }
@@ -1400,21 +1402,21 @@ impl RmServer {
         identity: Option<ProbedIdentity>,
         buf: &mut [u8],
     ) -> Result<usize, NvStatus> {
-        if buf.len() < NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
+        self.dispatch_admin_mode(identity, buf, 1)
+    }
+
+    pub fn dispatch_admin_mode(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        buf: &mut [u8],
+        mode: i8,
+    ) -> Result<usize, NvStatus> {
+        if check_admin_escape(buf, buf.len(), mode).map_err(|_| NvStatus::INVALID_ARGUMENT)? {
+            let n = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+            let start = NvAdminIoctlHeader::SIZE;
+            self.dispatch_nvl_mode(identity, &mut buf[start..start + n], mode)?;
         }
-        let prefix = NvAdminIoctlHeader::decode(&buf[..NvAdminIoctlHeader::SIZE])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let esc_len = prefix.escape_size as usize;
-        let total = NvAdminIoctlHeader::SIZE
-            .checked_add(esc_len)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if esc_len < NVL_ESC_HEADER_BYTES || total > buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let written =
-            self.dispatch_nvl_escape(identity, &mut buf[NvAdminIoctlHeader::SIZE..total])?;
-        Ok(NvAdminIoctlHeader::SIZE + written)
+        Ok(buf.len())
     }
 }
 
@@ -2307,18 +2309,15 @@ pub fn dispatch_nvl_escape_with_gsp(
     }
     let hdr = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES])
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    if !hdr.is_valid_signature() {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    let total_size = hdr.size as usize;
-    if total_size < NVL_ESC_HEADER_BYTES || total_size > buf.len() {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
+    let total_size = buf.len();
 
     let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
 
     // First execute local state/unlock handling so client/object tables remain authoritative.
     let written = server.dispatch_nvl_escape(identity, buf)?;
+    if buf[0x2c..0x30] != NVL_ESC_STATUS_SUCCESS.to_le_bytes() {
+        return Ok(written);
+    }
 
     // If a live GSP-RM ring is online, forward supported flat RPCs while keeping pointer controls
     // (`gsp_pointer_controls::holds_user_pointer`) strictly CPU-RM local.
@@ -2508,7 +2507,8 @@ mod tests {
         assert_eq!(written, 0x5c);
         let root_resp = RmAlloc21::decode(&alloc_root_buf[12 + 0x30..0x5c]).unwrap();
         assert_eq!(root_resp.status, NvStatus::OK.0);
-        let h_client = root_resp.h_root;
+        assert_eq!(root_resp.h_root, 0);
+        let h_client = root_resp.h_new;
         assert_ne!(h_client, 0);
 
         // 2. Alloc NV01_DEVICE_0 via 0x05000021 (NVOS64)
@@ -4035,21 +4035,21 @@ mod tests {
             reserved1: [0; 3],
         };
 
-        // 2. NVDX / NVGL client signatures accepted alongside NV**
-        for client_sig in [NVL_ESC_CLIENT_SIGNATURE, 0x4E56_4458, 0x4E56_474C] {
-            let mut esc = vec![0u8; NVL_ESC_HEADER_BYTES + 0x18];
-            mk_hdr(esc_id::KMD_GET_PCI_LOCATION, esc.len(), client_sig)
+        // 2. Exercise all four client signatures with the live-verified
+        // 0xc0-byte adapter query. 0100002b is a 0x54-byte counter query.
+        for client_sig in [
+            NVL_ESC_CLIENT_SIGNATURE,
+            0x4E56_4458,
+            0x4E56_474C,
+            0x4E56_4350,
+        ] {
+            let mut esc = vec![0u8; 0xc0];
+            mk_hdr(esc_id::KMD_ADAPTER_INFO, esc.len(), client_sig)
                 .encode(&mut esc[..NVL_ESC_HEADER_BYTES])
                 .unwrap();
             srv.dispatch_nvl_escape(Some(gb202), &mut esc).unwrap();
-            assert_eq!(
-                u32::from_le_bytes(
-                    esc[NVL_ESC_HEADER_BYTES + 0x10..NVL_ESC_HEADER_BYTES + 0x14]
-                        .try_into()
-                        .unwrap()
-                ),
-                6
-            );
+            assert_eq!(esc[44..48], NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+            assert_eq!(esc[12..16], client_sig.to_le_bytes());
         }
 
         // 3. Wave 16 CUDA & Vulkan KMD/Common escapes
@@ -4115,7 +4115,9 @@ mod tests {
             .unwrap();
         srv.alloc_object(h_client, h_client, 0x1001, rm_class::NV01_DEVICE_0)
             .unwrap();
-        srv.alloc_object(h_client, 0x1001, 0x1002, 0x00de).unwrap();
+        srv.alloc_object(h_client, 0x1001, 0x1003, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+        srv.alloc_object(h_client, 0x1003, 0x1002, 0x00de).unwrap();
         let mut map_buf = vec![0u8; NVL_ESC_HEADER_BYTES + RmMapMemoryDma::SIZE];
         mk_hdr(
             esc_id::RM_MAP_MEMORY_DMA,

@@ -244,7 +244,8 @@ pub struct Irp {
     pub system_buffer: Pvoid,
     pub _mid_20_30: [u8; 0x10],
     pub io_status: IoStatusBlock,
-    pub _mid_40_b8: [u8; 0x78],
+    pub requestor_mode: i8,
+    pub _mid_41_b8: [u8; 0x77],
     pub current_stack_location: *mut IoStackLocation,
 }
 
@@ -268,6 +269,7 @@ const _: () = {
     assert!(core::mem::size_of::<FunctionLevelDeviceResetParameters>() == 0x18);
     assert!(offset_of!(Irp, system_buffer) == 0x18);
     assert!(offset_of!(Irp, io_status) == 0x30);
+    assert!(offset_of!(Irp, requestor_mode) == 0x40);
     assert!(offset_of!(Irp, current_stack_location) == 0xB8);
 };
 

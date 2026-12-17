@@ -1,0 +1,416 @@
+//! [D,V] 621.01 allocation descriptor and packet validation.
+//! Synthetic client/reference state. No hardware or firmware.
+extern crate std;
+use super::*;
+use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_VERSION_1_2};
+
+fn packet(id: u32, n: usize) -> std::vec::Vec<u8> {
+    let mut out = std::vec![0u8;n];
+    NvlEscapeHeader {
+        signature: NVL_ESC_SIGNATURE,
+        version: NVL_ESC_VERSION_1_2,
+        size: n as u32,
+        client_signature: NVL_ESC_CLIENT_SIGNATURE,
+        escape_id: id,
+        reserved0: [0; 3],
+        context_id: 0,
+        reserved1: [0; 3],
+    }
+    .encode(&mut out[..0x30])
+    .unwrap();
+    out
+}
+
+#[test]
+fn class_list_precedes_explicit_handle_validation() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    assert_eq!(s.alloc_object(c, c, 0x1001, 0x80), Ok(0x1001));
+    for (parent, object, class, status) in [
+        (0x1001, 0x1002, 0x80, 0x36),
+        (c, 0x1003, 0x2080, 0x36),
+        (c, 0x1004, 0x90f1, 0x36),
+        (0x404, c, 0x80, 0x36),
+        (0x1001, 0x1001, 0x80, 0x36),
+        (c, 0x1001, 0x80, 0x19),
+        (0x404, 0x1001, 0x80, 0x57),
+        (0x404, 0x1001, 0xffff_ffff, 0x22),
+    ] {
+        assert_eq!(
+            s.alloc_object(c, parent, object, class),
+            Err(NvStatus(status))
+        );
+    }
+    assert_eq!(s.alloc_object(c, 0x1001, 0x1010, 0x2080), Ok(0x1010));
+    assert_eq!(s.alloc_object(c, 0x1001, 0x1011, 0x2080), Ok(0x1011));
+    assert_eq!(s.alloc_object(c, 0x1010, 0x1004, 0x90f1), Ok(0x1004));
+    assert_eq!(s.alloc_object(c, 0x1011, 0x1005, 0x90f1), Ok(0x1005));
+}
+
+#[test]
+fn same_internal_class_is_unique_only_for_restricted_children_of_the_same_parent() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    for device in [10, 20] {
+        assert_eq!(s.alloc_object(c, c, device, 0x80), Ok(device));
+        assert_eq!(
+            s.alloc_object(c, device, device + 1, 0xc570),
+            Ok(device + 1)
+        );
+        // The shared parent list includes two external names for the
+        // same internal class (36aa0b). A second child must fail.
+        assert_eq!(
+            s.alloc_object(c, device, device + 2, 0xcc70),
+            Err(NvStatus(0x63))
+        );
+        assert_eq!(
+            s.alloc_object(c, device, device + 1, 0xcc70),
+            Err(NvStatus(0x63))
+        );
+        assert!(!s.has_object(c, device + 2));
+        assert_eq!(
+            s.alloc_object(c, device + 1, device + 2, 0xcc7a),
+            Ok(device + 2)
+        );
+        assert_eq!(s.free_object(c, device + 1), NvStatus::OK);
+        assert!(!s.has_object(c, device + 2));
+        assert_eq!(
+            s.alloc_object(c, device, device + 1, 0xcc70),
+            Ok(device + 1)
+        );
+    }
+}
+
+#[test]
+fn bad_inline_payloads_never_create_handles_or_enter_a_control() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let dev = s.alloc_object(c, c, 10, 0x80).unwrap();
+    for (class, n, extra) in [
+        (0x2080, 56, 0),
+        (0x90f1, 0, 0),
+        (0x90f1, 56, 1),
+        (0x90f1, 56, 8),
+        (0x80, 1, 0),
+        (0x90f1, 48, 0),
+        (0xdead, 0, 0),
+    ] {
+        let mut b = packet(esc_id::RM_ALLOC_INLINE, 0x48 + n + extra);
+        RmAllocInlineHeader {
+            h_root: c,
+            h_parent: dev,
+            h_new: 11,
+            class,
+            params_size: n as u32,
+            status: 0,
+        }
+        .encode(&mut b[48..72])
+        .unwrap();
+        let before = b[48..].to_vec();
+        assert_eq!(
+            s.dispatch_nvl_escape(None, &mut b),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(&b[44..48], &(-14i32).to_le_bytes());
+        assert_eq!(b[48..], before);
+        assert!(!s.has_object(c, 11));
+    }
+    let mut b = packet(esc_id::RM_CONTROL_INLINE, 0x44 + 13);
+    RmControlInlineHeader {
+        h_client: c,
+        h_object: dev,
+        cmd: 0x0080180d,
+        params_size: 12,
+        status: 0xff,
+    }
+    .encode(&mut b[48..68])
+    .unwrap();
+    b[68..72].copy_from_slice(&8u32.to_le_bytes());
+    let before = b[48..].to_vec();
+    assert_eq!(
+        s.dispatch_nvl_escape(None, &mut b),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(&b[44..48], &(-14i32).to_le_bytes());
+    assert_eq!(b[48..], before);
+}
+
+#[test]
+fn escape_size_modes_and_full_width_sizes() {
+    for (id, size) in [
+        (0x01000163, 0x1004c),
+        (0x07000090, 0x35bb8),
+        (0x07000208, 0x1adf8),
+        (0x07000124, 0x3060b8),
+        (0x07000125, 0x3060b8),
+        (0x0700019e, 0x40070),
+        (0x07000236, 0x75500),
+        (0x0700023c, 0x26348),
+    ] {
+        assert_eq!(
+            u64::from(escape_table::lookup_stock_escape(id).unwrap().min_size),
+            size
+        );
+    }
+}
+
+#[test]
+fn classification_failures_rebuild_only_the_header() {
+    let mut s = RmServer::new();
+    for (id, n, code, len) in [
+        (esc_id::RM_FREE, 65, -12i32, 0xc0u32),
+        (esc_id::RM_ALLOC_NVOS21, 81, -14, 0x30),
+        (esc_id::RM_ALLOC_INLINE, 70, -12, 0xc0),
+        (esc_id::RM_CONTROL_INLINE, 67, -12, 0xc0),
+        (0x0500_0000, 48, -8, 0x30),
+        (0x0500_1000, 48, -9, 0x30),
+        (0x0500_0fff, 48, -10, 0x30),
+    ] {
+        let mut b = packet(id, n);
+        b[20..44].fill(0x55);
+        b[48..].fill(0x6c);
+        let mut expected = b.clone();
+        expected[8..12].copy_from_slice(&len.to_le_bytes());
+        if code == -14 {
+            expected[20..24].copy_from_slice(&1u32.to_le_bytes());
+        }
+        expected[24..32].fill(0);
+        expected[36..44].fill(0);
+        expected[44..48].copy_from_slice(&code.to_le_bytes());
+        assert_eq!(
+            s.dispatch_nvl_escape(None, &mut b),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(b, expected);
+    }
+}
+
+#[test]
+fn extended_marker_is_preserved_and_status_and_parameters_are_disjoint() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let dev = s.alloc_object(c, c, 8, 0x80).unwrap();
+    for extra in [0, 4] {
+        let mut b = packet(esc_id::RM_ALLOC_INLINE, 0x50 + extra + 56);
+        RmAllocInlineHeader {
+            h_root: c,
+            h_parent: dev,
+            h_new: 0,
+            class: 0x90f1,
+            params_size: 56,
+            status: 0x77fe_f81e,
+        }
+        .encode(&mut b[48..72])
+        .unwrap();
+        b[72..76].copy_from_slice(&(extra as u32).to_le_bytes());
+        b[76..80].fill(0x5a);
+        let n = b.len();
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(n));
+        assert_eq!(&b[68..72], &0x77fe_f81eu32.to_le_bytes());
+        assert_eq!(&b[76..80], &0u32.to_le_bytes());
+        assert_eq!(
+            &b[80 + extra + 40..80 + extra + 48],
+            &65536u64.to_le_bytes()
+        );
+        assert_eq!(
+            &b[80 + extra + 8..80 + extra + 16],
+            &((1u64 << 57) - 65536).to_le_bytes()
+        );
+    }
+}
+
+#[test]
+fn class_41_returns_client_without_replacing_input_root() {
+    let mut s = RmServer::new();
+    let mut b = packet(esc_id::RM_ALLOC_INLINE, 0x4c);
+    RmAllocInlineHeader {
+        h_root: 0,
+        h_parent: 0,
+        h_new: 0,
+        class: 0x41,
+        params_size: 4,
+        status: u32::MAX,
+    }
+    .encode(&mut b[48..72])
+    .unwrap();
+    assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(b.len()));
+    let h = RmAllocInlineHeader::decode(&b[48..72]).unwrap();
+    assert_eq!((h.h_root, h.h_parent, h.status), (0, 0, 0));
+    assert_ne!(h.h_new, 0);
+    assert_eq!(&b[72..], &h.h_new.to_le_bytes());
+    assert!(s.has_client(h.h_new));
+}
+
+fn admin(id: u32, bytes: usize, flags: u32, tail: usize) -> std::vec::Vec<u8> {
+    let mut b = std::vec![0u8;12+bytes+tail];
+    NvAdminIoctlHeader {
+        adapter_id: 0x100,
+        flags,
+        escape_size: bytes as u32,
+    }
+    .encode(&mut b[..12])
+    .unwrap();
+    b[12..12 + bytes].copy_from_slice(&packet(id, bytes));
+    b[12 + bytes..].fill(0xc6);
+    b
+}
+
+#[test]
+fn admin_success_reports_output_and_preserves_the_extra_input() {
+    let mut s = RmServer::new();
+    let mut b = admin(esc_id::KMD_ADAPTER_INFO, 0xc0, 0, 9);
+    b[32..44].fill(0x5a);
+    b[48..56].fill(0xa5);
+    assert_eq!(s.dispatch_admin_ioctl(None, &mut b), Ok(b.len()));
+    assert_eq!(&b[32..36], &1u32.to_le_bytes());
+    assert_eq!(&b[36..44], &[0; 8]);
+    assert_eq!(&b[48..56], &[0; 8]);
+    assert_eq!(&b[56..60], &1u32.to_le_bytes());
+    assert_eq!(&b[12 + 0xc0..], &[0xc6; 9]);
+}
+
+#[test]
+fn admin_rejects_bit_seven_before_classification_and_preserves_input() {
+    let mut s = RmServer::new();
+    let mut b = admin(esc_id::KMD_ADAPTER_INFO, 0xc0, 0x80, 0);
+    let before = b.clone();
+    assert_eq!(
+        s.dispatch_admin_ioctl(None, &mut b),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(b, before);
+}
+
+#[test]
+fn admin_metadata_requires_real_handles_before_writing_caller_mode() {
+    let mut s = RmServer::new();
+    for (id, n, code) in [
+        (0x0100_000b, 0x30, -13i32),
+        (0x0100_0021, 0x38, -14),
+        (0x0100_00f0, 0x48, -13),
+        (0x0700_0208, 0x1adf8, -13),
+    ] {
+        let mut b = admin(id, n, 0, 0);
+        b[32..36].fill(0x74);
+        assert_eq!(
+            s.dispatch_admin_ioctl(None, &mut b),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(&b[32..36], &[0x74; 4]);
+        assert_eq!(&b[56..60], &code.to_le_bytes());
+    }
+}
+
+#[test]
+fn client_signature_is_a_list_not_a_prefix() {
+    for (sig, accepted) in [
+        (0x4e56_2a2au32, true),
+        (0x4e56_4458, true),
+        (0x4e56_474c, true),
+        (0x4e56_4350, true),
+        (0x4e56_4b4d, false),
+        (0x4e56_0000, false),
+    ] {
+        let mut b = packet(esc_id::RM_FREE, 0x40);
+        b[12..16].copy_from_slice(&sig.to_le_bytes());
+        assert_eq!(
+            NvlEscapeHeader::decode(&b[..0x30])
+                .unwrap()
+                .is_valid_signature(),
+            accepted
+        );
+    }
+}
+
+#[test]
+fn admin_prefix_checks_precede_metadata_and_mode() {
+    for (n, o, flags, private, status) in [
+        (
+            0x3b,
+            0x3c,
+            0,
+            0x2f,
+            Err(nv_win_abi::NtStatus::BUFFER_TOO_SMALL),
+        ),
+        (
+            0x3c,
+            0x3b,
+            0x80,
+            0x30,
+            Err(nv_win_abi::NtStatus::BUFFER_TOO_SMALL),
+        ),
+        (
+            0x3c,
+            0x3d,
+            0x80,
+            0x31,
+            Err(nv_win_abi::NtStatus::BUFFER_TOO_SMALL),
+        ),
+        (
+            0x3c,
+            0x3c,
+            0x80,
+            0x30,
+            Err(nv_win_abi::NtStatus::INVALID_PARAMETER),
+        ),
+        (
+            0x3c,
+            0x3d,
+            0,
+            0x2f,
+            Err(nv_win_abi::NtStatus::INVALID_PARAMETER),
+        ),
+        (0x3c, 0x3d, 2, 0x2f, Ok(false)),
+    ] {
+        let mut b = admin(esc_id::RM_ALLOC_NVOS21, 0x30, flags, 0);
+        b[8..12].copy_from_slice(&(private as u32).to_le_bytes());
+        let before = b.clone();
+        assert_eq!(check_admin_escape(&mut b[..n], o, 1), status);
+        assert_eq!(b, before);
+    }
+    for mode in [0i8, 1, -1] {
+        let mut b = admin(esc_id::KMD_ADAPTER_INFO, 0xc0, 0, 0);
+        let n = b.len();
+        b[32..36].fill(0x55);
+        assert_eq!(check_admin_escape(&mut b, n + 16, mode), Ok(true));
+        assert_eq!(&b[32..36], &i32::from(mode).to_le_bytes());
+    }
+}
+
+#[test]
+fn kmt_handles_check_precedence_and_late_validation() {
+    let mut short = [0x41; 0x2f];
+    assert_eq!(
+        check_kmt_escape(&mut short, 2, EscapeHandles::default()),
+        Ok(false)
+    );
+    assert_eq!(short, [0x41; 0x2f]);
+    for (id, n, device, context, process, rejection) in [
+        (0x0100_00f0, 0x48, false, false, false, -13i32),
+        (0x0100_00f0, 0x48, true, false, true, -14),
+        (0x0100_00f0, 0x48, true, true, false, 0),
+        (0x0100_0021, 0x38, false, true, true, -14),
+        (0x0700_0208, 0x1adf8, true, true, false, -13),
+        (0x0700_0208, 0x1adf8, false, false, true, 0),
+    ] {
+        let mut b = packet(id, n);
+        b[20..24].fill(0x7b);
+        let r = check_kmt_escape(
+            &mut b,
+            0,
+            EscapeHandles {
+                device,
+                context,
+                process,
+            },
+        );
+        if rejection == 0 {
+            assert_eq!(r, Ok(true));
+            assert_eq!(&b[20..24], &1u32.to_le_bytes());
+        } else {
+            assert_eq!(r, Err(nv_win_abi::NtStatus::INVALID_PARAMETER));
+            assert_eq!(&b[20..24], &[0x7b; 4]);
+            assert_eq!(&b[44..48], &rejection.to_le_bytes());
+        }
+    }
+}

@@ -1158,7 +1158,7 @@ pub struct NvlEscapeHeader {
     pub client_signature: u32,
     /// `+0x10`: Escape opcode (`0x0100xxxx` / `0x0200xxxx` / `0x0500xxxx`)
     pub escape_id: u32,
-    /// `+0x14..+0x1f`: Reserved/header metadata
+    /// `+0x14..+0x1f`: Requestor mode followed by two reserved fields
     pub reserved0: [u32; 3],
     /// `+0x20`: Preserved context/GPU selector (`nvcuda64.dll` `0x180283f74`)
     pub context_id: u32,
@@ -1168,8 +1168,13 @@ pub struct NvlEscapeHeader {
 
 impl NvlEscapeHeader {
     pub const fn is_valid_signature(&self) -> bool {
-        // Real nvlddmkm.sys accepts "NVDA" + any "NV__" client signature ("NV**", "NVDX", "NVGL", "NVKM").
-        self.signature == NVL_ESC_SIGNATURE && (self.client_signature >> 16) == 0x4E56
+        // 621.01, 14192d4d0..53f. These are the distinct tags in the
+        // twelve section records. A wildcard is also a specific tag.
+        self.signature == NVL_ESC_SIGNATURE
+            && matches!(
+                self.client_signature,
+                NVL_ESC_CLIENT_SIGNATURE | 0x4E56_4458 | 0x4E56_474C | 0x4E56_4350
+            )
     }
 
     pub const fn category(&self) -> EscapeCategory {

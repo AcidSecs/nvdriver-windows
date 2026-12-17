@@ -39,7 +39,8 @@ fn alloc_reply(
     .encode(h)
     .unwrap();
     p.copy_from_slice(params);
-    s.handle_alloc_inline(None, &mut bytes).unwrap();
+    let format = packet::inline(&bytes).unwrap();
+    s.handle_alloc_inline(None, &mut bytes, format).unwrap();
     params.copy_from_slice(&bytes[RmAllocInlineHeader::SIZE..]);
     RmAllocInlineHeader::decode(&bytes[..RmAllocInlineHeader::SIZE]).unwrap()
 }
@@ -234,7 +235,8 @@ fn object_collision_is_distinct_from_invalid_handle_and_missing_parent() {
     let mut s = RmServer::new();
     let c = client(&mut s, 0);
     assert_eq!(s.alloc_object(c, c, DEVID, 0x80), Err(NvStatus(0x19)));
-    assert_eq!(s.alloc_object(c, c, c, 0x80), Err(NvStatus(0x33)));
+    assert_eq!(s.select_handle(c, c), Err(NvStatus(0x33)));
+    assert_eq!(s.alloc_object(c, c, c, 0x80), Err(NvStatus(0x36)));
     assert_eq!(s.alloc_object(c, 0x4321, 0x1234, 0x80), Err(NvStatus(0x57)));
     assert!(!s.has_object(c, 0x1234));
     assert_eq!(s.alloc_object(c, 0, 0x1234, 0x80), Err(NvStatus(0x57)));
@@ -250,10 +252,10 @@ fn seventh_child_is_rolled_back_and_parent_release_collects_descendants() {
     let c = client(&mut s, 0);
     let mut parent = DEVID;
     for id in 2..=6 {
-        assert_eq!(s.alloc_object(c, parent, id, 0x2080), Ok(id));
+        assert_eq!(s.alloc_reference(c, parent, id, 0x2080), Ok(id));
         parent = id;
     }
-    assert_eq!(s.alloc_object(c, parent, 7, 0x2080), Err(NvStatus(0x16)));
+    assert_eq!(s.alloc_reference(c, parent, 7, 0x2080), Err(NvStatus(0x16)));
     assert!(!s.has_object(c, 7));
     assert_eq!(s.free_object(c, 3), NvStatus::OK);
     assert!(s.has_object(c, 2));

@@ -5837,7 +5837,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
     }
     let esc = unsafe { &*escape };
     if esc.private_driver_data.is_null() || esc.private_driver_data_size == 0 {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return if esc.flags & 2 != 0 {
+            NtStatus::SUCCESS.raw()
+        } else {
+            NtStatus::INVALID_PARAMETER.raw()
+        };
     }
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
@@ -5847,6 +5851,25 @@ unsafe extern "system" fn dxgk_ddi_escape(
             esc.private_driver_data_size as usize,
         )
     };
+    // Keep the private diagnostic protocol separate from stock NVL.
+    // 1418803b0 selects caller mode 1. Check all external packets before
+    // touching pointer parameters or entering the live GSP fast path.
+    if buf.starts_with(&nv_win_abi::wddm::NVWIN_ESCAPE_MAGIC.to_le_bytes()) {
+        return match nv_win_core::rmapi::dispatch_native_escape(ctx.adapter.identity, buf) {
+            Ok(_) => NtStatus::SUCCESS.raw(),
+            Err(st) => NtStatus::from_nv_status(st).for_escape().raw(),
+        };
+    }
+    let handles = nv_win_core::rmapi::EscapeHandles {
+        device: !esc.h_device.is_null(),
+        context: !esc.h_context.is_null(),
+        process: !esc.h_kmd_process_handle.is_null(),
+    };
+    match nv_win_core::rmapi::check_kmt_escape(buf, esc.flags, handles) {
+        Err(st) => return st.for_escape().raw(),
+        Ok(false) => return NtStatus::SUCCESS.raw(),
+        Ok(true) => {}
+    }
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
     // before raising to DISPATCH_LEVEL (for both RM_CONTROL 0x0500_0024 and RM_CONTROL_INLINE 0x0500_002b).
     if buf.len() >= 0x50 {
