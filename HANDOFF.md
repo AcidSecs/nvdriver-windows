@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:13 UTC • temporary VFIO register visibility
+
+- Parent dc3aea5b748802063c947a0ae90d2e79c2f34908. Clean guest boot 20261217-140953. Signed 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB unchanged. Correct post-restart readback. Extra adapter traffic during startup, including another 84-byte auxiliary descriptor. All channels observed, no incidents. Prior minidumps preserved.
+- Next clean guest-only shutdown and temporary diagnostic launch with the same identity, disk and devices. Libvirt override of x-no-mmap on GPU function 0 only. Original inactive XML SHA256 276d979bd11cddd8b871d415dc677a9ceef77e219fa3252f0413f2e06c712a49, target XML schema and translated device delta checked. Do not persist a change. Guest reports no hibernation or fast startup. The host VM storage hook must pass as-is. No forced reset, power cycle, security or boot policy change. If the override is unavailable, use original persistent definition.
+- Check health before any workload. Passive guest-specific KVM MMIO observation, aggregate register counts and in-memory token correlation, then one checked D3D12 control and replication if healthy. Only on healthy boot, MTT 1080p, correct image, audio disabled, no alerts, no competing session. Stop on unresponsiveness, new dumps or driver errors. No benchmarking with tracing. Return to the original VM definition by clean guest shutdown and ordinary launch before performance measurement. Do not re-install the crashing 2472 via PnP.
+
+---
+
 ## 2026-12-17 22:09 UTC • postmortem complete enough for an independent boot control
 
 - Parent f7a2e9a090e6fb38925a5c6ddeb0baa20154a5ca. Healthy recovered guest control measured 50 GP slots on six channels with one proven 801813h binding. All six primary completion packets ended in 20010008h(0). All 73 RPCs paired and last marker and release values matched on all six channels. No new incidents. Hot-install failure cause remains open.
