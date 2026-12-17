@@ -301,7 +301,7 @@ pub struct WddmAdapterContext {
     pub bar0_map: MappedBar0,
     pub adapter_luid: u64,
     emulator: bool,
-    os_build: u32,
+    platform: crate::dma::policy::Platform,
     vpr_setting: u8,
     preemption_settings: nv_win_core::settings::PreemptionSettings,
     preemption_caps: scheduler::capabilities::Capabilities,
@@ -1876,7 +1876,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         let c = &mut *ctx;
         c.physical_device_object = physical_device_object;
         c.emulator = driver_settings::emulator();
-        c.os_build = driver_settings::os_build();
+        c.platform = driver_settings::platform();
         c.vpr_setting = driver_settings::vpr_setting();
         c.preemption_settings = driver_settings::preemption();
         c.dxgk_interface = DxgkInterface::empty();
@@ -4811,7 +4811,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     out.allocation_list_size = sizes.allocations;
     out.patch_location_list_size = sizes.patches;
     out.dma_buffer_segment_set = segments::APERTURE_MASK;
-    out.dma_buffer_private_data_size = context::private_capacity(ctx.os_build);
+    out.dma_buffer_private_data_size = context::private_capacity(ctx.platform.os.build);
     if let Some(p) = private {
         // Channel IDs and provider values are not available at this
         // point. Do not expose a software context handle in their place.

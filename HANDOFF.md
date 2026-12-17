@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · ordered global setting reads, 2026-12-17
+
+Routing policy 5e1a361 is followed by the DriverEntry and AddDevice input change. Twelve global settings now follow the traced order, including the width retry, with results checked against 648 offline emulations. Adapter configuration has a single OS version record, used by the existing private capacity calculation as well. Windows 6/6, maximum frame 952, 144 release miniport cases on both hosts. Existing LNK4216. No new hardware work.
+
+Next implement per-device negotiation, callback loading and the real backing needed by all type-one firmware descriptors. 2B85 resolves to kind 1. Guest 10.0.26300 uses PDO software-key reads. Check old builds, startup failure, restart and linked devices separately. The constructor selects 52-bit ordinary scatter bounds for GB202. Keep the direct and tracked page representations distinct. Last deployed custom image remains 2472 with unexplained 141/116. No blind retry. Preserve safety notes and the full mission below.
+
+---
+
 ## W02 · Windows allocation policy, 2026-12-17
 
 The previous stage builder is d50f705. The next change adds a tested policy in kernel-wddm/src/dma/policy.rs. Five regressions and 10,652 offline stock cases pass, 144 release callbacks on both hosts, validate_all.ps1 6/6 with maximum frame 952 and existing LNK4216. No hardware run. Last real custom image remains 2472 with 141/116 under investigation. Keep the guest on its current binding. Do not infer that routing rules establish firmware startup, rendering or recovery.

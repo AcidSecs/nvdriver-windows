@@ -216,6 +216,14 @@ impl Isolation {
     }
 }
 
+/// Global startup inputs captured before per-adapter negotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Platform {
+    pub os: Windows,
+    pub models: Models,
+    pub isolation: Isolation,
+}
+
 /// Provider state of an adapter or its linked allocation owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Provider {

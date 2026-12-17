@@ -1902,7 +1902,7 @@ fn physical_caps_only_write_the_conditional_vpr_dword_on_success() {
 
 fn context_info_example(flags: u32, expected: u32) {
     with_adapter(move |ctx| {
-        ctx.os_build = 26300;
+        ctx.platform.os.build = 26300;
         ctx.preemption_caps.bits = (1 << 0x2d) | (1 << 0x32);
         let mut dev = WddmDeviceWrapper {
             opens: allocation::Device::new(0),
@@ -2149,7 +2149,7 @@ fn ordinary_context_honors_legacy_build_and_unmodified_caps() {
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
-        ctx.os_build = 0x4501;
+        ctx.platform.os.build = 0x4501;
         let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
         arg.flags = 5;
         arg.engine_affinity = 1;

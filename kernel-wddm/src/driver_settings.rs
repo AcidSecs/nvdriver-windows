@@ -1,6 +1,7 @@
 //! Read-only driver settings. All registry and version calls run in
 //! DriverEntry at PASSIVE_LEVEL. No key or DriverEntry pointer survives
 //! the call. Per-adapter copies are immutable after AddDevice.
+use crate::dma::policy::{Isolation, Models, Platform, Windows};
 use crate::nt::{
     DriverObject, Handle, IoOpenDriverRegistryKey, ObjectAttributes, OsVersionInfoEx,
     RtlGetVersion, UnicodeString, ZwClose, ZwOpenKey, ZwQueryValueKey, OBJ_CASE_INSENSITIVE,
@@ -14,6 +15,10 @@ use core::{
 use nv_win_core::settings::{self, DriverKey, DriverRegistry, Value};
 
 static EMULATOR: AtomicU32 = AtomicU32::new(0);
+static MAJOR: AtomicU32 = AtomicU32::new(0);
+static MINOR: AtomicU32 = AtomicU32::new(0);
+static MODEL: AtomicU32 = AtomicU32::new(0x3200);
+static ISOLATION: AtomicU8 = AtomicU8::new(1);
 static BUILD: AtomicU32 = AtomicU32::new(0);
 static PREEMPTION: AtomicU8 = AtomicU8::new(0);
 static VPR_SETTING: AtomicU8 = AtomicU8::new(0);
@@ -125,23 +130,53 @@ pub(super) unsafe fn init(driver: *mut DriverObject, path: &UnicodeString) {
     version.size = size_of::<OsVersionInfoEx>() as u32;
     unsafe { RtlGetVersion(&mut version) };
     let registry = Registry { driver, path };
-    BUILD.store(version.build, Ordering::Release);
-    let value = settings::vpr_setting(&registry, version.major, version.build);
-    VPR_SETTING.store(value, Ordering::Release);
-    let cfg = settings::preemption_settings(&registry, version.major, version.build);
-    PREEMPTION.store(cfg.packed(), Ordering::Release);
-    // DWORD at 1413bbca0. Zeroed at 1461e59ae, descriptor at 1461e331b.
-    let emu =
-        settings::driver_dword(&registry, version.major, version.build, "Emulator").unwrap_or(0);
-    EMULATOR.store(emu, Ordering::Release);
+    let os = Windows {
+        major: version.major,
+        minor: version.minor,
+        build: version.build,
+    };
+    let config = settings::Startup::read(&registry, os.major, os.build);
+    let [general, sli, old] = config.isolation;
+    let isolation = Isolation::settings(os, general, sli, old);
+    let bits = u8::from(isolation.enable)
+        | (u8::from(isolation.on_sli) << 1)
+        | (u8::from(isolation.on_wddm216) << 2);
+    MAJOR.store(os.major, Ordering::Release);
+    MINOR.store(os.minor, Ordering::Release);
+    BUILD.store(os.build, Ordering::Release);
+    MODEL.store(
+        config.model.unwrap_or(Models::default().global),
+        Ordering::Release,
+    );
+    ISOLATION.store(bits, Ordering::Release);
+    VPR_SETTING.store(config.vpr, Ordering::Release);
+    PREEMPTION.store(config.preemption.packed(), Ordering::Release);
+    EMULATOR.store(config.emulator, Ordering::Release);
 }
 
 pub(super) fn emulator() -> bool {
     EMULATOR.load(Ordering::Acquire) != 0
 }
 
-pub(super) fn os_build() -> u32 {
-    BUILD.load(Ordering::Acquire)
+pub(super) fn platform() -> Platform {
+    // DriverEntry completes all stores before registering AddDevice.
+    let bits = ISOLATION.load(Ordering::Acquire);
+    Platform {
+        os: Windows {
+            major: MAJOR.load(Ordering::Acquire),
+            minor: MINOR.load(Ordering::Acquire),
+            build: BUILD.load(Ordering::Acquire),
+        },
+        models: Models {
+            global: MODEL.load(Ordering::Acquire),
+            ..Models::default()
+        },
+        isolation: Isolation {
+            enable: bits & 1 != 0,
+            on_sli: bits & 2 != 0,
+            on_wddm216: bits & 4 != 0,
+        },
+    }
 }
 
 pub(super) fn preemption() -> settings::PreemptionSettings {
@@ -220,7 +255,8 @@ mod tests {
         let text = unsafe { core::slice::from_raw_parts(name.buffer, (name.length / 2) as usize) };
         let names = core::iter::once(settings::VPR_PAGING_CONTEXT)
             .chain(settings::PREEMPTION_NAMES)
-            .chain(core::iter::once("Emulator"));
+            .chain(["Emulator", settings::DRIVER_MODEL])
+            .chain(settings::IOMMU);
         let Some(which) = names
             .into_iter()
             .position(|s| text.iter().copied().eq(s.encode_utf16()))
@@ -231,7 +267,9 @@ mod tests {
         let p = unsafe { &mut *out.cast::<PartialValue>() };
         p.kind = if key as usize == 1 { 3 } else { 5 };
         p.len = if key as usize == 1 { 3 } else { 4 };
-        let value = [257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100][which];
+        let value = [
+            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101,
+        ][which];
         p.data[..4].copy_from_slice(&value.to_le_bytes());
         unsafe {
             *used = 12 + p.len;
@@ -267,7 +305,34 @@ mod tests {
         let cfg = preemption();
         assert!(emulator());
         EMULATOR.store(0, Ordering::Release);
-        assert_eq!(os_build(), 25849);
+        let platform = platform();
+        assert_eq!(
+            platform.os,
+            Windows {
+                major: 10,
+                minor: 0,
+                build: 25849
+            }
+        );
+        assert_eq!(
+            platform.models,
+            Models {
+                global: 0x2900,
+                fallback: 0x3200
+            }
+        );
+        assert_eq!(
+            platform.isolation,
+            Isolation {
+                enable: false,
+                on_sli: true,
+                on_wddm216: true
+            }
+        );
+        MAJOR.store(0, Ordering::Release);
+        MINOR.store(0, Ordering::Release);
+        MODEL.store(0x3200, Ordering::Release);
+        ISOLATION.store(1, Ordering::Release);
         BUILD.store(0, Ordering::Release);
         PREEMPTION.store(0, Ordering::Release);
         assert_eq!(setting, 1);
@@ -275,7 +340,8 @@ mod tests {
         assert!(cfg.copy_engine() && !cfg.cuda() && cfg.kernel_reset());
         EVENTS.with(|s| {
             let mut expected = std::vec![(5, 284)];
-            for i in 0..8 {
+            // Descriptor order, independent of the test's value indices.
+            for i in [7, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0] {
                 expected.extend([
                     (1, 0x20019),
                     (3, 1),
