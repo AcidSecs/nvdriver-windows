@@ -56,6 +56,102 @@ impl<T: MmioAccess> QueuePort for Registers<'_, T> {
     }
 }
 
+/// The signed return codes of the 621.01 RX connector (14095BD50).
+/// These are local errors. Its caller retries before returning an NV_STATUS.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectError {
+    AlreadyConnected = -1,
+    SmallElement = -2,
+    ShortQueue = -3,
+    MissingCommand = -4,
+    MissingBacking = -5,
+    LateOffset = -6,
+    QueueSize = -7,
+    ElementSize = -8,
+    Version = -9,
+    Count = -10,
+    Copy = -11,
+    EarlyOffset = -12,
+}
+
+/// The firmware owns the RX header. It can choose a non-page-aligned
+/// first entry. Retain both offset and count from a validated snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageRing {
+    pub offset: u32,
+    pub count: u32,
+}
+
+#[derive(Default)]
+pub struct RxConnection {
+    bound: bool,
+    connected: bool,
+}
+
+impl RxConnection {
+    pub fn bound(&self) -> bool {
+        self.bound
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Binding precedes the copy. Failed attempts leave the binding in place
+    /// and allow the next attempt to sample a new firmware header. Only a
+    /// successful attempt publishes the initial tail.
+    pub fn connect(
+        &mut self,
+        queue_bytes: u32,
+        element_bytes: u32,
+        tx_ready: bool,
+        copy: Option<impl FnOnce() -> Option<[u8; 32]>>,
+        port: &mut impl QueuePort,
+    ) -> Result<MessageRing, ConnectError> {
+        if self.connected {
+            return Err(ConnectError::AlreadyConnected);
+        }
+        if element_bytes < 16 {
+            return Err(ConnectError::SmallElement);
+        }
+        if element_bytes > queue_bytes {
+            return Err(ConnectError::ShortQueue);
+        }
+        if !tx_ready {
+            return Err(ConnectError::MissingCommand);
+        }
+        let read = copy.ok_or(ConnectError::MissingBacking)?;
+        self.bound = true;
+        let h = read().ok_or(ConnectError::Copy)?;
+        let word = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
+        let offset = word(16);
+        if offset < 32 {
+            return Err(ConnectError::EarlyOffset);
+        }
+        if offset > queue_bytes - element_bytes {
+            return Err(ConnectError::LateOffset);
+        }
+        if word(4) != queue_bytes {
+            return Err(ConnectError::QueueSize);
+        }
+        if word(8) != element_bytes {
+            return Err(ConnectError::ElementSize);
+        }
+        if u16::from_le_bytes([h[0], h[1]]) != 2 {
+            return Err(ConnectError::Version);
+        }
+        let count = word(12);
+        if count != (queue_bytes - offset) / element_bytes {
+            return Err(ConnectError::Count);
+        }
+        self.connected = true;
+        fence(Ordering::Release);
+        port.publish(0);
+        Ok(MessageRing { offset, count })
+    }
+}
+
 pub type CommandCursor = PageCursor<true>;
 pub type MessageCursor = PageCursor<false>;
 

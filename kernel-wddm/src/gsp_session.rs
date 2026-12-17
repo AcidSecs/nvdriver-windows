@@ -20,7 +20,7 @@ use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::fsp::{self, COT_PACKET_BYTES, FRTS_BYTES};
 use nv_win_core::gpu::ga10x_gsp::{
     align_up, parse_riscv_bootloader, write_libos3_rmargs_r620_full, LibosR620InitArgs, Queues,
-    GSP_PAGE, LIBOS_LOG_BYTES,
+    R620QueueConfig, GSP_PAGE, LIBOS_LOG_BYTES,
 };
 use nv_win_core::gpu::gsp_boot::{
     is_wpr2_up, poll_gh100_bcr_boot_done, wpr, GspFwWprMeta, GspRadix3Layout, PageRun,
@@ -45,8 +45,6 @@ use nv_win_core::gpu::gsp_rpc::{
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
-/// Per-queue shared memory size (`256 KiB` = 1 header page + 63 ring pages of 4 KiB).
-const GSP_QUEUE_BYTES: u64 = 0x4_0000;
 /// Maximum coherent DMA chunks for `.fwimage` (`24 * 1 MiB = 24 MiB` > 18 MiB `gsp_ga10x.bin`).
 const MAX_IMAGE_RUNS: usize = 24;
 /// Maximum coherent DMA chunks for `ucodes_ga10x.bin` (`64 * 1 MiB = 64 MiB` > 53.5 MiB).
@@ -98,7 +96,12 @@ struct QueueDma<'a> {
 
 impl QueueDma<'_> {
     fn offset(&self, slot: u32, tx: bool) -> Result<usize, NvStatus> {
-        if slot >= self.layout.count {
+        let capacity = if tx {
+            self.layout.command_count
+        } else {
+            self.layout.message_count
+        };
+        if slot >= capacity {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let offset = if tx {
@@ -273,10 +276,10 @@ impl GspRuntimeSession {
             ptr::write_bytes(ptr, 0, 1);
             (*ptr).phase = BootPhase::Reset;
             (*ptr).r620_engines = None;
-            let queues = Queues::new(GSP_QUEUE_BYTES);
+            let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
-            (*ptr).commands = CommandQueue::new(queues.count);
-            (*ptr).messages = MessageCursor::new(queues.count);
+            (*ptr).commands = CommandQueue::new(queues.command_count);
+            (*ptr).messages = MessageCursor::new(queues.message_count);
             (*ptr).log_cursor = LibosLogCursor::new();
             (*ptr).cc_state = ConfidentialComputeState::new();
             (*ptr).static_info = GspStaticConfigInfo::default();
@@ -1158,9 +1161,9 @@ impl GspRuntimeSession {
         self.log_krnl_dma = unsafe {
             DmaAllocation::alloc_coherent(LIBOS_LOG_BYTES as usize, DEFAULT_DMA_MAX_PHYS)
         };
-        self.queues = Queues::new(GSP_QUEUE_BYTES);
-        self.commands = CommandQueue::new(self.queues.count);
-        self.messages = MessageCursor::new(self.queues.count);
+        self.queues = Queues::r620(R620QueueConfig::default());
+        self.commands = CommandQueue::new(self.queues.command_count);
+        self.messages = MessageCursor::new(self.queues.message_count);
         self.shm_dma = unsafe {
             DmaAllocation::alloc_coherent(self.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
         };

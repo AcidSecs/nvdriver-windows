@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 14:36 UTC · W02 directional queue capacities
+
+Base 9ae7491. 621.01 1406482A0, 140648960, 1401C0A20 and 14095BD50 account for command and reply geometry and the firmware-owned header. Ordinary KMD now uses 193 PTEs for the 790,528-byte allocation and distinct 63/127 cursors. R580 keeps symmetric sizing. The safe RX connection helper is tested separately pending a full launch callback trace. Do not enable unverified encrypted or enlarged transport based on the layout alone.
+
+11,813 offline queue cases match with injected dependencies. Windows validation 6/6, 139 release miniport tests on each OS. No device change or performance evidence. Next implement verified FMC/RM record producers, GSTC lifetime and the post-launch connection/command sequence. Keep the 2472 TDR investigation open. No rebind after a crash without the hardware checks. Use Eric for Steam.
+
+---
+
 ## 2026-12-17 14:19 UTC · W02 shared GB202 WPR sizing and metadata
 
 Base 70a4e05. Integrated the native size path with fresh conditional usable-FB sampling, raw loader length and preserved optional fields. The shared synthetic boot helper now needs an explicit loader and WPR inputs. Replayed 24,500 synthetic cases at 1401B6230, 140957A80 and 140957F20, including mutation and address-provider order. Four new regression tests plus updated fixtures. Windows validate_all.ps1 6/6, 952-byte largest stack, LNK4216. 138 release miniport tests on each platform. The KMD still uses default settings pending the resolver and retry lifecycle.

@@ -102,7 +102,7 @@ fn malformed_transport_releases_one_unmarked_page() {
 fn two_turns_publish_all_63_slots_and_do_not_overwrite_an_unread_page() {
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
-    let cap = s.queues.count;
+    let cap = s.queues.command_count;
     assert_eq!(cap, 63);
     for seq in 0..cap {
         assert_eq!(
@@ -213,7 +213,7 @@ fn generic_control_uses_transport_status_before_method_copyback() {
 fn failed_rpc_send_consumes_the_sequence_and_keeps_the_ring_cursor() {
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
-    for n in 0..s.queues.count {
+    for n in 0..s.queues.command_count {
         assert_eq!(
             s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
             Ok(n)
@@ -594,4 +594,31 @@ fn r620_init_completion_precedes_sampled_timeout() {
     f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
     let s = unsafe { &mut *f.session };
     assert_eq!(s.wait_for_init(&mut f.bar, 5, 0), Err(NvStatus(0x42)));
+}
+
+#[test]
+fn firmware_can_fill_all_127_rx_slots_then_wrap_without_touching_tx() {
+    let mut f = Fixture::new();
+    let layout = unsafe { &*f.session }.queues;
+    assert_eq!((layout.command_count, layout.message_count), (63, 127));
+    let last_tx = layout.cmdq_entry(62) as usize;
+    (unsafe { (*f.session).shm_dma.as_mut().unwrap().as_bytes_mut() })
+        [last_tx..last_tx + MSG_PAGE_BYTES]
+        .fill(0x5d);
+    for slot in 0..127 {
+        f.inject(slot, slot + 1);
+    }
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 127);
+    for seq in 1..=127 {
+        assert!(matches!(f.receive(),Ok(Some(Msg620::Rpc(h,1))) if h.sequence==seq));
+        assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), seq);
+    }
+    f.inject(0, 128);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 128);
+    assert!(matches!(f.receive(),Ok(Some(Msg620::Rpc(h,1))) if h.sequence==128));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 128);
+    let bytes = unsafe { (*f.session).shm_dma.as_mut().unwrap().as_bytes_mut() };
+    assert!(bytes[last_tx..last_tx + MSG_PAGE_BYTES]
+        .iter()
+        .all(|&x| x == 0x5d));
 }
