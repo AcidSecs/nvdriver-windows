@@ -125,7 +125,7 @@ fn classify(
 
 // 14192c588 rebuilds the common header. The size reported for a metadata
 // error must never be used as a byte count for a caller-owned buffer.
-pub(super) fn failure(b: &mut [u8], code: i32) {
+pub(super) fn reply(b: &mut [u8], code: i32) {
     let reported = if code == -12 {
         0xc0u32
     } else {
@@ -169,7 +169,7 @@ pub(super) fn prepare(
             Ok((h, format))
         }
         Err(code) => {
-            failure(b, code);
+            reply(b, code);
             Err(NvStatus::INVALID_ARGUMENT)
         }
     }

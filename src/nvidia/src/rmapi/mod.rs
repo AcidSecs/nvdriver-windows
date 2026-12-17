@@ -9,6 +9,7 @@ mod capabilities;
 mod classes;
 mod dma;
 mod packet;
+pub mod recovery;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
@@ -128,6 +129,7 @@ impl RmObjectEntry {
 
 /// Stateful `#![no_std]` RM client/object/DMA handle server for Windows escape dispatch.
 pub struct RmServer {
+    pub recovery: recovery::RecoveryCounters,
     pub engines: engines::EngineInventory,
     pub system_memory_bytes: u64,
     cpu: cpu::CpuInfo,
@@ -145,6 +147,7 @@ pub struct RmServer {
 impl RmServer {
     pub const fn new() -> Self {
         Self {
+            recovery: recovery::RecoveryCounters::new(),
             engines: engines::EngineInventory::EMPTY,
             system_memory_bytes: 0,
             cpu: cpu::CpuInfo::EMPTY,
@@ -162,6 +165,7 @@ impl RmServer {
 
     /// Initializes a zero-filled `RmServer` in-place with zero stack allocation.
     pub fn init_zeroed(&mut self) {
+        self.recovery.clear();
         self.engines = engines::EngineInventory::EMPTY;
         self.system_memory_bytes = 0;
         self.cpu = cpu::CpuInfo::EMPTY;
@@ -991,19 +995,6 @@ impl RmServer {
                 }
                 Ok(())
             }
-            esc_id::KMD_GET_PCI_LOCATION => {
-                // `nvcuda64.dll` (`0x180493640`, `0x54` B = `0x30` hdr + `0x24` payload) reads
-                // `[+0x3c, +0x40, +0x44]` = payload `[+0x0c, +0x10, +0x14]` (domain, bus, device).
-                if payload.len() < 0x18 {
-                    return Err(NvStatus::INVALID_ARGUMENT);
-                }
-                payload.fill(0);
-                let pci_bus = (self.gpu_id >> 8) & 0xff;
-                payload[0x0c..0x10].copy_from_slice(&0u32.to_le_bytes()); // domain = 0
-                payload[0x10..0x14].copy_from_slice(&pci_bus.to_le_bytes()); // bus = 6
-                payload[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // device = 0
-                Ok(())
-            }
             esc_id::KMD_GET_DEVICE_CONTEXT_HANDLE => {
                 // `nvoglv64.dll` (`0x180a6755f` / `0x180a6c06a`, `0x38` B = `0x30` hdr + `8` B)
                 // reads the 64-bit KMD device/context handle from payload `+0x00..+0x08`.
@@ -1176,6 +1167,7 @@ impl RmServer {
         let mut alloc_failed = false;
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..];
         match hdr.escape_id {
+            esc_id::KMD_QUERY_RECOVERY_STATS => return self.recovery.query(self.gpu_id, buf),
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::KMD_GET_REGISTRY_DWORD => {
                 if payload.len() < 12 {
@@ -1220,7 +1212,6 @@ impl RmServer {
             }
             esc_id::KMD_QUERY_REGISTRY
             | esc_id::KMD_GET_DRIVER_VERSION
-            | esc_id::KMD_GET_PCI_LOCATION
             | esc_id::KMD_QUERY_FEATURE_MASK
             | esc_id::KMD_GET_DEVICE_CONTEXT_HANDLE
             | esc_id::KMD_QUERY_CAPS_69
@@ -1366,7 +1357,7 @@ impl RmServer {
             }
         }
         if alloc_failed {
-            packet::failure(buf, -1);
+            packet::reply(buf, -1);
             return Ok(total_size);
         }
         buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());

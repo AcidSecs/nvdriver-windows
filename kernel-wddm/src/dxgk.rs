@@ -2277,6 +2277,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     if !ctx.gsp_session.is_null() {
         unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
     }
+    ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
@@ -2636,6 +2637,18 @@ unsafe extern "system" fn dxgk_ddi_query_engine_status(
     }
     NtStatus::SUCCESS.raw()
 }
+// The current port binds one physical adapter and exposes the same
+// ordinals in both reset DDIs. Validate before touching the returned
+// fence or modifying a channel. Sample IRQL outside the state lock.
+fn check_engine_reset(ctx: &WddmAdapterContext, node: u32, engine: u32) -> Result<(), NtStatus> {
+    ctx.rm_server.recovery.begin_engine_reset(
+        ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started,
+        node,
+        engine,
+        SpinLock::current_irql(),
+    )
+}
+
 unsafe extern "system" fn dxgk_ddi_reset_engine(
     miniport_device_context: Pvoid,
     p_args: Pvoid,
@@ -2650,6 +2663,9 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     let mut last_fence = 0u32;
     {
         let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+        if let Err(st) = check_engine_reset(ctx, node, eng) {
+            return st.raw();
+        }
         if !ctx.hw_exec.is_null() {
             let hw = unsafe { &*ctx.hw_exec };
             for ch in &hw.channels {
@@ -6223,6 +6239,9 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started {
+        ctx.rm_server.recovery.begin_adapter_reset();
+    }
     klog::record(b"TdrRst", 0, 0, 0, 0);
     for pf in PENDING_PREEMPT_FENCE.iter() {
         pf.store(0, Ordering::Release);
@@ -6296,8 +6315,42 @@ unsafe extern "system" fn dxgk_ddi_set_pointer_shape(_adapter: Pvoid, _args: Pvo
     NtStatus::SUCCESS.raw()
 }
 
-unsafe extern "system" fn dxgk_ddi_collect_dbg_info(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
-    NtStatus::SUCCESS.raw()
+// WDK 10.0.28000.0 d3dkmddi.h:5962, DXGKARG_COLLECTDBGINFO.
+#[repr(C)]
+struct CollectDebugInfo {
+    reason: u32,
+    buffer: Pvoid,
+    capacity: usize,
+    extension: Pvoid,
+}
+
+const _: () = {
+    assert!(offset_of!(CollectDebugInfo, buffer) == 8);
+    assert!(offset_of!(CollectDebugInfo, capacity) == 16);
+    assert!(offset_of!(CollectDebugInfo, extension) == 24);
+    assert!(core::mem::size_of::<CollectDebugInfo>() == 32);
+};
+
+unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid) -> NtStatusRaw {
+    if adapter.is_null() || args.is_null() {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
+    // 140dfac78 samples before inner buffer validation. A time sample
+    // alone is not a completed diagnostic record.
+    let ticks = unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) };
+    nv_win_core::rmapi::recovery::begin_diagnostic_collection(ticks as u64);
+    // SAFETY: Dxgkrnl provides DXGKARG_COLLECTDBGINFO and owns the
+    // writable output. Leave its size and optional extension alone.
+    let request = unsafe { &*args.cast::<CollectDebugInfo>() };
+    if !request.buffer.is_null() {
+        if let Some(header) = nv_win_core::rmapi::recovery::diagnostic_header(request.capacity) {
+            unsafe {
+                request.buffer.cast::<[u8; 28]>().write(header);
+            }
+        }
+    }
+    // The required RM diagnostic serializer is not yet available.
+    NtStatus::UNSUCCESSFUL.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_query_current_fence(
@@ -6490,6 +6543,10 @@ unsafe extern "system" fn dxgk_ddi_reset_hw_engine(adapter: Pvoid, args: Pvoid) 
     }
     let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
     let node_ordinal = unsafe { *args.cast::<u32>() };
+    let engine_ordinal = unsafe { *args.cast::<u32>().add(1) };
+    if let Err(st) = check_engine_reset(ctx, node_ordinal, engine_ordinal) {
+        return st.raw();
+    }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let _ = ctx.wddm_state.reset_from_timeout();
     klog::record(b"RstHwEng", u64::from(node_ordinal), 0, 0, 0);

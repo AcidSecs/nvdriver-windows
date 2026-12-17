@@ -25,11 +25,21 @@ unsafe extern "system" fn KeQueryPerformanceCounter(frequency: *mut i64) -> i64 
     if !frequency.is_null() {
         unsafe { frequency.write(10_000_000) };
     }
-    0
+    TEST_TICKS.get()
 }
 
 std::thread_local! {
+    static TEST_TICKS: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
+    static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
     static FAIL_ONE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+pub fn set_ticks(value: i64) {
+    TEST_TICKS.set(value)
+}
+
+pub fn set_irql(value: Kirql) {
+    TEST_IRQL.set(value)
 }
 
 pub fn fail_next_allocation() {
@@ -112,7 +122,7 @@ extern "system" fn MmGetPhysicalAddress(_: crate::nt::Pvoid) -> u64 {
 
 #[unsafe(no_mangle)]
 extern "system" fn KeGetCurrentIrql() -> Kirql {
-    0
+    TEST_IRQL.get()
 }
 
 #[unsafe(no_mangle)]

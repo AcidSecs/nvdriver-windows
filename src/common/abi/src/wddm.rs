@@ -241,8 +241,8 @@ pub mod esc_id {
     pub const KMD_GET_VRAM_MEMORY_INFO: u32 = 0x0100_0012;
     /// Backwards-compatible alias for `0x0100_0012`.
     pub const KMD_GET_DRIVER_VERSION: u32 = KMD_GET_VRAM_MEMORY_INFO;
-    /// KMD PCI location / bus topology query (`0x54` bytes, `nvcuda64.dll` `0x180493640`).
-    pub const KMD_GET_PCI_LOCATION: u32 = 0x0100_002b;
+    /// Adapter recovery counters and shared diagnostic sample (0x54 bytes).
+    pub const KMD_QUERY_RECOVERY_STATS: u32 = 0x0100_002b;
     /// KMD feature mask query (`0x3c` bytes, `nvapi64_impl.dll` `0x180041c50`).
     pub const KMD_QUERY_FEATURE_MASK: u32 = 0x0100_0046;
     /// KMD OpenGL/Vulkan device context cookie query (`0x38` bytes, `nvoglv64.dll` `0x180a6755f`).

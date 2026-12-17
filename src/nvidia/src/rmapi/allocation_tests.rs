@@ -414,3 +414,62 @@ fn kmt_handles_check_precedence_and_late_validation() {
         }
     }
 }
+
+fn stats(selector: u32, node: u32, physical: u32, fill: u8) -> std::vec::Vec<u8> {
+    let mut b = packet(0x0100_002b, 0x54);
+    b[48..52].copy_from_slice(&selector.to_le_bytes());
+    b[52..56].copy_from_slice(&node.to_le_bytes());
+    b[56..60].copy_from_slice(&physical.to_le_bytes());
+    b[60..].fill(fill);
+    b
+}
+
+#[test]
+fn stock_recovery_query_uses_a_short_reply_header_and_preserves_its_selector() {
+    let mut s = RmServer::new();
+    s.set_gpu_id(0x600);
+    let nodes = crate::wddm_state::SCHEDULER_NODES;
+    for (node, phys, fill, out) in [
+        (0, 0, 0, 0u32),
+        (0, 0, 0x57, 0),
+        (0, 1, 0, 0),
+        (1, 0, 0, 1),
+        (1, 1, 0x80, 0),
+        (nodes, 0, 0, 0),
+    ] {
+        let mut b = stats(u32::MAX, node, phys, fill);
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(84));
+        let mut expected = stats(u32::MAX, out, 0, 0);
+        expected[8..12].copy_from_slice(&48u32.to_le_bytes());
+        expected[20..24].copy_from_slice(&1u32.to_le_bytes());
+        expected[44..48].copy_from_slice(&1u32.to_le_bytes());
+        expected[68..72].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(b, expected);
+    }
+}
+
+#[test]
+fn recovery_query_distinguishes_validator_and_lookup_failures() {
+    let mut s = RmServer::new();
+    let nodes = crate::wddm_state::SCHEDULER_NODES;
+    for (selector, node, phys, rejection) in [
+        (0u32, 0, 0, -14i32),
+        (1, nodes + 1, 0, -14),
+        (1, 0, 2, -14),
+        (0x700, 0, 0, -18),
+    ] {
+        let mut b = stats(selector, node, phys, 0x57);
+        let payload = b[48..].to_vec();
+        let r = s.dispatch_nvl_escape(None, &mut b);
+        assert_eq!(
+            r,
+            if rejection == -18 {
+                Ok(84)
+            } else {
+                Err(NvStatus::INVALID_ARGUMENT)
+            }
+        );
+        assert_eq!(&b[44..48], &rejection.to_le_bytes());
+        assert_eq!(b[48..], payload);
+    }
+}

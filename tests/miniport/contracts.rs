@@ -1134,3 +1134,124 @@ fn layout_uses_packed_physical_pitch_and_preserves_generated_grid() {
         assert_eq!(&p[0x126..0x14e], &before[0x126..0x14e]);
     });
 }
+
+#[test]
+fn recovery_counts_distinct_adapters_and_engines_without_consuming_them() {
+    use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2};
+    let sample = |s: &mut RmServer, node: u32| {
+        let mut packet = [0; 0x54];
+        for (i, v) in [
+            (0, NVL_ESC_SIGNATURE),
+            (4, NVL_ESC_VERSION_1_2),
+            (8, 0x54),
+            (12, NVL_ESC_CLIENT_SIGNATURE),
+            (16, 0x0100_002b),
+            (48, u32::MAX),
+            (52, node),
+        ] {
+            packet[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(s.dispatch_nvl_escape(None, &mut packet), Ok(84));
+        [60, 64, 68, 72].map(|i| u32::from_le_bytes(packet[i..i + 4].try_into().unwrap()))
+    };
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let p = from_mut(ctx).cast();
+        let mut args = [1u32, 0, 0xabab];
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_engine(p, args.as_mut_ptr().cast()) },
+            0
+        );
+        assert_eq!(sample(&mut ctx.rm_server, 1), [0, 0, 10, 1]);
+        assert_eq!(sample(&mut ctx.rm_server, 0), [0, 0, 10, 0]);
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_hw_engine(p, args.as_mut_ptr().cast()) },
+            0
+        );
+        assert_eq!(sample(&mut ctx.rm_server, 1), [0, 0, 10, 2]);
+        assert_eq!(unsafe { dxgk_ddi_reset_from_timeout(p) }, 0);
+        for _ in 0..2 {
+            assert_eq!(sample(&mut ctx.rm_server, 1), [1, 0, 10, 2]);
+        }
+        assert_eq!(sample(&mut ctx.rm_server, 0), [1, 0, 10, 0]);
+    });
+    with_adapter(|ctx| assert_eq!(sample(&mut ctx.rm_server, 1), [0, 0, 10, 0]));
+}
+
+#[test]
+fn collect_debug_info_rejects_absent_outer_arguments() {
+    assert_eq!(
+        unsafe { dxgk_ddi_collect_dbg_info(null_mut(), null_mut()) },
+        NtStatus::UNSUCCESSFUL.raw()
+    );
+    with_adapter(|ctx| {
+        assert_eq!(
+            unsafe { dxgk_ddi_collect_dbg_info(from_mut(ctx).cast(), null_mut()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+    });
+}
+
+#[test]
+fn engine_reset_orders_physical_node_and_irql_and_preserves_rejected_outputs() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let p = from_mut(ctx).cast();
+        let nodes = nv_win_core::wddm_state::SCHEDULER_NODES;
+        for (node, engine, irql, status) in [
+            (nodes, 1, 2, NtStatus::NOT_SUPPORTED),
+            (nodes, 0, 2, NtStatus::INVALID_PARAMETER),
+            (0, 0, 2, NtStatus::UNSUCCESSFUL),
+            (1, 1, 0, NtStatus::NOT_SUPPORTED),
+            (u32::MAX, 0, 0, NtStatus::INVALID_PARAMETER),
+        ] {
+            let mut args = [node, engine, 0xaabb_ccdd];
+            let before = args;
+            crate::host::set_irql(irql);
+            let legacy = unsafe { dxgk_ddi_reset_engine(p, args.as_mut_ptr().cast()) };
+            let hw = unsafe { dxgk_ddi_reset_hw_engine(p, args.as_mut_ptr().cast()) };
+            crate::host::set_irql(0);
+            assert_eq!((legacy, hw, args), (status.raw(), status.raw(), before));
+        }
+    });
+}
+
+#[test]
+fn diagnostics_sample_before_buffer_checks_and_only_publish_complete_records() {
+    with_adapter(|ctx| {
+        use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2};
+        let p = from_mut(ctx).cast();
+        let mut b = [0xc5u8; 48];
+        for length in [0usize, 31, 32, 48] {
+            b.fill(0xc5);
+            let ticks = 0x0102_0304_0506_0780u64 + length as u64;
+            crate::host::set_ticks(ticks as i64);
+            let mut args = [0x117usize, b.as_mut_ptr() as usize, length, 0];
+            assert_eq!(
+                unsafe { dxgk_ddi_collect_dbg_info(p, args.as_mut_ptr().cast()) },
+                NtStatus::UNSUCCESSFUL.raw()
+            );
+            if length < 32 {
+                assert_eq!(b, [0xc5; 48]);
+            } else {
+                assert_eq!(&b[..4], b"NVCD");
+                assert_eq!(&b[20..28], &[0; 8]);
+                assert_eq!(&b[length..], &[0xc5; 48][length..]);
+            }
+            let mut packet = [0; 0x54];
+            for (i, v) in [
+                (0, NVL_ESC_SIGNATURE),
+                (4, NVL_ESC_VERSION_1_2),
+                (8, 0x54),
+                (12, NVL_ESC_CLIENT_SIGNATURE),
+                (16, 0x0100_002b),
+                (48, u32::MAX),
+            ] {
+                packet[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            ctx.rm_server.recovery.clear();
+            assert_eq!(ctx.rm_server.dispatch_nvl_escape(None, &mut packet), Ok(84));
+            assert_eq!(&packet[76..84], &ticks.to_le_bytes());
+        }
+    });
+}
