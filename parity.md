@@ -6,7 +6,7 @@
 
 Baseline on 2026-12-16, x64 Windows guest, MTT 1920×1080. NVIDIA 32.0.16.2101 (621.01) and [nvdriver-windows 20.0.16.2467](https://github.com/nvdriver/nvdriver-windows/tree/87b0d5c2f1aa2bb060c30740a173f93bfe40c58d) ran on the same physical RTX 5090 on separate boots. The [paired probe](tools/observe_private.md#compare-the-same-full-nvdx-query-across-boots) sent each driver an independently built KMT type 0 NVDX request of size `0xcdf8` with input flag `+0x14` clear. Both calls succeeded. The reference stayed in a pipe and host RAM across the change of driver. The ledger retains differences and aggregate coverage. It contains no complete replies, personal identifiers or vendor payloads.
 
-[Writer map](#writer-map-and-decisions) · [Scheduler](#2-scheduler-architecture) · [Submission](#3-command-submission) · [Synchronization](#4-synchronization-and-recovery) · [Power](#5-power-management) · [Whole-driver sweep](#6-whole-driver-sweep) · [Second pass](#second-pass-through-shared-callbacks) · [Coverage and open RVAs](#second-image-coverage-pass) · [Verification order](#verification-order) · [Evidence and maintenance](#7-evidence-and-maintenance)
+[Writer map](#writer-map-and-decisions) · [Scheduler](#2-scheduler-architecture) · [Submission](#3-command-submission) · [Synchronization](#4-synchronization-and-recovery) · [Power](#5-power-management) · [Whole-driver sweep](#6-whole-driver-sweep) · [Second pass](#second-pass-through-shared-callbacks) · [Coverage and open RVAs](#second-image-coverage-pass) · [Third pass](#third-pass-through-the-83-residual-routines) · [Verification order](#verification-order) · [Evidence and maintenance](#7-evidence-and-maintenance)
 
 ### How to read the ledger
 
@@ -561,7 +561,7 @@ Each group has one bounded verification task. **Observed** denotes a paired meas
 | C13 | Indexed `140e58bd0–140e59c88` follows conditional previous and extra serials, inclusive prefix, per-index ranges, optional additional channel at `140e595ad` and producer return. [Port](kernel-wddm/src/hw_exec.rs#L2861) splits prefix and setup, tracks a producer and stages a bounded group | Match roles, addresses by allocation and offset, each GP length, flags, waiting NOP, alternate channel and empty ranges. Resolve the extra channel's identity and finalization. Include single, multi and maximum supported lists. |
 | C14 | `140e30097`, `140e303bf`, `140e59525` distinguish single spare-slot and bulk exact-fit admission. [Port](src/nvidia/src/wddm_state.rs#L516) requires strictly more free slots than requested. [Readiness](kernel-wddm/src/hw_exec.rs#L321) also requires retired pushbuffer storage | Test equality, one less, wrap, initial all-ones progress, stale read and delayed retirement. Measure stalls separately from corruption. Require a lifetime proof before relaxing admission. |
 | C15 | `140e30130` and `140e2fe60` split, append, order stores, publish changed PUT, conditionally read back and ring a submission token. Producer release precedes descriptor and main acquires. [Port staging](kernel-wddm/src/hw_exec.rs#L2626) and [publication](kernel-wddm/src/hw_exec.rs#L2793) separate phases | Compare payload visibility, ordering, PUT, readback condition, token source and first GPU progress per lane. Test unchanged PUT, split at 0xfffffc, concurrent queues and rollback before first publication. |
-| C16 | C02 has a finite deferred queue and a [single consumer](kernel-wddm/src/dxgk.rs#L4063). Full enqueue returns C000009A. A delayed head can retain a per-node cap and block later work. See [stock admission and consumer](#submission-queue-and-preemption-ordering). Live workload selection remains open.| Compare enqueue, reserve, retry, release and callback times for two independent nodes and a saturated lane. Every accepted request must retire once or have an explicit cancellation/reset disposition. Include teardown while queued. |
+| C16 | C02 has a finite deferred queue and a [single consumer](kernel-wddm/src/dxgk.rs#L4063). Full enqueue returns C000009A. A delayed head can retain a per-node cap and block later work. See [stock admission and consumer](#submission-queue-and-preemption-ordering) and [power-dependent routing](#power-manager-queue-selection-and-components). Live workload selection remains open. | Compare enqueue, reserve, retry, release and callback times for two independent nodes and a saturated lane. Every accepted request must retire once or have an explicit cancellation/reset disposition. Include teardown while queued. |
 
 **Prior controls** — the [submission audit](analysis/closed-driver-621/wddm-submission-audit.md) records recovery of four missing waits in 2448, process/root work in 2450, paging and partial flush fixes through 2457. Those historical failures are regression inputs. Neither matching 14 shapes nor a passing 4,096-pixel workload proves packet ordering or full-frame correctness in 2467.
 
@@ -620,14 +620,14 @@ Each group has one bounded verification task. **Observed** denotes a paired meas
 | P07 | `14194c079–162` maps D0/1/2 to internal 1/2/3. D3 selects 5 for hibernate, 6 for shutdown family and 4 otherwise. `14194c27d` forwards action via +3b8 | Verify system sleep, idle, hibernate, shutdown, restart, repeated state and child-only requests separately. Retain action-specific error handling. |
 | P08 | On D0 `14194c2cd–631` restores according to prior state, normally through `141898510`. +110 → `140dfaff0` calls `1400e58e0` and sets +c2c bit 3 even on lower failure. Publishes previous/current and +250/+254 before later notifications | Check component and display callbacks, restoration of memory, channels, mappings, interrupts and the first post-resume workload. Include the specialized early +1b8(2) path and lower failure. |
 | P09 | States 2–5 at `14194c636–8f6` notify subsystems, use +118 → `140dfafb0` to conditionally invoke `1400e56d0` and clear bit 3, then commit state **before** the lower operation. State 6 at `14194c8fb` commits **after** it | Verify drain, memory preservation, prior-state consistency and failure behavior independently for each transition. Internal fields +1990 through +19a0 select the lower codes. See [initial values and offline checks](#adapter-power-selectors). |
-| P10 | Generic +1c0 → `1418973c0` checks +c2c mask 0x60 and calls `1400e7310` with selected code, +4618 and +254. Lower codes 1, 2/8, 4/400, 10 and 200 take different restoration or suspension branches. Additional codes reach conditional 730295. A false lower result can still yield dispatcher success | Separate state publication, acknowledgement and physical completion. Follow `14012cfa0`, `14012cee0`, `14012c5a0`, `140123190`, `1400f8280` and `14012c500` through the active GB202 branch. Record outstanding synchronization and failure without assuming rollback. |
+| P10 | Generic +1c0 → `1418973c0` checks +c2c mask 0x60 and calls `1400e7310` with selected code, +4618 and +254. Lower codes 1, 2/8, 4/400, 10 and 200 take different restoration or suspension branches. Additional codes reach conditional 730295. A false lower result can still yield dispatcher success | Separate state publication, acknowledgement and physical completion. Use the [transition results](#device-power-transition-results) to follow `14012cfa0`, `14012cee0`, `14012c5a0`, `140123190`, `1400f8280` and `14012c500` through the active GB202 branch. Record outstanding synchronization and failure without assuming rollback. |
 | P11 | With manager +ba8, +1181 set and mode 7–10, `140de5290` can replace the generic operation. Conditional 2080133b then 2080270d per selected target, completion checks and recovery through `141891f40` | Establish effective mode, target set, firmware result and cleanup. The separate 2080240b branch in `140e414a0` has additional gates. Activation is unproved. |
 | P12 | Stable power `141889250` checks adapter and global `1413bbca0`. Enable `14194b8f0` and disable `14194b740` use 2080206f through `140e33f10` per target. Enable sets +be6c first and clears on failure. Disable clears after success. Both stop at first failure | [SetStablePowerState](kernel-wddm/src/dxgk.rs#L6699) is empty. Model enable/disable, idempotence, partial failure and adapter teardown. Track the resulting policy and steady-state clocks separately from the request. |
 | P13 | `14194b210` queries system power source, propagates to +ba8 and issues 2080205b per target, continuing after individual failures | No comparable propagation found on the inspected port route. Compare AC/battery/unknown with equivalent firmware and board policy in a model, including failed source query and multiple targets. |
 | P14 | NotifyAcpiEvent `14197b470 → 14189c2e0` filters and normalizes through `141898a30/14189c3a0`. Type 2 events 1 and 4 can reach +5d0, ef reaches +5d8, type 3 event 77 reaches +5b0. Failure can preserve caller flags | [Port](kernel-wddm/src/dxgk.rs#L6701) clears supplied flags and returns success. Trace consumed events, source changes, wake, child/topology and thermal notifications. Resolve type 1 table separately. |
-| P15 | QAI 6 `141955880` starts at zero and conditionally initializes the manager, then queries dynamic count. QAI 7 `1419555e0` clears 0x150 bytes. Disabled success differs from enabled low-16-bit index validation and copy from entry +58 | [Port](kernel-wddm/src/dxgk.rs#L2736) advertises zero and always rejects component info. Check predicate `140df8260`, count, descriptor contents, invalid index, absent provider and initialization failure. Stock active component count is unknown. |
-| P16 | SetPowerComponentFState `140e49070 → 140e2ea70` gates on capability and manager, bounds index, checks signed state below 2, calls +48. Internal unsupported can become C000000D | Missing callback. Verify capability-disabled, invalid index, F0/F1 and backend status handling. Check component activity around queue work and idle. |
-| P17 | PowerRuntimeControlRequest `14197b9c0 → 1418afd00` uses the same manager. Three GUIDs at `140e792e0/f0/d0` select +18(1) after predicate, +28 or +20. Unknown can succeed without dispatch. Missing manager yields C000009A | Missing callback. Identify GUID contracts and compare enabled/disabled side effects, output length and no-write success. |
+| P15 | QAI 6 `141955880` starts at zero and conditionally initializes the manager, then queries dynamic count. QAI 7 `1419555e0` clears 0x150 bytes. Disabled success differs from enabled low-16-bit index validation and copy from entry +58 | [Port](kernel-wddm/src/dxgk.rs#L2736) advertises zero and always rejects component info. Check predicate `140df8260`, count, descriptor contents, invalid index, absent provider and initialization failure. See [component construction](#power-component-construction). Stock active component count is unknown. |
+| P16 | SetPowerComponentFState `140e49070 → 140e2ea70` gates on capability and manager, bounds index, checks signed state below 2, calls +48. Internal unsupported can become C000000D | Missing callback. Verify capability-disabled, invalid index, F0/F1 and backend status handling. Compare the [record update](#power-manager-queue-selection-and-components) with component activity around queue work and idle. |
+| P17 | PowerRuntimeControlRequest `14197b9c0 → 1418afd00` uses the same manager. Three GUIDs at `140e792e0/f0/d0` select +18(1) after predicate, +28 or +20. Unknown can succeed without dispatch. Missing manager yields C000009A | Missing callback. Follow the [three control paths](#power-manager-queue-selection-and-components) and compare enabled/disabled side effects, output length and no-write success. |
 | P18 | SetPowerPState `14197cc40` has diagnostics and unconditional success in this image | Missing registration. Keep distinct from P12 and device transitions. Follow real clock governor inputs, client activity, requested versus effective P-state, idle timeout, firmware policy, limits, thermal response and throttling. Direct governor equivalence remains open. |
 
 ### Prove physical behavior
@@ -640,7 +640,7 @@ Each group has one bounded verification task. **Observed** denotes a paired meas
 
 **Scope and current limit** — the object of this inventory is the Windows 621.01 x64 KMD and the matching 2467 checkout. The same UMD, OS and firmware are external participants. Preserve the actual UMD and firmware identities in every run. Other releases, TCC, GPUs and OS builds need separate evidence. Tables below cover the indexed interfaces. Full semantic comparison of all reachable behavior is still open. Linked 621.47 and 582.78 studies are leads only. Re-establish every such comparison on 621.01.
 
-[Callback matrix](#callback-matrix) · [Constant callbacks](#constant-callbacks) · [Stock-only callbacks](#stock-only-callbacks) · [Adapter queries](#adapter-queries) · [Escape inventory](#escape-inventory) · [Second pass](#second-pass-through-shared-callbacks) · [Extended coverage and 83 residual RVAs](#second-image-coverage-pass) · [Remaining work](#remaining-work-by-subsystem) · [Verification order](#verification-order)
+[Callback matrix](#callback-matrix) · [Constant callbacks](#constant-callbacks) · [Stock-only callbacks](#stock-only-callbacks) · [Adapter queries](#adapter-queries) · [Escape inventory](#escape-inventory) · [Second pass](#second-pass-through-shared-callbacks) · [Extended coverage and 83 residual RVAs](#second-image-coverage-pass) · [Third pass](#third-pass-through-the-83-residual-routines) · [Remaining work](#remaining-work-by-subsystem) · [Verification order](#verification-order)
 
 ### Image coverage
 
@@ -1339,7 +1339,7 @@ Starting with pointers to unindexed executable code from data tables, direct cal
 | Conditional bridges | 4,308 | 5,975 | 41,234 | 96 | 74,142 |
 | Newly available references | 11 | 13 | 41,247 | 83 | 74,177 |
 
-**Current boundary** — 41,247 indexed primaries have a candidate path under these rules and 83 in .text remain outside. All 83 are listed below for the next pass. This broad result includes unconfirmed pointers and transitive callees. It answers where to look. It cannot establish that the paths are active, that any indirect call is resolved at runtime or that the port is behaviorally equivalent. Check missing entry points, table-relative dispatch, stops at calls, compiler support and alternate versions before excluding any routine.
+**Second-pass boundary** — 41,247 indexed primaries have a candidate path under these rules and 83 in .text remain outside. All 83 are listed below and revisited in the [third pass](#third-pass-through-the-83-residual-routines). This broad result includes unconfirmed pointers and transitive callees. It answers where to look. It cannot establish that the paths are active, that any indirect call is resolved at runtime or that the port is behaviorally equivalent. Check missing entry points, table-relative dispatch, stops at calls, compiler support and alternate versions before excluding any routine.
 
 | Remaining set | Count | Primary entry RVAs in hexadecimal |
 |---|---:|---|
@@ -1353,6 +1353,272 @@ Starting with pointers to unindexed executable code from data tables, direct cal
 | Reached from another residual primary | 10 | `00dcec0`, `00e0440`, `0100c40`, `0101cc0`, `01705e0`, `01f1140`, `01fb680`, `020eed0`, `020f520`, `021f5c0` |
 | Reached from another residual primary | 10 | `02202c0`, `022dbf0`, `022e410`, `02468c0`, `0247710`, `024f520`, `024fcd0`, `0265180`, `0265a40`, `09da0d0` |
 | Reached from another residual primary | 1 | `0d46540` |
+
+### Third pass through the 83 residual routines
+
+[Selection table](#method-selection-in-the-four-initializers) · [GB202](#gb202-selector-experiment) · [Internal methods](#internal-resource-methods) · [Power manager and queues](#power-manager-queue-selection-and-components) · [Component construction](#power-component-construction) · [Transition results](#device-power-transition-results)
+
+**[D/V] Long dispatch initializers** — rerunning the conditional scan with a 64 KiB bound in place of 4 KiB, still stopping at the next unwind range, connected 48 of the 62 starting points and 18 further callees. Four routines materialize 48 distinct addresses at 57 sites. The original bound stopped in the middle of their method selection logic. The resulting set covers 41,313 primary ranges for discovery, leaving 17 outside. There are 74,263 indirect instruction sites in this set. Address selection alone cannot identify which device or feature uses the method.
+
+| Unindexed entry VA | Next indexed VA, exclusive bound | New primary targets | Example address formation |
+|---|---|---:|---|
+| `141758ae0` | `14175ac80` | 1 | `141759af7 → 1403738c0` |
+| `1417aeed0` | `1417b0ab0` | 42 | `1417b09ca → 1409c25e0` followed by a conditional choice and store at +ff8 |
+| `1417be8c0` | `1417c1160` | 4 | `1417c099d → 1403ee500` and `1417c09a6 → 140a31400` |
+| `14180e140` | `14180fa70` | 1 | `14180f14c → 140b9dd40` |
+
+**[A/D] Accounting for the other 17** — the Windows guest's REA inspection confirms the primary starts. The following counts use the matching 621.01 PE and exclude chained entries when parsing handler fields. The first three rows below account for 14 more primary ranges. The last three have a known body but no proven incoming path here.
+
+| Additional evidence | Count | Resolution |
+|---|---:|---|
+| Exception and unwind metadata | 10 | The handler RVAs in 13,753 unwind records select `1400dcea0` and nine select `1400de210`. Both call `1400dcec0`. Seven distinct scope filters, `140d8bf90` through `140d8c110` from the residual list, are referenced by scope records. For example `14108b008` identifies the handler and five filters for `1400e5de0`. Keep these support paths separate from GPU callbacks. |
+| Conditional branch outside an indexed function | 3 | The branch at `140d463b2` selects `140d464c0` in the memory-fill implementation. This brings in `140d46540` and `1400e0440`. An index following only unconditional transfers missed the branch. |
+| Indirect switch in an unindexed function | 1 | `140534fd0` reads +8ec and dispatches values 2–8 through seven RVAs at `140535058`. 2, 5 and 6 test the existing +898, 4 updates +897 and +898 first, 7 goes straight to the call path, 8 updates only +898 and 3 returns. Tail jumps at `14053501f / 5040` reach `140532a00`. |
+| Open incoming edges | 3 | `1400e1040` handles floating-point cases with a call to `1400e1430`. `140d46330` and `140d46340` are short jumps to `140d46580` and `140d46380`. The outgoing jumps do not establish a caller. No missing graphics interface follows from these three bodies. |
+
+**Boundary after this pass** — 41,327 of 41,330 indexed primaries have a candidate path or structural reference. Of the 83 previously listed, 66 came from longer initializers, ten from unwind and exception handling, three from a conditional branch, one from a switch, and three still lack an incoming path. The count includes metadata-only references and compiler support. It cannot be used as a measure of functional parity.
+
+#### Method selection in the four initializers
+
+**[E/V]** — executed the four 621.01 x64 initializers in Unicorn 2.1.4 against zeroed synthetic objects. Each used a separate stack and a sentinel return address, with no device or external calls. A and B below are decimal WORD values at +10 of the objects in RDX and R8. For `141758ae0` the objects come from +88 and +90 of RCX instead. `1417aeed0` uses B. Scanned every pair 0–95 in each initializer, **36,864 executions**. All 48 targets occurred, each in one destination slot. For each row the selected pairs exactly equal the product of the two sets. The ranges apply only within this input grid. A and B are internal selectors. No value has been assigned to the live RTX 5090 from this experiment.
+
+| Entry VA | Destination slot | Selected A | Selected B | Pairs |
+|---|---|---|---|---:|
+| `1403738c0` | +218 | 0–69, 72–95 | 2 | 94 |
+| `1409c5ca0` | +ef8 | 0–95 | 77–78 | 192 |
+| `1409c3e50` | +f00 | 0–95 | 77–78 | 192 |
+| `1409c48d0` | +f08 | 0–95 | 77–78 | 192 |
+| `1409ccc40` | +f10 | 0–95 | 59–71, 77–78 | 1,440 |
+| `1409ccb80` | +f18 | 0–95 | 59–60, 63–64, 77–78 | 576 |
+| `1409f0740` | +f20 | 0–95 | 37–47, 51–57 | 1,728 |
+| `1409f0f20` | +f20 | 0–95 | 0–36, 48–50, 58–95 | 7,488 |
+| `1409cc3d0` | +f28 | 0–95 | 0–36, 48–50, 59–95 | 7,392 |
+| `1409d64e0` | +f28 | 0–95 | 42–47, 51–58 | 1,344 |
+| `1409ea1e0` | +f30 | 0–95 | 58–60, 63–71, 77–78 | 1,344 |
+| `1409cc2b0` | +f38 | 0–95 | 59–71, 77–78 | 1,440 |
+| `1409d6400` | +f38 | 0–95 | 42 | 96 |
+| `1409e7e00` | +f38 | 0–95 | 58 | 96 |
+| `1409d6af0` | +f40 | 0–95 | 42, 58–71, 77–78 | 1,632 |
+| `1409d5be0` | +f48 | 0–95 | 42, 58–71, 77–78 | 1,632 |
+| `1409df9f0` | +f50 | 0–95 | 65–69 | 480 |
+| `1409e1c60` | +f58 | 0–95 | 65–69 | 480 |
+| `1409c4120` | +f60 | 0–95 | 77–78 | 192 |
+| `1409c9590` | +f60 | 0–95 | 59–60, 63–64 | 384 |
+| `1409e61a0` | +f60 | 0–95 | 58 | 96 |
+| `1409d05d0` | +f68 | 0–95 | 59–60, 63–64, 77–78 | 576 |
+| `1409e9960` | +f68 | 0–95 | 58 | 96 |
+| `1409ccbd0` | +f70 | 0–95 | 59–60, 63–69, 77–78 | 1,056 |
+| `1409ccc90` | +f78 | 0–95 | 59–60, 63–69, 77–78 | 1,056 |
+| `1409d1580` | +f88 | 0–95 | 59–60, 63–69, 77–78 | 1,056 |
+| `1409d14a0` | +f90 | 0–95 | 59–60, 63–64, 77–78 | 576 |
+| `1409c4240` | +f98 | 0–95 | 77–78 | 192 |
+| `1409c9720` | +f98 | 0–95 | 59–60, 63–64 | 384 |
+| `1409e6250` | +f98 | 0–95 | 58 | 96 |
+| `1409c2e30` | +fa8 | 0–95 | 58 | 96 |
+| `1409db8f0` | +fa8 | 0–95 | 59–71, 77–78 | 1,440 |
+| `1409c5470` | +fb0 | 0–95 | 77–78 | 192 |
+| `1409da110` | +fb8 | 0–95 | 59–60, 63–69, 77–78 | 1,056 |
+| `1409de4a0` | +fc0 | 0–95 | 77–78 | 192 |
+| `1409db000` | +fd0 | 0–95 | 59–60, 63–69, 77–78 | 1,056 |
+| `1409db080` | +fd8 | 0–95 | 59–60, 63–69, 77–78 | 1,056 |
+| `1409daf30` | +fe0 | 0–95 | 59–60, 63–69, 77–78 | 1,056 |
+| `1409c40e0` | +fe8 | 0–95 | 77–78 | 192 |
+| `1409d6900` | +ff0 | 0–95 | 42–47, 51–71, 77–78 | 2,784 |
+| `1409c25e0` | +ff8 | 0–95 | 58–71 | 1,344 |
+| `1409c5530` | +1008 | 0–95 | 77–78 | 192 |
+| `1409de560` | +1010 | 0–95 | 77–78 | 192 |
+| `1403ef9b0` | +388 | 37–47, 51–57 | 0, 2–95 | 1,710 |
+| `140a34600` | +388 | 0–36, 48–50, 58–95 | 0, 2–95 | 7,410 |
+| `1403ee500` | +390 | 37–47, 51–58 | 0, 2–95 | 1,805 |
+| `140a31400` | +390 | 0–36, 48–50, 59–95 | 0, 2–95 | 7,315 |
+| `140b9dd40` | +2f8 | 42–47, 51 | 0–95 | 672 |
+
+**[D/E] Adjacent methods select independently** — at `1417c093e–094e` the initializer chooses +388, then at `1417c099d–09ad` chooses +390 with a different mask. At B = 2, increasing A from 57 to 58 switches +388 alone. Increasing A from 58 to 59 switches +390 alone. B = 1 selects neither of these pairs. In contrast, the two +f20 targets in the other initializer depend on B alone. Compare **each installed pointer** on the actual object, including default paths. Substituting a single chip-family test for the whole table loses these combinations.
+
+**W05 · address width** — the PE import at `140e5d5c0` is ntoskrnl!MmHighestUserAddress. `1400fb760` reads it, and `1401705e0` computes one plus the bit length of that value minus one (subtract before taking bit length). Both +388 implementations compare this width with the position of the lowest set bit in the QWORD at second argument +4d8, using 64 if empty.
+
+- `1403ef9b0` can sign-extend the value at the third argument to the derived width when the bit position meets the threshold. Below it, modes 0 and 4 at first argument +efc select 48 bits, 2 and 3 select 49.
+- `140a34600` uses 57 bits on the eligible path at `140a34670`. Below threshold it reports diagnostics and leaves the value unchanged. The two +390 methods each handle selectors 0–15 and distinguish missing output (3dh) from invalid selector (1fh).
+- The [port's Ver3 index calculation](src/nvidia/src/mmu.rs#L384) extracts bits through 56. It has no corresponding width-selection step there. Index extraction and in-place normalization have different contracts. Resolve actual caller, installed method, original input, mutated output and first consumer before marking this a port error. Test threshold − 1, threshold and an empty mask, preserving high bits in the comparison.
+
+**Constructor cross-check [A/D]** — the same internal selector can arrive in different registers. Join by lookup identity and object, preserving the order used by each constructor.
+
+| Constructor | A source | B source | Initializer call |
+|---|---|---|---|
+| `141761590` | Embedded +40 via +88 | Embedded +58 via +90 | `14176174a → 141758ae0` |
+| `1417b0ab0` | Lookup 34a6d6h | Lookup 74bc71h | `1417b0ded → 1417aeed0` |
+| `1417c1160` | Lookup 74bc71h | Lookup 34a6d6h | `1417c1416 → 1417be8c0` |
+| `14180fa70` | Lookup 74bc71h | Lookup 34a6d6h | `14180fd2e → 14180e140` |
+
+#### GB202 selector experiment
+
+**[A/D/E/V]** — `1417616f1` constructs the first embedded object via `141792810`. Its table `140ef4080` points to a record with ID 74bc71h at +4. `141761708` constructs the second via `141792850`, table `140ef4048`, ID 34a6d6h. The first calls `1402cab80` to write the WORD at +10. The second uses `1402cadc0` for its +10. Both have separate +12 calculations. This identifies the origin of the selectors and explains the reversal in the constructor table.
+
+Emulated both WORD writers with A5A5h sentinels. For architecture numbers 16h–1ch and implementation numbers 0–15, 34 of 112 pairs wrote a selector. The remaining pairs preserved the sentinel. For 1bh, implementations 2, 3, 5, 6, 7, 11, 12 yielded decimal 65–71 respectively. The [port's synthetic GB202 boot-ID test](src/nvidia/src/gpu/chip_arch.rs#L123) supplies 1bh and 2. That pair writes **65** at `1402cacdd`. For the second writer, inputs 1/2/3 wrote 0/1/2. Inputs 0 and 4 preserved the sentinel. This experiment uses synthetic inputs to the isolated writers.
+
+**Replay with 74bc71h = 65** — reran the four initializers using the caller-specific argument order and all three written values of 34a6d6h. The table below counts only targets from the earlier 48, even when other methods are installed.
+
+| Initializer | Observed selected subset |
+|---|---|
+| `1417aeed0` | Same 19 targets for all three variants at +f10, +f20, +f28, +f30, +f38, +f40, +f48, +f50, +f58, +f70, +f78, +f88, +fa8, +fb8, +fd0, +fd8, +fe0, +ff0 and +ff8. Use B = 65 in the [selection table](#method-selection-in-the-four-initializers). |
+| `1417be8c0` | At 0 and 2, +388 selects `140a34600` and +390 selects `140a31400`. At 1 they instead select `1406a58f0` and `1406a5700` outside the original set. The latter returns 56h after a diagnostic call. |
+| `141758ae0` | Only variant 2 selected `1403738c0` at +218. |
+| `14180e140` | No variant selected `140b9dd40` at +2f8. |
+
+The union is **22 of 48** for this input family. The other 26 remain catalogued for other inputs. Do not infer an empty slot from absence in this subset. Verify actual constructor arguments, resolver ownership, selected object variant and first invocation before assigning any of these paths to a live GB202 workload.
+
+**Source of the second selector [A/D/E/V]** — the [port probe](src/nvidia/src/gpu.rs#L119) reads BOOT_0 and BOOT_42 for [identity decoding](src/nvidia/src/gpu/chip_arch.rs#L26). The corresponding stock path makes another decision before populating the methods above. At `1401093dd → 14010d140`, R9 points to caller stack +80. That DWORD becomes argument eight at `14010967b–6b1 → 141761590`. It is encoded via `141792850 → 1402cadc0` at object +68. The nearby +78 local is a separate output. The four-field cache comparison at `14010947c–495` does not explicitly compare this selector. Check reuse as well as construction.
+
+In the usual branch define R as the value returned by `1400ef7e0` for the given offset. Use the first matching row. All constants inside the tests are hexadecimal.
+
+| Test in `14010d140` | Raw | Encoded | Effect for first selector 65 |
+|---|---|---|---|
+| Input byte +1160 or +60 set | 3 | 2 | Override also clears the architecture source here. Do not combine it with a normal GB202 read. |
+| R(4) masked with 30000h equals 20000h, or equals 10000h with R(8f020h) masked with 3000h equal to zero | 1 | 0 | +a38 uses `14000b5b0` |
+| Byte +1158 set and R(a00h) bits 29–24 at least 16h | 2 | 1 | +a38 uses `14000b5b0`. The +388/+390 pair changes in the separate initializer above. |
+| Otherwise | 3 | 2 | +a38 uses `14067e330`. Enables the +218 choice above. |
+
+**Check** — emulated `14010d18b` up to `14010d33e` with synthetic reads and a diagnostic stub. All 1,024 combinations matched the selector, separate fifth output and read sequence. Varied +1158, architecture 0/15h/16h/1bh, both two-bit fields, four paths (ordinary, +60, +1160 alone or with +1161), and zero/nonzero +1150. The ordinary branch consults 8f020h only for the 10000h case. The port's identity tuple alone cannot distinguish the three outcomes. Verify any equivalent branch outside the probe, cache hit, actual inputs and indirect call destinations before treating a candidate method as missing.
+
+#### Internal resource methods
+
+**W03 / W06 [A/D]** — these comparisons use the [selected targets](#method-selection-in-the-four-initializers) as the lookup key. Slot numbers here belong to these objects only. The 621.01 methods establish behaviors to compare. A missing public callback or a live GB202 difference cannot be inferred from these internal routines alone.
+
+| Slots | Stock work | Port comparison to make after identifying the caller |
+|---|---|---|
+| +218 | `1403738c0` checks the +2618 object, gates early exits, calls `1400faaf0` with a conditional choice of inputs, then checks readback and a second predicate via `14012c110`. Timeouts report different IDs 9 and 10 with return 65h. | Distinguish the two readiness tests, skipped path, initialization order and first failed stage. Exact device operation remains open. |
+| +2f8 | `140b9dd40` selects static pointers by identifier, first consulting owner predicates. Fallback can use +300 and +1e8 with selector 4. | Establish consumer and identifier namespace. Check unsupported ID, empty output and fallback separately. |
+| +ef8, +f00, +f08 | Compares available instances at +21c, reports bit 10 and can return 40h on disagreement. +f00 uses the result when changing fields at a5d0h. +f08 sets bit 9 there. | Capture active instance set and the read before each update. Compare error handling and unrelated bits held constant. |
+| +f10, +f18, +f70, +f78, +f88, +f90 | Two 0x90-stride record arrays at +8740/+8778, counts +8758/+8780. +f70 translates a set bit in +8768 to a dense ordinal. +f78 validates active records and combines low nibbles. +f88/+f90 search half-open ranges via +f10/+f18. | Compare sparse masks, first and last address, just past end, disabled record and empty array. Distinguish failure 1fh from 57h and check which outputs changed. |
+| +f20, +fe8, +fb0, +ff0 | +f20 can read descriptor +48 or extract bits 15:13 plus one from selector 38ch. +fe8 supplies 1, that result minus one and Fh. +fb0 sums instances with doubling in mode 16h. +ff0 scales a sum with +f20 and descriptor +20 and rejects zero multiplier. | Check count, ordinal ceiling, scale and width separately, including an empty or partially active instance set. |
+| +f28, +f38 | Two +f28 variants select masks for inputs through 14, returning zero above. +f38 supplies fields at 0, 8, 10h, 14h and 18h, ending in 603h. `1409d6400` masks the third field to 21 bits, the other two to 24 bits. | Test bits 21–23 separately and match each mask to its selected reader. Check null and missing-context results. |
+| +f30, +f40, +f48 | +f40 caches three fields. +f48 passes cached values plus input, while +f30 queries two widened outputs with an argument shifted by ten. A missing +39e8 can produce zero versus 40h. | Compare cold/warm state, request order, failure and recalculation after configuration changes. |
+| +f50, +f58, +f68 | +f50 compares bits 0 and 6 at 9a052ch. +f58 combines bit 0 with a second query. +f68 variants set bit zero through different object and register paths. | Identify owner, access path and source of truth for the two predicates before inferring a single feature flag. |
+| +f60, +f98 | Paired ordinal and set-bit translations. One pair is gated on mode 16h, one always maps via the mask, and one handles the first missing bit among 0–3. Some failures restore the original output. | Test round-trip identity on enabled members, holes, equal counts, missing positions, out-of-range values and error writeback. |
+| +fa8, +ff8 | +fa8 variants test exactly one bit in mask 18h or 180h. `1409c2e30` also rejects an all-ones second read. +ff8 evaluates both +fa0 and +fa8, requiring the first and either a false second result or byte +87e9. | Check both read counts, all-ones readback, the two mask groups and the override flag. |
+| +fb8 | `1409da110` handles two indexed groups of packed 16-bit samples, overflow extension, deltas and persistent flags. | Compare initial sample, repeated value, wrap, two simultaneous groups and reinitialization. Do not equate this to a WDDM fence without an owner link. |
+| +fc0, +1010 | +fc0 conditions byte +48 on the sign bit at +54. +1010 has eligibility tests involving +60, +87ea and a mode-dependent callback. `1409da0d0` also writes +48 from a +fc8 result or +44/+45 flags. | Track the previous flag, every writer and the first reader on the same object. |
+| +fd0, +fd8, +fe0 | Common +530 dispatcher with type 5, 32-byte records and codes 1ah, 19h or 1bh/18h. +fe0 can clear +86b7. | Verify event order, payload widths, reset and aggregation policy. Keep the surrounding owner separate from the WDDM notification namespace. |
+
+**Mask traversal** — `140532a00`, reached by the switch in the [third pass](#third-pass-through-the-83-residual-routines), queries selector 80h with bounds 0–63. The observed loop consumes low 32 mask bits, checks each index via +750, uses a record of stride 0x14d8 and index at +146c, then calls resource +808 through the +8d0 table. Establish the resource kind before relating this to engine enumeration. Check sparse membership and an empty result.
+
+**Variant-specific calculations [D]** — among the 18 additional callees, two are the width and +fc8 helpers described above. The other 16 form a related family. `140100c40` dispatches configuration by tag 6–21. `140101cc0` dispatches range calculations by tag 8–21. Preserve the tag, input layout and operation when comparing results. The owner and GB202 applicability of each specific tag still require proof.
+
+| Tag | Configuration VA | Range VA | Decision to distinguish |
+|---:|---|---|---|
+| 7 / 8 | `1401f1140` / `1401fb680` | Outside this residual group | Similar products, four-byte shift in source layout. Combined product shifts right four. |
+| 13 | `14020eed0` | `14020f520` | Subtracts field +38 from a product, shifts two terms separately then adds. |
+| 14 | `14021f5c0` | `1402202c0` | Includes twice the +64 field before multiplication by input[1] and right shift. |
+| 15 | `14022dbf0` | `14022e410` | Unshifted product, inline normalization, possible early pair (1,0). |
+| 16 | `14024f520` | `14024fcd0` | Unshifted product with an additional even-count correction at `14024ff80`. |
+| 19 | `1402468c0` | `140247710` | Allows fffh in some configurations. Early pair or a specialized 64/32-count adjustment. |
+| 21 | `140265180` | `140265a40` | Normalization via `1402664d0` and a related 64/32-count adjustment. |
+
+The six range methods clear 0x4c bytes, scale size by 1024 and form eight intervals. Selectors 0, 1–2, 3–6 and 7–14 choose whole, half, quarter and eighth groups. Check −1 and −2 outputs separately and include values where rounding before a sum changes the result. Treating the paired methods as interchangeable would drop the early-return and correction branches.
+
+#### Power manager, queue selection and components
+
+**P15–17 / C16 / Y11 [A/D]** — adapter +ba8 is shared by component reporting, the worker wait set and the decision to queue work. It leads to two different objects. Reusing offsets across them gives incorrect results. For example, +48 on the first table reads a predicate. On the second it records a component state.
+
+| Owner | Source of pointer | Table and role |
+|---|---|---|
+| Outer power manager, M | `14193987c → 141896240` then stored at adapter +ba8 | `140e97f40` installed at `141892faf`. +20 → `140010fd0` yields M +860. |
+| Component manager, C | Embedded at M +860. Constructor call `141893223 → 141890520` | `140e97d28` installed at `14189053c`. Count C +14, record pointer C +18, stride 0x1d8. C +50 starts at 2. |
+
+**Creation** — `141939735–797` tests adapter +bd0 low three bits, +c04 bits 0/4/31, +1d0 and `141899ff0` before retrieving mode via `1418998d0` and configuration via `141894990`. Nonzero mode, either configuration Boolean or a fallback predicate can allow creation. Further policy at `1419397be–83f` can force mode zero and set +1fd90. An existing M can be destroyed and cleared before replacement. The 0x1d08-byte object requires auxiliary +510 and successful +18 initialization. Failure can destroy it, clear +19ec bit 8 and yield C000009A. On success that bit is the inverse of M's +50 predicate.
+
+**Power manager mode [D]** — after the initial gate at `1418998e5–924`, `141899925–b32` combines the following bits. T means +c190 masked by 07000000h equals 01000000h. H is the predicate `140e4fca0` on +4ab0, assumed stable. K means +4ac8 bit 2. L means either of +4acc bits 0–1 or +4ac4 bit 3 is set. R is response bit 12 from control 2080a702h. That query failure substitutes zero. Bit 13 is copied into +1fd90 separately.
+
+| Mask | Set when |
+|---|---|
+| 01h | +bb8 bit 17 |
+| 02h | Either low bit of +bb4, T, +c04 bits 0 and 2 set with bit 31 clear. Exclude cases where H and either L or the pair (+4abc zero, K set) hold. |
+| 04h | +bf4 bit 0 clear, K, T and R |
+| 08h | +bf4 bit 0 set and R |
+| 10h | +bf4 bit 0 set and the input byte in DL nonzero |
+| 20h | Unsigned +45a8 below 170h, and either K or the conjunction of H, L, +c04 bit 0 and T |
+
+**Configuration [D]** — `141894990` also uses control 2080a703h, including its reply at +c, and a separate 2080a702h query. Check both configuration outputs, the extra +1d0 = 2 gates, the primary case setting +bb1 and the secondary case setting +4ac0 bit 27. Fallback `1418aea70` depends on nonzero configuration, the method at +1b0 on the +1980 object and global `1413f4718` bit 0 or 1 selected by adapter method +2a8. A zero mode mask alone cannot rule out creation.
+
+**Mode check [E/V]** — emulated `141899925` through the mask result at `141899b32`. Tested all 65,536 combinations of 16 binary inputs, using representative set/clear values for +bb8, +bb4, T, H, K, L, +4abc, +c04 bits 0/2/31, +bf4, DL, +45a8 (16fh or 170h), control success and response bits 12/13. Stubbed calls with fixed predicate and response values, including failed queries with nonzero payloads. The mask and +1fd90 matched on every case, with 40 distinct masks. This omits the initial gate and later overrides. Compare the effective mask, configuration and resulting manager on the same boot as the queue trace.
+
+**Component reporting** — `140df8260` tests adapter +68 or a nonnull +1c8 object with +3260 bit 26. The first path via `140df8180` requires byte +c11 and one of three conditions — nonzero DWORD +19c8, nonzero byte +19d8, or +c04 bits 0 and 1 set with bit 31 clear. The second obtains the display pointer at +5268 via `1400a41d0`. This predicate affects both query and action paths.
+
+| Key | Stock 621.01 behavior | Port and paired check |
+|---|---|---|
+| P15 · QAI 6 | `141955880` starts with count zero. Ineligible or absent M can succeed with zero. C +50 method → `14009e690` requires both a count and an array. When unready C +60 → `141890580` gets the adapter and +1fc80/+1fc84. Failure propagates. On success C +38 → `14009e680` reads count. | [2467](kernel-wddm/src/dxgk.rs#L2736) supplies zero. Compare first and second query, allocation failure, unready and absent manager. A matching zero alone does not establish which branch ran. |
+| P15 · QAI 7 | `1419555e0` clears 0x150 bytes and can return that empty result successfully when ineligible. Otherwise needs four input bytes. Low WORD selects a record. `140de4570` resolves the record and `141890490` confirms descriptor +58. Invalid size, index or absent record returns C000000D. | [Port](kernel-wddm/src/dxgk.rs#L2992) rejects the query. Check exact written extent, validity of high-word variations, first and last component and invalid index. |
+| P16 · F-state | `140e2ea70` checks eligibility, M, low WORD index and signed state below two. C +48 → `140de45c0` rechecks count and state, then stores a DWORD at record +0. | No [registration](#callback-matrix). This method establishes a record update only. Look for the next reader before inferring clock change, hardware gating or wake. |
+| P17 · runtime control | `1418afd00` returns C00000BB if ineligible and C000009A for absent M. Unknown GUID can succeed. `140e792e0` sets C +10 through +18 when ready. `140e792f0` clears it via `1418917d0` then can call owner +28 with 2 and 11h. `140e792d0` invokes `141891740` which can set the byte, call `141890f00`, set C +50 to 1 then clear the byte. | Missing. Compare recognized, unknown and unready control requests, state after each callback, nested result and last owner. Keep [device power state](src/nvidia/src/wddm_state.rs#L1571) separate. |
+
+**C16 / Y11 · identical backlog, different decisions [D/E/V]** — M +40 method → `140de7b60` returns zero when DWORD M +4c equals 1 and 5b4h otherwise. Both synchronization branches use this test. M +50 method → `14009ec80` reports whether byte M +1180 is zero. M +78 method → `14009ec60` reads M +340. These are the actual operands behind the [queue branches](#submission-queue-and-preemption-ordering).
+
+- At `140e3aa4d–3aabf` adapter +1d0 equal to 2 forces direct submission. Otherwise backlog forces deferral. Without backlog, deferral requires M, adapter +250 clear, M +4c different from 1, and either M +1180 or M +340 nonzero.
+- At `140e2d4e5–2d537` backlog forces deferred preemption. Without backlog, deferral requires M, M +4c different from 1 and M +1180 nonzero. This branch has no +1d0, +250 or +340 test.
+- A discriminator with no backlog is M present, adapter +1d0 = 0 and +250 = 0, M +4c = 0, +1180 = 0, +340 = 1. Submission queues and preemption dispatches directly. With backlog and +1d0 = 2 the two decisions reverse. Check that earlier guards allow each combination before attempting live reproduction.
+
+**Offline validation** — emulated both routing blocks with synthetic memory and redirected the five indirect call sites to the corresponding stock predicate code. Used the unsynchronized comparison block for +40 with its 5b4h default seeded. Tested all 128 binary combinations of the seven conditions above, including equivalent inputs where M was absent. All results matched the rules. 55 selected both direct, 34 both deferred, 38 direct submission with deferred preemption, and one deferred submission with direct preemption. These are branch tests before dispatch. They neither exercise the outer gates nor measure how often either route runs. Compare [port admission](kernel-wddm/src/dxgk.rs#L5742) and [preemption](kernel-wddm/src/dxgk.rs#L5903) with both orderings, including a signal arriving between the decisions.
+
+#### Power component construction
+
+**P15 / P16 [D]** — the port reports zero components. A stock count of zero can reflect eligibility, object lifetime or the selected component groups. When the count is positive, matching it still leaves record identities, ordering and dependencies to verify.
+
+At `1418933c1–3d6` the embedded manager receives M as its owner. At `141890580` the base group depends on M's +58 method (`14009ec90`, byte +1b4). The display group depends on bit 26 at +3260 of the object from adapter method +1c8. For stable method results, let E be the result of adapter +270 and D the number of successful adapter +158 calls for indices 1 through the result of +160 inclusive. X is one when both M +1180 and M +1b6 are nonzero, zero otherwise. This uses the same M +1180 as the [queue decision](#power-manager-queue-selection-and-components). F comes from display method +3f0.
+
+| Base | Display | Count at C +14 before allocation | Record types in array order |
+|---|---|---|---|
+| No | No | 0 | None |
+| No | Yes | F + 1 | 1, 5 |
+| Yes | No | E + D + 2 + X | 0, 3, optional 4, 5, 6 |
+| Yes | Yes | E + D + 2 + X + F | 0, 3, optional 4, 1, 5, 6 |
+
+**[E/V]** — ran stock instructions from `141890606` up to `14189086b` in isolation. Stubbed method results, diagnostics, successful allocation and zeroing. Used fresh zeroed counters and pointers. All 3,072 combinations agreed on total, D and F counters and the five group pointers at C +28/+38/+98/+40/+30. Inputs varied both group enables, both predicates for X, E in {0, 1, 5, 8}, all 16 presence masks for four candidates and F in {0, 1, 3}. This checks the arithmetic and layout only. Real eligibility and allocation are separate. Failure of `1418903d0` clears the total and returns C000009A.
+
+**[D]** — `141890880–9b1` fills the ordinal at +10, sets +40/+44 to one, starts the descriptor at +58 with two and copies adapter +1fc80/+1fc84 into +78/+80. Compare type at +120, identity at +124, flags at +128 and name at +13c independently of the ordinal.
+
+| Type | Identity and paired check |
+|---|---|
+| 0 | E records. `141890a10` uses zero-based identity and links each record at +158 of the object returned by adapter method +278. With X, dependency count +164 is one and +168 points to index E + D. |
+| 3 | D records. `141890b60` preserves candidate index minus one across holes. With X, flag 10h is set, +78 clears and initial state +0 becomes one. |
+| 4 | One record with identity zero when X is enabled in the base group, at index E + D. |
+| 1 | F records. `141890cf0` obtains identity from display method +f98. Compare nonsequential IDs. |
+| 5 | One shared record with identity zero, +58 set to one. It is last with only the display group and penultimate with the base group. |
+| 6 | One final base record with identity zero. `141890c6f` calls M method +60. True substitutes adapter +c00 at +78 and clears +80/+88. False changes +58 to one. |
+
+#### Device power transition results
+
+**P08–11 [D/E/V]** — the lower operation can report success without reaching the selected transition. Stock `1400e7310` has three sequential calls at `1400e74a0 / 74b6 / 74ca`. The first return becomes the saved status. The other two can branch to cleanup without updating it. The distinction matters for tracing a power request that appears to succeed while work remains pending.
+
+| Failed call | Reaches operation? | Observable result when only that call returns 2fh |
+|---|---|---|
+| `140006210` | No | False. Diagnostic tuple 24h, 2fh, operation. |
+| `14011d520(0,4000h)` | No | True. Runs first-stage release. |
+| `140106ef0(0,4000h)` | No | True. Records phase 2 without phase 1, then releases both earlier stages. |
+| `140107110` on the common exit | Yes | Its result does not replace the saved operation status. |
+
+**Offline experiment** — emulated `1400e74a0` up to `1400e7b72`, after outer lookup and entry notification. Seeded synthetic objects, zero diagnostics and optional fields, operation codes 1, 2, 4, 8, 10h, 200h and 400h, and all four combinations of +a41/+a42. Intercepted calls, first returning zero everywhere, then returning 2fh at one reached call site per trial. Verified the Boolean, diagnostic fields, phase order, first-stage release and exit notification. Of **367 trials**, 260 succeeded with phase 1, 56 succeeded without phase 1, 28 failed without it and 23 failed after it. These are controlled return-value substitutions. The actual callees' failure domains, hardware effects and live frequencies remain open.
+
+**[D] Adapter entry and exit** — `1418973c0` and `141898510` require both bits of adapter +c2c mask 60h. Generic dispatch at `1418974dc` records M +be8 before the call, +bf0 on success, and reports 20000106h selector 5 with diagnostics on failure. Restore at `1418985fd` uses M +ea8/+eb0 and selector 3. With +1d0 equal to 1 and either M absent or +250 clear, restore can skip the lower call successfully. After a skip or failure, further conditions can still allow 08df000ch with 0x14 bytes. The [port DDI](kernel-wddm/src/dxgk.rs#L2558) records UID and action for logging and passes only the state to [the software setter](src/nvidia/src/wddm_state.rs#L1571).
+
+**[D] Operation map** — the [initialized selectors](#adapter-power-selectors) feed the following lower branches, subject to the P09 override and P11 alternate provider. All codes here are hexadecimal. Track selection, entry and exit notifications, inner status, phase fields, returned Boolean and later actual power separately.
+
+| Code | Lower decision and effects | Paired test |
+|---|---|---|
+| 1 | `1400e7666` checks +a41 first for `14012cfa0` and otherwise +a42 for `14012cee0`. +5534 progress masks 1/2 or 4/8 distinguish attempt and success. Both flags clear can skip both helpers. | Try neither, each alone and both. Compare restoration and stale work after previous failed suspension. |
+| 2, 4, 8, 400 | `14012c5a0` with optional +5b78 object selection 2 except for 8, which selects 0. 4 and 400 bracket with +abe. 400 also sets +af1. The helper sets +a43, emits c1h via `140284080`, calls `14012c6d0(3,8)` and sets +a41/+546d even on failure. | Record failure after c1h, persisted flags and which restore branch runs next. |
+| 10 | `1400e755a–7579` sets auxiliary +55, calls `140123190` and sets +a43. Helper result is ignored here. | Check caller success when nested work failed. Distinguish shutdown from ordinary sleep. |
+| 200 | Selection 3. `1400f8280` result ignored, `14012c500` status retained. Pairs c1h and `14012c6d0(7,10h)` with the +a42 restore path. | Check missing optional object, both helper outcomes and the later c2h. |
+| 10000, 20000, 40000, 1000000 | Can reach 730295h with 0x14 bytes. 40000 can skip on optional selection object +14. Failure tags 21h, 22h, 22h, 23h respectively. | Find callers before assigning these codes to any D-state. |
+
+**Transition sequence [D]**
+
+1. `14012c6d0` starts +e54 at one. Under +f81 it can select mode 2 via +5a0c == 1, mode 3 via +a64, argument bit 3 and clear +a60, or mode 1 through an object +8d0 callback. Check stage two and first error 17h independently. Next are +e8, `14012a9e0` with 25h or 5, stage three, +aaf set, +f0 and conditional `1401ba360`. Deep failure can retain the error, record 20h and invoke `14018ed90`.
+2. `14012a9e0` sets +5478 and invokes +548 before direct work or coordinated enumeration. The latter derives a mask, counts eligible objects and processes selected members. Around `14012add0–12af50` +90 is bracketed by two calls with selector 9. Status 56h can be absorbed. At `14012b096` saved failures can take priority over the final result. Check surviving members after a mid-list failure.
+3. At `1401ba456–1ba50c` the eight-byte request for `1403f5560` with selector 10004h includes flags for nonzero mode, mode 2, nonzero mode with action 7 and action masks 40h/80h. +69ed5 or a successful +128 predicate can skip the request. At `1401ba6da` command failure precedes auxiliary and retained callback failures. Verify actual routing before inferring a firmware exchange.
+4. Restore through `14012cfa0` can check readiness via `140139570` and report failure while continuing. `14012c8f0` can return immediately for +e54 equal to one. Other paths accumulate progress masks 10000h through 80000h, perform gated mode-specific callbacks, invoke +f8, clear +aaf, invoke +c0 with 25h or 5 then +100. The +a41 route clears +a41/+546d/+a43/+a44/+e54 and emits c2h. Compare partial entry, restore with and without pending work and failure at each stage.
+5. `140284080` filters event IDs and subscriber state, acquires a reference while enumerating, drops synchronization before delivery, remaps, checks per-event state, can clear a one-shot subscription and releases the reference. Count registrations, attempts, selected subscribers and delivered events independently.
+
+**Component reporting versus delivery [D]** — `141890f00` checks eligibility, embedded +10 method and +50 method before calling `141891020` with the index from [C +40] +10. It increments C +48 on return. The inner path can skip the callback based on paired predicates or +3260 bit 26. If eligible it checks index, resolves a record, invokes interface +c8 with handle and index at `14189131f`, then sets record +4 without a return-value check. Track attempts, callback invocation, stored marker and effective state separately. C +48 is a counter, distinct from method +48 on C's table.
 
 ### Remaining work by subsystem
 
@@ -1422,3 +1688,6 @@ The order prioritizes experiments. Record newly found differences immediately ev
 | 2467 · Y12 | Outstanding valid record, ordinary threshold reached | `14196e830` returns true, caller clears bit 0 | [Port](kernel-wddm/src/dxgk.rs#L2590) writes 1 | Responsive differs | [D/E/V] [864 cases](#progress-and-recovery-callbacks) | Y13, engine progress | Verify live branch, elapsed time and an idle control. |
 | 2467 · C16 | Deferred submission, preemption and submission | `140e39310` consumes both markers in order | [Port](kernel-wddm/src/dxgk.rs#L5903) keeps preemption separately | Queued representation and consumer differ | [D/E/V] [288 cases](#submission-queue-and-preemption-ordering) | C01–02, Y11 | Compare same-engine and sibling-engine ordering, plus failed dispatch and cancellation. |
 | 2467 · P09 | Successful mask lookup, either +a8a value | `1418c35a0` initializes six selectors | P06–09 software transition | No equivalent selector dispatch established | [D/E/V] [1,024 masks](#adapter-power-selectors) | P01, P07–10, power | Verify actual branch and downstream operation with independent power telemetry. |
+| 2467 · C16 / Y11 | No backlog and only M +340 requests deferral | Stock can queue submission and immediately dispatch preemption | [Port](kernel-wddm/src/dxgk.rs#L5903) tracks preemption separately | Power-dependent ordering needs a paired check | [D/E/V] [128 route combinations](#power-manager-queue-selection-and-components) | C02, P15–17 | Trace the real manager state, backlog and both dispatch times. |
+| 2467 · P15 | Eligible manager, sparse component set | `141890580` builds ordered records with source identities | [Port](kernel-wddm/src/dxgk.rs#L2736) returns zero | Fixed count and rejected descriptors | [D/E/V] [3,072 layouts](#power-component-construction) | P16–17, QAI 6–7 | Pair count with all descriptor queries, state requests, callback and clock evidence. |
+| 2467 · P10 | Second or third entry call fails in isolation | `1400e7310` can preserve success while skipping the operation | [Port](src/nvidia/src/wddm_state.rs#L1571) stores software state | No comparable transition evidence | [D/E/V] [367 trials](#device-power-transition-results) | P06–09 | Distinguish return status from phase, actual work, restore and measured hardware state. |
