@@ -29,6 +29,7 @@ fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
                 };
                 unsafe {
                     ctx.dispatch_mutex.init();
+                    ctx.paging_mutex.init();
                     ctx.paging_events.init()
                 };
                 // Most contracts exercise callbacks after negotiation. Tests of
@@ -511,6 +512,7 @@ fn descriptor_writes_preserve_caller_flags_and_unused_fields() {
 #[test]
 fn paging_table_levels_use_the_provider_roles_and_keep_implicit_system_memory() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         for (id, leaf, parent) in [(0, 0x60f, 0x1e), (1, 0x60f, 0x1e), (2, 0x601, 0x12)] {
             let entries = [DxgkPte {
                 flags: 1 | (id << 5),
@@ -520,6 +522,9 @@ fn paging_table_levels_use_the_provider_roles_and_keep_implicit_system_memory() 
                 let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 8];
                 let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
                 arg.operation = 11;
+                let mut system = context(ctx);
+                system.node_ordinal = 2;
+                arg.h_system_context = from_mut(&mut system).cast();
                 let u = unsafe {
                     &mut *arg
                         .payload
@@ -556,6 +561,7 @@ fn paging_table_levels_use_the_provider_roles_and_keep_implicit_system_memory() 
 #[test]
 fn paging_progress_is_a_logical_entry_count_and_complete_reentry_touches_nothing() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let primary = [DxgkPte {
             flags: 3,
             page_address: 0,
@@ -567,6 +573,9 @@ fn paging_progress_is_a_logical_entry_count_and_complete_reentry_touches_nothing
         let mut words = [0x55u64; 12];
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
         arg.operation = 11;
+        let mut system = context(ctx);
+        system.node_ordinal = 2;
+        arg.h_system_context = from_mut(&mut system).cast();
         arg.multipass_offset = 1;
         let u = unsafe {
             &mut *arg
@@ -606,8 +615,12 @@ fn paging_progress_is_a_logical_entry_count_and_complete_reentry_touches_nothing
 #[test]
 fn paging_declines_an_unimplemented_gpu_update_before_reporting_progress() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
         arg.operation = 11;
+        let mut system = context(ctx);
+        system.node_ordinal = 2;
+        arg.h_system_context = from_mut(&mut system).cast();
         for mode in [1, 2] {
             let u = unsafe {
                 &mut *arg
@@ -631,8 +644,12 @@ fn paging_declines_an_unimplemented_gpu_update_before_reporting_progress() {
 #[test]
 fn paging_missing_large_allocation_rejects_before_updating_either_bank() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
         arg.operation = 11;
+        let mut system = context(ctx);
+        system.node_ordinal = 2;
+        arg.h_system_context = from_mut(&mut system).cast();
         let primary = [
             DxgkPte {
                 flags: 0x41,
@@ -1579,6 +1596,7 @@ fn enqueue_paging_fill(
     private: &mut [u8; paging::PRIVATE_SIZE],
     fence: u32,
 ) -> NtStatusRaw {
+    ctx.access.bind();
     // VFIO 2472 DdiSubmitCommandVirtual WDLOG has the shape below.
     // The original bytes were absent, so exercise a synthetic GB202 fill.
     let mut page = PagingBytes([0; 1024]);
@@ -4540,6 +4558,7 @@ fn private_word(data: &[u8], at: usize) -> u32 {
 #[test]
 fn paging_signals_cross_both_callbacks_with_zero_private_used() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
         ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
@@ -4616,6 +4635,7 @@ fn paging_signals_cross_both_callbacks_with_zero_private_used() {
 #[test]
 fn paging_failed_first_signal_initializes_private_state_without_advancing_sequence() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut c = context(ctx);
         c.node_ordinal = 2;
         let mut page = PagingBytes([0xa5; 1024]);
@@ -4795,6 +4815,7 @@ fn dpc_suppression_retains_the_pending_report_for_an_eligible_pass() {
 #[test]
 fn virtual_fill_null_allocation_emits_two_passes_and_advances_only_once() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut c = context(ctx);
         c.node_ordinal = 2;
         let mut page = PagingBytes([0x5a5a5a5a; 1024]);
@@ -4824,6 +4845,7 @@ fn virtual_fill_null_allocation_emits_two_passes_and_advances_only_once() {
 #[test]
 fn virtual_fill_uses_the_normalized_unit_and_stored_private_format() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut c = context(ctx);
         c.node_ordinal = 2;
         let mut page = PagingBytes([0; 1024]);
@@ -4857,6 +4879,7 @@ fn virtual_fill_uses_the_normalized_unit_and_stored_private_format() {
 #[test]
 fn virtual_fill_uses_allocated_span_and_distinct_raw_extent_across_retry() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut c = context(ctx);
         c.node_ordinal = 2;
         let mut page = PagingBytes([0; 1024]);
@@ -4967,5 +4990,135 @@ fn virtual_fill_debit_waits_for_the_last_open_reference() {
         assert_eq!(ctx.allocations.bytes.current, 0);
         assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
         assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn manager_dispatch_rearms_the_same_event_after_short_and_rejected_requests() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut page = PagingBytes([0; 1024]);
+        let mut private = [0; paging::PRIVATE_SIZE];
+        let mut q = build_args(&mut page, &mut private, &mut c, 16);
+        q.payload[0] = 0x400000;
+        let mut identity = None;
+        for (op, capacity, rc) in [
+            (16, 40, 0xc01e0001u32),
+            (2, 0, 0),
+            (14, 4, 0),
+            (0xffffffff, 8, 0),
+            (16, 4096, 0),
+        ] {
+            q.operation = op;
+            q.dma_size = capacity;
+            if op == 2 {
+                q.payload[0] = 0;
+            } else {
+                q.payload[0] = 0x400000;
+            }
+            crate::host::trace_begin();
+            let result = build_paging_callback(ctx, &mut q);
+            let events = crate::host::trace_end();
+            assert_eq!(result as u32, rc);
+            assert_eq!(
+                events.iter().map(|e| e.0).collect::<std::vec::Vec<_>>(),
+                [1, 1, 8, 2, 2]
+            );
+            assert!(events.iter().all(|e| e.2 == 0));
+            assert_eq!(events[0].1, events[4].1);
+            assert_eq!(events[1].1, events[3].1);
+            assert_ne!(events[0].1, events[1].1);
+            assert_eq!(*identity.get_or_insert(events[2].1), events[2].1);
+        }
+        crate::host::trace_begin();
+        ctx.paging_events.signal(paging::completion::Event::Ready);
+        let events = crate::host::trace_end();
+        assert_eq!(events, [(7, identity.unwrap(), 0)]);
+    });
+}
+
+#[test]
+fn manager_dispatch_gates_precede_header_changes_and_waits() {
+    with_adapter(|ctx| {
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        for (bound, phase, has_context) in [
+            (false, 0, true),
+            (true, 1, true),
+            (true, 2, true),
+            (true, 3, true),
+            (true, 0, false),
+        ] {
+            ctx.access = Access::new(bound, phase, 0, 0);
+            let mut page = PagingBytes([0; 1024]);
+            let mut private = [0x55; paging::PRIVATE_SIZE];
+            let mut q = build_args(&mut page, &mut private, &mut c, 16);
+            q.payload[0] = 0x400000;
+            if !has_context {
+                q.h_system_context = null_mut();
+            }
+            let initial = (q.p_dma_buffer, q.dma_size);
+            crate::host::trace_begin();
+            let result = build_paging_callback(ctx, &mut q);
+            let events = crate::host::trace_end();
+            assert_eq!(result, 0);
+            assert_eq!((q.p_dma_buffer, q.dma_size), initial);
+            assert!(private.iter().all(|b| *b == 0x55));
+            assert!(events.is_empty());
+        }
+    });
+}
+
+#[test]
+fn manager_dispatch_counts_post_handler_space_and_skips_rearm_during_a_stop() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut page = PagingBytes([0; 1024]);
+        let mut private = [0x11; paging::PRIVATE_SIZE];
+        let mut q = build_args(&mut page, &mut private, &mut c, 16);
+        q.payload[0] = 0x400000;
+        ctx.paging_counts = paging::manager::Counts {
+            calls: u32::MAX,
+            with_space: u32::MAX,
+        };
+        for _ in 0..2 {
+            ctx.paging_stops = paging::manager::Stops::new(1);
+            crate::host::trace_begin();
+            let result = build_paging_callback(ctx, &mut q);
+            let events = crate::host::trace_end();
+            assert_eq!(result as u32, 0xc01e0001);
+            assert_eq!(
+                events.iter().map(|e| e.0).collect::<std::vec::Vec<_>>(),
+                [1, 1, 2, 2]
+            );
+            assert!(private.iter().all(|b| *b == 0x11));
+            assert_eq!(ctx.paging_counts.calls, u32::MAX);
+        }
+        ctx.paging_stops = paging::manager::Stops::new(0x80000000);
+        q.dma_size = 40;
+        assert_eq!(build_paging_callback(ctx, &mut q) as u32, 0xc01e0001);
+        assert_eq!(
+            (ctx.paging_counts.calls, ctx.paging_counts.with_space),
+            (0, 0)
+        );
+        q.operation = 2;
+        q.payload[0] = 0;
+        q.dma_size = 0;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(
+            (ctx.paging_counts.calls, ctx.paging_counts.with_space),
+            (1, 0)
+        );
+        q.operation = 14;
+        q.dma_size = 50;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(
+            (ctx.paging_counts.calls, ctx.paging_counts.with_space),
+            (2, 1)
+        );
     });
 }

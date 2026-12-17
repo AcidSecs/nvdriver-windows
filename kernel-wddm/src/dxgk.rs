@@ -322,6 +322,10 @@ pub struct WddmAdapterContext {
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
     paging_batches: paging::Batches<256>,
     paging_events: paging_sync::Events,
+    // 14194aae0. The cleared pool initializes counters and stops to zero.
+    paging_mutex: crate::sync::DispatchMutex,
+    paging_counts: paging::manager::Counts,
+    paging_stops: paging::manager::Stops,
     tracking: [scheduler::Tracking; GP_LANES],
     pub d3d_q: [PendingD3dSub; scheduler::DISPATCH_SLOTS],
     pub d3d_q_head: AtomicU32,
@@ -1913,6 +1917,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.state_lock = SpinLock::uninit();
         c.state_lock.init();
         c.dispatch_mutex.init();
+        c.paging_mutex.init();
         c.paging_events.init();
         c.bar0_map = MappedBar0::unmapped();
         c.resources = DeviceResources::empty();
@@ -5110,26 +5115,66 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
+    use crate::sync::DispatchMutex;
+    use paging::manager::{outer, Route};
+    // 14187a710. Before manager dispatch the outer status is zero.
     if miniport_device_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::SUCCESS.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &mut *args.cast::<DxgkArgBuildPagingBuffer>() };
-    use nv_win_core::wddm_state::PagingOperation;
-    if arg.operation < 18 {
-        pg_hit(arg.operation as usize);
+    if arg.h_system_context.is_null() || !unsafe { (*ctx).access.running() } {
+        return NtStatus::SUCCESS.raw();
     }
-    let before = arg.p_dma_buffer;
-    let operation = match PagingOperation::try_from(arg.operation) {
-        Ok(op) => op,
-        Err(e) => {
+    // SAFETY: BuildPagingBuffer runs at PASSIVE_LEVEL. The adapter and
+    // both embedded mutexes remain resident throughout this callback.
+    // 140e38cb0 precedes 14194ad04. Never wait under state_lock.
+    let Some(_dispatch) =
+        (unsafe { DispatchMutex::acquire_resident(&raw const (*ctx).dispatch_mutex) })
+    else {
+        return NtStatus::UNSUCCESSFUL.raw();
+    };
+    let Some(_manager) =
+        (unsafe { DispatchMutex::acquire_resident(&raw const (*ctx).paging_mutex) })
+    else {
+        return NtStatus::UNSUCCESSFUL.raw();
+    };
+    let route = unsafe {
+        (*ctx)
+            .paging_stops
+            .route(arg.operation, (*ctx).model.adapter())
+    };
+    let status = match route {
+        Err(stopped) => return stopped.raw(),
+        Ok(Route::Reject(e)) => {
             if pg_hit(31) == 0 {
                 PG_FIRST[3].store(arg.operation | 0x8000_0000, Ordering::Relaxed);
             }
             paging_summary();
-            return NtStatus::from_nv_status(e).raw();
+            outer(e).raw()
         }
+        // This adapter negotiates WDDM 2.6. Do not translate a missing
+        // newer handler or local service failure into a successful build.
+        Ok(Route::MapAperture2) => NtStatus::NOT_SUPPORTED.raw(),
+        Ok(Route::Operation(operation)) => unsafe { dispatch_paging(&mut *ctx, arg, operation) },
     };
+    // 14194af73. No early exit here, even after a failed or empty build.
+    unsafe {
+        (*ctx).paging_counts.finish(arg.dma_size);
+        (*ctx).paging_events.rearm();
+    }
+    status
+}
+
+#[inline(never)]
+unsafe fn dispatch_paging(
+    ctx: &mut WddmAdapterContext,
+    arg: &mut DxgkArgBuildPagingBuffer,
+    operation: nv_win_core::wddm_state::PagingOperation,
+) -> NtStatusRaw {
+    use nv_win_core::wddm_state::PagingOperation;
+    pg_hit(arg.operation as usize);
+    let before = arg.p_dma_buffer;
     match operation {
         PagingOperation::UpdatePageTable => {
             if let Err(status) = unsafe { page_table::apply(ctx, arg) } {

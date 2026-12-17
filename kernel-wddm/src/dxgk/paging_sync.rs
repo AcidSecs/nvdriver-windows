@@ -19,6 +19,13 @@ impl Events {
         }
     }
 
+    /// 14194af83. Every dispatched operation re-arms the ready
+    /// notification before releasing the paging manager mutex.
+    pub(super) fn rearm(&self) {
+        // SAFETY: resident notification event initialized in AddDevice.
+        unsafe { crate::nt::KeClearEvent(self.ready.get()) };
+    }
+
     pub(super) fn signal(&self, event: Event) {
         let target = match event {
             Event::Adapter => &self.pending,

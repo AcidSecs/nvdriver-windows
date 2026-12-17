@@ -259,6 +259,13 @@ unsafe extern "system" fn KeReleaseInStackQueuedSpinLock(handle: *mut crate::nt:
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "system" fn KeClearEvent(event: *mut crate::nt::KEvent) {
+    assert!(TEST_IRQL.get() <= 2);
+    trace_event(8, event as usize);
+    unsafe { AtomicUsize::from_ptr(event.cast::<usize>()) }.store(0, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "system" fn KeSetEvent(
     event: *mut crate::nt::KEvent,
     increment: i32,

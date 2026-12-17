@@ -5,6 +5,7 @@ pub mod accounting;
 pub mod builder;
 pub mod completion;
 pub mod fill;
+pub mod manager;
 pub mod residency;
 use builder::Packet;
 

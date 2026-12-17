@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 21:36 UTC · P515 · serialized paging dispatcher
+
+- Base cf13daa. Added admission, adapter and paging mutex order, separate stop count and call counters, event clearing and core stop/rollback/retry. WDDM 2.6. Missing local services still report errors. Relevant 621.01 dispatch and four private enumeration/transfer callers are documented in parity.md §8.
+- 12,288 controlled routes, 4,096 outer results, 4,096 stop attempts and 1,296 retries agreed. 194 callbacks per OS. Windows passed 6/6, maximum 904 bytes, existing LNK4216. Hardware status unchanged. No install.
+- Next address operation 8 TransferVirtual, especially retained charge, clipping with committed descriptor, and progress on short-buffer returns. Follow process and private context providers and pending interrupts. Unknown 2472 cause still requires diagnosis. Use Eric's desktop for games.
+
+---
+
 ## 2026-12-17 21:26 UTC · P514 · ordinary FillVirtual and Discard
 
 - Base 1a85626. Implemented the fill surface, pattern conversion, packet lengths, independent size and extent, pass advancement and first-pass charging. Discard and final release now retire the adapter charge at their distinct lifetimes. See parity.md §8 for excluded optional services and owner providers.

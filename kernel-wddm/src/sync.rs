@@ -108,26 +108,39 @@ impl DispatchMutex {
     /// thread context. Never acquire under the node spinlock or at DPC.
     #[must_use]
     pub unsafe fn acquire(&self) -> Option<DispatchGuard<'_>> {
+        unsafe { Self::acquire_resident(self) }
+    }
+
+    /// The caller guarantees the same passive execution conditions as
+    /// acquire(), and keeps this embedded KMUTEX at a fixed address for
+    /// the guard lifetime. Do not retain a Rust borrow of an adapter
+    /// field across callbacks that also access the adapter.
+    #[must_use]
+    pub unsafe fn acquire_resident<'a>(mutex: *const Self) -> Option<DispatchGuard<'a>> {
+        // DispatchMutex is transparent over the native KMUTEX storage.
+        let address = mutex.cast_mut().cast();
         if SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
             return None;
         }
-        let status = unsafe {
-            crate::nt::KeWaitForSingleObject(self.0.get().cast(), 0, 0, 0, core::ptr::null())
-        };
+        let status =
+            unsafe { crate::nt::KeWaitForSingleObject(address, 0, 0, 0, core::ptr::null()) };
         // A non-alertable kernel wait has no timeout. STATUS_ABANDONED
         // transfers ownership but the former owner's work is suspect.
         if status == 0x80 {
-            unsafe { crate::nt::KeReleaseMutex(self.0.get().cast(), 0) };
+            unsafe { crate::nt::KeReleaseMutex(address, 0) };
         }
-        (status == 0).then(|| DispatchGuard(self, core::marker::PhantomData))
+        (status == 0).then(|| DispatchGuard(address, core::marker::PhantomData))
     }
 }
 
 // A KMUTEX can be released only by the acquiring thread.
-pub struct DispatchGuard<'a>(&'a DispatchMutex, core::marker::PhantomData<*mut ()>);
+pub struct DispatchGuard<'a>(
+    crate::nt::Pvoid,
+    core::marker::PhantomData<&'a DispatchMutex>,
+);
 impl Drop for DispatchGuard<'_> {
     fn drop(&mut self) {
-        unsafe { crate::nt::KeReleaseMutex(self.0 .0.get().cast(), 0) };
+        unsafe { crate::nt::KeReleaseMutex(self.0, 0) };
     }
 }
 
