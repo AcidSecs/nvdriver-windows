@@ -4,6 +4,25 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## NVAPI packaging and matched controls · 2026-12-17 UTC
+
+Source and package a9100c84149177519d35199753a4b59802ee16fe. All six validation gates passed, followed by a clean-tree rerun. Windows verified the five file hashes through the signed catalog. Build 2472 deliberately uses the same kernel binary as 2471. Its package resolves the local companion lookup seen in the 2471 CDB trace. Live verification pending.
+
+| Signed 20.0.16.2472 | SHA-256 |
+|---|---|
+| SYS | 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB |
+| CAT | 203BAEC927FB40E973DE60B984D8F0D0329A13D18F2876775378F0F7ADFCB39D |
+| INF | 4D5FE8E6EC52DF07D99581FAC5B75232315C31156169E8A8B1EEBFF8D161757D |
+| Local x64 NVAPI implementation | 46586752524AF6075736EB655BB3A1DA4030DFA42E6B6872AFAB400D50F249E7 |
+| Local x86 NVAPI implementation | 2391978E9F28FC0D310AE7D23F7394145BE7B4506432A7BD0DC14DA749E05A4C |
+
+1. Start with 2471 boot 20261216-215832 and rollback package 19bbe468bc513331fcd759d36cec7a07a0ab686b, SYS as above. Keep VFIO RTX 5090, MTT 1920×1080, unlocked console and Audiosrv stopped and disabled. Guard image version and hash, health, event and dump deltas. Stop the affected test on any timeout, unexpected status, hang or new fault. Inspect CDB or dump evidence before retrying. Never force a PCI reset or reboot the host.
+2. Use the read-only identity probe SHA-256 92D456F73DC59A7BB879A53A0C6F1A930C4CA4FEC845CAE6B697400D55A1FD97 with four fills and root teardown. Compare CPU model, field validity and mutation for 201h, 202h, 204h, 205h, 214h, 21bh, 275h and 279h. Include 203h only where implemented. Keep UUID payloads private. No live attach or detach requests. Bound to 20 s.
+3. Switch to stock 32.0.16.2101 SHA-256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 then to signed 2472. Before each switch check the tree, active identity, compositor and idle session. Bound selection to 105 s and normal guest restart to 120 s. Check the loaded package, companion hashes and API response. Repeat paired controls, fresh memory, async precision and graphics tests using the same limits as 2471. Keep GSP observations separate from static model outputs.
+4. Repeat the game plan below across installations. Use the same settings, captures separate from timings, three guarded windows or complete benchmark runs, no timing while studying stock with REA. Measure public telemetry separately under load where supported. For Goose test public VSync override reversibly only after confirming the prior state, restore immediately after each run and check the result. Do not publish a capped result as uncapped. Wobbly Life still needs an interactive Steam session.
+
+---
+
 ## 2471 timing and controlled VSync check · 2026-12-17 UTC
 
 Togges under 160a068d3837e770a956d4e4c31714f9b2632a45 produced medians of 60.123 and 59.932 FPS in two sets of three windows. Both configuration files restored. The Windows activity counter averaged close to 100% on graphics node 3. Read [parity.md](parity.md) for limits of that result.
