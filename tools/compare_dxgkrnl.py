@@ -19,6 +19,7 @@ import sys
 import threading
 import uuid
 
+REPORT_SCHEMA = 2  # Only matched completions enter the histogram.
 PROVIDER = uuid.UUID("802ec45a-1e99-4b83-9920-87c98277ba9d").bytes_le
 # Microsoft-Windows-DxgKrnl, guest manifest, x64 packed event fields.
 # Event 33 v3 places the allocation size at decimal offset 28.
@@ -92,6 +93,8 @@ class Observation:
             owner = True
         if event == 176 and (values[0], values[1], values[3]) in self.dma:
             owner = True
+        if event == 451 and values[:2] in self.progress:
+            owner = True
         if event in LIFETIMES:
             kind, slot = LIFETIMES[event]
             active = self.active[kind]
@@ -139,7 +142,8 @@ class Observation:
             else:
                 if op not in self.progress:
                     self.attribution["progress_without_submission"] += 1
-                self.progress.discard(op)
+                    return
+                self.progress.remove(op)
                 values = ()
         elif event == 175:
             self.dma.add((values[0], values[2], values[4]))
@@ -148,7 +152,8 @@ class Observation:
             key = values[0], values[1], values[3]
             if key not in self.dma:
                 self.attribution["dma_end_without_start"] += 1
-            self.dma.discard(key)
+                return
+            self.dma.remove(key)
             values = values[1], values[4]
         elif event in (178, 244, 245):
             if not owner:
@@ -174,11 +179,14 @@ class Observation:
                 self.attribution["missing_or_reused_packet"] += 1
         elif event == 180:
             # Some ends correspond to other starts (e.g. sync objects).
-            known = self.packets.pop(values[5], None)
+            known = self.packets.get(values[5])
             if known is None:
                 self.attribution["queue_end_without_start"] += 1
-            elif known[1] != values[2] or known[0] not in (None, values[1]):
+                return
+            if known[1] != values[2] or known[0] not in (None, values[1]):
                 self.attribution["queue_end_mismatch"] += 1
+                return
+            del self.packets[values[5]]
             values = values[1:2] + values[3:5]
         else:
             values = ()
@@ -310,6 +318,8 @@ def measure(exe, digest):
 
 def decode_reference(report):
     """Accept only the known layout from this observer, never raw ETW events."""
+    if report.get("schema") != REPORT_SCHEMA:
+        raise ValueError("incompatible observation schema")
     if report.get("errors") != {} or not 0 < len(report.get("rows", [])) <= 4096:
         raise ValueError("incomplete reference")
     obs = Observation()
@@ -338,7 +348,7 @@ def main():
                              help="compare against the reference histogram from stdin")
     args = parser.parse_args()
     result = measure(args.measure, args.sha256)
-    report = {"counts": result.summary(), "errors": dict(result.errors),
+    report = {"schema": REPORT_SCHEMA, "counts": result.summary(), "errors": dict(result.errors),
               "attribution": dict(result.attribution),
               "open_at_stop": {**{k: len(v) for k, v in result.active.items()},
                                "packets": len(result.packets), "dma": len(result.dma),
@@ -346,9 +356,13 @@ def main():
     if args.pipe and not result.errors:
         if sys.stdout.isatty():
             raise ValueError("provide a comparison pipe")
+        report["workload_sha256"] = args.sha256.lower()
         report["rows"] = [[*row, n] for row, n in sorted(result.rows.items())]
     if args.compare and not result.errors:
-        reference = decode_reference(json.loads(sys.stdin.buffer.read(2_000_000)))
+        previous = json.loads(sys.stdin.buffer.read(2_000_000))
+        if previous.get("workload_sha256") != args.sha256.lower():
+            raise ValueError("different reference workload")
+        reference = decode_reference(previous)
         report["differences"] = list(compare(reference, result))
     print(json.dumps(report, separators=(",", ":")))
     if result.errors:

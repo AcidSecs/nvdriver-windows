@@ -67,7 +67,50 @@ class DxgKrnl(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(compare(Observation(), obs))
         with self.assertRaises(ValueError):
-            decode_reference({"errors": {}, "rows": [["queue_end", 3]], "counts": {}})
+            decode_reference({"schema": 2, "errors": {}, "rows": [["queue_end", 3]], "counts": {}})
+
+    def test_unpaired_stops_are_coverage_only(self):
+        obs = Observation()
+        record(obs, 176, 8, 1, 3, 4, 0)
+        record(obs, 180, 8, 5, 4, 0, 0, 12)
+        record(obs, 451, 8, 4)
+        self.assertEqual(obs.attribution["dma_end_without_start"], 1)
+        self.assertEqual(obs.attribution["queue_end_without_start"], 1)
+        self.assertEqual(obs.attribution["progress_without_submission"], 1)
+        self.assertFalse(list(compare(Observation(), obs)))
+
+    def test_mismatched_stops_do_not_retire_a_pending_packet(self):
+        obs = Observation()
+        record(obs, 178, 9, 1, 4, 72, 0, 0, 0, 11, 12, 14)
+        record(obs, 180, 88, 1, 5, 0, 0, 12, own=False)
+        record(obs, 180, 88, 2, 4, 0, 0, 12, own=False)
+        record(obs, 180, 88, 1, 4, 0, 0, 12, own=False)
+        self.assertEqual(obs.attribution["queue_end_mismatch"], 2)
+        self.assertEqual(obs.summary()["queue_end"], 1)
+        self.assertEqual(obs.rows[("queue_end", 1, 0, 0)], 1)
+        self.assertFalse(obs.packets)
+
+    def test_system_completions_outlive_queue(self):
+        obs = Observation()
+        record(obs, 422, 7, 0, 9)
+        record(obs, 450, 9, 14, 11, 0, own=False)
+        record(obs, 175, 8, 9, 3, 10, 4, 0, own=False)
+        record(obs, 423, 7, 0, 9, own=False)
+        record(obs, 451, 9, 14, own=False)
+        record(obs, 176, 8, 3, 10, 4, 0, own=False)
+        self.assertFalse(obs.dma or obs.progress)
+        self.assertEqual(obs.attribution["hw_progress_deferred"], 1)
+        self.assertEqual(obs.rows[("dma_end", 3, 0)], 1)
+
+    def test_reference_requires_matching_observer_schema(self):
+        report = {"counts": {"hw_progress": 2}, "errors": {}, "rows": [["hw_progress", 2]]}
+        with self.assertRaises(ValueError):
+            decode_reference(report)
+        report["schema"] = 2
+        self.assertEqual(decode_reference(report).summary(), report["counts"])
+        report["schema"] = 3
+        with self.assertRaises(ValueError):
+            decode_reference(report)
 
     def test_two_sync_forms_match_deferred_stops(self):
         obs = Observation()

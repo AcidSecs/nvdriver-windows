@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Matched completions before switching to 2469 · 2026-12-17 UTC
+
+Stock boot 20261216-193513, head before observer correction 6cceacff6b0392597de5ed99ef0263c3d61c8ab6. Default control readbacks passed including 33,554,432 heap words, all four compute/draw variants and 4096 direct/copy pixels. The private-query observer reported a difference as expected. Repeat the paired reference and candidate procedure below with schema 2 on both sides. Record coverage gaps separately. Same signed 2469 from 140a780e0d826ebd61b69a199654fbeb0978c355 / c077c225aa79c1112e9f965460f40f5d0bf43bb2, SHA-256 C2C646CDED716FBF35B5FD73FD53A1DB2EF87F6D34FBE09D5AA2EC137A844F55. Check guest health before and after each bounded workload and stop the experiment on any new alert, timeout or dump.
+
+---
+
 ## Stock default restored · boot 20261216-193513 guest time
 
 c5cd3d9f9fb29120044b165fd2d197af40bc1a3e completed the scheduler controls. Software boot 20261216-193401 had scheduling disabled, the same context sizes on affected rows and one fewer MiB local commit. The guest override has been removed, original absent state verified, dxdiag enabled again and all 24 indexed fields agree with the initial stock boot. No new alerts. Follow the 2469 procedure above for default controls and the 2469 comparison, with current signed packages and rollback identities unchanged. The 2468 preflight matched the RX descriptor. Do not conflate the fixed-size paging private record and the build-dependent context private allocation.
