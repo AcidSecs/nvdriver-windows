@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 / A · GB202 RM inventory and phase lists
+
+Based on 8d3bb8e. New gpu/inventory reproduces the 198 request schedule, 134 eligible instances, 120 entries per phase, 193 registrations and 189 initially active pairs. See parity.md §8 for matching synthetic runs, including 7,754 query, suppression and mutation cases. Host and guest callback tests 165/165. Windows validation 6/6. No hardware run. Next connect actual storage, child constructors and cleanup, filter inputs and the shared RM and KMT class publication. Pay attention to F48 being separate from F10, invalidation at 28D8 and suppression on the first lookup. OBJFUSE alone among nine reviewed constructors takes role before architecture. Keep the 2472 TDR hold until the root cause and recovery path are established.
+
+---
+
 ## W02 · firmware file acquisition and ownership
 
 On top of ec1b7a5. FirmwareResources::acquire reproduces the driver-relative directory, separate role inputs, conditional log and 0/2 strict-versus-tolerant decision. 4,480 synthetic matches, callback tests 165 on each host and Windows validation 6/6. The common synchronous reader now uses stock flags, EOF validation and zeroed buffers. No file loads on real hardware in this pass. The new three-file owner awaits binding to StartDevice. The older session still uses separate staged paths. Next continue the class-table and fuse gating audit, policy provenance, role-specific hardware initialization and the 2472 recovery work documented in parity.md §8.
