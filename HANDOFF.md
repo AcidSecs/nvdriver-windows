@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Y11 offline acknowledgement · 2026-12-17 UTC
+
+From 582147f36acd28ae206aa6c4212b01c4b1179670 with **no new live run**. Moved scheduler state to the adapter, separated pending and acknowledged IDs, and checked the synchronized preemption callback against the 621.01 workers. The 2,912 offline cases matched. Miniport tests 52/52 on host and Windows, Windows validation 6/6. The production eligibility check still awaits the actual mapped producer and recovery remains incomplete. Current installed 2472 boot 20261217-002410 after crash. Current priority is tracking disposition after missing channel, 84-byte node 2 paging and reset. Separate queue head advancement from GPU completion. Do not repeat hot PnP or rebind after the failure.
+
+---
+
 ## 2472 postmortem · 2026-12-17 UTC
 
 New boot confirmed running signed 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB, device problem code zero. Read-only postmortem only. No new binding, recovery attempt or workloads. Keep all three dumps. KD found five global recoveries between the watchdogs and confirmed TdrIsRecoveryRequired escalated on the global limit. First node 0 reset at sent/completed/processed 1/0/0, second node 2 at 49/48/48. Driver accepted 84-byte paging submission at GPUVA 400000h with fence 49, flags 1 and zero private size. The owner address is the collector. It emitted no progress snapshot. See parity.md §8 for attribution and limits.

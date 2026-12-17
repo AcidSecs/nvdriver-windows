@@ -1255,3 +1255,170 @@ fn diagnostics_sample_before_buffer_checks_and_only_publish_complete_records() {
         }
     });
 }
+
+#[derive(Default)]
+struct InterruptTrace {
+    packets: std::vec::Vec<[u32; 6]>,
+    dpcs: usize,
+    fail_sync: bool,
+}
+
+unsafe extern "system" fn run_at_interrupt(
+    handle: Handle,
+    callback: unsafe extern "system" fn(Pvoid) -> u8,
+    data: Pvoid,
+    _message: u32,
+    returned: *mut u8,
+) -> NtStatusRaw {
+    if unsafe { (*handle.cast::<InterruptTrace>()).fail_sync } {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
+    unsafe { *returned = callback(data) };
+    NtStatus::SUCCESS.raw()
+}
+
+unsafe extern "system" fn capture_packet(handle: Handle, args: *mut DxgkArgCbNotifyInterruptData) {
+    let p = unsafe { &*args };
+    unsafe { &mut *handle.cast::<InterruptTrace>() }
+        .packets
+        .push([
+            p.interrupt_type,
+            p.submission_fence_id,
+            p.node_ordinal,
+            p.engine_ordinal,
+            p._pad1,
+            p.flags,
+        ]);
+}
+
+unsafe extern "system" fn capture_dpc(handle: Handle) -> u8 {
+    unsafe { (*handle.cast::<InterruptTrace>()).dpcs += 1 };
+    1
+}
+
+fn set_trace(ctx: &mut WddmAdapterContext, trace: &mut InterruptTrace) {
+    ctx.dxgk_interface.device_handle = from_mut(trace).cast();
+    ctx.dxgk_interface.dxgk_cb_synchronize_execution = Some(run_at_interrupt);
+    ctx.dxgk_interface.dxgk_cb_notify_interrupt = Some(capture_packet);
+    ctx.dxgk_interface.dxgk_cb_queue_dpc = Some(capture_dpc);
+}
+
+fn submit_preempt(ctx: &mut WddmAdapterContext, node: u32, fence: u32) {
+    let args = DxgkArgPreemptCommand {
+        preemption_fence_id: fence,
+        node_ordinal: node,
+        engine_ordinal: 0,
+        flags: 0,
+    };
+    assert_eq!(
+        unsafe { dxgk_ddi_preempt_command(from_mut(ctx).cast(), &args) },
+        0
+    );
+}
+
+#[test]
+fn preemption_is_acknowledged_once_and_cannot_retire_a_dma_submission() {
+    // 621.01 140e2e7c0 / 140e2e4c0. On an idle lane, repeated or
+    // stale requests cannot cause another interrupt. Notification
+    // carries the last completed submission separately from the request.
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        for id in [0, 1, 1, 0, 2, 2] {
+            submit_preempt(ctx, 2, id);
+        }
+        assert_eq!(trace.packets, [[2, 1, 0, 2, 0, 0], [2, 2, 0, 2, 0, 0]]);
+        assert_eq!(trace.dpcs, 2);
+        assert_eq!(ctx.wddm_state.last_completed_fence, 0);
+    });
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        submit_preempt(ctx, 2, 1);
+        submit_preempt(ctx, 0, 1);
+        assert_eq!(trace.packets, [[2, 1, 0, 2, 0, 0], [2, 1, 0, 0, 0, 0]]);
+        assert_eq!(trace.dpcs, 2);
+    });
+}
+
+#[test]
+fn failed_synchronization_preserves_request_and_resamples_completion() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace {
+            fail_sync: true,
+            ..Default::default()
+        };
+        set_trace(ctx, &mut trace);
+        let i = gp_lane(2, 0).unwrap();
+        ctx.lanes[i].submitted.store(48, Ordering::Release);
+        ctx.lanes[i].completed.store(48, Ordering::Release);
+        submit_preempt(ctx, 2, 6);
+        assert_eq!(ctx.lanes[i].preemption.pending(), Some(6));
+        assert_eq!(ctx.lanes[i].preemption.acknowledged(), 0);
+        assert!(trace.packets.is_empty());
+        trace.fail_sync = false;
+        // Submit work between synchronize attempts. A preemption cannot
+        // supply the missing DMA completion, including after a retry.
+        ctx.lanes[i].submitted.store(49, Ordering::Release);
+        assert!(!unsafe { service_preemption(ctx, i) });
+        assert!(trace.packets.is_empty());
+        unsafe { notify_dma_completed_sync(ctx, 49, 2, 0) };
+        assert!(unsafe { service_preemption(ctx, i) });
+        assert!(!unsafe { service_preemption(ctx, i) });
+        assert_eq!(ctx.lanes[i].preemption.pending(), None);
+        assert_eq!(ctx.lanes[i].preemption.acknowledged(), 6);
+        assert_eq!(trace.packets, [[1, 49, 2, 0, 0, 0], [2, 6, 49, 2, 0, 0]]);
+        assert_eq!(trace.dpcs, 2);
+    });
+}
+
+#[test]
+fn queued_preemption_does_not_cross_lane_or_adapter_boundaries() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let i = gp_lane(1, 0).unwrap();
+        let other = gp_lane(1, 1).unwrap();
+        ctx.lanes[i].queued.store(1, Ordering::Release);
+        submit_preempt(ctx, 1, 6);
+        ctx.lanes[other].preemption.request(9);
+        assert!(unsafe { service_preemption(ctx, other) });
+        assert_eq!(ctx.lanes[i].preemption.pending(), Some(6));
+        assert_eq!(trace.packets, [[2, 9, 0, 1, 1, 0]]);
+        ctx.lanes[i].queued.store(0, Ordering::Release);
+        assert!(unsafe { service_preemption(ctx, i) });
+        assert_eq!(trace.packets[1], [2, 6, 0, 1, 0, 0]);
+        ctx.lanes[i].submitted.store(19, Ordering::Release);
+        unsafe { notify_dma_completed_sync(ctx, 19, 1, 0) };
+        let mut query = QueryCurrentFence {
+            node_ordinal: 1,
+            engine_ordinal: 0,
+            current_fence: 0,
+        };
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_query_current_fence(from_mut(ctx).cast(), from_mut(&mut query).cast())
+            },
+            0
+        );
+        assert_eq!(query.current_fence, 19);
+    });
+    with_adapter(|ctx| {
+        let mut query = QueryCurrentFence {
+            node_ordinal: 1,
+            engine_ordinal: 0,
+            current_fence: u32::MAX,
+        };
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_query_current_fence(from_mut(ctx).cast(), from_mut(&mut query).cast())
+            },
+            0
+        );
+        assert_eq!(query.current_fence, 0);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        submit_preempt(ctx, 1, 6);
+        assert_eq!(trace.packets, [[2, 6, 0, 1, 0, 0]]);
+    });
+}
