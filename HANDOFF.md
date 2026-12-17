@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2471 timing and controlled VSync check · 2026-12-17 UTC
+
+Togges under 160a068d3837e770a956d4e4c31714f9b2632a45 produced medians of 60.123 and 59.932 FPS in two sets of three windows. Both configuration files restored. The Windows activity counter averaged close to 100% on graphics node 3. Read [parity.md](parity.md) for limits of that result.
+
+Continue on the same signed 2471 boot 20261216-215832, source 3dcf212aeeda7f9e0f7cb72894f5c5d9259cab39, package 19bbe468bc513331fcd759d36cec7a07a0ab686b, SYS SHA-256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. The same MTT, audio, image, boot, desktop and stop conditions below apply. Before any new hardware probe run all six gates. For Goose, test whether stock NVAPI 32.0.16.2101 driver settings can disable VSync in the test guest without editing the game. Resolve public API IDs and ABI from NVIDIA documentation, restrict calls to session management and the single global VSync control, read first, verify the uncommitted restoration path, then if supported retain a backup and restore that exact setting immediately following the guarded test. No profile import or system-wide reset. Bound settings calls to 20 s, scene inputs to 90 s and game lifetime to 540 s. Preserve highest visual settings. Verify real frame timings and interval. Classify any unresolved cap as such.
+
+---
+
 ## 2471 game comparison · 2026-12-17 UTC
 
 Under ccc73a5ffdafe821ede465682880b2cc28252fea the Cyberpunk 2077 2.51 High benchmark completed three clean runs. Median average 20.454 FPS, 1% low 9.471 FPS. One separate in-world capture appears in [README](README.md). See [scoreboard](perf/scoreboard.md) for the historical stock comparison and file checks. A fresh stock pass remains pending. GPU telemetry from constant fields remains inadmissible.

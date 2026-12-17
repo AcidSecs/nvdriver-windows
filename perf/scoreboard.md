@@ -39,6 +39,19 @@ Windows 11 build 26300, 16 GiB guest RAM, RTX 5090, MTT 1920×1080. High preset 
 
 See the [paging audit](../analysis/closed-driver-621/wddm-submission-audit.md) for visual checks. Two sampled runs showed the lighting correction. The data do not establish pixel equivalence or an optimization win.
 
+### Togges tutorial, D3D12, 2026-12-17
+
+Build 2471 recorded two consecutive sets of three windows in the same [Walk scene](../assets/togges-2471.png). The first median was 0.076× the previous day's stock reference. Treat this as an investigation baseline while the near-60 FPS behavior is unresolved.
+
+| Driver | Window 1 | Window 2 | Window 3 | Median FPS | Slowest 1% | p99-derived FPS | Spread |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 621.01 (Dec 16) | 771.53 | 791.11 | 791.78 | 791.11 | 580.79 | 619.08 | 2.56% |
+| 2458 (Dec 16) | 61.67 | 61.70 | 61.54 | 61.67 | 56.01 | 56.40 | 0.26% |
+| 2471 | 59.86 | 60.12 | 60.13 | 60.12 | 46.47 | 54.57 | 0.45% |
+| 2471 repeat | 58.78 | 59.93 | 60.75 | 59.93 | 39.20 | 50.86 | 3.29% |
+
+Same scale, quality, frame limits and timing method as December 16. All 5,385 positive intervals on 2471 belong to one process and swap chain, with SyncInterval and PresentFlags zero. Screenshots before and after both series showed the same in-world view. Slowest 1% follows the original Togges calculation below. The adjacent column uses the Cyberpunk percentile method for comparison. The median mean time in Present was 0.241 and 0.237 ms. After timing, Windows reported 98.77–100.25% GPU Engine activity for graphics node 3 across four samples. OS accounting includes timing error. Hardware clocks and power remain unverified.
+
 ### Togges tutorial, D3D12, 2026-12-16
 
 Same save, stationary at the first Walk prompt. The rate measures DXGI presents in one simple scene. It does not describe the entire game or frames visible on the 60 Hz desktop.

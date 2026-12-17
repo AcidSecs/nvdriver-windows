@@ -26,3 +26,7 @@ Togges on the MTT display held 124.00 FPS across three 15-second windows with `S
 ## 2026-12-17 · Frame pacing on MTT
 
 The game's reported minimum FPS uses different statistics from individual frame durations. On 2471 the first run reported a 12.590 minimum but the frame log yielded a 10.061 FPS 1% low. Keep paired frame logs and summaries, and exclude the entire visual pass from timing. The gap against 621.01 survives the improved control responses tested so far. FPS alone cannot distinguish power, scheduling, submission and presentation costs.
+
+## 2026-12-17 · Togges on MTT
+
+Windows attributed almost a full second of graphics engine activity per second to Togges in four samples immediately following timing. This counter reflects Windows accounting. The small time in Present and near-60 FPS rate with interval zero require examining queues, completion and current GPU performance state together.

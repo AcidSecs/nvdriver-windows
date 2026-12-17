@@ -84,17 +84,17 @@ Build 2471 completed three uncapped Cyberpunk 2077 2.51 High runs in the RTX 509
 | Workload | NVIDIA 621.01 median | nvdriver median (build) | Relative FPS |
 |---|---:|---:|---:|
 | Cyberpunk 2077 built-in benchmark | 70.50 | 20.45 (2471) | 0.290× |
-| Togges D3D12 tutorial | 791.11 | 61.67 (2458) | 0.078× |
+| Togges D3D12 tutorial | 791.11 | 60.12 (2471) | 0.076× |
 
 Build 2457 restored GPU memory clearing across partial paging submissions. Two separate visual checks showed normal lighting in the sampled scenes. This is a timing baseline. Pixel equivalence and a four-game score remain open. See the [WDDM audit](analysis/closed-driver-621/wddm-submission-audit.md) for the readback test, validation and remaining coverage.
 
-Togges measures application presents during three 15-second windows in one stationary tutorial scene. [Settings and 1% lows](perf/scoreboard.md) are recorded separately. Untitled Goose Game and Wobbly Life still need matched uncapped results on MTT. The older captures below include Heaven and use a different presentation path.
+Togges measures application presents during three 15-second windows in one stationary tutorial scene. A repeat on build 2471 reached 59.93 FPS. Both series requested interval zero. The near-60 FPS behavior is under investigation. [Settings and 1% lows](perf/scoreboard.md) are recorded separately. Untitled Goose Game and Wobbly Life still need matched uncapped results on MTT. The older captures below include Heaven and use a different presentation path.
 
 #### In-world captures on MTT
 
-| Cyberpunk 2077 built-in scene · 2471 | Togges tutorial · 2458 | Untitled Goose Game · 2458 |
+| Cyberpunk 2077 built-in scene · 2471 | Togges tutorial · 2471 | Untitled Goose Game · 2458 |
 |---|---|---|
-| [![Palm trees and towers in the Cyberpunk benchmark](assets/cyberpunk-2471.png)](assets/cyberpunk-2471.png) | [![Walk prompt over the first platform](assets/togges-2458.png)](assets/togges-2458.png) | [![Goose on the garden path](assets/goose-2458.png)](assets/goose-2458.png) |
+| [![Palm trees and towers in the Cyberpunk benchmark](assets/cyberpunk-2471.png)](assets/cyberpunk-2471.png) | [![Walk prompt over the first platform](assets/togges-2471.png)](assets/togges-2471.png) | [![Goose on the garden path](assets/goose-2458.png)](assets/goose-2458.png) |
 
 Each image opens the original 1920×1080 frame. The Goose captures requested VSync and are excluded from the uncapped table. Wobbly Life has no verified in-world frame from the current MTT run.
 

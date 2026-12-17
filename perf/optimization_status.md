@@ -115,3 +115,7 @@ Untitled Goose Game on 2458 requested SyncInterval 1 on all 894 DXGI presents ac
 ## 2026-12-17 · Cyberpunk 2077 on signed 2471
 
 Recorded a correctness baseline following RM, mapping and recovery changes on 3dcf212. Three clean 1920×1080 runs gave 20.454 FPS median and 9.471 FPS median 1% low. The historical 621.01 control gave 70.499 and 57.937. Build 2457 gave 20.727 and 8.870. The change in average from 2457 is within 2471's 1.95% spread. No performance change accepted. Use the [reproduction and raw summaries](scoreboard.md) to compare the next fresh stock series. Confirm clock sources and submission timings before selecting a performance change.
+
+## 2026-12-17 · Togges on MTT
+
+Two triplets on signed 2471 gave 60.123 and 59.932 FPS versus 61.671 on 2458. The second spread of 3.29% overlaps the historical difference. The slowest 1% is more variable. Investigate the outliers and hardware state. No optimization accepted.
