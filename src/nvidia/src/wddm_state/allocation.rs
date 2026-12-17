@@ -1,7 +1,9 @@
 //! R620 WDDM allocation ownership (621.01). The OS reference returned
 //! by AcquireHandleData and the persistent references here are independent.
 
+pub mod layout;
 pub mod placement;
+pub mod query;
 
 use super::AllocationInput;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -236,6 +238,25 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    fn record_word(&self, off: usize) -> u32 {
+        u32::from_le_bytes(self.record[off..off + 4].try_into().unwrap())
+    }
+
+    fn set_record_word(&mut self, off: usize, n: u32) {
+        self.record[off..off + 4].copy_from_slice(&n.to_le_bytes());
+    }
+
+    // Shared by the normalizer and the independent 13h request guard.
+    fn restrict_compression(&self, input: &AllocationInput, cap0: bool) -> bool {
+        cap0 && self.attributes2 & (1 << 9) == 0
+            && (input.flags & 0x40002 != 0 || self.surface.words[0] & 4 != 0)
+    }
+
+    /// Cached B+19c..1ef before serialization or caller-specific flags.
+    pub fn layout_record(&self) -> &[u8; 0x54] {
+        &self.record
+    }
+
     /// 1418ca060, 1418d0932. The size/pitch fields are published later,
     /// after placement has resolved the allocation granularity.
     pub fn capture(p: &Private) -> Self {

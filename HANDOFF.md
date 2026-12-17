@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 19:42 UTC · P508 · ordinary layout before placement
+
+- Base 6aa4753. See parity.md §8 C10a and W02. Implemented 621.01 1418D086F through the pre-query normalizer 1418CE5C0, action 12h request/alternate construction, page/size selection and instance arithmetic at the service boundary. Corrected the offline comparison to include 1418D12A0, and separated adapter mode from service availability.
+- Synthetic stock PE and Rust now agree on 4,096 normalized cases, two overlapping sets of 6,144 query cases and 4,096 controlled scaling cases. All prior placement cases rechecked. Eleven new tests, 174 callback tests on guest and host. Windows 6/6, largest frame 952, existing LNK4216. No live hardware change. No fabricated layout or placement response installed.
+- Next reconstruct capability bitmap A+1B8 / A+1AC and selector guards 1418D12A0, secondary 1418D19F0, and actual ordinary Create integration. Continue W02 early firmware policy and the 2472 paging diagnosis independently. Avoid assuming a stable device or presenting these synthetic results as a benchmark.
+
+---
+
 ## 2026-12-17 19:19 UTC · P507 · post-query placement and retirement
 
 - Base 403acc8. Read parity.md §8 C10a and W02. Guest REA on 621.01, 1418CABB0, 141994550, 1418CDA20 and 1418D0DE4. Added an explicit action 13h provider boundary and allocation state to nv-win-core. It consumes real prior query results when supplied. No production RM callbacks installed.

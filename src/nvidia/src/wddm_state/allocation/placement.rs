@@ -72,7 +72,7 @@ impl Entry {
     }
 }
 
-/// 0xb8-byte in/out packet at 140e35b60, before route-specific headers.
+/// 0xb8-byte layout or placement packet before route-specific headers.
 pub type Packet = [u32; 0xb8 / 4];
 
 /// Storage and control boundary. Cache access must be serialized by the
@@ -253,10 +253,6 @@ impl<H> Resident<H> {
 }
 
 impl Metadata {
-    fn record_word(&self, off: usize) -> u32 {
-        u32::from_le_bytes(self.record[off..off + 4].try_into().unwrap())
-    }
-
     fn request(&self, input: &AllocationInput, c: Context, kind: u8, q: &mut Packet) {
         let page = if self.providers.page == 4096 {
             0x800000
@@ -307,10 +303,7 @@ impl Metadata {
         if c.cap88 || c.cap55 || c.adapter == [5, 2] {
             r.bypass(p, self.packing);
         } else if r.attributes & 0x30 == 0x30
-            || c.cap0
-                && self.attributes2 & (1 << 9) == 0
-                && (input.flags & 0x40002 != 0 || self.surface.words[0] & 4 != 0)
-                && r.flags & COMPRESSED != 0
+            || self.restrict_compression(input, c.cap0) && r.flags & COMPRESSED != 0
         {
             r.failure = Some(Failure::InvalidParameters);
         } else {

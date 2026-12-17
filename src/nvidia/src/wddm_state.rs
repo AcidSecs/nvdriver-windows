@@ -421,6 +421,8 @@ pub struct AllocationInput {
     pub policy: AllocationPolicy,
     // A+60 is the surface extent. A+68 includes page rounding.
     extent: u64,
+    /// Input row count at +6a, separate from the D3D surface height.
+    pub rows: u32,
     pub flags: u64,
     pub size: u64,
     pub width: u32,
@@ -432,6 +434,11 @@ pub struct AllocationInput {
 
 impl AllocationInput {
     pub const PRIVATE_BYTES: usize = 0x24a;
+
+    /// B+60. This need not match the allocated or aligned size at B+68.
+    pub fn extent(&self) -> u64 {
+        self.extent
+    }
 
     // 1418d6130, 1418ca0ac..11f, 1418ca2ba, 1418ca528..595.
     // Validated dwords are unaligned. The size at +ce is a later
@@ -494,6 +501,7 @@ impl AllocationInput {
         Ok(Self {
             policy: allocation_policy(attrs, usage, selectors, nvgl),
             extent: raw,
+            rows,
             flags: attrs,
             size,
             width,
