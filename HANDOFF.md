@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## VA control status follow-up · 2026-12-17 UTC
+
+On 2470 boot 20261216-203604, four 0080180dh calls returned unsupported with successful root cleanup. No new dump. Trace only the same lab probe with CDB at its DeviceIoControl calls (35 s) to retain the call path, then obtain the matching stock results using the plan, SHA-256 values and stop conditions below. Inspect the fallback against the Device record 140eb2de0 and 14040c500. Do not count unsupported controls as passes.
+
+---
+
 ## 2470 verified, VA controls next · 2026-12-17 UTC
 
 Boot 20261216-203604 on the VFIO RTX 5090, MTT 1920×1080. 2470 passed the matched segment, ETW and pixel probes with the outstanding differences recorded in [parity.md](parity.md#8-implementation-and-validation-log). Indexed segment roles agree. The local VRAM budget is still distinct. Event categories differing went from 159 to 71. Private query still differs at 402 ranges. No new compositor, GPU, WHEA or watchdog alerts. The 73 paired R620 request/replies belong only to the custom driver.
