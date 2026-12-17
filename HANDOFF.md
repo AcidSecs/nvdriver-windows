@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · registry materialization, 2026-12-17
+
+The portable registry builder takes typed Windows roots, Zw query responses and owned scratch/table allocations. It agrees on 2,392 emulations of 1400F1B90 including the 40h churn path, failure order, output and all sampled resource lifetimes. Six new tests, Windows 6/6, 151 miniport tests on both systems. This remains offline. No boot or performance claim.
+
+Next wire PASSIVE_LEVEL registry and PCI providers to the new request writer. Follow the 140122B80 discovery and 140170A80 interception paths before trusting an identity value or BAR flag. Resolve DriverEntry service path lifetime, the host and optional state, GSP attempt lifetimes, W02 scatter backing and PCI reset issues. See parity §8 for evidence. Do not redeploy the 2472 failure path blindly. Use Eric’s interactive session for later Steam runs.
+
+---
+
 ## W02 · R620 GSP_INIT writer, 2026-12-17
 
 Following 016c05c, gsp_boot::request covers the 621.01 request-side encoder with a caller-supplied materialized registry table. 13,136/13,136 synthetic differential cases match, including all outputs, statuses and capacity boundaries tested. Six added core tests. 151 release callback tests each host, Windows 6/6, maximum frame 952, outstanding LNK4216. No deployment.

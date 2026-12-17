@@ -6,6 +6,7 @@
 pub mod arguments;
 pub mod launch;
 pub mod radix;
+pub mod registry;
 pub mod request;
 pub mod wpr;
 
