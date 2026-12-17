@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 14:19 UTC · W02 shared GB202 WPR sizing and metadata
+
+Base 70a4e05. Integrated the native size path with fresh conditional usable-FB sampling, raw loader length and preserved optional fields. The shared synthetic boot helper now needs an explicit loader and WPR inputs. Replayed 24,500 synthetic cases at 1401B6230, 140957A80 and 140957F20, including mutation and address-provider order. Four new regression tests plus updated fixtures. Windows validate_all.ps1 6/6, 952-byte largest stack, LNK4216. 138 release miniport tests on each platform. The KMD still uses default settings pending the resolver and retry lifecycle.
+
+Next W02 tasks are the paired 1401B8A20/1409584C0 firmware argument encoders, actual configuration and active timer ownership, then transaction and recovery integration. The 2472 crash remains open. No hardware run since that event. Keep exact-SHA preflight, timeout and dump rules in force.
+
+---
+
 ## 2026-12-17 14:08 UTC · W02 diagnostic channel and deadline selection
 
 Base 3b2524e. Added KernelFsp selector and chunk collection, keeping the primary failure independent of diagnostic errors. Explicit deadlines check local time before the supervisor, while implicit deadlines can fall back on lookup failure. The 2,600 new synthetic replays and 28,688 preceding cases match their modeled boundaries. Windows 6/6, largest stack 952 bytes, LNK4216, 138 release callback tests on both platforms. No installation or live result.

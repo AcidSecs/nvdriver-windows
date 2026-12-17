@@ -8,11 +8,8 @@ use super::gsp_queue::{
     receive_plaintext, CommandQueue, MessageCursor, NoWait, Registers, NO_MESSAGE,
 };
 use crate::gpu::chip_arch::{ArchFamily, BootId};
-use crate::gpu::fsp::{self, Fmc, COT_PACKET_BYTES, FMC_ARGS_BYTES, FRTS_BYTES};
-use crate::gpu::gsp_boot::{
-    calculate_wpr_heap_size, init_wpr_meta_gh100, Gh100WprInputs, GspFwWprMeta, GspRadix3Layout,
-    GB20X_PMU_RESERVED,
-};
+use crate::gpu::fsp::{self, Fmc, COT_PACKET_BYTES, FMC_ARGS_BYTES};
+use crate::gpu::gsp_boot::{wpr, GspFwWprMeta, GspRadix3Layout, GB20X_PMU_RESERVED};
 use crate::gpu::gsp_image::GspElfImage;
 use crate::gpu::gsp_rpc::{
     event, func, pack_message_620, pack_unlock_registry, unpack_message_620, BootPhase,
@@ -287,6 +284,9 @@ pub trait GspBootHost: MmioAccess {
 pub struct Gb202BootConfig {
     pub boot_id: BootId,
     pub fb_size: u64,
+    pub bootloader: wpr::Bootloader,
+    pub bootloader_dma: u64,
+    pub wpr: wpr::WprConfig,
     pub sysmem_flush_dma: u64,
     pub fmc_dma: u64,
     pub fmc_args_dma: u64,
@@ -337,26 +337,22 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
         .map_err(|_| NvStatus::INVALID_DATA)?;
     let radix3 =
         GspRadix3Layout::compute(img.fw_image.len() as u64).ok_or(NvStatus::INVALID_DATA)?;
-    let wpr_heap_size = calculate_wpr_heap_size(cfg.fb_size, 0, 96, 512, 512, 0, 0);
-    let wpr_meta = init_wpr_meta_gh100(&Gh100WprInputs {
-        pmu_reserved_size: GB20X_PMU_RESERVED as u32,
-        sysmem_addr_of_radix3_elf: cfg.radix3_elf_dma,
-        size_of_radix3_elf: img.fw_image.len() as u64,
-        sysmem_addr_of_bootloader: 0,
-        size_of_bootloader: 0,
-        bootloader_code_offset: 0,
-        bootloader_data_offset: 0,
-        bootloader_manifest_offset: 0,
-        sysmem_addr_of_signature: cfg.signature_dma,
-        size_of_signature: img.signature.len() as u64,
-        non_wpr_heap_size: 0x10_0000,
-        gsp_fw_heap_size: wpr_heap_size,
-        frts_size: u64::from(FRTS_BYTES),
-        vf_partition_count: 0,
-        sysmem_addr_of_crash_report: cfg.crash_report_dma,
-        size_of_crash_report: if cfg.crash_report_dma != 0 { 0x1000 } else { 0 },
-        sriov_enabled: false,
-    });
+    let mut wpr_meta = GspFwWprMeta::zeroed();
+    let mut policy = cfg.wpr;
+    policy.populate(
+        &mut wpr_meta,
+        true,
+        Some(cfg.bootloader),
+        img.fw_image.len() as u64,
+        &mut wpr::MappedSources {
+            bootloader: cfg.bootloader_dma,
+            radix3: cfg.radix3_elf_dma,
+            signature: (cfg.signature_dma != 0)
+                .then_some((cfg.signature_dma, img.signature.len() as u64)),
+            framebuffer_bytes: || cfg.fb_size,
+            crash_report: (cfg.crash_report_dma != 0).then_some((cfg.crash_report_dma, 0x1000)),
+        },
+    )?;
 
     // 2. Program FBHUB sysmem flush & verify FSP boot complete, then submit FSP CoT packet.
     fsp::program_sysmem_flush(host, cfg.sysmem_flush_dma);
@@ -845,6 +841,14 @@ mod tests {
         let cfg = Gb202BootConfig {
             boot_id: BootId::decode(0, (0x1b2 << 20) | (0xa << 16) | (0x1 << 12)),
             fb_size: 32u64 << 30,
+            bootloader: wpr::Bootloader {
+                bytes: 0x47009,
+                code: 0x200,
+                data: 0x1400,
+                manifest: 0x80,
+            },
+            bootloader_dma: 0x1_0060_0000,
+            wpr: wpr::WprConfig::default(),
             sysmem_flush_dma: 0x1_0000_0000,
             fmc_dma: 0x1_0010_0000,
             fmc_args_dma: 0x1_0020_0000,
@@ -884,7 +888,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.indices.phase, BootPhase::Ready);
-        assert_eq!(outcome.wpr_meta.gsp_fw_heap_size, 0x630_0000); // 99 MiB for 32 GiB RTX 5090
+        assert_eq!(outcome.wpr_meta.gsp_fw_heap_size, 50 << 20);
+        assert_eq!(outcome.wpr_meta.non_wpr_heap_size, 0x0135_0000);
+        assert_eq!(outcome.wpr_meta.size_of_bootloader, 0x47009);
+        assert_eq!(
+            outcome.wpr_meta.sysmem_addr_of_bootloader,
+            cfg.bootloader_dma
+        );
         assert_eq!(outcome.static_info.fb_length, 32u64 << 30);
         assert_eq!(outcome.static_info.sm_count, 170);
         assert_eq!(outcome.fsp_reply_task_id, 0x101);

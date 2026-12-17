@@ -23,11 +23,10 @@ use nv_win_core::gpu::ga10x_gsp::{
     GSP_PAGE, LIBOS_LOG_BYTES,
 };
 use nv_win_core::gpu::gsp_boot::{
-    init_wpr_meta_gh100, is_wpr2_up, poll_gh100_bcr_boot_done, Gh100WprInputs, GspRadix3Layout,
-    PageRun, GB20X_NON_WPR_HEAP_SIZE, GB20X_PMU_RESERVED, GB20X_WPR_HEAP_SIZE,
-    NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO, NV_PGSP_FALCON_HWCFG2,
-    NV_PGSP_FALCON_MAILBOX0, NV_PGSP_FALCON_MAILBOX1, NV_PGSP_FALCON_OS, NV_PGSP_RISCV_CPUCTL,
-    RISCV_CPUCTL_ACTIVE, RISCV_CPUCTL_HALTED,
+    is_wpr2_up, poll_gh100_bcr_boot_done, wpr, GspFwWprMeta, GspRadix3Layout, PageRun,
+    GB20X_PMU_RESERVED, NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO,
+    NV_PGSP_FALCON_HWCFG2, NV_PGSP_FALCON_MAILBOX0, NV_PGSP_FALCON_MAILBOX1, NV_PGSP_FALCON_OS,
+    NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_ACTIVE, RISCV_CPUCTL_HALTED,
 };
 use nv_win_core::gpu::gsp_image::GspElfImage;
 use nv_win_core::gpu::gsp_live::{ConfidentialComputeState, LibosLogCursor, NV_PFB_PRI_MMU_CC_CTL};
@@ -55,9 +54,6 @@ const MAX_UCODES_RUNS: usize = 64;
 const IMAGE_RUN_BYTES: usize = 0x10_0000;
 /// Maximum single R620 RPC element size staged in NonPagedPool scratch (64 KiB = 16 pages).
 const SCRATCH_BYTES: usize = 16 * MSG_PAGE_BYTES;
-/// `NV_USABLE_FB_SIZE_IN_MB` register (`kmemsysReadUsableFbSize_GA102`).
-const NV_USABLE_FB_SIZE_IN_MB: u32 = 0x0011_83a4;
-
 /// IRQL-safe microsecond delay: uses `ntoskrnl.exe!KeDelayExecutionThread` at `PASSIVE_LEVEL`
 /// and a bounded timestamp spin-wait at `>= DISPATCH_LEVEL`.
 #[inline(never)]
@@ -867,7 +863,6 @@ impl GspRuntimeSession {
 
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
         // already locked from an abnormal prior shutdown, FSP will refuse a second CoT.
-        let usable_fb_mb = bar0.read32(NV_USABLE_FB_SIZE_IN_MB);
         if identity.gsp_firmware.is_none() || identity.arch_family != ArchFamily::Blackwell2 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
@@ -918,6 +913,12 @@ impl GspRuntimeSession {
         .map_err(|_| NvStatus::INVALID_DATA)?;
         let (bl_img, bl_code_off, bl_data_off, bl_manifest_off) =
             parse_riscv_bootloader(bl_buf.as_slice()).map_err(|_| NvStatus::INVALID_DATA)?;
+        let loader = wpr::Bootloader {
+            bytes: u32::try_from(bl_img.len()).map_err(|_| NvStatus::INVALID_DATA)?,
+            code: bl_code_off,
+            data: bl_data_off,
+            manifest: bl_manifest_off,
+        };
         let fmc = fsp::parse_fmc(fmc_buf.as_slice()).map_err(|_| NvStatus::INVALID_DATA)?;
 
         klog::record(
@@ -1017,22 +1018,16 @@ impl GspRuntimeSession {
         // (`RMARGS + 0x98/+0xa0`, matching `621.01` `0x1401b1335`, released after successful binding).
         let (ucodes_radix3_addr, ucodes_size) = self.stage_ucodes_radix3();
 
-        let real_fb_size = if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
-            u64::from(usable_fb_mb) << 20
-        } else {
-            bar1_info.size.max(0x1_0000_0000)
-        };
+        let mut policy = wpr::WprConfig::default();
         let (wpr_meta_addr, libos_pa) = self.stage_libos_and_wpr_meta(
             img.fw_image.len() as u64,
             radix3_addr,
             bl_dma_addr,
-            bl_alloc_len as u64,
-            bl_code_off,
-            bl_data_off,
-            bl_manifest_off,
+            loader,
             sig_addr,
             sig_len,
-            real_fb_size,
+            bar0,
+            &mut policy,
             ucodes_radix3_addr,
             ucodes_size,
         )?;
@@ -1130,13 +1125,11 @@ impl GspRuntimeSession {
         fw_image_len: u64,
         radix3_addr: u64,
         bl_dma_addr: u64,
-        bl_alloc_len: u64,
-        bl_code_off: u32,
-        bl_data_off: u32,
-        bl_manifest_off: u32,
+        loader: wpr::Bootloader,
         sig_addr: u64,
         sig_len: u64,
-        real_fb_size: u64,
+        bar0: &MappedBar0,
+        policy: &mut wpr::WprConfig,
         ucodes_radix3_addr: u64,
         ucodes_size: u64,
     ) -> Result<(u64, u64), NvStatus> {
@@ -1283,38 +1276,25 @@ impl GspRuntimeSession {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
 
-        // 7. Build & stage `GspFwWprMeta` (256 B) for GB202 (`init_wpr_meta_gh100`),
-        // matching live-captured `621.01` RTX 5090 GSP-RM values (`nonWprHeap = 0x01350000`,
-        // `gspFwHeap = 0x03200000`, `pmuReserved = 0x00900000`, `WPR2_LO = 0x07f11200`).
-        let _ = real_fb_size;
-        let wpr_heap_size: u64 = GB20X_WPR_HEAP_SIZE;
-        let non_wpr_heap_size: u64 = GB20X_NON_WPR_HEAP_SIZE;
-        klog::record(
-            b"GspBlOff",
-            u64::from(bl_code_off),
-            u64::from(bl_data_off),
-            u64::from(bl_manifest_off),
-            bl_alloc_len,
-        );
-        let wpr_meta = init_wpr_meta_gh100(&Gh100WprInputs {
-            pmu_reserved_size: GB20X_PMU_RESERVED as u32,
-            sysmem_addr_of_radix3_elf: radix3_addr,
-            size_of_radix3_elf: fw_image_len,
-            sysmem_addr_of_bootloader: bl_dma_addr,
-            size_of_bootloader: bl_alloc_len,
-            bootloader_code_offset: u64::from(bl_code_off),
-            bootloader_data_offset: u64::from(bl_data_off),
-            bootloader_manifest_offset: u64::from(bl_manifest_off),
-            sysmem_addr_of_signature: sig_addr,
-            size_of_signature: sig_len,
-            non_wpr_heap_size,
-            gsp_fw_heap_size: wpr_heap_size,
-            frts_size: u64::from(FRTS_BYTES),
-            vf_partition_count: 0,
-            sysmem_addr_of_crash_report: crash_pa,
-            size_of_crash_report: GSP_PAGE as u32,
-            sriov_enabled: false,
-        });
+        // S+7E8, 140957F20. Publish the image length, not the page
+        // allocation size. Query usable framebuffer only on demand.
+        let mut wpr_meta = GspFwWprMeta::zeroed();
+        if let Err(status) = policy.populate(
+            &mut wpr_meta,
+            true,
+            Some(loader),
+            fw_image_len,
+            &mut wpr::MappedSources {
+                bootloader: bl_dma_addr,
+                radix3: radix3_addr,
+                signature: Some((sig_addr, sig_len)),
+                framebuffer_bytes: || u64::from(bar0.read32(wpr::USABLE_FB_MIB)) << 20,
+                crash_report: Some((crash_pa, GSP_PAGE as u32)),
+            },
+        ) {
+            self.release_dma();
+            return Err(status);
+        }
         self.wpr_meta_dma =
             unsafe { DmaAllocation::alloc_coherent(GSP_PAGE as usize, DEFAULT_DMA_MAX_PHYS) };
         let Some(wpr_meta_addr) = self.wpr_meta_dma.as_mut().and_then(|d| {
