@@ -4,6 +4,23 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2471 verification · 2026-12-17 UTC
+
+Validated RM, allocation, envelope and recovery source 3dcf212aeeda7f9e0f7cb72894f5c5d9259cab39. Package revision 19bbe468bc513331fcd759d36cec7a07a0ab686b. Stock 32.0.16.2101 running from boot 20261216-204247 with default hardware scheduling, SYS SHA-256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Signed fallback 2470 from 1698f23681361e1ec099e2813536067ba80aef4f, SYS EA30F6F02E1C21DEE60411051541DD897E83183AD09328D899F5BA56C0BB7046. No stock scheduling override.
+
+| Signed candidate 20.0.16.2471 | SHA-256 |
+|---|---|
+| SYS | 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB |
+| CAT | BF93D173FFE50B6974868AEB6E1FB8AD3A209F9A479503CC42B1BA00194385B6 |
+| INF | 2B3ADC66C9847E98246EB6082345D7C18B2409414AB922E53FEB0662E7BA3A24 |
+
+- Retain VFIO RTX 5090, MTT 1920×1080, unlocked console and disabled, stopped Audiosrv. Guard image hash, boot, compositor, display, events and dumps. Keep the host running. Use guarded SetupAPI selection (105 s) and normal guest boot (120 s). No forced PCI resets.
+- On stock and 2471, compare KMT and indexed segment responses (120 s and 20 s), repeat mask, aperture, NVDX and paired live DxgKrnl direct/copy workload (45 s), read back 16 new 8 MiB heaps (30 s), exercise four compute/draw routes (45 s), pixel check (15 s). Record differences and aggregate coverage. On recognizable custom R620 rings compare the real direct/copy exchange with the offline role model (45 s).
+- Replay the two live stock comparisons. Use SHA-256 9277E62AEF9B716A5A1831ECC232C9A32612DC8104996E195A7FC7EF51D46BFA for four implicit VA and four DMA controls. Use BC5AF40FD1A4224986F8DE8D04359EBE65DABAFA699E68AB5CAC7A5EA8DC5475 from c7d85ac for recovery queries, seven VA allocations, fourteen controls, frees and client teardown. Limit each to 20 s. Expect precisely four 30h header sizes for the four successful 0100002bh calls. No induced timeout or reset.
+- Stop for investigation on failures, timeouts, dump, watchdog or compositor alerts. Keep games separate from these controls. Test timing and in-world image capture only after the controls pass.
+
+---
+
 ## Matched recovery query and allocation headers · 2026-12-17 UTC
 
 Validated source 39a238c61666cc410fd8c64ec015fa490b996f98. On the existing stock VFIO boot 20261216-204247 with NVIDIA 32.0.16.2101, SHA-256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, keep MTT 1920×1080, unlocked console and Audiosrv disabled and stopped. No driver switch. Last verified rollback 20.0.16.2470.
