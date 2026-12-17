@@ -2,6 +2,8 @@
 //! Private offsets include the 16-byte NVDA header. All writes target
 //! the original buffers so status and partial mutations remain distinct.
 
+pub mod layout;
+
 use crate::wddm_state::{standard_surface, AllocationInput};
 use nv_win_abi::NtStatus;
 

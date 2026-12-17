@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 13:28 UTC · W04 surface controls and W02 launch review
+
+Current base dda05f0. This change adds the isolated 621.01 RM surface query and ownership of the 20800A1Ch record in surface::layout. See parity.md §8. Guest Codex with REA verified the selected class and boundaries. Synthetic stock replays matched Rust for 16,000 normalization and 16,000 alignment trials, 4,096 injected controls and 22,000 full 56-byte payloads using the selected single-GPU kind service. Windows validation passed all six gates with maximum frame 952 bytes and the prior LNK4216 warning. Five new tests and 138 Windows and host release callback tests passed. No new hardware boot.
+
+Next W02 task is to replay the changing mailbox, scratch and ACTIVE sequence through 140956fa0 and identify the GB202 dependency, timeout and OS-word suppliers. Then address retry, DMA quiescence and the unresolved 2472 recovery failure before a new bounded VFIO run. Do not infer quiescence from a poll or retry predicate. W04 still needs the internal RM pair and real configuration, context flags, workspace ownership, placement and provider wiring. No new core function is a live completion claim. Continue auditing all parity rows and retain the existing physical-test precautions and game criteria. Only use Eric's interactive session for game measurements.
+
+---
+
 ## 2026-12-17 12:56 UTC · WDDM allocation references and ordinary bindings
 
 Parent ed2086b0c3a33695f748ba0125f197582b32e237. See parity.md §8 for exact limits. VidMm Open now resolves the OS ID through the size/version-checked Acquire/Release pair. Each device opening retains its backing until Close or device sweep. Allocations own metadata and usage hints. Describe and Open consume the saved surface. Stock emulation with mock providers matched 1,320 batch sequences, 2,048 writer pairs and 19,446 format/Describe cases. Host and guest passed 138 callback tests and guest validation passed 6/6 with largest stack 952 bytes. These are offline results. No new installation or hardware run.
