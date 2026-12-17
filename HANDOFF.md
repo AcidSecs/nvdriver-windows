@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · PCI identity, boot probe and firmware policy
+
+On top of 0292054. The 621.01 policy and boot descriptor are separate samples. PciIdentity uses header +2 and +2E. The ordinary constructor now samples offset 4 and conditional 8F020h and retains the probe. The current live GSP entry still uses family dispatch pending file owners, platform evidence and local RM dispatch. Do not substitute a skipped client call for successful initialization. See parity.md §8 for the 38,144 synthetic comparisons, 162 callbacks per platform and 6/6 validation. Next verify driver-relative primary, raw ucode and log acquisition, then 14011FCD0 and second-stage child bring-up. Continue the 2472 pre-workload TDR investigation before hardware testing. No driver reload or hardware result at this checkpoint.
+
+---
+
 ## 2026-12-17 · terminal startup failure and reset removal
 
 Removed unsupported automatic PCI resets, BAR1 test write and forced mode change. The Blackwell2 live boot path no longer publishes after a failed attempt. Verified both primary and alternate status paths and the marked-object exception in synthetic replay. 162 miniport tests on each host, Windows 6/6, largest stack 952, existing LNK4216. No deployment.

@@ -2159,10 +2159,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let location = ctx.pci_snapshot.location();
     ctx.rm_server
         .set_gpu_id(ctx.pci_snapshot.gpu_id(bar0.physical_address));
-    let identity = match ctx
-        .adapter
-        .start_with_bars_mmio(bar0, bar1, bar2, &ctx.bar0_map)
-    {
+    let identity = match ctx.adapter.start_with_pci(
+        bar0,
+        bar1,
+        bar2,
+        &ctx.bar0_map,
+        Some(&ctx.pci_snapshot.config),
+    ) {
         Ok(id) => id,
         Err(nv_err) => {
             klog::record(b"ProbeErr", u64::from(nv_err.0), 0, 0, 0);

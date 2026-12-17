@@ -15,8 +15,11 @@ pub enum Route {
     PreGsp,
     /// Dual-capable Turing/Ampere/Ada GPUs (GSP-RM preferred).
     BothGsp,
-    /// GSP-RM mandatory (Hopper, Blackwell, Rubin).
+    /// GSP-RM required by the current catalog.
     GspOnly,
+    /// Client role depends on firmware preparation and function mode.
+    /// See gpu::startup. This does not describe physical firmware usage.
+    FirmwarePolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,49 +451,49 @@ pub const PRODUCTS: &[Product] = &[
         0x2b85,
         "NVIDIA GeForce RTX 5090",
         ArchFamily::Blackwell2,
-        Route::GspOnly,
+        Route::FirmwarePolicy,
     ),
     p(
         0x2b87,
         "NVIDIA GeForce RTX 5090 D",
         ArchFamily::Blackwell2,
-        Route::GspOnly,
+        Route::FirmwarePolicy,
     ),
     p(
         0x2bb1,
         "NVIDIA RTX PRO 6000 Blackwell",
         ArchFamily::Blackwell2,
-        Route::GspOnly,
+        Route::FirmwarePolicy,
     ),
     p(
         0x2c02,
         "NVIDIA GeForce RTX 5080",
         ArchFamily::Blackwell2,
-        Route::GspOnly,
+        Route::FirmwarePolicy,
     ),
     p(
         0x2c05,
         "NVIDIA GeForce RTX 5070 Ti",
         ArchFamily::Blackwell2,
-        Route::GspOnly,
+        Route::FirmwarePolicy,
     ),
     p(
         0x2f04,
         "NVIDIA GeForce RTX 5070",
         ArchFamily::Blackwell2,
-        Route::GspOnly,
+        Route::FirmwarePolicy,
     ),
     p(
         0x2d04,
         "NVIDIA GeForce RTX 5060 Ti",
         ArchFamily::Blackwell2,
-        Route::GspOnly,
+        Route::FirmwarePolicy,
     ),
     p(
         0x2d05,
         "NVIDIA GeForce RTX 5060",
         ArchFamily::Blackwell2,
-        Route::GspOnly,
+        Route::FirmwarePolicy,
     ),
     // --- Rubin (GR100) ---
     p(
@@ -625,7 +628,7 @@ mod tests {
         let rtx5090 = admit_pci_device(0x10de, 0x2b85).expect("RTX 5090 must be admitted");
         assert_eq!(rtx5090.name, "NVIDIA GeForce RTX 5090");
         assert_eq!(rtx5090.family, ArchFamily::Blackwell2);
-        assert_eq!(rtx5090.route, Route::GspOnly);
+        assert_eq!(rtx5090.route, Route::FirmwarePolicy);
 
         // Full generation sweep: Maxwell 1 -> Rubin + CMP unlock
         for (dev, expected_family, expected_route) in [
@@ -638,7 +641,7 @@ mod tests {
             (0x2684, ArchFamily::Ada, Route::BothGsp),
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
-            (0x2b85, ArchFamily::Blackwell2, Route::GspOnly),
+            (0x2b85, ArchFamily::Blackwell2, Route::FirmwarePolicy),
             (0x3000, ArchFamily::Rubin, Route::GspOnly),
             (0x1db8, ArchFamily::Volta, Route::PreGsp), // CMP 100-210 unlocked
             (0x20b9, ArchFamily::Ampere, Route::BothGsp), // CMP 170HX unlocked
