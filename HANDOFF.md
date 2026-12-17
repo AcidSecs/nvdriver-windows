@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## C09b and C10a · 2026-12-17 UTC
+
+Staged clean-room VidMm and RM core implementation of stock geometry, per-process VA reservations, banked root binding, directory writes, failure semantics, reuse and NotifyEviction withdrawal. Windows 6/6, largest frame 952, 99 callbacks and 11 new tests in addition to existing coverage. Synthetic stock replay matched 2,880 geometry states, 3,072 root sequences and 4,054 reservation/provider states. Details and PE addresses are in parity.md §8. Production still advertises CPU paging. Do not switch to three levels until the actual GPU update method, mappings, per-process RM hierarchy and channels are operational together.
+
+Next follow S06 device/process ownership, 14191f300 and 141926d00, 1419a29f0 upper-level and 14199dc30 leaf updates, including the true PTE encoders and private VA bounds returned by Windows. Then qualify recovery and hardware separately. No guest GPU test after 2472. Do not hot-rebind after the unclean incident. Current guest CPUID exposes Microsoft Hv and KVM in successive slots. The 621.01 platform classifier selects KVM. Role state on the GPU is a separate dependency.
+
+---
+
 ## GSP flat controls and transport · 2026-12-17 UTC
 
 Based on d6a496fb1390b4a7652437b9c537ce7cb2d13e05. Both hosts 99/99 callbacks, Windows 6/6, maximum stack frame 952 bytes. See parity.md §8 for the initial ten miniport and three core queue regressions, plus independent instruction replays. The command cursor and the RPC sequence obey different failure rules. The core and miniport now distinguish partial replies, transport and method failures, return bits and matching continuations. The nominal plaintext payload limit is 65,480 bytes.

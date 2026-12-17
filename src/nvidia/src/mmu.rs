@@ -3,6 +3,10 @@
 //!
 //! Ported from `nvdriver/src/nvidia/src/mmu.rs`.
 
+pub mod process;
+pub mod root;
+pub mod wddm;
+
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
 
