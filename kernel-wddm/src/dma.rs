@@ -5,6 +5,8 @@
 //! `621.47` `nvlddmkm.sys`). Must be called at `IRQL <= APC_LEVEL` (alloc) /
 //! `IRQL <= DISPATCH_LEVEL` (free).
 
+pub mod policy;
+
 use crate::nt::{
     MmAllocateContiguousMemorySpecifyCache, MmFreeContiguousMemorySpecifyCache,
     MmGetPhysicalAddress, MM_CACHED, MM_NON_CACHED, MM_WRITE_COMBINED,

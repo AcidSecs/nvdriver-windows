@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · Windows allocation policy, 2026-12-17
+
+The previous stage builder is d50f705. The next change adds a tested policy in kernel-wddm/src/dma/policy.rs. Five regressions and 10,652 offline stock cases pass, 144 release callbacks on both hosts, validate_all.ps1 6/6 with maximum frame 952 and existing LNK4216. No hardware run. Last real custom image remains 2472 with 141/116 under investigation. Keep the guest on its current binding. Do not infer that routing rules establish firmware startup, rendering or recovery.
+
+Continue from parity.md §8. Wire the settings and negotiated provider into a checked Windows scatter allocator with exact width, ADL and MDL interpretation, lifetimes and failure ordering. Map kernel physical objects once. Check every bound and callback version and never fall back from refused tracking. Then use real backing with the common firmware, queue, timeout and transport producers. Continue recovery, paging, traffic comparison and the complete sweep concurrently. Before a bounded hardware attempt record exact commit, package and recovery plan here and pass the full gates. Use Eric's interactive guest session for games.
+
+---
+
 ## 2026-12-17 14:59 UTC · W02 scatter-capable firmware staging core
 
 Base 12b5eba. 1401B5760, 1401B4FC0 and 1401B7244 modeled in gsp_boot/radix.rs. The allocation owner must unmap before dropping, and retain the timeout backing until after its root is gone. New builder tests pass, including 873 offline comparisons with injected pages and failures. The remaining 44 null-output probes have no matching Rust input because the Rust call returns an owned buffer. Windows validation 6/6, 139 release callback tests on Windows and Linux. No deployment.
