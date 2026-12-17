@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Verified signed 2468 · 2026-12-17 UTC
+
+[Driver](https://github.com/nvdriver/nvdriver-windows/commit/8e8f5ca53b7b6fd5daa81f46bea55146aa44d88a) and packaging d71ebeeea667c399c3c0a6ff8c48ab442c42608b, installed SYS 902217CEFFBD6B9A24141AB786230BCED9933C12CD9ADD80B6CD332C0872DE9B. At observation the checkout was 3093b9e743cb6a0c781af2b52726cb849f47da08. Stock boot 20261216-184613 and custom boot 20261216-190136. RTX 5090 passed through to Windows, MTT 1080p, audio stopped/disabled. No new watchdog, WHEA or display failures observed. 2467 remains available for rollback.
+
+See [the 2468 evidence](parity.md#signed-2468--boot-20261216-190136-guest-time). All tested pixel and heap readbacks matched, the new DxgKrnl comparison isolated 159 differing histogram buckets, and the firmware observer paired 73/73 port replies with no cursor loss. Stock firmware traffic is still unavailable. The four raw offsets that stopped differing were clocks. No performance result was collected. Continue with the differing DMA sizes, RM action 12h, placement provider, opening lifetime and R620 queue arithmetic. A successful readback does not prove any unobserved state transition.
+
+---
+
 ## Before the 621.01 to 2468 switch · 2026-12-17 UTC
 
 Stock controls on 20261216-184613 passed the readback checks and the repeat of the DxgKrnl histogram. One unmatched context end in both repeats remains an attribution gap. The observer recovered all 141 allocation lifetimes and all six queue submissions and progress events. No GSP pair was exposed to the existing observer. The code and signed SYS for the planned switch are unchanged from d71ebeeea667c399c3c0a6ff8c48ab442c42608b. The remaining tests follow the two plans below, including reference data held in memory during the normal restart. Keep 2467 for rollback. Distinguish the on-disk staged SYS from subsequent unsigned validation builds.
