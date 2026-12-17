@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## VFIO comparison of signed 2468 and NVIDIA 621.01 · 2026-12-17 UTC
+
+Driver source `8e8f5ca53b7b6fd5daa81f46bea55146aa44d88a`, INF and validated checkout `d71ebeeea667c399c3c0a6ff8c48ab442c42608b`. Offline 6/6 passed before signing, including 15 miniport tests. The following is a test plan. Record outcomes separately.
+
+| Package | SYS SHA-256 |
+|---|---|
+| Last known healthy 20.0.16.2467, source 87b0d5c2f1aa2bb060c30740a173f93bfe40c58d | EBFC3B84573C348A78C5C23EC8ABAD8C1C1AFC973F81AAD518D46CCCE6BDB085 |
+| NVIDIA 32.0.16.2101 | 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 |
+| Signed 20.0.16.2468 | 902217CEFFBD6B9A24141AB786230BCED9933C12CD9ADD80B6CD332C0872DE9B |
+
+2468 catalog AABEBBE4CB5B9984C7194E8AF37E10AA5BD33F25DDD053A9E162ECC0DF3BA94E, INF AF802A2CF7BD11EA505AE956E245A595619BBFA3163B9F65E5B945CC94DFBE6C. Catalog verification passed.
+
+1. Check active hash, kernel alerts and dump history starting at 2467 boot. On the Windows guest only, perform a guarded SetupAPI bind to 621.01, normal restart and health check. After stock controls, repeat this procedure for 2468. Bind limit 105 s, guest boot limit 120 s. No forced resets. Keep Audiosrv stopped and disabled. Check RTX 5090, MTT 1920×1080, unlocked session and signature before workload.
+2. On **each** boot run the same bounded controls. Compare the live KMT adapter response to the independent Rust model (120 s). Check 16 fresh 8 MiB default heaps and deterministic round trips (30 s, counts only). Check 16 frames each for direct or separate compute with RGBA8 or RGBA16F, GPU waits, draw and readback (45 s). Require zero mismatches. Run 64×64 partial clear, direct signal, copy wait and readback (15 s). Verify 4096 pixels. Observe only identified GSP shared queues with a read-only, bounded observer (45 s), retaining differences and counts. Missing coverage stays explicit.
+3. Stop the affected experiment on a timeout, hang, TDR, dump, unexpected output or health error. Investigate before retry. Inspect root sizing and binding log records on the new miniport. This is a correctness test, separate from the uncapped games.
+
+---
+
 ## Offline callback contracts and root page table arithmetic · 2026-12-17 UTC
 
 Base `60999a7b91e63b30604db6ada2fbb8e8ceeead14`. The last live package remains 2467. No driver was installed for these tests. Keep Audiosrv stopped and disabled. Before changing the live configuration, record the validated revision, package hashes and bounded VM test here.

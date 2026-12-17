@@ -1783,3 +1783,9 @@ Sections 1–7 preserve the 2467 comparison. Entries here track changes and test
 | 198 | WDK x64 tail, missing list, unsupported index and missing or wrong-size private storage. Preflight protects against publishing a partial array. Flag bit 0 gates serialization. | Translation, valid openings, precise per-item failure order, rollback, private-data provenance and close. |
 
 All results here are offline. The VM still runs 2467. These checks do not establish valid-path parity or approve a hardware switch.
+
+### 098 / C04 · placement modes and destructor order
+
+**[D]** Every successful return examined from `1418d00a0` passes the +1b0 size update. Later checks may still reject the allocation. Placement uses the requested layout and the service at `1419631f0`, conditional padding and alignment, and a further transform at `1418cc030`. Mode selection can promote ordinary 4 KiB rounding to device granularity or 2 MiB. Pitch may be rounded to 512 before a narrow product. These transformations distinguish the requested, layout and placement sizes. The unconditional 4 KiB default in 2467 misses the dependencies. Track case selection through the calls before implementing the placement engine.
+
+**[D]** Queue teardown `14190c700` releases the nonzero manager ID via +20, conditionally visits the collection at +4310, calls `140e10c90` then `140df6840` and finally destroys the base. Underlying cleanup in `14190d600` and auxiliary unregistration in `140e12670` are separate. `140e111b0` may set up a 1000h-byte area with capacity 255 and a 40h registration. Class 1dh has an explicit entry on setup but requires further checking in cleanup. The actual manager uses a four-byte candidate supplied by `14193dff0`. Check slot return, both unlink helpers and provider before implementing queue teardown.
