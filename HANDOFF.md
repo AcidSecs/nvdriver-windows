@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Stock diagnostic and paired identity plan · 2026-12-17 UTC
+
+Continue from f6e8c410f98e315ab5bbfaeeef3850f57c46e3ee with signed stock 32.0.16.2101 on boot 20261216-224355. Image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. HAGS enabled. No new health alerts. All 40 root identity checks completed, 18 diverged from the 2471 core. Memory, precision, async and graphics checks passed. Fresh Cyberpunk timing spread 20.812% requires a complete repeat. DRS dry run passed without a saved change.
+
+In addition to the plan immediately below, use isolated client probe SHA-256 84CBF7A76AFA273A75CDF44504BF8823B27F5AEBE62422262765BD98D41E5DD9. Bound each run to 20 seconds with the same pre/post checks. Compare one NVDX reply with ordinary subdevice 2080014ah and root 275h replies at flags 0–3 and four input fills. Allocate only a root, device and subdevice. Free the root on completion or early failure. Log lengths, offsets, validity, equality and statuses only. No raw UUID. Stop on a failed transfer or unexpected status, analyze before retrying. Test stock and the approved signed 2472 separately. Recheck all catalog members, git state and six gates before changing drivers. Retry the three-run game series without REA or telemetry alongside timing. Keep the VSync override scoped to the reversible test and verify the saved state after restoration.
+
+---
+
 ## NVAPI packaging and matched controls · 2026-12-17 UTC
 
 Source and package a9100c84149177519d35199753a4b59802ee16fe. All six validation gates passed, followed by a clean-tree rerun. Windows verified the five file hashes through the signed catalog. Build 2472 deliberately uses the same kernel binary as 2471. Its package resolves the local companion lookup seen in the 2471 CDB trace. Live verification pending.

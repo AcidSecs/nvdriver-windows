@@ -119,3 +119,7 @@ Recorded a correctness baseline following RM, mapping and recovery changes on 3d
 ## 2026-12-17 · Togges on MTT
 
 Two triplets on signed 2471 gave 60.123 and 59.932 FPS versus 61.671 on 2458. The second spread of 3.29% overlaps the historical difference. The slowest 1% is more variable. Investigate the outliers and hardware state. No optimization accepted.
+
+## 2026-12-17 · Fresh 621.01 Cyberpunk control, repeat required
+
+Same physical 5090, virtual MTT 1920×1080, 2.51 High. Three clean benchmark runs returned 54.155, 67.435 and 63.805 FPS with 3,479, 4,332 and 4,099 frames. Median 63.805 and median 1% low 50.787. The 20.812% spread exceeds the 10% harness limit. Exclude this series from speedup claims. The host was also busy during parts of the test. All 58 comparable fields matched. Run two persisted an FSR2 list index change with identical value. A one-line diff and exact input restoration preceded run three. Separate instrumentation verified interval zero and changing clocks and power, documented in [parity.md](../parity.md). No optimization applied.
