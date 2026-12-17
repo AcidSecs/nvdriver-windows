@@ -333,6 +333,7 @@ pub struct WddmAdapterContext {
     lanes: [SchedulerLane; GP_LANES],
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
+    device_group: rm_pool::DeviceGroup,
     pub wddm_state: WddmState,
     pub display: DisplayEngine,
 }
@@ -1902,6 +1903,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
     let ctx = raw.cast::<WddmAdapterContext>();
     unsafe {
         core::ptr::write_bytes(ctx, 0, 1);
+        (&raw mut (*ctx).device_group).write(rm_pool::DeviceGroup::default());
         let c = &mut *ctx;
         c.physical_device_object = physical_device_object;
         c.pci_bus = Some(bus);
@@ -1988,6 +1990,10 @@ unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
 /// 141938158 -> 141937530. PASSIVE_LEVEL after users have stopped,
 /// including unwind of partial StartDevice initialization.
 unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
+    // 1400F6871/6886 and 1400F53FB/5402 withdraw the object before
+    // releasing the group. Registration retirement is a later stage.
+    ctx.rm_server.detach_gpu();
+    ctx.device_group.end(&mut ctx.rm_server);
     unsafe {
         ctx.resources.release();
         ctx.bar0_map.unmap();
@@ -2028,7 +2034,6 @@ unsafe fn start_gsp(
             0,
         );
         ctx.access.unbind();
-        ctx.rm_server.detach_gpu();
         ctx.adapter.stop();
         // Never reclaim memory still exposed to the device here. The
         // session survives the failed start and owns any outstanding DMA.
@@ -2167,6 +2172,14 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         unsafe { release_device_info(ctx) };
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
+    let instance = match ctx.device_group.begin(&mut ctx.rm_server) {
+        Ok(instance) => instance,
+        Err(cause) => {
+            klog::record(b"GroupFail", u64::from(cause.0), 0, 0, 0);
+            unsafe { release_device_info(ctx) };
+            return NtStatus::INSUFFICIENT_RESOURCES.raw();
+        }
+    };
     let identity = match ctx.adapter.start_with_pci(
         bar0,
         bar1,
@@ -2194,7 +2207,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     // The host RM is attached to this adapter after PCI and BAR admission.
     // As at 1400f6b69, this is independent of subsequent GSP startup.
-    ctx.rm_server.attach_gpu();
+    ctx.rm_server.attach_instance(instance);
     klog::record(
         b"ProbeOK",
         u64::from(identity.boot0),
@@ -2310,11 +2323,11 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     if !ctx.gsp_session.is_null() {
         unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
     }
-    ctx.rm_server.unregister_gpu();
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
     unsafe { release_device_info(ctx) };
+    ctx.rm_server.unregister_gpu();
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
 }
@@ -2341,6 +2354,7 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     unsafe { allocation::drain(ctx) };
     ctx.adapter.remove();
     unsafe { release_device_info(ctx) };
+    ctx.rm_server.unregister_gpu();
     drop(ctx.pci_bus.take());
     unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
     if LIVE_ADAPTER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {

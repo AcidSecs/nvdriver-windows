@@ -241,6 +241,7 @@ fn instance_and_published_status_are_independent_and_the_first_vacancy_keeps_its
     assert_eq!(server.register_gpu(key, 0x4000), Err(NvStatus(0x17)));
     let mut ids = [0u8; 128];
     let mut info = [0u8; 32];
+    assert_eq!(server.device_groups_mut().observe(0, 1), NvStatus::OK);
     server.attach_gpu();
     assert_eq!(wire(&mut server, 0x201, &mut ids), NvStatus::OK);
     assert_eq!(&ids[..4], &[0; 4]);

@@ -8,6 +8,7 @@ mod allocation_tests;
 mod capabilities;
 mod classes;
 mod dma;
+pub mod groups;
 mod identity;
 pub use identity::ControlStorage;
 mod packet;
@@ -215,8 +216,25 @@ impl RmServer {
         Ok(())
     }
 
+    pub fn device_groups(&self) -> &groups::DeviceGroups {
+        &self.registration.groups
+    }
+    pub fn device_groups_mut(&mut self) -> &mut groups::DeviceGroups {
+        &mut self.registration.groups
+    }
+
+    /// Bind an object independently of the membership table and status
+    /// record. The association is retried if the group arrives later.
+    pub fn attach_instance(&mut self, instance: u32) {
+        self.registration.attach(instance);
+    }
+
+    pub fn set_gpu_properties(&mut self, properties: groups::GpuProperties) {
+        self.registration.properties = properties;
+    }
+
     pub fn attach_gpu(&mut self) {
-        self.registration.attach();
+        self.attach_instance(0);
     }
 
     pub fn detach_gpu(&mut self) {

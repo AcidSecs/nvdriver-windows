@@ -22,6 +22,7 @@ fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
                     (&raw mut (*p).bar0_map).write(MappedBar0::unmapped());
                     (&raw mut (*p).adapter).write(GpuAdapter::new_added());
                     (&raw mut (*p).rm_server).write(RmServer::new());
+                    (&raw mut (*p).device_group).write(rm_pool::DeviceGroup::default());
                     (&raw mut (*p).wddm_state).write(WddmState::new());
                     (&raw mut (*p).display).write(DisplayEngine::new());
                     storage.assume_init()
@@ -4117,6 +4118,61 @@ fn id_list_controls_retain_inputs_and_release_temporary_storage() {
                     },
                 );
             }
+        }
+    });
+}
+
+#[test]
+fn device_group_lifetime_on_probe_and_firmware_failures() {
+    use nv_win_abi::NvStatus;
+    with_adapter(|ctx| {
+        let initial = crate::host::pool_balance();
+        rm_pool::initialize(&mut ctx.rm_server);
+        ctx.rm_server.register_gpu(0x600, 0).unwrap();
+        crate::host::fail_next_allocation();
+        assert_eq!(
+            ctx.device_group.begin(&mut ctx.rm_server),
+            Err(NvStatus(0x51))
+        );
+        assert_eq!(ctx.rm_server.device_groups().active(), 0);
+        assert_eq!(crate::host::pool_balance(), initial);
+        for path in 0..3 {
+            let i = ctx.device_group.begin(&mut ctx.rm_server).unwrap();
+            assert_eq!(i, 0);
+            assert_eq!(crate::host::pool_balance(), initial + 1);
+            assert_eq!(ctx.rm_server.device_groups().active(), 1);
+            assert_eq!(ctx.rm_server.device_groups().membership(i), Some(1));
+            assert_eq!(
+                ctx.device_group.begin(&mut ctx.rm_server),
+                Err(NvStatus::STATE_IN_USE)
+            );
+            if path == 0 {
+                unsafe { release_device_info(ctx) };
+            } else {
+                ctx.rm_server.attach_instance(i);
+                if path == 1 {
+                    assert_eq!(
+                        unsafe { start_gsp(ctx, |_, _| panic!("missing session")) },
+                        Err(NtStatus::INSUFFICIENT_RESOURCES)
+                    );
+                } else {
+                    ctx.rm_server.complete_gpu_init(NvStatus::OK, [4; 16]);
+                    assert_eq!(
+                        unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) },
+                        NtStatus::SUCCESS.raw()
+                    );
+                }
+            }
+            assert_eq!(
+                ctx.rm_server.gpu_id(),
+                if path == 2 { u32::MAX } else { 0x600 }
+            );
+            assert_eq!(ctx.rm_server.device_groups().count(), 0);
+            assert_eq!(ctx.rm_server.device_groups().membership(i), Some(0));
+            assert_eq!(ctx.rm_server.device_groups().active(), 0);
+            assert_eq!(crate::host::pool_balance(), initial);
+            unsafe { release_device_info(ctx) };
+            assert_eq!(crate::host::pool_balance(), initial);
         }
     });
 }

@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Identity / W02 · physical instance versus device membership
+
+Based on d1f8eae. The active-device mask now comes from device membership. The Windows path keeps an E0h nonpaged owner across probe, attachment and release, and withdraws it on early failure. With an allocation failure the port propagates 51h without publishing. See parity §8 for the deliberate safety difference. Synthetic 8,960 five-query snapshots and 8,192 paired ID-information replies match stock. P504 still matches. 171 release miniport tests on the host and guest. Six Windows validation gates passed. No hardware run.
+
+Next resolve real client and GPU activity providers for 202h/205h, role-dependent child enablement and class publication from the verified per-adapter inventory. Current single-board inputs are from the previous measurement, not proof of the live transient flags. Linked groups remain open. Continue investigating the 2472 timeout and firmware ownership before binding a new kernel package.
+
+---
+
 ## Identity / S06 · wire queries and WDDM registration
 
 Based on 815c309. The miniport uses the full PCI key, separates instance ownership from manager readiness and routes both GID consumers and the adapter-private query to the negotiated client UUID. A partial response cannot publish. Controls 215h, 216h and 289h validate ordinary IDs against the appropriate owner using nonpaged snapshots. Host and Windows release callbacks 170/170, guest validation 6/6, largest frame 952. Synthetic identity matrices match 24,192 stage samples, 252 manager replies, 2,880 UUID replies and 6,120 list validations. Independent tests cover malformed replies and pool balance. No live run.

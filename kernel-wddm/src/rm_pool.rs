@@ -69,3 +69,64 @@ pub(crate) fn initialize(server: &mut RmServer) {
     server.init_zeroed();
     server.set_control_storage(control_storage);
 }
+
+/// 1400F5E1B and 141757420. Keep the device group alive independently
+/// of the physical object, including the interval before BAR probing.
+#[derive(Default)]
+pub(crate) struct DeviceGroup {
+    slot: u32,
+    storage: Option<Buffer>,
+}
+
+impl DeviceGroup {
+    // One physical GPU per WDDM adapter. A new owner has no other object
+    // in the physical instance table. Construction precedes publication.
+    pub(crate) fn begin(&mut self, server: &mut RmServer) -> Result<u32, NvStatus> {
+        if self.storage.is_some() {
+            return Err(NvStatus::STATE_IN_USE);
+        }
+        let mut physical = 0;
+        let occupied = if server.device_groups().instance() < 32 {
+            1u32 << server.device_groups().instance()
+        } else {
+            0
+        };
+        let status =
+            nv_win_core::rmapi::groups::DeviceGroups::select_instance(occupied, &mut physical);
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let status = server.device_groups_mut().create_singleton(
+            physical,
+            &mut self.slot,
+            |_, membership| {
+                let mut group = Buffer::nonpaged(0xe0).ok_or(NvStatus(0x51))?;
+                // 140184104. No external object addresses or vtables in the Rust owner.
+                group.as_mut()[0x50..0x54].copy_from_slice(&membership.to_le_bytes());
+                self.storage = Some(group);
+                Ok(())
+            },
+        );
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let group = self
+            .storage
+            .as_ref()
+            .ok_or(NvStatus::OBJECT_NOT_FOUND)?
+            .as_ref();
+        let mask = u32::from_le_bytes([group[0x50], group[0x51], group[0x52], group[0x53]]);
+        if server.device_groups().mask(self.slot) != Some(mask) {
+            self.end(server);
+            return Err(NvStatus(0x25));
+        }
+        Ok(mask.trailing_zeros())
+    }
+
+    pub(crate) fn end(&mut self, server: &mut RmServer) {
+        if let Some(storage) = self.storage.take() {
+            let _ = server.device_groups_mut().release_singleton(self.slot);
+            drop(storage);
+        }
+    }
+}

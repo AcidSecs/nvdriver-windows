@@ -2,6 +2,7 @@
 //! adapter. Separate registration (including the full PCI key), completion of
 //! initialization and eligibility for attached-device lookups.
 use super::controls::cmd::*;
+use super::groups::{DeviceGroups, GpuProperties, NO_DEVICE};
 use nv_win_abi::NvStatus;
 
 /// Synchronous, unique temporary storage. Windows lends a nonpaged
@@ -26,7 +27,8 @@ const UUID_BYTES: usize = 16;
 pub(super) struct Registration {
     pub id: u32,
     key: u64,
-    instance: bool,
+    pub groups: DeviceGroups,
+    pub properties: GpuProperties,
     status: Option<NvStatus>,
     uuid: [u8; UUID_BYTES],
 }
@@ -35,7 +37,8 @@ impl Registration {
     pub const EMPTY: Self = Self {
         id: VACANT,
         key: 0,
-        instance: false,
+        groups: DeviceGroups::EMPTY,
+        properties: GpuProperties::single_board(VACANT),
         status: None,
         uuid: [0; UUID_BYTES],
     };
@@ -45,6 +48,7 @@ impl Registration {
         Self {
             id,
             key,
+            properties: GpuProperties::single_board(id),
             ..Self::EMPTY
         }
     }
@@ -56,26 +60,29 @@ impl Registration {
             id,
             key: ((id as u64 >> 16) << 32) | (id & 0xffff) as u64,
             status: Some(NvStatus::OK),
-            instance: true,
+            groups: DeviceGroups::SINGLE,
+            properties: GpuProperties::single_board(id),
             uuid: [0; UUID_BYTES],
         }
     }
 
     // M+764 and the object map are published together here. 14010A65B
     // precedes status availability, 14010BE43 rolls the instance back.
-    pub fn attach(&mut self) {
-        self.instance = self.id != VACANT;
+    pub fn attach(&mut self, instance: u32) {
+        if self.id != VACANT && instance < NO_DEVICE {
+            self.groups.publish(instance);
+        }
     }
 
     pub fn detach(&mut self) {
-        self.instance = false;
+        self.groups.publish(NO_DEVICE);
         self.uuid = [0; UUID_BYTES];
     }
 
     pub fn complete(&mut self, status: NvStatus, uuid: [u8; UUID_BYTES]) {
         if self.id != VACANT {
             self.status = Some(status);
-            if self.instance {
+            if self.attached() {
                 self.uuid = uuid;
             }
         }
@@ -91,7 +98,7 @@ impl Registration {
     }
 
     pub fn attached(&self) -> bool {
-        self.instance && self.id != VACANT
+        self.groups.instance() != NO_DEVICE && self.id != VACANT
     }
 
     pub fn uuid(&self) -> Option<&[u8; UUID_BYTES]> {
@@ -146,25 +153,26 @@ impl Registration {
                     put(b, 256, 0);
                 }
             }
-            NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => put(b, 0, u32::from(self.attached())),
+            NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => put(b, 0, self.groups.active()),
             NV0000_CTRL_CMD_GPU_GET_ID_INFO | NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => {
-                if !live {
+                let device = self.groups.device();
+                if !live || device == NO_DEVICE {
                     return NvStatus::INVALID_ARGUMENT;
                 }
-                // 14010d3e0 -> 14010d370. The active single-GPU owner
-                // contributes bit zero. No multi-member device group. The
-                // two ABIs differ by an untouched caller pointer only.
+                // 14010D3E0 and 14010D370. Translate only after both
+                // lookups succeed. Leave the caller's pointer untouched.
                 let base = if op == NV0000_CTRL_CMD_GPU_GET_ID_INFO {
                     24
                 } else {
                     16
                 };
-                put(b, 4, u32::from(self.attached()));
-                put(b, 8, 0);
-                put(b, 12, 0);
-                put(b, base, 1);
-                put(b, base + 4, self.id);
-                put(b, base + 8, 0);
+                let members = self.groups.mask(device).unwrap_or_default();
+                put(b, 4, self.properties.flags(members));
+                put(b, 8, device);
+                put(b, 12, self.properties.subdevice);
+                put(b, base, self.properties.activity);
+                put(b, base + 4, self.properties.board);
+                put(b, base + 8, self.groups.instance());
                 put(b, base + 12, u32::MAX);
             }
             NV0000_CTRL_CMD_GPU_GET_INIT_STATUS => {
