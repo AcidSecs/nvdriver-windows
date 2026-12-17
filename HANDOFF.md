@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 13:59 UTC · W02 launch and FSP transaction core
+
+Base 76cc704. Added safe no_std launch and transport modules under gpu/gsp_boot and gpu/fsp, plus 13 regression tests. See parity.md §8 for ordered comparisons with 621.01 executing against synthetic clocks, memory and device inputs. Windows validated 6/6, 952-byte maximum stack, existing LNK4216, 138 release miniport cases on both Windows and Linux. No new hardware runs.
+
+Next, replay the 140BB5C60/140BB5930 diagnostic exchange, finish thread timer and reservation dependencies, then integrate the verified path in gsp_session and the shared transport. Keep the strict readiness, ACTIVE and post-handoff checks. The 2472 crash and recovery investigation remains open. No blind driver rebind. Use Eric's interactive session for Steam and record a new exact-SHA hardware plan before loading.
+
+---
+
 ## 2026-12-17 13:28 UTC · W04 surface controls and W02 launch review
 
 Current base dda05f0. This change adds the isolated 621.01 RM surface query and ownership of the 20800A1Ch record in surface::layout. See parity.md §8. Guest Codex with REA verified the selected class and boundaries. Synthetic stock replays matched Rust for 16,000 normalization and 16,000 alignment trials, 4,096 injected controls and 22,000 full 56-byte payloads using the selected single-GPU kind service. Windows validation passed all six gates with maximum frame 952 bytes and the prior LNK4216 warning. Five new tests and 138 Windows and host release callback tests passed. No new hardware boot.

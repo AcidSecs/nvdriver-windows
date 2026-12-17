@@ -3,6 +3,8 @@
 //!
 //! Ported directly from `nvdriver/src/nvidia/src/gpu/gsp_boot.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+pub mod launch;
+
 use crate::gpu::chip_arch::ArchFamily;
 pub use crate::gpu::gsp_rpc::{GspAbiVersion, DEFAULT_GSP_ABI};
 

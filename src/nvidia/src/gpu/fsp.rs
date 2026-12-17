@@ -3,6 +3,8 @@
 //! Ported cleanly from `nvdriver/src/nvidia/src/gpu/fsp.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`)
 //! over `crate::gpu::MmioAccess`.
 
+pub mod transport;
+
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::gsp_rpc::mctp_create_nvdm_header;
 use crate::gpu::MmioAccess;
