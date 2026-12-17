@@ -250,36 +250,27 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
     Ok(())
 }
 
-/// Writes the 256-byte R620 (`621.01`) `GSP_FMC_BOOT_PARAMS` structure (`0x1409584c0`).
-///
-/// Layout (`[A]` from `621.01` `nvlddmkm.sys` `kgspPopulateGspFmcBootParams`):
-/// - `+0x00`: `magic = 0x2043_4d46` (`"FMC "`)
-/// - `+0x04`: `u16 size = 0x0100` (256 bytes)
-/// - `+0x40`: `bootGspRmParams.target = 1` (`DMA_TARGET_COHERENT_SYSTEM`)
-/// - `+0x44`: `bootGspRmParams.size = 0x100` (`sizeof(GspFwWprMeta)`)
-/// - `+0x48`: `bootGspRmParams.addr = wpr_meta_dma`
-/// - `+0x5c`: `u8 bIsGspRmBoot = 1`
-/// - `+0x80`: `gspRmParams.target = 2` (live-verified against `621.01` on RTX 5090 `[H]`)
-/// - `+0x88`: `gspRmParams.bootArgsOffset = libos_dma`
+/// Ordinary A00/A88 boot with no optional FMC providers. Use the
+/// policy writer directly to preserve its distinct early and late errors.
 pub fn write_fmc_args_r620(
     out: &mut [u8],
     wpr_meta_dma: u64,
     libos_dma: u64,
 ) -> Result<(), FspError> {
-    if out.len() < FMC_ARGS_R620_BYTES {
-        return Err(FspError::Truncated);
-    }
-    let dst = &mut out[..FMC_ARGS_R620_BYTES];
-    dst.fill(0);
-    dst[0x00..0x04].copy_from_slice(&FMC_ARGS_R620_MAGIC.to_le_bytes());
-    dst[0x04..0x06].copy_from_slice(&(FMC_ARGS_R620_BYTES as u16).to_le_bytes());
-    dst[0x40..0x44].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
-    dst[0x44..0x48].copy_from_slice(&256u32.to_le_bytes());
-    dst[0x48..0x50].copy_from_slice(&wpr_meta_dma.to_le_bytes());
-    dst[0x5c] = 1;
-    dst[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
-    dst[0x88..0x90].copy_from_slice(&libos_dma.to_le_bytes());
-    Ok(())
+    use crate::gpu::gsp_boot::arguments::{FmcDescriptors, FmcPolicy};
+    FmcPolicy::default()
+        .write(
+            true,
+            Some(out),
+            FmcDescriptors::ordinary(wpr_meta_dma, libos_dma),
+            core::convert::identity,
+            None::<fn() -> u64>,
+        )
+        .map_err(|status| match status {
+            NvStatus::INVALID_ARGUMENT => FspError::Truncated,
+            NvStatus::NOT_SUPPORTED => FspError::Unsupported,
+            _ => FspError::BadLayout,
+        })
 }
 
 pub fn program_sysmem_flush(io: &mut impl MmioAccess, dma: u64) {

@@ -491,39 +491,14 @@ impl Queues {
         Ok(())
     }
 
-    /// Writes the R620 (`621.01` `0x1401b8a20`) `GSP_ARGUMENTS_CACHED` (`"GSP "` + `0x00c8`)
-    /// into a 4 KiB page.
+    /// Ordinary fresh R620 arguments without optional backing.
     pub fn write_rm_args_r620(&self, page: &mut [u8], shm_dma: u64) -> Result<(), LayoutError> {
-        if page.len() < 0xc8 {
-            return Err(LayoutError::Truncated);
-        }
-        page[..0xc8].fill(0);
-        // +0x00: "GSP " (`0x20505347`), +0x04: u16 size (`0x00c8`)
-        page[0x00..0x04].copy_from_slice(&0x2050_5347u32.to_le_bytes());
-        page[0x04..0x06].copy_from_slice(&0x00c8u16.to_le_bytes());
-        // +0x08: boot flags (`0x2` = normal boot with DMEM stack, verified at `0x1401b8af0`)
-        page[0x08..0x10].copy_from_slice(&2u64.to_le_bytes());
-        // +0x10: bit 0 selects encrypted framing.
-        page[0x10] = u8::from(self.encrypted);
-        // +0x18: sharedMemPhysAddr, +0x20: cmdQueueOffset, +0x28: statQueueOffset
-        page[0x18..0x20].copy_from_slice(&shm_dma.to_le_bytes());
-        page[0x20..0x28].copy_from_slice(&self.cmdq.to_le_bytes());
-        page[0x28..0x30].copy_from_slice(&self.msgq.to_le_bytes());
-        for (dst, word) in page[0x30..0x48]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(self.r620_parameters())
-        {
-            dst.copy_from_slice(&word.to_le_bytes());
-        }
-        Ok(())
+        self.write_rm_args_r620_ext(page, shm_dma, 0, 0, 0, 0)
     }
 
-    /// Writes the R620 (`621.01`) `GSP_ARGUMENTS_CACHED` (`0xc8` B) including the mandatory
-    /// `init.elf` 4 KiB shared page at `+0x88/+0x90` (`0x1401b7247`, verified required at
-    /// `init.elf` `0x010027a6`) and optional `ucodes_ga10x.bin` Radix3 archive at `+0x98/+0xa0`
-    /// (`0x1401b1335`).
+    /// Convenience API for callers with physical addresses and no reset
+    /// state. Zero addresses here mean absent buffers. Native callers can
+    /// pass descriptor presence independently via `RmBoot::write`.
     pub fn write_rm_args_r620_ext(
         &self,
         page: &mut [u8],
@@ -533,16 +508,21 @@ impl Queues {
         ucodes_radix3_pa: u64,
         ucodes_size: u64,
     ) -> Result<(), LayoutError> {
-        self.write_rm_args_r620(page, shm_dma)?;
-        if shared_page_pa != 0 && shared_page_size != 0 {
-            page[0x88..0x90].copy_from_slice(&shared_page_pa.to_le_bytes());
-            page[0x90..0x98].copy_from_slice(&shared_page_size.to_le_bytes());
-        }
-        if ucodes_radix3_pa != 0 && ucodes_size != 0 {
-            page[0x98..0xa0].copy_from_slice(&ucodes_radix3_pa.to_le_bytes());
-            page[0xa0..0xa8].copy_from_slice(&ucodes_size.to_le_bytes());
-        }
-        Ok(())
+        use crate::gpu::gsp_boot::arguments::{Region, RmBoot, RmBuffers, RmQueues};
+        let supplied =
+            |source, bytes| (source != 0 && bytes != 0).then_some(Region { source, bytes });
+        let buffers = RmBuffers {
+            shared_page: supplied(shared_page_pa, shared_page_size),
+            ucodes: supplied(ucodes_radix3_pa, ucodes_size),
+            ..Default::default()
+        };
+        RmBoot::default().write(
+            page,
+            &RmQueues::new(self, shm_dma),
+            &buffers,
+            || None,
+            core::convert::identity,
+        )
     }
 }
 

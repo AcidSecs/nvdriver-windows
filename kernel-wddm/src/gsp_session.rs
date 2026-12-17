@@ -23,6 +23,7 @@ use nv_win_core::gpu::ga10x_gsp::{
     R620QueueConfig, GSP_PAGE, LIBOS_LOG_BYTES,
 };
 use nv_win_core::gpu::gsp_boot::{
+    arguments::{FmcDescriptors, FmcPolicy, Region, RmBoot, RmBuffers, RmQueues},
     is_wpr2_up, poll_gh100_bcr_boot_done, wpr, GspFwWprMeta, GspRadix3Layout, PageRun,
     GB20X_PMU_RESERVED, NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO,
     NV_PGSP_FALCON_HWCFG2, NV_PGSP_FALCON_MAILBOX0, NV_PGSP_FALCON_MAILBOX1, NV_PGSP_FALCON_OS,
@@ -1035,28 +1036,32 @@ impl GspRuntimeSession {
             ucodes_size,
         )?;
 
-        // 8. Stage GSP-FMC image + `GSP_FMC_BOOT_PARAMS` (`88` B) into coherent DMA.
+        // 8. Stage GSP-FMC image + `GSP_FMC_BOOT_PARAMS` (256 B) into coherent DMA.
         let fmc_alloc_len = align_up(fmc.image.len() as u64, GSP_PAGE) as usize;
         self.fmc_dma =
             unsafe { DmaAllocation::alloc_coherent(fmc_alloc_len, DEFAULT_DMA_MAX_PHYS) };
         self.fmc_args_dma =
             unsafe { DmaAllocation::alloc_coherent(GSP_PAGE as usize, DEFAULT_DMA_MAX_PHYS) };
-        let (Some(fmc_addr), Some(fmc_args_addr)) = (
-            self.fmc_dma.as_mut().map(|d| {
-                unsafe { copy_to_dma(d.as_mut_ptr(), fmc.image) };
-                d.phys_addr()
-            }),
-            self.fmc_args_dma.as_mut().and_then(|d| {
-                let phys = d.phys_addr();
-                let b = unsafe { d.as_bytes_mut() };
-                fsp::write_fmc_args_r620(b, wpr_meta_addr, libos_pa)
-                    .ok()
-                    .map(|()| phys)
-            }),
-        ) else {
+        let (Some(image), Some(args)) = (self.fmc_dma.as_mut(), self.fmc_args_dma.as_mut()) else {
             self.release_dma();
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         };
+        let fmc_addr = image.phys_addr();
+        let fmc_args_addr = args.phys_addr();
+        // SAFETY: newly allocated, still private to the startup thread.
+        unsafe { copy_to_dma(image.as_mut_ptr(), fmc.image) };
+        // This is the fresh A00/A88 path. The session has no optional
+        // FMC providers yet. Preserve the writer's status on rejection.
+        if let Err(status) = FmcPolicy::default().write(
+            true,
+            Some(unsafe { args.as_bytes_mut() }),
+            FmcDescriptors::ordinary(wpr_meta_addr, libos_pa),
+            core::convert::identity,
+            None::<fn() -> u64>,
+        ) {
+            self.release_dma();
+            return Err(status);
+        }
 
         // 9. Pre-queue R620 `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) into `shm` `cmdq`.
         self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, pci_bus)?;
@@ -1233,24 +1238,33 @@ impl GspRuntimeSession {
         let log_krnl_pa = log_krnl.phys_addr();
         let shm_pa = shm.phys_addr();
         let rmargs_pa = rmargs.phys_addr();
-        let rmargs_shared_pa = rmargs_shared_page.phys_addr();
+
         let libos_pa = libos_args.phys_addr();
         let oom_pa = oom_report.phys_addr();
         let crash_pa = crash_report.phys_addr();
 
+        let buffers = RmBuffers {
+            shared_page: Some(Region {
+                source: rmargs_shared_page.phys_addr(),
+                bytes: GSP_PAGE,
+            }),
+            ucodes: self.ucodes_radix3_dma.as_ref().map(|_| Region {
+                source: ucodes_radix3_addr,
+                bytes: ucodes_size,
+            }),
+            ..Default::default()
+        };
         if self
             .queues
             .write_headers_r620(unsafe { shm.as_bytes_mut() }, shm_pa)
             .is_err()
-            || self
-                .queues
-                .write_rm_args_r620_ext(
+            || RmBoot::default()
+                .write(
                     unsafe { rmargs.as_bytes_mut() },
-                    shm_pa,
-                    rmargs_shared_pa,
-                    GSP_PAGE,
-                    ucodes_radix3_addr,
-                    ucodes_size,
+                    &RmQueues::new(&self.queues, shm_pa),
+                    &buffers,
+                    || None,
+                    core::convert::identity,
                 )
                 .is_err()
         {

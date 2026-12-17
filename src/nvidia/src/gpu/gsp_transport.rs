@@ -8,7 +8,7 @@ use super::gsp_queue::{
     receive_plaintext, CommandQueue, MessageCursor, NoWait, Registers, NO_MESSAGE,
 };
 use crate::gpu::chip_arch::{ArchFamily, BootId};
-use crate::gpu::fsp::{self, Fmc, COT_PACKET_BYTES, FMC_ARGS_BYTES};
+use crate::gpu::fsp::{self, Fmc, COT_PACKET_BYTES, FMC_ARGS_R620_BYTES};
 use crate::gpu::gsp_boot::{wpr, GspFwWprMeta, GspRadix3Layout, GB20X_PMU_RESERVED};
 use crate::gpu::gsp_image::GspElfImage;
 use crate::gpu::gsp_rpc::{
@@ -307,12 +307,13 @@ pub struct Gb202BootConfig {
 pub struct Gb202BootOutcome {
     pub radix3: GspRadix3Layout,
     pub wpr_meta: GspFwWprMeta,
+    pub fmc_args: [u8; FMC_ARGS_R620_BYTES],
     pub indices: RingIndices,
     pub static_info: GspStaticConfigInfo,
     pub fsp_reply_task_id: u32,
 }
 
-/// Executes the complete `GB202` (RTX 5090, R620) boot state machine:
+/// Exercises the synthetic GB202 boot host with a legacy RPC peer:
 /// `ELF64 parse + Radix3 + WPR2 -> FSP CoT -> GSP release -> GSP_SET_SYSTEM_INFO ->`
 /// `SET_REGISTRY (unlocks) -> GSP_INIT_DONE -> GET_GSP_STATIC_INFO -> GSP_INIT_POST_OBJGPU -> Ready`.
 #[allow(clippy::too_many_arguments)]
@@ -360,8 +361,8 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
         return Err(NvStatus::STATE_IN_USE);
     }
 
-    let mut fmc_args_buf = [0u8; FMC_ARGS_BYTES];
-    fsp::write_fmc_args(&mut fmc_args_buf, cfg.wpr_meta_dma, cfg.libos_args_dma)
+    let mut fmc_args_buf = [0u8; FMC_ARGS_R620_BYTES];
+    fsp::write_fmc_args_r620(&mut fmc_args_buf, cfg.wpr_meta_dma, cfg.libos_args_dma)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     let frts_off = fsp::frts_offset_from_fb_end(GB20X_PMU_RESERVED);
     fsp::write_cot_packet(
@@ -520,6 +521,7 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
     }
 
     Ok(Gb202BootOutcome {
+        fmc_args: fmc_args_buf,
         radix3,
         wpr_meta,
         indices,
@@ -888,6 +890,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.indices.phase, BootPhase::Ready);
+        assert_eq!(&outcome.fmc_args[..6], b"FMC \x00\x01");
+        assert_eq!(outcome.fmc_args[0x40], 1);
+        assert_eq!(outcome.fmc_args[0x80], 2);
+        assert_eq!(
+            &outcome.fmc_args[0x48..0x50],
+            &cfg.wpr_meta_dma.to_le_bytes()
+        );
+        assert_eq!(
+            &outcome.fmc_args[0x88..0x90],
+            &cfg.libos_args_dma.to_le_bytes()
+        );
         assert_eq!(outcome.wpr_meta.gsp_fw_heap_size, 50 << 20);
         assert_eq!(outcome.wpr_meta.non_wpr_heap_size, 0x0135_0000);
         assert_eq!(outcome.wpr_meta.size_of_bootloader, 0x47009);

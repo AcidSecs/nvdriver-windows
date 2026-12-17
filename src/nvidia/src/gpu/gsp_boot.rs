@@ -3,6 +3,7 @@
 //!
 //! Ported directly from `nvdriver/src/nvidia/src/gpu/gsp_boot.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+pub mod arguments;
 pub mod launch;
 pub mod wpr;
 

@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 14:45 UTC · W02 FMC and GSP startup records
+
+Base 8e75623. 1409584C0 and 1401B8A20 now share safe record writers across KMD and tests. Fresh native inputs remain limited to known mappings, ordinary descriptors and defaults. Alternate modes, policy and other optional suppliers are verified at the writer boundary only. Synthetic boot still uses a legacy RPC peer. 13,000 offline comparisons match, with four regression tests plus 139 miniport cases, Windows gates 6/6 and max stack 952. No device change.
+
+Next resolve staging failures and lifetime at 1401B1335, 1401B4FC0 and 1401B7293, then finish the RX connection and launch dependency chain. Separate WPR crash sources from GSTC and normal firmware logs. Keep investigating 2472 and avoid any unverified rebind. Use Eric for Steam.
+
+---
+
 ## 2026-12-17 14:36 UTC · W02 directional queue capacities
 
 Base 9ae7491. 621.01 1406482A0, 140648960, 1401C0A20 and 14095BD50 account for command and reply geometry and the firmware-owned header. Ordinary KMD now uses 193 PTEs for the 790,528-byte allocation and distinct 63/127 cursors. R580 keeps symmetric sizing. The safe RX connection helper is tested separately pending a full launch callback trace. Do not enable unverified encrypted or enlarged transport based on the layout alone.
