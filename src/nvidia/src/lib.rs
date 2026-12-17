@@ -12,5 +12,6 @@ pub mod paging;
 pub mod rmapi;
 pub mod scheduler;
 pub mod segments;
+pub mod settings;
 pub mod surface;
 pub mod wddm_state;

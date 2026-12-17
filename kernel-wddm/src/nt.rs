@@ -93,6 +93,24 @@ impl UnicodeString {
     }
 }
 
+/// RTL_OSVERSIONINFOEXW, returned by RtlGetVersion at PASSIVE_LEVEL.
+/// Only the major version and build are consumed by the key selector.
+#[repr(C)]
+pub struct OsVersionInfoEx {
+    pub size: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+    pub platform: u32,
+    pub service_pack: [u16; 128],
+    pub service_pack_major: u16,
+    pub service_pack_minor: u16,
+    pub suite_mask: u16,
+    pub product_type: u8,
+    pub reserved: u8,
+}
+const _: () = assert!(core::mem::size_of::<OsVersionInfoEx>() == 0x11c);
+
 #[repr(C)]
 pub struct ObjectAttributes {
     pub length: u32,
@@ -485,6 +503,24 @@ unsafe extern "system" {
         byte_offset: *const i64,
         key: *const u32,
     ) -> NtStatusRaw;
+
+    pub fn IoOpenDriverRegistryKey(
+        driver_object: *mut DriverObject,
+        key_type: u32,
+        access: u32,
+        flags: u32,
+        key: *mut Handle,
+    ) -> NtStatusRaw;
+    pub fn ZwOpenKey(key: *mut Handle, access: u32, attrs: *const ObjectAttributes) -> NtStatusRaw;
+    pub fn ZwQueryValueKey(
+        key: Handle,
+        name: *const UnicodeString,
+        class: u32,
+        data: Pvoid,
+        size: u32,
+        used: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn RtlGetVersion(version: *mut OsVersionInfoEx) -> NtStatusRaw;
 
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
 

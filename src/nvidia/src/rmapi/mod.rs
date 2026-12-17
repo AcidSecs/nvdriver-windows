@@ -2036,8 +2036,8 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x040..0x044].copy_from_slice(&0x4fu32.to_le_bytes());
     // +0x044: MemoryManagementCaps (OutOfOrderLock|DedicatedPaging|Paging|CrossAdapter|VA|GpuMmu|CrossAdapterTexture = 0x77)
     out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
-    // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
-    out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
+    // 141951275 reads the same selection as physical adapter query 15.
+    out[0x048..0x04C].copy_from_slice(&crate::wddm_state::PAGING_NODE.to_le_bytes());
     // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 5
     out[0x04C..0x050].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
     // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)

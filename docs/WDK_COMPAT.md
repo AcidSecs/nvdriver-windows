@@ -45,4 +45,5 @@ Read this document before adding Windows OS-version checks, WDDM DDI version gat
 
 | Symbol / DDI | Minimum OS / WDDM | Fallback / Guard | Site |
 |---|---|---|---|
-| *(None yet — Phase 1 foundation)* | — | — | — |
+| [IoOpenDriverRegistryKey](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioopendriverregistrykey) | Windows 10 version 1803 | Both target baselines export it. Stock 621.01 reads Parameters on builds above 17048. Legacy service-key fallback is suppressed on NT major ≥ 10 and build ≥ 25850. | DriverEntry, [settings](../kernel-wddm/src/driver_settings.rs) |
+| [RtlGetVersion](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetversion), [ZwOpenKey](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopenkey), [ZwQueryValueKey](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryvaluekey) | Windows 2000 | Read-only at PASSIVE_LEVEL. The version test selects the stock registry path. Invalid or absent VPR settings retain the image default. | DriverEntry |

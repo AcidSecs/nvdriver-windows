@@ -863,6 +863,44 @@ pub fn decode_inline_gp(
 /// GpuEngineTopology for the current single-adapter miniport.
 pub const SCHEDULER_NODES: u32 = 5;
 
+/// Current single-adapter topology. DriverCaps and PhysicalAdapterCaps
+/// both expose the same selected paging ordinal (141951275, 1419525da).
+pub const PAGING_NODE: u32 = 2;
+
+/// The adapter owner supplies these values. Keep the VPR mirror
+/// separate, since 141944e82 initializes both before querying caps.
+#[derive(Clone, Copy)]
+pub struct PhysicalAdapterCaps {
+    pub nodes: u32,
+    pub paging: u32,
+    pub handle: u64,
+    pub version: u32,
+    pub vpr_setting: u8,
+    pub vpr_node: u32,
+}
+
+impl PhysicalAdapterCaps {
+    /// 14195259f..269a. Only write the defined fields for this
+    /// version. Flags are read-modify-write, even when VPR is disabled.
+    pub fn write(self, out: &mut [u8]) -> Option<()> {
+        let move_paging = self.version >= 0x2100;
+        let vpr = move_paging && self.vpr_setting == 1;
+        let out = out.get_mut(..if vpr { 0x18 } else { 0x14 })?;
+        out[..2].copy_from_slice(&(self.nodes as u16).to_le_bytes());
+        out[2..4].copy_from_slice(&(self.paging as u16).to_le_bytes());
+        out[8..16].copy_from_slice(&self.handle.to_le_bytes());
+        out[0x10] = (out[0x10] & !1) | 2;
+        if move_paging {
+            out[0x10] |= 4;
+        }
+        if vpr {
+            out[0x10] |= 8;
+            out[0x14..0x18].copy_from_slice(&u32::from(self.vpr_node as u16).to_le_bytes());
+        }
+        Some(())
+    }
+}
+
 /// PTIMER width currently exposed by this miniport. A zero entry tells
 /// VidSch to request driver formatting instead of consuming timestamps directly.
 pub const HISTORY_PRECISION_BITS: u32 = 64;
@@ -1960,6 +1998,44 @@ impl Default for WddmState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_caps_use_the_vpr_byte_and_preserve_unrelated_fields() {
+        for version in [0x2000, 0x20ff, 0x2100, 0x2600, 0x3300] {
+            for setting in [0, 1, 2, 0xff, 0x101u32] {
+                for length in [0x13, 0x14, 0x17, 0x18, 0x20] {
+                    let caps = PhysicalAdapterCaps {
+                        nodes: 0x10005,
+                        paging: 0x20002,
+                        handle: 13,
+                        version,
+                        vpr_setting: setting as u8,
+                        vpr_node: 0x30004,
+                    };
+                    let mut out = [0x81u8; 32];
+                    let mut expected = out;
+                    let vpr = version >= 0x2100 && matches!(setting, 1 | 0x101);
+                    let valid = length >= if vpr { 0x18 } else { 0x14 };
+                    if valid {
+                        expected[..4].copy_from_slice(&[5, 0, 2, 0]);
+                        expected[8..16].copy_from_slice(&13u64.to_le_bytes());
+                        expected[16] = if vpr {
+                            0x8e
+                        } else if version >= 0x2100 {
+                            0x86
+                        } else {
+                            0x82
+                        };
+                        if vpr {
+                            expected[20..24].copy_from_slice(&4u32.to_le_bytes());
+                        }
+                    }
+                    assert_eq!(caps.write(&mut out[..length]).is_some(), valid);
+                    assert_eq!(out, expected);
+                }
+            }
+        }
+    }
+
     fn simple_policy(attributes: u64, usage: u32, selector: u32, nvgl: bool) -> AllocationPolicy {
         let s = selector as u8;
         allocation_policy(

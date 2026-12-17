@@ -12,6 +12,9 @@ use crate::admin::{
 };
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[path = "driver_settings.rs"]
+mod driver_settings;
+
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) struct GspLockGuard<'a> {
@@ -260,6 +263,7 @@ pub struct WddmAdapterContext {
     pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
     pub adapter_luid: u64,
+    vpr_setting: u8,
     pub bar1_pa: u64,
     pub bar1_size: u64,
     // Reserved under state_lock across physical and virtual submission.
@@ -1760,6 +1764,11 @@ pub unsafe fn initialize_miniport_driver(
     registry_path: *const UnicodeString,
 ) -> NtStatus {
     unsafe { klog::init() };
+    if !driver_object.is_null() && !registry_path.is_null() {
+        unsafe {
+            driver_settings::init(driver_object, &*registry_path);
+        }
+    }
     let raw = unsafe {
         ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
@@ -1825,6 +1834,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         core::ptr::write_bytes(ctx, 0, 1);
         let c = &mut *ctx;
         c.physical_device_object = physical_device_object;
+        c.vpr_setting = driver_settings::vpr_setting();
         c.dxgk_interface = DxgkInterface::empty();
         c.state_lock = SpinLock::uninit();
         c.state_lock.init();
@@ -2874,27 +2884,30 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             }
         }
         Some(QueryAdapterInfoType::PhysicalAdapterCaps) => {
-            if q.output_data.is_null() || q.output_data_size < 0x14 {
-                NtStatus::INVALID_PARAMETER.raw()
-            } else {
-                let out = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        q.output_data.cast::<u8>(),
-                        q.output_data_size as usize,
-                    )
-                };
-                let in_handle = u64::from_le_bytes(out[0x08..0x10].try_into().unwrap());
-                let dev_handle = ctx.dxgk_interface.device_handle as u64;
-                klog::record_u64x2(b"PhysAdpH", in_handle, dev_handle);
-                out.fill(0);
-                // +0x00: NumExecutionNodes = 5, +0x02: PagingNodeIndex = 2
-                out[0x00..0x02].copy_from_slice(&5u16.to_le_bytes());
-                out[0x02..0x04].copy_from_slice(&2u16.to_le_bytes());
-                // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
-                out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
-                // +0x10: Flags = GpuMmuSupported (0x2) | MovePagingSupported (0x4) | MultiEngineAware (0x8) = 0xE (stock 0x141952688)
-                out[0x10..0x14].copy_from_slice(&0x0eu32.to_le_bytes());
+            use nv_win_core::wddm_state::{PhysicalAdapterCaps, PAGING_NODE, SCHEDULER_NODES};
+            if q.output_data.is_null() || q.input_data.is_null() || q.input_data_size < 4 {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            // 1419525b6..623 indexes a physical member. This adapter is
+            // unlinked and has exactly one device handle from StartDevice.
+            let member = unsafe { q.input_data.cast::<u32>().read_unaligned() };
+            if member != 0 {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            let caps = PhysicalAdapterCaps {
+                nodes: SCHEDULER_NODES,
+                paging: PAGING_NODE,
+                handle: ctx.dxgk_interface.device_handle as u64,
+                version: nv_win_core::rmapi::WDDM_VERSION,
+                vpr_setting: ctx.vpr_setting,
+                vpr_node: PAGING_NODE,
+            };
+            let len = (q.output_data_size as usize).min(0x18);
+            let out = unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u8>(), len) };
+            if caps.write(out).is_some() {
                 NtStatus::SUCCESS.raw()
+            } else {
+                NtStatus::INVALID_PARAMETER.raw()
             }
         }
         Some(QueryAdapterInfoType::DisplayDriverCapsExt) => {

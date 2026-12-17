@@ -32,6 +32,10 @@ EXPORTS
     MmUnmapIoSpace
     ObfDereferenceObject
     RtlInitUnicodeString
+    IoOpenDriverRegistryKey
+    RtlGetVersion
+    ZwOpenKey
+    ZwQueryValueKey
     ZwClose
     ZwCreateFile
     ZwQueryInformationFile

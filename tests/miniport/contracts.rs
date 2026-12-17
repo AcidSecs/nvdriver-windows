@@ -1822,3 +1822,64 @@ fn legacy_channel_without_ring_storage_cannot_report_an_observation() {
         assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);
     });
 }
+
+#[test]
+fn physical_caps_preserve_storage_and_report_the_actual_paging_mode() {
+    // 621.01 14195259f..269a, single member, WDDM 2.6. Firmware and
+    // GSP are absent. Exercise all byte stores and guard the tail.
+    with_adapter(|ctx| {
+        let handle = 0x12345678abcdu64;
+        ctx.dxgk_interface.device_handle = handle as Handle;
+        for fill in [0, 1, 8, 0xaa, 0xff] {
+            let mut out = [fill; 32];
+            assert_eq!(segment_query(ctx, 15, &mut out), 0);
+            let mut expected = [fill; 32];
+            expected[..2].copy_from_slice(&5u16.to_le_bytes());
+            expected[2..4].copy_from_slice(&2u16.to_le_bytes());
+            expected[8..16].copy_from_slice(&handle.to_le_bytes());
+            expected[16] = (fill & !1) | 6;
+            assert_eq!(out, expected);
+        }
+    });
+}
+
+#[test]
+fn physical_caps_only_write_the_conditional_vpr_dword_on_success() {
+    with_adapter(|ctx| {
+        let mut out = [0x51; 32];
+        ctx.vpr_setting = 1;
+        assert_eq!(
+            segment_query(ctx, 15, &mut out[..23]),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(out, [0x51; 32]);
+        assert_eq!(segment_query(ctx, 15, &mut out), 0);
+        assert_eq!(&out[16..24], &[0x5e, 0x51, 0x51, 0x51, 2, 0, 0, 0]);
+        assert_eq!(&out[24..], [0x51; 8]);
+        ctx.vpr_setting = 2;
+        out.fill(0x51);
+        assert_eq!(segment_query(ctx, 15, &mut out[..20]), 0);
+        assert_eq!(
+            &out[16..24],
+            &[0x56, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51]
+        );
+        let mut member = 1u32;
+        let mut q: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+        q.r#type = 15;
+        q.input_data = from_mut(&mut member).cast();
+        q.input_data_size = 4;
+        q.output_data = out.as_mut_ptr().cast();
+        q.output_data_size = 32;
+        out.fill(0x99);
+        assert_eq!(
+            unsafe { dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), &mut q) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        q.input_data = null_mut();
+        assert_eq!(
+            unsafe { dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), &mut q) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(out, [0x99; 32]);
+    });
+}

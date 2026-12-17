@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Physical-adapter paging caps · 2026-12-17 UTC
+
+From 09dcb2011533ec7cf1747afb4c03298aa3b0db31. No additional hardware run. Query 15 now preserves unrelated flags and conditionally writes the VPR paging node. The prior 0eh literal asserted a separate paging-context requirement unconditionally. Both physical and driver caps use the same selected paging node. See parity.md §8 for 2,400 query and 10,080 registry fixtures. Two release suites passed 64/64 and validation passed 6/6 with an 856-byte maximum frame. The installed guest package remains 2472. Do not treat the VPR difference as proven cause of either 141h dump.
+
+Next work is the paired synchronized reset reproducer at 140e36d00 / 140e37340. Preserve QPC admission and issue samples, context and channel identity, the private data classification and outstanding records. Query and emulate the true status from preflight, selected abort and recovery. Check history, peer-group control, hardware quiescence and adapter reset before planning the next signed guest load. Continue the topology and policy sweep. No driver reload has been authorized by a successful postmortem test yet.
+
+---
+
 ## C01 / Y11 dispatch and notification · 2026-12-17 UTC
 
 Based on c8688c60cbcb169b37afc6a4398ae6f02251747d. No additional hardware run. The four synthetic legacy, paging and preemption regressions and the independent stock worker differentials are documented in parity.md §8. Host and Windows callbacks 61/61, Windows six gates passed with 856-byte maximum stack frame. No physical attribution to the 84-byte guest trace. Keep the last crash dumps and the verified installed image unchanged during offline work.
