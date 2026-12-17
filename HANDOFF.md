@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:02 UTC • P517 passive comparison
+
+- Parent 310fa09cbf24f4b06aefb9b82ef0c81143df5ff3. Running signed 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB remains the original package, with no image or configuration change. The first bounded control on the recovered boot passed and observed 73 paired firmware messages and 6 DMA ends. No new dump, alert or reset. The KVM MMIO tracepoint saw none of these direct-mapped GPU accesses.
+- New passive R620 observation helpers and 13 tests integrated. Windows 6/6 including 194 callbacks and existing LNK4216. Next run a two-sample bounded readback control using this commit after verification on main. Check driver, boot, MTT and health for each. Require an independently validated page table, empty start and stop, supported message framing and zero gaps. Compare only summary counts and differences. Hold a valid reference in memory for a subsequent stock control. No PnP transition or repeat of the crashing installation in this step.
+- REA now distinguishes ordinary progress, preempt request, reconciliation mappings, reservation publication and final PUT. Trace actual producer, semaphore visibility and acknowledgment independently. The 2472 crash cause is still open. TransferVirtual implementation is parked offline.
+
+---
+
 ## 2026-12-17 21:52 UTC • bounded message comparison before further installs
 
 - Source base 3be85bddabfe91a05fd1b7646f3bd05a7cafae83. Pending TransferVirtual work remains offline and incomplete. The previous watcher's symmetric queue assumption excludes the ordinary stock geometry. Record only differences, coverage and health.
