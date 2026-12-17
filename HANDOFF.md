@@ -4,6 +4,25 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Segment roles and allocation layouts · 2026-12-17 UTC
+
+Implementation [d1d6163](https://github.com/nvdriver/nvdriver-windows/commit/d1d6163a483e405c4b6c0beca64ade6768f5599f), package revision 1698f23681361e1ec099e2813536067ba80aef4f. Windows 6/6 before signing. 8 ABI, 115 core, 12 queue, 45 miniport, 10 ETW and 7 hygiene tests, 824-byte maximum frame. Offline selector, layout and format comparisons are recorded in [parity.md](parity.md). These are planned live controls, pending observation.
+
+| Package | Verified SYS SHA-256 |
+|---|---|
+| Starting 2469 on boot 20261216-194232 and rollback, source 140a780e0d826ebd61b69a199654fbeb0978c355 | C2C646CDED716FBF35B5FD73FD53A1DB2EF87F6D34FBE09D5AA2EC137A844F55 |
+| NVIDIA 32.0.16.2101 | 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 |
+| Candidate 20.0.16.2470 | EA30F6F02E1C21DEE60411051541DD897E83183AD09328D899F5BA56C0BB7046 |
+
+Verified 2470 catalog 9E483CBA251EE15EDD2B5AFFADDC91D8205793A96A8F290637417EE8C4F20DEB, INF 182948445DACD522A9636B2DD05D51CE7E256FE7CB54C3857169CAB4E56470FC. Read-only implicit VA-capability probe SHA-256 3FD30542B4B953C177ABF0243655E8306EA3E06FBED05AB3BEC93F182AED84AA.
+
+- Keep the same guest, VFIO RTX 5090, MTT 1920×1080, disabled Audiosrv and unlocked console. No scheduling override. Check boot ID, hash, events, dumps, GPU and compositor health before and after runs. Use guarded SetupAPI selection (105 s) and normal guest boot (120 s). No host restart or forced PCI reset.
+- On 2469 and 621.01, record indexed KMT segment differences. Repeat RM 00801806h through a temporary root and device with implicit address space (20 s), compare each byte to the offline port and verify cleanup. Use the same query on 2470. Check named allocation settings and actual scheduling using dxdiag on stock (65 s). Check GSP mode and record missing observation coverage.
+- On stock and 2470, repeat bounded KMT queries (120 s) and indexed properties (20 s), readback of 16 fresh 8 MiB heaps (30 s), four compute/draw routes (45 s), direct/copy pixel check and repeated real-time ETW (45 s). Compare identity, command masks, aperture limits, allocation fields, queue fields, and matching ends. Retain differences and counts. On a recognizable R620 pair, compare the real direct/copy exchange with its mock model (45 s), verify cursor continuity and paired response coverage. Inspect failures before any repeat, in particular status failures, invalid output, hang, timeout, TDR or dump. Keep experiments separate from game timing.
+- Next resolve measured deltas, then pending RM provider sizing, allocation ownership and ordinary context DMA. The 30 GiB local cap remains different from stock. No increase without a documented reservation map.
+
+---
+
 ## 2469 verified control readbacks · 2026-12-17 UTC
 
 Checkout [37c0a90](https://github.com/nvdriver/nvdriver-windows/commit/37c0a9048f22c90d9f0bee945c5b46049b0aeae4), signed driver from 140a780e0d826ebd61b69a199654fbeb0978c355 and c077c225aa79c1112e9f965460f40f5d0bf43bb2. Candidate 2469 SHA-256 C2C646CDED716FBF35B5FD73FD53A1DB2EF87F6D34FBE09D5AA2EC137A844F55 is now installed on boot 20261216-194232. Previous 2468 remains available. Stock default 621.01 boot 20261216-193513. Matched display and guest configuration as below. No new alerts.
