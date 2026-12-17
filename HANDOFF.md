@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 · terminal startup failure and reset removal
+
+Removed unsupported automatic PCI resets, BAR1 test write and forced mode change. The Blackwell2 live boot path no longer publishes after a failed attempt. Verified both primary and alternate status paths and the marked-object exception in synthetic replay. 162 miniport tests on each host, Windows 6/6, largest stack 952, existing LNK4216. No deployment.
+
+Next establish the actual GB202 role and firmware policy (see parity §8), replace the legacy WPR2 preflight, check the marked-object producers and complete DMA ownership through Stop, Remove and recovery. Reads returning all ones and a halt bit still require work. No hot rebind. The 2472 crash, full sweep, physical traffic and game campaign remain open.
+
+---
+
 ## 2026-12-17 · GB202 register and KGSP attempt logic
 
 Added the zero-aperture GB202 read path and per-attempt controller in the portable core. Matched 12,744 synthetic stock replays of selected calls, outcomes and mutations. Windows 6/6, largest stack 952, existing LNK4216, 160 miniport tests on Windows and Linux. No deployment.

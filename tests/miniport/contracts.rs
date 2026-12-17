@@ -3890,3 +3890,110 @@ fn device_info_preserves_callback_status_and_unwinds_startup_resources() {
         assert!(!ctx.resources.active());
     });
 }
+
+#[test]
+fn gsp_failure_aborts_before_publication_and_releases_its_mapping() {
+    use nv_win_abi::{wddm::PciResourceBar, NvStatus};
+    use nv_win_core::gpu::AdapterLifecycle;
+    with_adapter(|ctx| {
+        let base = crate::host::pool_balance();
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let session = ctx.gsp_session;
+        for marked in [0, 1, 5] {
+            let expected = if marked == 0 {
+                NtStatus::INSUFFICIENT_RESOURCES
+            } else {
+                NtStatus::UNSUCCESSFUL
+            };
+            ctx.marked_objects.store(marked, Ordering::Release);
+            for n in [
+                1,
+                0x1c,
+                0x1f,
+                0x2f,
+                0x40,
+                0x51,
+                0x56,
+                0x63,
+                0x65,
+                0x10006,
+                u32::MAX,
+            ] {
+                let bar = PciResourceBar {
+                    physical_address: 0x10000,
+                    size: 4096,
+                    ..Default::default()
+                };
+                ctx.bar0_map = unsafe { MappedBar0::map(bar) }.unwrap();
+                ctx.adapter.lifecycle = AdapterLifecycle::Started;
+                ctx.access.bind();
+                let mut calls = 0;
+                let st = unsafe {
+                    start_gsp(ctx, |s, io| {
+                        calls += 1;
+                        assert_eq!(s as *mut _, session);
+                        assert_eq!(io.read32(0), 0);
+                        s.shm_dma = crate::dma::DmaAllocation::alloc_coherent(4096, u64::MAX);
+                        assert!(s.shm_dma.is_some());
+                        Err(NvStatus(n))
+                    })
+                };
+                assert_eq!(st, Err(expected));
+                assert_eq!(calls, 1);
+                assert_eq!(ctx.adapter.lifecycle, AdapterLifecycle::Stopped);
+                assert!(!ctx.access.bound());
+                assert_eq!(ctx.bar0_map.read32(0), u32::MAX);
+                assert_eq!(ctx.marked_objects.load(Ordering::Acquire), marked);
+                assert!(unsafe { (*session).shm_dma.is_none() });
+                assert_eq!(crate::host::pool_balance(), base + 1);
+            }
+        }
+        unsafe { GspRuntimeSession::destroy(session) };
+        ctx.gsp_session = null_mut();
+        assert_eq!(crate::host::pool_balance(), base);
+    });
+}
+
+#[test]
+fn gsp_start_requires_a_session_and_never_reuses_device_owned_dma() {
+    with_adapter(|ctx| {
+        let base = crate::host::pool_balance();
+        let missing = unsafe { start_gsp(ctx, |_, _| panic!("missing session")) };
+        assert_eq!(missing, Err(NtStatus::INSUFFICIENT_RESOURCES));
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let ptr = ctx.gsp_session;
+        let result = unsafe {
+            start_gsp(ctx, |s, _| {
+                s.shm_dma = crate::dma::DmaAllocation::alloc_coherent(4096, u64::MAX);
+                s.fsp_sent = true;
+                Err(nv_win_abi::NvStatus::TIMEOUT)
+            })
+        };
+        assert_eq!(result, Err(NtStatus::INSUFFICIENT_RESOURCES));
+        assert_eq!(crate::host::pool_balance(), base + 2);
+        let repeated = unsafe { start_gsp(ctx, |_, _| panic!("live DMA was reused")) };
+        assert_eq!(repeated, Err(NtStatus::INSUFFICIENT_RESOURCES));
+        assert!(unsafe { (*ptr).shm_dma.is_some() });
+        assert_eq!(crate::host::pool_balance(), base + 2);
+        // The host fixture has no DMA engine.
+        unsafe { (*ptr).fsp_sent = false };
+        let ok = unsafe {
+            start_gsp(ctx, |s, _| {
+                s.release_inactive();
+                s.ready = true;
+                Ok(())
+            })
+        };
+        assert_eq!(ok, Ok(()));
+        assert!(unsafe { (*ptr).ready });
+        assert!(!ctx.access.bound());
+        unsafe {
+            (*ptr).ready = false;
+            GspRuntimeSession::destroy(ptr)
+        };
+        ctx.gsp_session = null_mut();
+        assert_eq!(crate::host::pool_balance(), base);
+    });
+}

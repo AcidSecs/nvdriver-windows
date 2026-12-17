@@ -66,13 +66,6 @@ pub const SL_INVOKE_ON_ERROR: u8 = 0x80;
 pub const STATUS_PENDING: NtStatusRaw = 0x0000_0103;
 pub const STATUS_MORE_PROCESSING_REQUIRED: NtStatusRaw = 0xC000_0016u32 as NtStatusRaw;
 pub const STATUS_NOT_SUPPORTED_RAW: NtStatusRaw = 0xC000_00BBu32 as NtStatusRaw;
-
-/// `GUID_DEVICE_RESET_INTERFACE_STANDARD` (`{649fdf26-3bc0-4813-ad24-7e0c1eda3fa3}`, WDK `wdmguid.h`,
-/// verified present in Windows 11 `pci.sys`).
-pub const GUID_DEVICE_RESET_INTERFACE_STANDARD: [u8; 16] = [
-    0x26, 0xdf, 0x9f, 0x64, 0xc0, 0x3b, 0x13, 0x48, 0xad, 0x24, 0x7e, 0x0c, 0x1e, 0xda, 0x3f, 0xa3,
-];
-
 pub const IO_NO_INCREMENT: i8 = 0;
 
 /// `DbgPrintEx` component ID for IHV video drivers (`DPFLTR_IHVVIDEO_ID = 101`).
@@ -230,44 +223,6 @@ pub struct IoStackLocationQueryInterface {
     pub context: Pvoid,
 }
 
-/// WDK `DEVICE_BUS_SPECIFIC_RESET_INFO` (`wdm.h` line 40451, `24` bytes on x64).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DeviceBusSpecificResetInfo {
-    pub bus_type_guid: [u8; 16],
-    pub reset_type_supported: u64,
-}
-
-/// WDK `DEVICE_RESET_INTERFACE_STANDARD` Version 2 (`wdm.h` line 40529, `72` bytes on x64).
-#[repr(C)]
-pub struct DeviceResetInterfaceStandardV2 {
-    pub size: u16,
-    pub version: u16,
-    pub _pad0: u32,
-    pub context: Pvoid,
-    pub interface_reference: Option<unsafe extern "system" fn(Pvoid)>,
-    pub interface_dereference: Option<unsafe extern "system" fn(Pvoid)>,
-    pub device_reset: Option<unsafe extern "system" fn(Pvoid, u32, u32, Pvoid) -> NtStatusRaw>,
-    pub supported_reset_types: u32,
-    pub _pad1: u32,
-    pub reserved: Pvoid,
-    pub query_bus_specific_reset_info: Option<
-        unsafe extern "system" fn(Pvoid, *mut u32, *mut DeviceBusSpecificResetInfo) -> NtStatusRaw,
-    >,
-    pub device_bus_specific_reset: Option<
-        unsafe extern "system" fn(Pvoid, *const [u8; 16], u64, *mut u64, Pvoid) -> NtStatusRaw,
-    >,
-}
-
-/// WDK `FUNCTION_LEVEL_DEVICE_RESET_PARAMETERS` (`wdm.h` line 40429, `24` bytes on x64).
-#[repr(C)]
-pub struct FunctionLevelDeviceResetParameters {
-    pub size: u32,
-    pub _pad: u32,
-    pub device_reset_completion: Option<unsafe extern "system" fn(NtStatusRaw, Pvoid)>,
-    pub completion_context: Pvoid,
-}
-
 /// Windows x64 `IRP` subset with exact `SystemBuffer` (`+0x18`), `IoStatus` (`+0x30`),
 /// and `CurrentStackLocation` (`+0xb8`, verified in `nvlddmkm.sys` `0x141996c7f`, `0x141997f72`).
 #[repr(C)]
@@ -296,9 +251,6 @@ const _: () = {
     assert!(offset_of!(IoStackLocationQueryInterface, interface_type) == 0x08);
     assert!(offset_of!(IoStackLocationQueryInterface, interface) == 0x18);
     assert!(offset_of!(IoStackLocationQueryInterface, completion_routine) == 0x38);
-    assert!(core::mem::size_of::<DeviceBusSpecificResetInfo>() == 0x18);
-    assert!(core::mem::size_of::<DeviceResetInterfaceStandardV2>() == 0x48);
-    assert!(core::mem::size_of::<FunctionLevelDeviceResetParameters>() == 0x18);
     assert!(offset_of!(Irp, system_buffer) == 0x18);
     assert!(offset_of!(Irp, io_status) == 0x30);
     assert!(offset_of!(Irp, requestor_mode) == 0x40);

@@ -748,9 +748,17 @@ impl GspRuntimeSession {
         }
     }
 
-    /// Releases all coherent DMA buffers owned by this session.
+    /// Drop incomplete host staging only while the device cannot own it.
+    /// A failed StartDevice can be followed by another StartDevice without
+    /// intervening RemoveDevice.
+    pub(crate) fn release_inactive(&mut self) {
+        if !self.fsp_sent && !self.ready {
+            self.release_dma();
+        }
+    }
+
     #[inline(never)]
-    pub fn release_dma(&mut self) {
+    fn release_dma(&mut self) {
         self.ready = false;
         self.fsp_sent = false;
         self.phase = BootPhase::Reset;
@@ -863,6 +871,9 @@ impl GspRuntimeSession {
         bar2_info: PciResourceBar,
         location: u64,
     ) -> Result<(), NvStatus> {
+        if self.fsp_sent || self.ready {
+            return Err(NvStatus::STATE_IN_USE);
+        }
         self.release_dma();
 
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
