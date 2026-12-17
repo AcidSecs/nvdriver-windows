@@ -59,6 +59,7 @@ use crate::pci::{extract_all_bars_from_cm_resource_list, try_function_level_rese
 use crate::sync::SpinLock;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
+use core::sync::atomic::{AtomicBool, AtomicU64};
 use nv_win_abi::wddm::{
     is_supported_dxgk_interface_version, QueryAdapterInfoType,
     DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
@@ -80,7 +81,7 @@ use nv_win_core::rmapi::{
     fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
     fill_umdriver_private_with_inventory, RmServer,
 };
-use nv_win_core::scheduler::{Observation, Preemption};
+use nv_win_core::scheduler::{self, Observation, Preemption};
 use nv_win_core::segments;
 use nv_win_core::wddm_state::{gp_lane, reserve_gp_sequence, GpContext, GP_CHANNELS, GP_LANES};
 use nv_win_core::wddm_state::{preempt_ready, scheduler_node, WddmAllocationDesc, WddmState};
@@ -225,11 +226,14 @@ impl DxgkInterface {
     }
 }
 
-/// Work transferred from SubmitCommandVirtual to the completion poller.
-/// Both run at PASSIVE_LEVEL. The poller serializes virtual packet production.
+/// Adapter dispatch FIFO. A preemption uses only its tag, ticket and
+/// four argument words. Submissions own decoded spans until dispatch.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct PendingD3dSub {
+    preempt_ticket: u64,
+    preempt_flags: u32,
+    ticket: u32,
     pub sequence: u32,
     pub lane: u8,
     pub indexed: bool,
@@ -241,32 +245,11 @@ pub struct PendingD3dSub {
     pub gp_count: u32,
     pub sub_n: u8,
     pub pre_n: u16,
-    pub _pad: u16,
+    kind: u8,
+    legacy: bool,
     pub sub_counts: [u32; GP_CHANNELS],
     pub sub_offsets: [u32; GP_CHANNELS],
     pub pre_gp: [u64; paging::DESCRIPTORS],
-}
-
-impl PendingD3dSub {
-    pub const fn zeroed() -> Self {
-        Self {
-            sequence: 0,
-            lane: 0,
-            indexed: false,
-            ch: 0,
-            node_ord: 0,
-            eng_ord: 0,
-            fence_id: 0,
-            gp_va: 0,
-            gp_count: 0,
-            sub_n: 0,
-            pre_n: 0,
-            _pad: 0,
-            sub_counts: [0; GP_CHANNELS],
-            sub_offsets: [0; GP_CHANNELS],
-            pre_gp: [0; paging::DESCRIPTORS],
-        }
-    }
 }
 
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
@@ -283,7 +266,8 @@ pub struct WddmAdapterContext {
     gp_sequences: [u32; GP_LANES],
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
     paging_batches: paging::Batches<256>,
-    pub d3d_q: [PendingD3dSub; 256],
+    tracking: [scheduler::Tracking; GP_LANES],
+    pub d3d_q: [PendingD3dSub; scheduler::DISPATCH_SLOTS],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
     pub gsp_session: *mut GspRuntimeSession,
@@ -1847,7 +1831,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.bar0_map = MappedBar0::unmapped();
         c.bar1_pa = 0;
         c.bar1_size = 0;
-        c.d3d_q = [PendingD3dSub::zeroed(); 256];
+        // Queue and per-engine records are zero-valid in the cleared pool.
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
         c.gsp_session = GspRuntimeSession::alloc_uninit();
@@ -1884,6 +1868,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
     for lane in &mut ctx.lanes {
         *lane = SchedulerLane::new();
+    }
+    for records in &mut ctx.tracking {
+        records.clear();
     }
     ctx.gp_sequences.fill(0);
     ctx.d3d_q_head.store(0, Ordering::Release);
@@ -2243,6 +2230,9 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { stop_hw_completion_poller(ctx) };
     // Preserve the queried progress until StartDevice resets this adapter.
+    for records in &mut ctx.tracking {
+        records.clear();
+    }
     ctx.gp_sequences.fill(0);
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
@@ -3704,6 +3694,8 @@ unsafe extern "system" fn dxgk_ddi_get_root_page_table_size(
 
 // All-zero storage is valid in the adapter's nonpaged allocation.
 struct SchedulerLane {
+    observed: AtomicU64,
+    tracked: AtomicBool,
     submitted: AtomicU32,
     completed: AtomicU32,
     aborted: AtomicU32,
@@ -3714,6 +3706,8 @@ struct SchedulerLane {
 impl SchedulerLane {
     const fn new() -> Self {
         Self {
+            observed: AtomicU64::new(0),
+            tracked: AtomicBool::new(false),
             submitted: AtomicU32::new(0),
             completed: AtomicU32::new(0),
             aborted: AtomicU32::new(0),
@@ -3726,7 +3720,7 @@ impl SchedulerLane {
         preempt_ready(
             self.submitted.load(Ordering::Acquire),
             completed,
-            self.queued.load(Ordering::Acquire) != 0,
+            self.queued.load(Ordering::Acquire) != 0 || self.tracked.load(Ordering::Acquire),
         )
     }
 }
@@ -3756,7 +3750,8 @@ unsafe extern "system" fn sync_notify_dma(context: Pvoid) -> u8 {
         1 => {
             let aborted = lane.aborted.load(Ordering::Acquire);
             let submitted = lane.submitted.load(Ordering::Acquire);
-            if fence.wrapping_sub(completed) as i32 <= 0
+            if lane.observed.load(Ordering::Acquire) != ((1u64 << 32) | u64::from(fence))
+                || fence.wrapping_sub(completed) as i32 <= 0
                 || (aborted != 0 && fence.wrapping_sub(aborted) as i32 <= 0)
                 || (submitted.wrapping_sub(fence) as i32) < 0
             {
@@ -3915,7 +3910,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         let target_s = ch.siblings[s].submitted_fence.load(Ordering::Acquire);
                         if target_s != 0 {
                             let sv = ch.siblings[s].sem_cpu_va.load(Ordering::Acquire);
-                            if sv != 0 {
+                            if sv == 0 {
+                                // No observation is available for this live
+                                // sibling. Keep the last confirmed value.
+                                done = not;
+                                break;
+                            } else {
                                 let cs =
                                     unsafe { core::ptr::read_volatile(sv as *const u64) } as u32;
                                 if cs.wrapping_sub(target_s) >= 0x8000_0000 {
@@ -4044,187 +4044,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 }
             }
         }
-        // A single consumer owns the queued work until the release of head.
-        while !ctx.hw_exec.is_null() {
-            let head = ctx.d3d_q_head.load(Ordering::Acquire);
-            let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
-            if head == tail {
-                break;
-            }
-            let item = &ctx.d3d_q[(head & 255) as usize];
-            any_pending = true;
-            let item_ch = item.ch;
-            let item_node = item.node_ord;
-            let item_eng = item.eng_ord;
-            let item_fence = item.fence_id;
-            let item_gp_va = item.gp_va;
-            let item_gp_count = item.gp_count;
-            let item_sub_n = item.sub_n as usize;
-            let item_pre_n = item.pre_n as usize;
-            let item_sub_counts = &item.sub_counts;
-            let item_sub_offsets = &item.sub_offsets;
-            // Borrow in place to avoid copying up to 384 entries on the stack. The
-            // producer cannot reuse this entry until head advances below.
-            let item_pre_gp = &item.pre_gp[..item_pre_n];
-            // Teardown can wait on the poller epoch. Never block the
-            // poller behind its owner, and pin the VA and ring through PUT.
-            let Some(_gsp_guard) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
-                break;
-            };
-            let hw = unsafe { &mut *ctx.hw_exec };
-            let _done_now = if let Some(ch_idx) = hw.find_channel(item_ch) {
-                // Resolve every active channel before the first doorbell.
-                // A missing stream cannot be treated as completed work.
-                let siblings = &hw.channels[ch_idx].siblings;
-                let producer = nv_win_core::wddm_state::GP_PRODUCER;
-                if (item.indexed && !siblings[producer].ready)
-                    || (1..item_sub_n).any(|n| item_sub_counts[n] != 0 && !siblings[n - 1].ready)
-                {
-                    static REPORTED: AtomicU32 = AtomicU32::new(0);
-                    if REPORTED.swap(item_fence, Ordering::Relaxed) != item_fence {
-                        klog::record(
-                            b"D3dRoute",
-                            u64::from(item_node),
-                            u64::from(item_fence),
-                            u64::from(item_ch),
-                            item_sub_n as u64,
-                        );
-                    }
-                    break;
-                }
-                if !unsafe {
-                    hw.group_ready(
-                        ch_idx,
-                        item_fence,
-                        item_gp_count,
-                        item_pre_n,
-                        item.indexed,
-                        &item_sub_counts[..item_sub_n],
-                    )
-                } {
-                    break;
-                }
-                let Some(done) = (unsafe {
-                    hw.submit_d3d_async(
-                        &mut ctx.bar0_map,
-                        ch_idx,
-                        item_gp_va,
-                        item_gp_count,
-                        item_sub_n,
-                        item_sub_counts,
-                        item_sub_offsets,
-                        item_pre_gp,
-                        item.indexed,
-                        item.sequence,
-                        item.lane as usize,
-                        item_fence,
-                        item_eng,
-                        ctx.bar1_pa,
-                        ctx.bar1_size,
-                    )
-                }) else {
-                    // No PUT or doorbell has been published. Leave the head,
-                    // sequence and fence cap intact for a later poll.
-                    break;
-                };
-                done
-            } else if nv_win_core::wddm_state::needs_channel(
-                item_gp_count,
-                item_pre_n,
-                &item_sub_counts[..item_sub_n],
-            ) {
-                // Keep both the queue slot and the per-node fence cap.
-                // Only empty ordering markers can retire without a channel.
-                static MISSING: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(u64::MAX);
-                let id = (u64::from(item_ch) << 32) | u64::from(item_fence);
-                if MISSING.swap(id, Ordering::Relaxed) != id {
-                    klog::record(
-                        b"D3dNoCh",
-                        u64::from(item_node),
-                        u64::from(item_fence),
-                        u64::from(item_ch),
-                        u64::from(item_gp_count),
-                    );
-                }
-                break;
-            } else {
-                true
-            };
-            if let Some(i) = gp_lane(item_node, item_eng) {
-                ctx.lanes[i].queued.fetch_sub(1, Ordering::AcqRel);
-            }
-            ctx.d3d_q_head
-                .store(head.wrapping_add(1), Ordering::Release);
-        }
-        // Per-node strictly monotonic DMA_COMPLETED notification (matches stock nvlddmkm.sys
-        // per-(NodeOrdinal, EngineOrdinal) submission ring): never advance a node's completed
-        // fence past any still-queued d3d_q item or any earlier in-flight channel on that node.
-        if !ctx.hw_exec.is_null() {
-            let hw = unsafe { &*ctx.hw_exec };
-            let qh = ctx.d3d_q_head.load(Ordering::Acquire);
-            let mut ni = 0usize;
-            while ni < GP_LANES {
-                let node = (ni / 8) as u32;
-                let eng = (ni % 8) as u32;
-                let target = ctx.lanes[ni].submitted.load(Ordering::Acquire);
-                let prev_not = ctx.lanes[ni].completed.load(Ordering::Acquire);
-                if target != prev_not && target.wrapping_sub(prev_not) < 0x8000_0000 {
-                    any_pending = true;
-                    // Target is published after the queue slot. A tail
-                    // sampled before target could miss that slot.
-                    let qt = ctx.d3d_q_tail.load(Ordering::Acquire);
-                    let mut safe_done = target;
-                    let mut qi = qh;
-                    while qi != qt {
-                        let qit = &ctx.d3d_q[(qi & 255) as usize];
-                        if qit.node_ord == node && qit.eng_ord == eng {
-                            let cap = qit.fence_id.wrapping_sub(1);
-                            if safe_done != cap && safe_done.wrapping_sub(cap) < 0x8000_0000 {
-                                safe_done = cap;
-                            }
-                        }
-                        qi = qi.wrapping_add(1);
-                    }
-                    for ch in hw.channels.iter() {
-                        if ch.sem_cpu_va.load(Ordering::Acquire) == 0
-                            || ch.node_ordinal != node
-                            || ch.engine_ordinal.load(Ordering::Acquire) != eng
-                        {
-                            continue;
-                        }
-                        let sub = ch.submitted_fence.load(Ordering::Acquire);
-                        let ch_not = ch.notified_fence.load(Ordering::Acquire);
-                        if sub != ch_not && sub.wrapping_sub(ch_not) < 0x8000_0000 {
-                            let sf = ch.stall_fence.load(Ordering::Acquire);
-                            let block_f = if sf != 0 && ch_not.wrapping_sub(sf) >= 0x8000_0000 {
-                                sf
-                            } else {
-                                ch_not.wrapping_add(1)
-                            };
-                            let cap = block_f.wrapping_sub(1);
-                            if safe_done != cap && safe_done.wrapping_sub(cap) < 0x8000_0000 {
-                                safe_done = cap;
-                            }
-                        }
-                    }
-                    if safe_done != prev_not && safe_done.wrapping_sub(prev_not) < 0x8000_0000 {
-                        unsafe { notify_dma_completed_sync(ctx, safe_done, node, eng) };
-                    }
-                }
-                ni += 1;
-            }
-        }
-        // Check each submitted request independently. Synchronization
-        // may have failed before the callback could examine the request.
-        for (idx, lane) in ctx.lanes.iter().enumerate() {
-            if lane.preemption.ready(Observation::Synchronized).is_some() {
-                any_pending = true;
-                unsafe {
-                    service_preemption(ctx, idx);
-                }
-            }
-        }
+        any_pending |= unsafe { service_deferred_submissions(ctx) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
@@ -4835,6 +4655,16 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
             {
                 let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                 ctx.wddm_state.withdraw_context_root(w.handle);
+                let hw = unsafe { &*ctx.hw_exec };
+                for (i, records) in ctx.tracking.iter_mut().enumerate() {
+                    if records.outstanding() != 0 {
+                        retire_submissions(&ctx.lanes[i], records, (i % 8) as u32, Some(hw));
+                        records.withdraw(w.handle);
+                        ctx.lanes[i]
+                            .tracked
+                            .store(records.outstanding() != 0, Ordering::Release);
+                    }
+                }
             }
             unsafe { (*ctx.hw_exec).destroy_channel(gsp_opt, &mut ctx.bar0_map, w.handle) };
         }
@@ -5244,50 +5074,122 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
         (cw.handle, cw.node_ordinal, cw.physical_adapter)
     };
-    if let Some(lane) = gp_lane(node_ord, physical) {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = reserve_gp_sequence(&mut ctx.gp_sequences, lane);
-    }
     let eng_ord = arg.engine_ordinal;
-    let mut completed_now = true;
     let start = arg.dma_buffer_submission_start_offset;
     let end = arg.dma_buffer_submission_end_offset;
-    let sub_len = end.saturating_sub(start);
-    if !ctx.hw_exec.is_null()
-        && ch != 0
-        && arg.dma_buffer_virtual_address >= 0x10000
-        && sub_len >= 8
-        && (sub_len & 3) == 0
-    {
-        if let Ok(gp) = nv_win_core::channels::GpEntry::encode(
+    let Some(sub_len) = end.checked_sub(start) else {
+        return NtStatus::SUCCESS.raw();
+    };
+    let (Some(lane), Some(i)) = (gp_lane(node_ord, physical), gp_lane(node_ord, eng_ord)) else {
+        return NtStatus::SUCCESS.raw();
+    };
+    let entry = if sub_len != 0 {
+        let Some(va) = arg.dma_buffer_virtual_address.checked_add(u64::from(start)) else {
+            return NtStatus::SUCCESS.raw();
+        };
+        if ch == 0 || arg.dma_buffer_virtual_address < 0x10000 || sub_len < 8 || sub_len & 3 != 0 {
+            return NtStatus::SUCCESS.raw();
+        }
+        let Ok(gp) = nv_win_core::channels::GpEntry::encode(
             nv_win_core::channels::HostFormat::Hopper { segment_base: 0 },
-            arg.dma_buffer_virtual_address
-                .wrapping_add(u64::from(start)),
+            va,
             sub_len,
             false,
-        ) {
-            let hw = unsafe { &mut *ctx.hw_exec };
-            if let Some(ch_idx) = hw.find_channel(ch) {
-                crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
-                completed_now = unsafe {
-                    hw.submit_async(&mut ctx.bar0_map, ch_idx, &[gp.0], fence_id, eng_ord, 5_000)
-                };
-            }
+        ) else {
+            return NtStatus::SUCCESS.raw();
+        };
+        Some(gp.0)
+    } else {
+        None
+    };
+    // 140de23a0 hides negative dispatcher status. This does not
+    // constitute an observation of the requested fence.
+    if ctx.hw_exec.is_null() {
+        return NtStatus::SUCCESS.raw();
+    }
+    let owner = GspLockGuard::try_acquire(&ctx.gsp_lock);
+    let hw = ctx.hw_exec;
+    // Under the lifetime guard, distinguish an absent channel from
+    // one still waiting for descriptor and completion ring space.
+    let wait_for_ring = owner.is_some()
+        && entry.is_some()
+        && unsafe {
+            let hw = &*hw;
+            hw.find_channel(ch)
+                .is_some_and(|id| !hw.group_ready(id, fence_id, 0, 1, false, &[]))
+        };
+    let ticket;
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let head = ctx.d3d_q_head.load(Ordering::Acquire);
+        let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
+        let defer = head != tail || owner.is_none() || wait_for_ring;
+        if ctx.tracking[i].full() || (defer && !scheduler::slot_available(head, tail)) {
+            return NtStatus::SUCCESS.raw();
+        }
+        let seq = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
+        ticket = accept_submission(
+            &ctx.lanes[i],
+            &mut ctx.tracking[i],
+            seq,
+            fence_id,
+            ch,
+            !arg.dma_buffer_private_data.is_null(),
+        );
+        let _ = ctx.wddm_state.submit_command(ch, fence_id, false);
+        if defer {
+            let slot = &mut ctx.d3d_q[scheduler::dispatch_slot(tail)];
+            slot.ticket = ticket;
+            slot.kind = scheduler::SUBMIT;
+            slot.legacy = true;
+            slot.sequence = seq;
+            slot.lane = lane as u8;
+            slot.indexed = false;
+            slot.ch = ch;
+            slot.node_ord = node_ord;
+            slot.eng_ord = eng_ord;
+            slot.fence_id = fence_id;
+            slot.gp_va = 0;
+            slot.gp_count = 0;
+            slot.sub_n = 0;
+            slot.pre_n = u16::from(entry.is_some());
+            slot.pre_gp[0] = entry.unwrap_or(0);
+            ctx.lanes[i].queued.fetch_add(1, Ordering::AcqRel);
+            ctx.d3d_q_tail
+                .store(tail.wrapping_add(1), Ordering::Release);
+            return NtStatus::SUCCESS.raw();
         }
     }
-    // The spin budget expiring leaves work outstanding. Publish only
-    // after submit_async has made the channel's pending fence visible.
-    if let Some(i) = gp_lane(node_ord, eng_ord) {
+    let hw = unsafe { &mut *hw };
+    let done = if let Some(gp) = entry {
+        if let Some(ch_idx) = hw.find_channel(ch) {
+            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            Some(unsafe {
+                hw.submit_async(&mut ctx.bar0_map, ch_idx, &[gp], fence_id, eng_ord, 5_000)
+            })
+        } else {
+            None
+        }
+    } else {
+        Some(true)
+    };
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let records = &mut ctx.tracking[i];
+        if let Some(r) = records.record(ticket) {
+            if let Some(finished) = done {
+                r.issued = true;
+                r.finished = finished;
+            } else {
+                r.check_channel(false, true);
+            }
+        }
+        retire_submissions(&ctx.lanes[i], records, eng_ord, Some(hw));
         ctx.lanes[i]
-            .submitted
-            .update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                if (fence_id.wrapping_sub(old) as i32) > 0 {
-                    fence_id
-                } else {
-                    old
-                }
-            });
+            .tracked
+            .store(records.outstanding() != 0, Ordering::Release);
     }
+    drop(owner);
     klog::record(
         b"Submit",
         u64::from(fence_id),
@@ -5295,11 +5197,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         u64::from(sub_len),
         arg.dma_buffer_virtual_address,
     );
-    {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.submit_command(ch, fence_id, false);
-    }
-    unsafe { notify_if_idle(ctx, completed_now, fence_id, node_ord, eng_ord) };
+    unsafe { report_observed(ctx, i) };
     NtStatus::SUCCESS.raw()
 }
 
@@ -5540,33 +5438,30 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             gp_count = 1;
         }
     }
-    let mut completed_now = true;
-    let ch_in_flight = if !ctx.hw_exec.is_null() {
-        let hw_ro = unsafe { &*ctx.hw_exec };
-        hw_ro.find_channel(ch).map_or(false, |ci| {
-            hw_ro.channels[ci].submitted_fence.load(Ordering::Acquire)
-                > hw_ro.channels[ci].notified_fence.load(Ordering::Acquire)
-        })
-    } else {
-        false
-    };
     let Some(queue_index) = gp_lane(node_ord, eng_ord) else {
         return NtStatus::INVALID_PARAMETER.raw();
     };
-    let node_q_busy = ctx.lanes[queue_index].queued.load(Ordering::Acquire) > 0;
-    if !ctx.hw_exec.is_null()
-        && (paging_dma
-            || d3d_gp_count > 0
-            || d3d_has_extra
-            || gp_count > 0
-            || ch_in_flight
-            || node_q_busy)
+    if ctx.hw_exec.is_null() {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let has_work = paging_dma || d3d_gp_count > 0 || d3d_has_extra || gp_count > 0;
+    if !has_work && arg.dma_buffer_size != 0 {
+        // A nonempty unrepresentable input is not an ordering marker.
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
-        if tail.wrapping_sub(head) < 256 {
-            let slot = &mut ctx.d3d_q[(tail & 255) as usize];
+        let records = &mut ctx.tracking[queue_index];
+        if records.full() {
+            return NtStatus::NO_MEMORY.raw();
+        }
+        if has_work || head != tail || records.outstanding() != 0 {
+            if tail.wrapping_add(1) == head || !scheduler::slot_available(head, tail) {
+                return NtStatus::NO_MEMORY.raw();
+            }
+            let slot = &mut ctx.d3d_q[scheduler::dispatch_slot(tail)];
             // The submitted base includes the prior flush offset. Select
             // only the newly flushed spans and snapshot them in the
             // reserved queue slot before publishing the sequence or tail.
@@ -5607,7 +5502,16 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 slot.pre_gp[..n].copy_from_slice(&gp_entries[..n]);
             }
             let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
-            ctx.lanes[queue_index].queued.fetch_add(1, Ordering::AcqRel);
+            slot.kind = scheduler::SUBMIT;
+            slot.legacy = false;
+            slot.ticket = accept_submission(
+                &ctx.lanes[queue_index],
+                records,
+                sequence,
+                fence_id,
+                ch,
+                true,
+            );
             slot.sequence = sequence;
             slot.lane = lane as u8;
             slot.indexed = indexed;
@@ -5618,84 +5522,245 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.gp_va = d3d_gp_va;
             slot.gp_count = d3d_gp_count;
             slot.sub_n = d3d_sub_n;
-            slot._pad = 0;
             slot.sub_counts = d3d_sub_counts;
             slot.sub_offsets = d3d_sub_offsets;
+            let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
+            ctx.lanes[queue_index].queued.fetch_add(1, Ordering::AcqRel);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
-            completed_now = false;
-        } else {
-            klog::record(
-                b"D3dDrop",
-                u64::from(node_ord),
-                u64::from(fence_id),
-                u64::from(d3d_gp_count),
-                u64::from(d3d_sub_n),
-            );
-            return NtStatus::INSUFFICIENT_RESOURCES.raw();
+            return NtStatus::SUCCESS.raw();
         }
-    } else {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = reserve_gp_sequence(&mut ctx.gp_sequences, lane);
-    }
-
-    // Publish node submitted fence AFTER enqueueing into d3d_q or submitting to hw_exec
-    // so hw_completion_poller never observes target > notified before the work is visible.
-    if let Some(i) = gp_lane(node_ord, eng_ord) {
-        ctx.lanes[i]
-            .submitted
-            .update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                if (fence_id.wrapping_sub(old) as i32) > 0 {
-                    fence_id
-                } else {
-                    old
-                }
-            });
-    }
-
-    {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let seq = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
+        let ticket = accept_submission(&ctx.lanes[queue_index], records, seq, fence_id, ch, true);
+        if let Some(r) = records.record(ticket) {
+            r.issued = true;
+            r.finished = true;
+        }
         let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
+        retire_submissions(&ctx.lanes[queue_index], records, eng_ord, None);
+        ctx.lanes[queue_index]
+            .tracked
+            .store(false, Ordering::Release);
     }
-    unsafe { notify_if_idle(ctx, completed_now, fence_id, node_ord, eng_ord) };
+    unsafe { report_observed(ctx, queue_index) };
     NtStatus::SUCCESS.raw()
 }
 
-#[inline(never)]
-unsafe fn notify_if_idle(
-    ctx: &WddmAdapterContext,
-    completed_now: bool,
-    fence_id: u32,
-    node_ord: u32,
-    eng_ord: u32,
+/// Record a submission while holding state_lock. The caller has
+/// reserved both the adapter slot (if deferred) and tracking storage.
+fn accept_submission(
+    lane: &SchedulerLane,
+    records: &mut scheduler::Tracking,
+    sequence: u32,
+    fence: u32,
+    channel: u32,
+    private: bool,
+) -> u32 {
+    let record = scheduler::SubmissionRecord::new(sequence, fence, channel, private);
+    let ticket = records.accept(record).unwrap();
+    lane.tracked.store(true, Ordering::Release);
+    lane.submitted
+        .update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            if (fence.wrapping_sub(old) as i32) > 0 {
+                fence
+            } else {
+                old
+            }
+        });
+    ticket
+}
+
+/// Retain reportable progress across failed synchronization. The caller
+/// serializes the tracking ring with state_lock. Channel observations
+/// additionally require the GSP lifetime guard. No callbacks under either.
+fn retire_submissions(
+    lane: &SchedulerLane,
+    records: &mut scheduler::Tracking,
+    engine: u32,
+    hw: Option<&HwExecManager>,
 ) {
-    // Fast path: notify completion immediately ONLY if hardware already finished AND no other
-    // channel or queued d3d_q item on this node is still in flight (strict per-node monotonicity).
-    if completed_now && fence_id != 0 {
-        let Some(index) = gp_lane(node_ord, eng_ord) else {
-            return;
+    let fence = records.retire(|r| {
+        let Some(hw) = hw else {
+            return false;
         };
-        let mut node_busy = ctx.lanes[index].queued.load(Ordering::Acquire) > 0;
-        if !node_busy && !ctx.hw_exec.is_null() {
-            let hw = unsafe { &*ctx.hw_exec };
-            for c in hw.channels.iter() {
-                if c.sem_cpu_va.load(Ordering::Acquire) != 0
-                    && c.node_ordinal == node_ord
-                    && c.engine_ordinal.load(Ordering::Acquire) == eng_ord
-                {
-                    let s = c.submitted_fence.load(Ordering::Acquire);
-                    let n = c.notified_fence.load(Ordering::Acquire);
-                    if s != n && s.wrapping_sub(n) < 0x8000_0000 {
-                        node_busy = true;
+        let Some(index) = hw.find_channel(r.context) else {
+            return false;
+        };
+        let ch = &hw.channels[index];
+        ch.engine_ordinal.load(Ordering::Acquire) == engine
+            && ch.sem_cpu_va.load(Ordering::Acquire) != 0
+            && (ch
+                .notified_fence
+                .load(Ordering::Acquire)
+                .wrapping_sub(r.fence) as i32)
+                >= 0
+    });
+    if let Some(fence) = fence {
+        lane.observed
+            .store((1u64 << 32) | u64::from(fence), Ordering::Release);
+    }
+}
+
+#[inline(never)]
+unsafe fn report_observed(ctx: &WddmAdapterContext, index: usize) {
+    let lane = &ctx.lanes[index];
+    let observed = lane.observed.load(Ordering::Acquire);
+    let fence = observed as u32;
+    if observed != 0 && (fence.wrapping_sub(lane.completed.load(Ordering::Acquire)) as i32) > 0 {
+        unsafe { notify_dma_completed_sync(ctx, fence, (index / 8) as u32, (index % 8) as u32) };
+    }
+}
+
+// Only the poller consumes the adapter FIFO. An unresolved GSP lifetime
+// or a transient lack of ring space leaves the slot with the consumer.
+// A failed channel lookup ends this dispatch, without completing the DMA.
+#[inline(never)]
+unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
+    let mut any_pending = false;
+    loop {
+        let head = ctx.d3d_q_head.load(Ordering::Acquire);
+        if head == ctx.d3d_q_tail.load(Ordering::Acquire) {
+            break;
+        }
+        any_pending = true;
+        let item = &ctx.d3d_q[scheduler::dispatch_slot(head)];
+        let Some(i) = gp_lane(item.node_ord, item.eng_ord) else {
+            break;
+        };
+        let lane = &ctx.lanes[i];
+        match scheduler::dispatch(!ctx.hw_exec.is_null(), true, false, item.kind) {
+            scheduler::Dispatch::Wait => break,
+            scheduler::Dispatch::Preempt => {
+                lane.preemption.activate(item.preempt_ticket);
+            }
+            scheduler::Dispatch::Skip => {}
+            scheduler::Dispatch::Submit => {
+                // Teardown waits for the poller epoch. Never wait on its
+                // GSP guard here, and pin the channel through publication.
+                let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+                    break;
+                };
+                let hw = unsafe { &mut *ctx.hw_exec };
+                let withdrawn = {
+                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                    let Some(r) = ctx.tracking[i].record(item.ticket) else {
+                        break;
+                    };
+                    r.withdrawn
+                };
+                let counts = &item.sub_counts[..item.sub_n as usize];
+                let inline = &item.pre_gp[..item.pre_n as usize];
+                let need_channel =
+                    nv_win_core::wddm_state::needs_channel(item.gp_count, inline.len(), counts);
+                let done = if !need_channel {
+                    Some(true)
+                } else if let Some(ch_idx) = hw.find_channel(item.ch).filter(|_| !withdrawn) {
+                    // group_ready checks every required binding before any
+                    // PUT. Capacity and staging failures here precede launch.
+                    if !unsafe {
+                        hw.group_ready(
+                            ch_idx,
+                            item.fence_id,
+                            item.gp_count,
+                            inline.len(),
+                            item.indexed,
+                            counts,
+                        )
+                    } {
                         break;
                     }
+                    if item.legacy {
+                        crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+                        Some(unsafe {
+                            hw.submit_async(
+                                &mut ctx.bar0_map,
+                                ch_idx,
+                                inline,
+                                item.fence_id,
+                                item.eng_ord,
+                                0,
+                            )
+                        })
+                    } else {
+                        let Some(done) = (unsafe {
+                            hw.submit_d3d_async(
+                                &mut ctx.bar0_map,
+                                ch_idx,
+                                item.gp_va,
+                                item.gp_count,
+                                counts.len(),
+                                &item.sub_counts,
+                                &item.sub_offsets,
+                                inline,
+                                item.indexed,
+                                item.sequence,
+                                item.lane as usize,
+                                item.fence_id,
+                                item.eng_ord,
+                                ctx.bar1_pa,
+                                ctx.bar1_size,
+                            )
+                        }) else {
+                            break;
+                        };
+                        Some(done)
+                    }
+                } else {
+                    klog::record(
+                        b"D3dNoCh",
+                        u64::from(item.node_ord),
+                        u64::from(item.fence_id),
+                        u64::from(item.ch),
+                        u64::from(item.sequence),
+                    );
+                    None
+                };
+                {
+                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                    let Some(record) = ctx.tracking[i].record(item.ticket) else {
+                        break;
+                    };
+                    if let Some(finished) = done {
+                        record.issued = true;
+                        record.finished = finished;
+                    } else {
+                        record.check_channel(false, !withdrawn);
+                    }
+                    lane.queued.fetch_sub(1, Ordering::AcqRel);
                 }
             }
         }
-        if !node_busy {
-            unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+        ctx.d3d_q_head
+            .store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    // 140e405c0 uses the completed *record*. Neither an arbitrary
+    // predecessor fence nor the latest accepted fence is an observation.
+    for (index, lane) in ctx.lanes.iter().enumerate() {
+        if lane.submitted.load(Ordering::Acquire) != lane.completed.load(Ordering::Acquire)
+            || lane.tracked.load(Ordering::Acquire)
+        {
+            if let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                let hw = unsafe { ctx.hw_exec.as_ref() };
+                let records = &mut ctx.tracking[index];
+                retire_submissions(lane, records, (index % 8) as u32, hw);
+                let live = records.outstanding() != 0;
+                lane.tracked.store(live, Ordering::Release);
+                any_pending |= live;
+            }
+            unsafe {
+                report_observed(ctx, index);
+            }
+        }
+        if lane.preemption.ready(Observation::Synchronized).is_some() {
+            any_pending = true;
+            unsafe {
+                service_preemption(ctx, index);
+            }
         }
     }
+    any_pending
 }
 
 #[inline(never)]
@@ -5750,7 +5815,30 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
     };
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let head = ctx.d3d_q_head.load(Ordering::Acquire);
+        let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
+        // 140e2d410..5ae. No auxiliary dispatch service is registered
+        // on this adapter. Check storage before publishing any request.
+        let admission = scheduler::preemption_admission(head, tail, None);
+        if admission == scheduler::Admission::Full
+            || (admission == scheduler::Admission::Deferred
+                && !scheduler::slot_available(head, tail))
+        {
+            return NtStatus::SUCCESS.raw();
+        }
         let _ = ctx.wddm_state.preempt_command(fence);
+        if admission == scheduler::Admission::Deferred {
+            let slot = &mut ctx.d3d_q[scheduler::dispatch_slot(tail)];
+            slot.kind = scheduler::PREEMPT;
+            slot.preempt_ticket = ctx.lanes[index].preemption.defer(fence);
+            slot.fence_id = fence;
+            slot.node_ord = node_ord;
+            slot.eng_ord = eng_ord;
+            slot.preempt_flags = arg.flags;
+            ctx.d3d_q_tail
+                .store(tail.wrapping_add(1), Ordering::Release);
+            return NtStatus::SUCCESS.raw();
+        }
         ctx.lanes[index].preemption.request(fence);
     }
     unsafe {

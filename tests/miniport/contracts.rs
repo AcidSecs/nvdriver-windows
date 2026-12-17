@@ -1362,6 +1362,9 @@ fn failed_synchronization_preserves_request_and_resamples_completion() {
         ctx.lanes[i].submitted.store(49, Ordering::Release);
         assert!(!unsafe { service_preemption(ctx, i) });
         assert!(trace.packets.is_empty());
+        ctx.lanes[i]
+            .observed
+            .store((1u64 << 32) | 49, Ordering::Release);
         unsafe { notify_dma_completed_sync(ctx, 49, 2, 0) };
         assert!(unsafe { service_preemption(ctx, i) });
         assert!(!unsafe { service_preemption(ctx, i) });
@@ -1389,6 +1392,9 @@ fn queued_preemption_does_not_cross_lane_or_adapter_boundaries() {
         assert!(unsafe { service_preemption(ctx, i) });
         assert_eq!(trace.packets[1], [2, 6, 0, 1, 0, 0]);
         ctx.lanes[i].submitted.store(19, Ordering::Release);
+        ctx.lanes[i]
+            .observed
+            .store((1u64 << 32) | 19, Ordering::Release);
         unsafe { notify_dma_completed_sync(ctx, 19, 1, 0) };
         let mut query = QueryCurrentFence {
             node_ordinal: 1,
@@ -1420,5 +1426,399 @@ fn queued_preemption_does_not_cross_lane_or_adapter_boundaries() {
         set_trace(ctx, &mut trace);
         submit_preempt(ctx, 1, 6);
         assert_eq!(trace.packets, [[2, 6, 0, 1, 0, 0]]);
+    });
+}
+
+fn enqueue_paging_fill(
+    ctx: &mut WddmAdapterContext,
+    c: &mut WddmContextWrapper,
+    private: &mut [u8; paging::PRIVATE_SIZE],
+    fence: u32,
+) -> NtStatusRaw {
+    // VFIO 2472 DdiSubmitCommandVirtual WDLOG has the shape below.
+    // The original bytes were absent, so exercise a synthetic GB202 fill.
+    let mut words = [0u32; 512];
+    let id = paging::Identity {
+        context: from_mut(c) as usize,
+        private: private.as_mut_ptr() as usize,
+        base: 0x400000,
+    };
+    let size = ctx
+        .paging_batches
+        .append(
+            id,
+            0,
+            paging::Command::Fill {
+                dst: 0x1_0040_0000,
+                bytes: 4096,
+                pattern: 0,
+            },
+            4096,
+            &mut words,
+            private,
+        )
+        .unwrap();
+    assert_eq!(size, 84);
+    let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+    a.h_context = from_mut(c).cast();
+    a.dma_buffer_virtual_address = id.base;
+    a.dma_buffer_size = size as u32;
+    a.dma_buffer_private_data = private.as_mut_ptr().cast();
+    a.dma_buffer_private_data_size = 0;
+    a.submission_fence_id = fence;
+    a.flags = 1;
+    a.node_ordinal = c.node_ordinal;
+    unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) }
+}
+
+#[test]
+fn rejected_channel_releases_head_without_advancing_reported_fences() {
+    // 140e3ad91, 140e3ae16 and 140e393cd. This intentionally removes
+    // every channel. The guest dumps alone do not establish that cause.
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut first = context(ctx);
+        let mut paging = context(ctx);
+        paging.handle += 1;
+        paging.node_ordinal = 2;
+        let mut first_private = [0u8; paging::PRIVATE_SIZE];
+        let mut paging_private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(
+            enqueue_paging_fill(ctx, &mut first, &mut first_private, 1),
+            0
+        );
+        let index = gp_lane(2, 0).unwrap();
+        ctx.lanes[index].submitted.store(48, Ordering::Release);
+        ctx.lanes[index].completed.store(48, Ordering::Release);
+        assert_eq!(
+            enqueue_paging_fill(ctx, &mut paging, &mut paging_private, 49),
+            0
+        );
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
+        assert_eq!(ctx.d3d_q[1].pre_gp[0], 0x400000 | (21u64 << 42));
+        ctx.gsp_lock.store(1, Ordering::Release);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
+        ctx.gsp_lock.store(0, Ordering::Release);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        for (i, last) in [(0, 0), (index, 48)] {
+            assert_eq!(ctx.lanes[i].queued.load(Ordering::Acquire), 0);
+            assert_eq!(ctx.lanes[i].completed.load(Ordering::Acquire), last);
+        }
+        assert!(trace.packets.is_empty());
+    });
+}
+
+#[test]
+fn rejection_legacy_nonempty_work_cannot_self_complete() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut first = context(ctx);
+        let mut arg: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        arg.h_context = from_mut(&mut first).cast();
+        arg.dma_buffer_virtual_address = 0x400000;
+        arg.dma_buffer_size = 84;
+        arg.dma_buffer_submission_end_offset = 84;
+        arg.submission_fence_id = 1;
+        // 140de23a0 suppresses the dispatcher's return status.
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &arg) },
+            0
+        );
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert!(trace.packets.is_empty(), "{:?}", trace.packets);
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);
+    });
+}
+
+#[test]
+fn rejection_preempt_respects_adapter_fifo_across_nodes() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut first = context(ctx);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, &mut first, &mut private, 1), 0);
+        submit_preempt(ctx, 2, 7);
+        ctx.gsp_lock.store(1, Ordering::Release);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        let premature = trace.packets.clone();
+        ctx.gsp_lock.store(0, Ordering::Release);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert!(premature.is_empty(), "{premature:?}");
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        assert_eq!(trace.packets, [[2, 7, 0, 2, 0, 0]]);
+        assert_eq!(trace.dpcs, 1);
+    });
+}
+
+#[test]
+fn queue_pressure_cannot_take_a_paging_batch_or_replace_preemption() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut c = context(ctx);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        ctx.d3d_q_tail
+            .store(scheduler::DISPATCH_SLOTS as u32, Ordering::Release);
+        assert_eq!(
+            enqueue_paging_fill(ctx, &mut c, &mut private, 1),
+            NtStatus::NO_MEMORY.raw()
+        );
+        submit_preempt(ctx, 2, 7);
+        assert_eq!(ctx.lanes[16].preemption.pending(), None);
+        assert_eq!(ctx.gp_sequences, [0; GP_LANES]);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        assert_eq!(
+            ctx.d3d_q_tail.load(Ordering::Acquire),
+            scheduler::DISPATCH_SLOTS as u32
+        );
+        // The first request did not steal the submitted private slice.
+        ctx.d3d_q_head
+            .store(scheduler::DISPATCH_SLOTS as u32, Ordering::Release);
+        let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+        a.h_context = from_mut(&mut c).cast();
+        a.dma_buffer_virtual_address = 0x400000;
+        a.dma_buffer_size = 84;
+        a.dma_buffer_private_data = private.as_mut_ptr().cast();
+        a.submission_fence_id = 1;
+        a.flags = 1;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) },
+            0
+        );
+        assert_eq!(ctx.d3d_q[0].sequence, 1);
+        assert_eq!(ctx.tracking[0].outstanding(), 1);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        assert!(trace.packets.is_empty());
+    });
+}
+
+#[test]
+fn tracking_requires_a_real_observed_record_after_a_fence_gap() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut sem = 48u64;
+        let mut c = context(ctx);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        let lane = 0;
+        ctx.lanes[lane].submitted.store(48, Ordering::Release);
+        ctx.lanes[lane].completed.store(48, Ordering::Release);
+        assert_eq!(enqueue_paging_fill(ctx, &mut c, &mut private, 49), 0);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(ctx.tracking[lane].outstanding(), 0);
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.context_handle = c.handle;
+        ch.in_use = true;
+        ch.ready = true;
+        ch.submitted_fence.store(57, Ordering::Release);
+        ch.notified_fence.store(48, Ordering::Release);
+        ch.stall_fence.store(57, Ordering::Release);
+        ch.sem_cpu_va
+            .store(from_mut(&mut sem) as u64, Ordering::Release);
+        // A synthetic in-flight record represents a later publication.
+        let ticket = accept_submission(
+            &ctx.lanes[lane],
+            &mut ctx.tracking[lane],
+            2,
+            57,
+            c.handle,
+            true,
+        );
+        ctx.tracking[lane].record(ticket).unwrap().issued = true;
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert!(trace.packets.is_empty());
+        assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 48);
+        // Synchronization fails once after the hardware observation.
+        trace.fail_sync = true;
+        unsafe {
+            (*ctx.hw_exec).channels[0]
+                .notified_fence
+                .store(57, Ordering::Release);
+        }
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(ctx.tracking[lane].outstanding(), 0);
+        assert!(trace.packets.is_empty());
+        trace.fail_sync = false;
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(trace.packets, [[1, 57, 0, 0, 0, 0]]);
+        assert_eq!(trace.dpcs, 1);
+    });
+}
+
+#[test]
+fn tracking_withdrawn_context_cannot_reach_a_replacement_channel() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut c = context(ctx);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, &mut c, &mut private, 1), 0);
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.context_handle = c.handle;
+        ch.in_use = true;
+        ch.ready = true;
+        // Binding exists but ring storage is not available yet.
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.tracking[0].outstanding(), 1);
+        ctx.tracking[0].withdraw(c.handle);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 1);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);
+        assert!(trace.packets.is_empty());
+    });
+}
+
+#[test]
+fn synchronized_notification_rechecks_the_latest_observed_record() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let lane = &ctx.lanes[0];
+        lane.submitted.store(57, Ordering::Release);
+        lane.completed.store(48, Ordering::Release);
+        unsafe {
+            notify_dma_completed_sync(ctx, 49, 0, 0);
+        }
+        lane.observed.store((1u64 << 32) | 57, Ordering::Release);
+        unsafe {
+            notify_dma_completed_sync(ctx, 56, 0, 0);
+        }
+        assert!(trace.packets.is_empty());
+        assert_eq!(lane.completed.load(Ordering::Acquire), 48);
+        unsafe {
+            report_observed(ctx, 0);
+        }
+        assert_eq!(trace.packets, [[1, 57, 0, 0, 0, 0]]);
+        assert_eq!(trace.dpcs, 1);
+    });
+}
+
+#[test]
+fn dispatcher_wrap_does_not_reactivate_an_overwritten_request() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        ctx.d3d_q_head.store(u32::MAX, Ordering::Release);
+        ctx.d3d_q_tail.store(u32::MAX, Ordering::Release);
+        let mut c = context(ctx);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, &mut c, &mut private, 1), 0);
+        submit_preempt(ctx, 2, 6);
+        let args = DxgkArgPreemptCommand {
+            preemption_fence_id: 7,
+            node_ordinal: 2,
+            engine_ordinal: 0,
+            flags: 3,
+        };
+        assert_eq!(
+            unsafe { dxgk_ddi_preempt_command(from_mut(ctx).cast(), &args) },
+            0
+        );
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
+        assert_eq!(ctx.d3d_q[0].fence_id, 6);
+        assert_eq!(ctx.d3d_q[1].preempt_flags, 3);
+        assert_eq!(ctx.lanes[16].preemption.pending(), Some(7));
+        assert!(!unsafe { service_preemption(ctx, 16) });
+        assert!(trace.packets.is_empty());
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        assert_eq!(trace.packets, [[2, 7, 0, 2, 0, 0]]);
+        assert_eq!(trace.dpcs, 1);
+    });
+}
+
+#[test]
+fn legacy_channel_without_ring_storage_cannot_report_an_observation() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut c = context(ctx);
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.ready = true;
+        ch.context_handle = c.handle;
+        let mut arg: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        arg.h_context = from_mut(&mut c).cast();
+        arg.dma_buffer_virtual_address = 0x400000;
+        arg.dma_buffer_size = 84;
+        arg.dma_buffer_submission_end_offset = 84;
+        arg.submission_fence_id = 1;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &arg) },
+            0
+        );
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert!(trace.packets.is_empty(), "{:?}", trace.packets);
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);
     });
 }

@@ -2141,7 +2141,7 @@ impl HwExecManager {
                 ch.fence_pb_dma.as_mut(),
                 ch.userd_dma.as_mut(),
             ) else {
-                return true;
+                return false;
             };
             let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
             let mut put = ch.gp_put;
@@ -2239,7 +2239,7 @@ impl HwExecManager {
         let ch = &self.channels[ch_idx];
         let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
         if sem_va == 0 {
-            return true;
+            return false;
         }
         let all_done = || -> bool {
             let cur0 = unsafe { ptr::read_volatile(sem_va as *const u64) } as u32;
@@ -2251,7 +2251,9 @@ impl HwExecManager {
                 let target_s = ch.siblings[s].submitted_fence.load(Ordering::Acquire);
                 if target_s != 0 {
                     let sv = ch.siblings[s].sem_cpu_va.load(Ordering::Acquire);
-                    if sv != 0 {
+                    if sv == 0 {
+                        return false;
+                    } else {
                         let cs = unsafe { ptr::read_volatile(sv as *const u64) } as u32;
                         if cs.wrapping_sub(target_s) >= 0x8000_0000 {
                             return false;
@@ -2726,6 +2728,7 @@ impl HwExecManager {
     ) -> bool {
         let ch = &self.channels[id];
         if !ch.ready
+            || ch.sem_cpu_va.load(Ordering::Acquire) == 0
             || ch.gpfifo_dma.is_none()
             || ch.userd_dma.is_none()
             || ch.work_submit_token == 0
@@ -2761,10 +2764,11 @@ impl HwExecManager {
             } else {
                 counts.get(i + 1).copied().unwrap_or_default()
             };
-            if n == 0 {
+            if n == 0 && !(indexed && i == GP_PRODUCER) {
                 continue;
             }
             if !sib.ready
+                || sib.sem_cpu_va.load(Ordering::Acquire) == 0
                 || sib.chan_handle == 0
                 || sib.work_submit_token == 0
                 || sib.userd_dma.is_none()

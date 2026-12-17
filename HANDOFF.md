@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## C01 / Y11 dispatch and notification · 2026-12-17 UTC
+
+Based on c8688c60cbcb169b37afc6a4398ae6f02251747d. No additional hardware run. The four synthetic legacy, paging and preemption regressions and the independent stock worker differentials are documented in parity.md §8. Host and Windows callbacks 61/61, Windows six gates passed with 856-byte maximum stack frame. No physical attribution to the 84-byte guest trace. Keep the last crash dumps and the verified installed image unchanged during offline work.
+
+Next reproduce 140e36d00 and 140e37340 using distinct submitted, completed, aborted and mapped values. Resolve the 140e55ed0 dispatch status, engine ownership and mapped descriptors before enabling recovery. Audit the separate adapter reset, status and dependent mask paths. Stop synthetic semaphore progress and add failure visibility across reboot before planning another signed guest run. See the previous postmortem for the 2472 stop and verification requirements.
+
+---
+
 ## Y11 offline acknowledgement · 2026-12-17 UTC
 
 From 582147f36acd28ae206aa6c4212b01c4b1179670 with **no new live run**. Moved scheduler state to the adapter, separated pending and acknowledged IDs, and checked the synchronized preemption callback against the 621.01 workers. The 2,912 offline cases matched. Miniport tests 52/52 on host and Windows, Windows validation 6/6. The production eligibility check still awaits the actual mapped producer and recovery remains incomplete. Current installed 2472 boot 20261217-002410 after crash. Current priority is tracking disposition after missing channel, 84-byte node 2 paging and reset. Separate queue head advancement from GPU completion. Do not repeat hot PnP or rebind after the failure.
