@@ -5,6 +5,7 @@
 
 pub mod arguments;
 pub mod launch;
+pub mod radix;
 pub mod wpr;
 
 use crate::gpu::chip_arch::ArchFamily;

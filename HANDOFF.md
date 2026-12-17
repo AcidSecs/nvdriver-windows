@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 14:59 UTC · W02 scatter-capable firmware staging core
+
+Base 12b5eba. 1401B5760, 1401B4FC0 and 1401B7244 modeled in gsp_boot/radix.rs. The allocation owner must unmap before dropping, and retain the timeout backing until after its root is gone. New builder tests pass, including 873 offline comparisons with injected pages and failures. The remaining 44 null-output probes have no matching Rust input because the Rust call returns an owned buffer. Windows validation 6/6, 139 release callback tests on Windows and Linux. No deployment.
+
+Next verify OS selection, MDL vs graphics callback PFNs and the crash-source descriptor. Then connect the new builder to the KMD and correct timeout dump and optional-page ownership. The old KMD allocator and error handling are still installed in source. Keep the 2472 investigation open, stay on the guest and use Eric for Steam.
+
+---
+
 ## 2026-12-17 14:45 UTC · W02 FMC and GSP startup records
 
 Base 8e75623. 1409584C0 and 1401B8A20 now share safe record writers across KMD and tests. Fresh native inputs remain limited to known mappings, ordinary descriptors and defaults. Alternate modes, policy and other optional suppliers are verified at the writer boundary only. Synthetic boot still uses a legacy RPC peer. 13,000 offline comparisons match, with four regression tests plus 139 miniport cases, Windows gates 6/6 and max stack 952. No device change.
