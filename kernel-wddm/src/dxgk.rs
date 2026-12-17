@@ -302,6 +302,8 @@ pub struct WddmAdapterContext {
     pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
     resources: DeviceResources,
+    pci_bus: Option<crate::pci::bus::Bus>,
+    pci_snapshot: crate::pci::bus::Snapshot,
     pub adapter_luid: u64,
     emulator: bool,
     platform: crate::dma::policy::Platform,
@@ -1885,11 +1887,21 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
 
+    // 1418C3480. A single interface reference survives stop/start
+    // and is released in RemoveDevice, after the last PCI user.
+    let bus = match unsafe { crate::pci::bus::Bus::attach(physical_device_object) } {
+        Ok(bus) => bus,
+        Err(status) => {
+            unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+            return status.raw();
+        }
+    };
     let ctx = raw.cast::<WddmAdapterContext>();
     unsafe {
         core::ptr::write_bytes(ctx, 0, 1);
         let c = &mut *ctx;
         c.physical_device_object = physical_device_object;
+        c.pci_bus = Some(bus);
         c.emulator = driver_settings::emulator();
         c.platform = driver_settings::platform();
         c.model = driver_settings::DeviceModel::default();
@@ -2038,6 +2050,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     if st < 0 {
         return st;
     }
+    // 1419364D0 captures the ordinary PCI header after GetDeviceInformation
+    // and before decoding the translated ranges. Never use a partial read.
+    let st = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
+    if st < 0 {
+        unsafe { release_device_info(ctx) };
+        return st;
+    }
     if let Err(err) = unsafe { ctx.resources.decode() } {
         unsafe { release_device_info(ctx) };
         return err.raw();
@@ -2091,6 +2110,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         );
     }
 
+    let location = ctx.pci_snapshot.location();
+    ctx.rm_server
+        .set_gpu_id(ctx.pci_snapshot.gpu_id(bar0.physical_address));
     let identity = match ctx
         .adapter
         .start_with_bars_mmio(bar0, bar1, bar2, &ctx.bar0_map)
@@ -2225,13 +2247,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             }
         }
         if !sbr_restart_pending {
-            let pci_bus = unsafe { ctx.resources.first_bus() };
-            if pci_bus != 0 {
-                ctx.rm_server.set_gpu_id(pci_bus << 8);
-            }
             let gsp = unsafe { &mut *ctx.gsp_session };
             let mut gsp_res = unsafe {
-                gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus)
+                gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, location)
             };
             // If GSP boot failed (e.g. prior FECS/GR fault left GPU dirty even with WPR2 clear),
             // trigger sanctioned PCIe FLR/SBR via pci.sys and retry GSP boot once.
@@ -2265,7 +2283,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 bar0,
                                 bar1,
                                 bar2,
-                                pci_bus,
+                                location,
                             )
                         };
                     }
@@ -2338,7 +2356,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 b"GspDone",
                 u64::from(gsp.ready),
                 u64::from(gsp_res.err().map_or(0u32, |e| e.0)),
-                u64::from(pci_bus),
+                location,
                 u64::from(b1_lo_after),
             );
             unsafe {
@@ -2432,6 +2450,7 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     unsafe { allocation::drain(ctx) };
     ctx.adapter.remove();
     unsafe { release_device_info(ctx) };
+    drop(ctx.pci_bus.take());
     unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
     if LIVE_ADAPTER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
         unsafe { destroy_admin_device() };

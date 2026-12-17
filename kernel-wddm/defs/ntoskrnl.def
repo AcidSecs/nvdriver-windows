@@ -4,6 +4,9 @@ EXPORTS
     ExAllocatePool2
     ExFreePoolWithTag
     IoBuildDeviceIoControlRequest
+    IoBuildSynchronousFsdRequest
+    IoGetAttachedDeviceReference
+    IoGetDeviceProperty
     IoCreateDevice
     IoCreateSymbolicLink
     IoDeleteDevice

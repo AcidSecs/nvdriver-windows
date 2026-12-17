@@ -395,6 +395,23 @@ unsafe extern "system" {
         device_object: *mut *mut DeviceObject,
     ) -> NtStatusRaw;
 
+    pub fn IoGetDeviceProperty(
+        pdo: *mut DeviceObject,
+        property: u32,
+        size: u32,
+        buffer: Pvoid,
+        used: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn IoGetAttachedDeviceReference(pdo: *mut DeviceObject) -> *mut DeviceObject;
+    pub fn IoBuildSynchronousFsdRequest(
+        major: u32,
+        device: *mut DeviceObject,
+        buffer: Pvoid,
+        length: u32,
+        offset: *const i64,
+        event: *mut KEvent,
+        status: *mut IoStatusBlock,
+    ) -> *mut Irp;
     pub fn IoBuildDeviceIoControlRequest(
         io_control_code: u32,
         device_object: *mut DeviceObject,

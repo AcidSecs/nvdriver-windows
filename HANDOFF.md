@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · ordinary PCI snapshot and identity inputs, 2026-12-17
+
+AddDevice acquires BUS_INTERFACE_STANDARD and RemoveDevice drops the reference. StartDevice obtains a separate 256-byte snapshot via the WDK property and PnP path. Hardware startup now passes the complete location to the GSP encoder and derives the integer ID separately. No PCI header writes. Verified 1,496 synthetic acquisition cases and 7,168 ID/location derivations, 160 miniport tests on both hosts, Windows 6/6 and largest frame 952, LNK4216. No live deployment. Manager-wide registration, valid zero, reset, command ownership, and GSP state still open.
+
+Priority safety finding from dispatch emulation: for 41h role 1, S+868 is 140958E40. The existing stale-WPR check uses another architecture's comparison and two unsupported reset attempts. Resolve the 88A828h request path and its two predicates, 1401ABBC0 and 1401B6D90 outcomes, GSP shutdown and DMA ownership before loading. No reset or rebind. Keep 2472 investigation active. Continue the registry + PCI + DMA producer integration and full mission in parity §8.
+
+---
+
 ## W02 · startup registry sources, 2026-12-17
 
 DriverEntry publishes an owned copy of the service path. The new dxgk::boot_registry::Provider resolves the adapter path and PDO at PASSIVE_LEVEL, supports registry::prepare and reads tag 0060h. 1,320 simulated provisioning lookups and 156 path cases agreed, 156 release miniport tests on both hosts. Windows validation 6/6 with the existing DriverEntry export warning. No deployment.

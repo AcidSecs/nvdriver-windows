@@ -861,7 +861,7 @@ impl GspRuntimeSession {
         bar0_info: PciResourceBar,
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
-        pci_bus: u32,
+        location: u64,
     ) -> Result<(), NvStatus> {
         self.release_dma();
 
@@ -1064,7 +1064,7 @@ impl GspRuntimeSession {
         }
 
         // 9. Pre-queue R620 `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) into `shm` `cmdq`.
-        self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, pci_bus)?;
+        self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, location)?;
 
         // Start the GSP and bind the R620 GMCAPI initialization response.
         let res = self.execute_fsp_and_gsp_handshake(bar0, &fmc, fmc_addr, fmc_args_addr);
@@ -1332,7 +1332,7 @@ impl GspRuntimeSession {
         bar0_info: PciResourceBar,
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
-        pci_bus: u32,
+        location: u64,
     ) -> Result<(), NvStatus> {
         // Probe BAR0 PCI config mirror (`NV_EP_PCFGM_BASE`): Hopper/Blackwell (`GB202`) uses
         // `0x0009_2000` (`621.01` `0x1409b5880`); legacy pre-Hopper uses `0x0008_8000` (`0x140616780`).
@@ -1362,7 +1362,7 @@ impl GspRuntimeSession {
             gpu_phys_fb_addr: bar1_info.physical_address,
             gpu_phys_inst_addr: bar2_info.physical_address,
             gpu_phys_io_addr: 0,
-            nv_domain_bus_device_func: u64::from((pci_bus & 0xff) << 8),
+            nv_domain_bus_device_func: location,
             max_user_va: 0x0000_7fff_ffff_0000,
             // Linux nvdriver PR #776: GB202..GB207 uses (0x92000, 0x1000); keep Rubin (arch 0x1c) at (0, 0).
             pci_config_mirror_base: if ((bar0.read32(0) >> 24) & 0x1f) == 0x1c {

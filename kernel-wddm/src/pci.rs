@@ -1,5 +1,6 @@
 //! PCIe BAR0/BAR1 resource translation and volatile MMIO implementation of `nv_win_core::gpu::MmioAccess`.
 
+pub(crate) mod bus;
 pub(crate) mod resources;
 use crate::klog;
 use crate::nt::{

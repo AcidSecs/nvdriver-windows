@@ -97,6 +97,7 @@ impl DeviceResources {
     /// differ from DevicePropertyBusNumber and carries no slot information.
     /// # Safety
     /// PASSIVE_LEVEL during startup, while the copy is owned.
+    #[cfg(test)]
     pub(crate) unsafe fn first_bus(&self) -> u32 {
         if self.list.is_null() || self.bytes < 4 + FULL_HEADER {
             return 0;
