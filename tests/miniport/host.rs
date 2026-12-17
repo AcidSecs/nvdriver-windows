@@ -257,3 +257,16 @@ unsafe extern "system" fn KeReleaseInStackQueuedSpinLock(handle: *mut crate::nt:
         TEST_IRQL.set((*handle).old_irql);
     }
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeSetEvent(
+    event: *mut crate::nt::KEvent,
+    increment: i32,
+    wait: u8,
+) -> i32 {
+    assert_eq!((increment, wait), (0, 0));
+    assert!(TEST_IRQL.get() <= 2);
+    trace_event(7, event as usize);
+    // Model the notification bit only in the synthetic event storage.
+    unsafe { AtomicUsize::from_ptr(event.cast::<usize>()) }.swap(1, Ordering::AcqRel) as i32
+}

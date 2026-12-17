@@ -27,7 +27,10 @@ fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
                     (&raw mut (*p).display).write(DisplayEngine::new());
                     storage.assume_init()
                 };
-                unsafe { ctx.dispatch_mutex.init() };
+                unsafe {
+                    ctx.dispatch_mutex.init();
+                    ctx.paging_events.init()
+                };
                 // Most contracts exercise callbacks after negotiation. Tests of
                 // early queries explicitly start from an unselected model.
                 ctx.model = driver_settings::DeviceModel::existing(0x2600, 0x2600);
@@ -4631,4 +4634,76 @@ fn paging_failed_first_signal_initializes_private_state_without_advancing_sequen
         assert_eq!(build_paging_callback(ctx, &mut q), 0);
         assert_eq!(private_word(&data, 0x39c), 1);
     })
+}
+
+// Controlled channel observations, never a real hardware submission. The
+// same private block is reused and then overwritten before retirement.
+#[test]
+fn paging_retirement_uses_both_private_snapshots_before_coalescing_fences() {
+    with_adapter(|ctx| {
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut c = context(ctx);
+        c.policy.class = 0;
+        c.node_ordinal = 2;
+        let lane = 16;
+        let mut p = [0u8; paging::PRIVATE_SIZE];
+        for fence in [49, 55] {
+            assert_eq!(enqueue_paging_fill(ctx, &mut c, &mut p, fence), 0);
+        }
+        p.fill(0x5a);
+        // Isolate the production retirement code from channel dispatch.
+        let mut semaphore = 48u64;
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let ch = &mut hw.channels[0];
+        ch.context_handle = c.handle;
+        ch.in_use = true;
+        ch.ready = true;
+        ch.sem_cpu_va
+            .store(from_mut(&mut semaphore) as u64, Ordering::Release);
+        ch.submitted_fence.store(55, Ordering::Release);
+        ch.notified_fence.store(48, Ordering::Release);
+        let records = &mut ctx.tracking[lane];
+        for ticket in 0..2 {
+            assert!(records.begin_issue(ticket, 1, 7));
+            assert!(records.end_issue(ticket, false));
+        }
+        crate::host::trace_begin();
+        retire_submissions(
+            &ctx.lanes[lane],
+            records,
+            0,
+            Some(hw),
+            false,
+            &mut ctx.paging_batches.progress,
+            &ctx.paging_events,
+        );
+        assert_eq!(records.outstanding(), 2);
+        assert_eq!(ctx.paging_batches.progress.completed, [0; 8]);
+        hw.channels[0].notified_fence.store(55, Ordering::Release);
+        retire_submissions(
+            &ctx.lanes[lane],
+            records,
+            0,
+            Some(hw),
+            false,
+            &mut ctx.paging_batches.progress,
+            &ctx.paging_events,
+        );
+        let calls = crate::host::trace_end();
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(records.outstanding(), 0);
+        assert_eq!(records.cursors().fence, 55);
+        assert_eq!(
+            ctx.paging_batches.progress.completed,
+            [2, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let events: std::vec::Vec<_> = calls.iter().filter(|r| r.0 == 7).collect();
+        // High sequence 1 then 2. Cleanup for 1 sees 2, raises both
+        // events and writes 1. Cleanup for 2 sees 1 and raises only one.
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].1, events[2].1);
+        assert_ne!(events[0].1, events[1].1);
+    });
 }

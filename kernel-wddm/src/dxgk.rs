@@ -7,6 +7,8 @@
 mod allocation;
 #[path = "dxgk/page_table.rs"]
 mod page_table;
+#[path = "dxgk/paging_sync.rs"]
+mod paging_sync;
 
 #[path = "cpu_sample.rs"]
 mod cpu_sample;
@@ -319,6 +321,7 @@ pub struct WddmAdapterContext {
     gp_sequences: [u32; GP_LANES],
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
     paging_batches: paging::Batches<256>,
+    paging_events: paging_sync::Events,
     tracking: [scheduler::Tracking; GP_LANES],
     pub d3d_q: [PendingD3dSub; scheduler::DISPATCH_SLOTS],
     pub d3d_q_head: AtomicU32,
@@ -1909,6 +1912,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.state_lock = SpinLock::uninit();
         c.state_lock.init();
         c.dispatch_mutex.init();
+        c.paging_events.init();
         c.bar0_map = MappedBar0::unmapped();
         c.resources = DeviceResources::empty();
         c.bar1_pa = 0;
@@ -4914,6 +4918,8 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                             (i % 8) as u32,
                             Some(hw),
                             ctx.emulator,
+                            &mut ctx.paging_batches.progress,
+                            &ctx.paging_events,
                         );
                         records.withdraw(w.handle);
                         ctx.lanes[i]
@@ -5276,6 +5282,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         return NtStatus::SUCCESS.raw();
     }
     let source = RecordSource {
+        paging: None,
         policy,
         kind: unsafe {
             private_kind(
@@ -5307,10 +5314,13 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             return NtStatus::SUCCESS.raw();
         }
         let seq = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
-        ticket = queue_record(
+        ticket = source.queue(
             &ctx.lanes[i],
             &mut ctx.tracking[i],
-            source.record(seq, fence_id, ch, defer),
+            seq,
+            fence_id,
+            ch,
+            defer,
         );
         let _ = ctx.wddm_state.submit_command(ch, fence_id, false);
         if defer {
@@ -5365,7 +5375,15 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         } else if let Some(r) = records.record(ticket) {
             r.check_channel(false, true);
         }
-        retire_submissions(&ctx.lanes[i], records, eng_ord, Some(hw), ctx.emulator);
+        retire_submissions(
+            &ctx.lanes[i],
+            records,
+            eng_ord,
+            Some(hw),
+            ctx.emulator,
+            &mut ctx.paging_batches.progress,
+            &ctx.paging_events,
+        );
         ctx.lanes[i]
             .tracked
             .store(records.outstanding() != 0, Ordering::Release);
@@ -5638,6 +5656,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         return NtStatus::NOT_SUPPORTED.raw();
     }
     let mut source = RecordSource {
+        paging: None,
         policy,
         kind,
         present: true,
@@ -5670,14 +5689,15 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     private: arg.dma_buffer_private_data as usize,
                     base: arg.dma_buffer_virtual_address,
                 };
-                match ctx.paging_batches.take(
+                match ctx.paging_batches.take_snapshot(
                     id,
                     arg.dma_buffer_size,
                     arg.dma_buffer_private_data_size,
                     &mut slot.pre_gp,
                 ) {
-                    Ok(n) => {
-                        // Batches::take verified our KMD-owned type-zero
+                    Ok((n, snapshot)) => {
+                        source.paging = Some(snapshot);
+                        // Batches::take_snapshot verified our KMD-owned type-zero
                         // descriptor even when WDDM reports zero UMD bytes.
                         source.kind = 0;
                         slot.pre_n = n as u16;
@@ -5706,10 +5726,13 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
             slot.kind = scheduler::SUBMIT;
             slot.legacy = false;
-            slot.ticket = queue_record(
+            slot.ticket = source.queue(
                 &ctx.lanes[queue_index],
                 records,
-                source.record(sequence, fence_id, ch, true),
+                sequence,
+                fence_id,
+                ch,
+                true,
             );
             slot.sequence = sequence;
             slot.lane = lane as u8;
@@ -5730,11 +5753,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             return NtStatus::SUCCESS.raw();
         }
         let seq = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
-        let ticket = queue_record(
-            &ctx.lanes[queue_index],
-            records,
-            source.record(seq, fence_id, ch, false),
-        );
+        let ticket = source.queue(&ctx.lanes[queue_index], records, seq, fence_id, ch, false);
         records.begin_issue(ticket, 0, scheduler_ticks());
         records.end_issue(ticket, true);
         let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
@@ -5744,6 +5763,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             eng_ord,
             None,
             ctx.emulator,
+            &mut ctx.paging_batches.progress,
+            &ctx.paging_events,
         );
         ctx.lanes[queue_index]
             .tracked
@@ -5770,6 +5791,7 @@ unsafe fn private_kind(p: Pvoid, length: u32) -> u32 {
 
 #[derive(Clone, Copy)]
 struct RecordSource {
+    paging: Option<paging::completion::Snapshot>,
     policy: nv_win_core::wddm_state::context::Policy,
     kind: u32,
     present: bool,
@@ -5777,25 +5799,31 @@ struct RecordSource {
 }
 
 impl RecordSource {
-    fn record(
-        self,
+    // Keep temporary record construction out of the WDDM frames which
+    // already hold inline GP entries and the per-channel slice tables.
+    #[inline(never)]
+    fn queue(
+        &self,
+        lane: &SchedulerLane,
+        records: &mut scheduler::Tracking,
         sequence: u32,
         fence: u32,
         context: u32,
         deferred: bool,
-    ) -> scheduler::SubmissionRecord {
+    ) -> u32 {
         let mut r = scheduler::SubmissionRecord::new(sequence, fence, context, self.present);
         if self.contextless {
             r.flags |= 0x40;
         }
         r.private_kind = self.kind;
+        r.paging = self.paging;
         r.context_mode = self.policy.class;
         r.channel_flags = self.policy.primary_flags;
         r.limit_ms = self.policy.limit_ms;
         if deferred {
             r.enqueue_ticks = scheduler_ticks();
         }
-        r
+        queue_record(lane, records, r)
     }
 }
 
@@ -5849,15 +5877,18 @@ fn queue_record(
 
 /// Retain reportable progress across failed synchronization. The caller
 /// serializes the tracking ring with state_lock. Channel observations
-/// additionally require the GSP lifetime guard. No callbacks under either.
+/// additionally require the GSP lifetime guard. Only nonwaiting NT event
+/// sets are allowed here. OS fence reporting occurs outside these locks.
 fn retire_submissions(
     lane: &SchedulerLane,
     records: &mut scheduler::Tracking,
     engine: u32,
     hw: Option<&HwExecManager>,
     emulator: bool,
+    progress: &mut paging::completion::Progress,
+    events: &paging_sync::Events,
 ) {
-    let fence = records.retire_at(
+    let fence = records.retire_with(
         |r| {
             let Some(hw) = hw else {
                 return false;
@@ -5875,6 +5906,7 @@ fn retire_submissions(
                     >= 0
         },
         || (!emulator).then(scheduler_ticks),
+        |phase, record| progress.apply(phase, engine, record, |event| events.signal(event)),
     );
     if let Some(fence) = fence {
         lane.observed
@@ -6050,7 +6082,15 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                 let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                 let hw = unsafe { ctx.hw_exec.as_ref() };
                 let records = &mut ctx.tracking[index];
-                retire_submissions(lane, records, (index % 8) as u32, hw, ctx.emulator);
+                retire_submissions(
+                    lane,
+                    records,
+                    (index % 8) as u32,
+                    hw,
+                    ctx.emulator,
+                    &mut ctx.paging_batches.progress,
+                    &ctx.paging_events,
+                );
                 let live = records.outstanding() != 0;
                 lane.tracked.store(live, Ordering::Release);
                 any_pending |= live;

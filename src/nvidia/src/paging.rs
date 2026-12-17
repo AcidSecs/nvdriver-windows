@@ -2,6 +2,7 @@
 //! Relative descriptors acquire their GPU base at SubmitCommandVirtual.
 //! 621.01 141994e80, 14194ab60, 141995660, 140e3807c and 140e2ff30.
 pub mod builder;
+pub mod completion;
 pub mod residency;
 use builder::Packet;
 
@@ -265,6 +266,7 @@ struct Batch {
     // this batch. Never transfer kernel pointers to command memory.
     cpu_origin: usize,
     last_bytes: u32,
+    sequence: u32,
     member: u32,
     device: usize,
     size: u32,
@@ -279,9 +281,7 @@ struct Batch {
 /// A DMA buffer remains owned by VidMm until the submitted fence retires.
 pub struct Batches<const N: usize> {
     batches: [Batch; N],
-    // 1419a3d4a. Each physical member has an independent sequence.
-    // This is issuance, never an indication of completion.
-    issued: [u32; 8],
+    pub progress: completion::Progress,
 }
 
 impl<const N: usize> Batches<N> {
@@ -308,6 +308,7 @@ impl<const N: usize> Batches<N> {
             return Err(Error::Invalid);
         }
         let sequence = self
+            .progress
             .issued
             .get_mut(packet.engine.member as usize)
             .ok_or(Error::Invalid)?;
@@ -340,6 +341,9 @@ impl<const N: usize> Batches<N> {
         }
         let Some(command) = command else {
             packet.begin(false, id.base, *sequence, private)?;
+            if offset != 0 {
+                self.batches[existing.ok_or(Error::Invalid)?].sequence = get32(private, 0x39c);
+            }
             return Ok(0);
         };
         let i = existing
@@ -349,7 +353,13 @@ impl<const N: usize> Batches<N> {
         if offset == 0 {
             batch.submitted.fill(0);
         }
-        let n = packet.write(command, id.base, sequence, out, private)?;
+        let result = packet.write(command, id.base, sequence, out, private);
+        // begin writes the next candidate before checking room. A short
+        // continuation can still be followed by a flush of the prefix.
+        if result.is_ok() || (offset != 0 && result == Err(Error::Full)) {
+            batch.sequence = get32(private, 0x39c);
+        }
+        let n = result?;
         let end = offset + n as u32;
         batch.count = 0;
         let count = resolve(private, id.base, end, &mut batch.gp)?;
@@ -364,13 +374,13 @@ impl<const N: usize> Batches<N> {
     }
 
     #[inline(never)]
-    pub fn take(
+    pub fn take_snapshot(
         &mut self,
         id: Identity,
         size: u32,
         private_used: u32,
         out: &mut [u64; DESCRIPTORS],
-    ) -> Result<usize, Error> {
+    ) -> Result<(usize, completion::Snapshot), Error> {
         if private_used != 0 && (private_used as usize) != PRIVATE_SIZE {
             return Err(Error::Invalid);
         }
@@ -414,7 +424,13 @@ impl<const N: usize> Batches<N> {
         for i in first..last {
             b.submitted[i / 64] |= 1u64 << (i % 64);
         }
-        Ok(n)
+        Ok((
+            n,
+            completion::Snapshot {
+                sequence: b.sequence,
+                callback: true,
+            },
+        ))
     }
 
     pub fn discard_context(&mut self, context: usize) {
@@ -462,6 +478,17 @@ mod tests {
     }
 
     impl<const N: usize> Batches<N> {
+        fn take(
+            &mut self,
+            id: Identity,
+            size: u32,
+            private_used: u32,
+            out: &mut [u64; DESCRIPTORS],
+        ) -> Result<usize, Error> {
+            self.take_snapshot(id, size, private_used, out)
+                .map(|(n, _)| n)
+        }
+
         fn append(
             &mut self,
             id: Identity,
@@ -639,10 +666,11 @@ mod tests {
     }
     fn empty<const N: usize>() -> Batches<N> {
         Batches {
-            issued: [0; 8],
+            progress: completion::Progress::default(),
             batches: [Batch {
                 cpu_origin: 0,
                 last_bytes: 0,
+                sequence: 0,
                 member: 0,
                 device: 0,
                 id: Identity {
@@ -855,7 +883,7 @@ mod tests {
             );
             assert_eq!(p, before);
             assert_eq!(dma, prev);
-            assert_eq!(b.issued[0], 2);
+            assert_eq!(b.progress.issued[0], 2);
             p = prefix;
         }
         let mut gp = [0; DESCRIPTORS];
@@ -884,13 +912,52 @@ mod tests {
             (get32(&p, 4), get32(&p, 0x39c), get32(&p, 0x388)),
             (28, 2, 0)
         );
-        assert_eq!(b.issued, [0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(b.progress.issued, [0, 0, 0, 1, 0, 0, 0, 0]);
         assert_eq!(b.issue(id, &mut next, Some(FILL), &mut dma, &mut p), Ok(84));
-        assert_eq!(b.issued, [0, 0, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(b.progress.issued, [0, 0, 0, 2, 0, 0, 0, 0]);
         let mut fresh = packet(0x3000, 0);
         assert_eq!(b.issue(id, &mut fresh, None, &mut [], &mut p), Ok(0));
         assert_eq!((get32(&p, 4), get32(&p, 0x39c), get32(&p, 0xf0)), (0, 1, 0));
         let mut gp = [0; DESCRIPTORS];
         assert_eq!(b.take(id, 112, 0, &mut gp), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn snapshot_captures_the_last_header_even_when_only_a_prefix_fits() {
+        for next_command in [None, Some(FILL)] {
+            let mut b = empty::<1>();
+            let id = Identity {
+                context: 1,
+                private: 2,
+                base: 0x400000,
+            };
+            let mut p = [0; PRIVATE_SIZE];
+            let mut dma = [0; 512];
+            assert_eq!(b.append(id, 0, FENCE, 0x3000, &mut dma, &mut p), Ok(28));
+            let mut next = packet(0x301c, 28);
+            let rc = b.issue(id, &mut next, next_command, &mut [], &mut p);
+            assert_eq!(
+                rc,
+                if next_command.is_none() {
+                    Ok(0)
+                } else {
+                    Err(Error::Full)
+                }
+            );
+            assert_eq!(b.progress.issued[0], 1);
+            assert_eq!(get32(&p, 0x39c), 2);
+            let mut gp = [0; DESCRIPTORS];
+            p.fill(0xba);
+            assert_eq!(
+                b.take_snapshot(id, 28, 0, &mut gp),
+                Ok((
+                    1,
+                    completion::Snapshot {
+                        sequence: 2,
+                        callback: true
+                    }
+                ))
+            );
+        }
     }
 }

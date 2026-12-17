@@ -247,6 +247,7 @@ pub struct SubmissionRecord {
     pub enqueue_ticks: u64,
     pub issue_ticks: u64,
     pub private_kind: u32,
+    pub paging: Option<crate::paging::completion::Snapshot>,
     /// Context classification X+8c. This differs from GP mode X+68.
     pub context_mode: u32,
     pub limit_ms: u32,
@@ -269,6 +270,7 @@ impl SubmissionRecord {
             enqueue_ticks: 0,
             issue_ticks: 0,
             private_kind: 6,
+            paging: None,
             context_mode: 0,
             limit_ms: 2000,
             channel: 0,
@@ -479,9 +481,23 @@ impl Tracking {
 
     pub fn retire_at(
         &mut self,
+        observed: impl FnMut(&SubmissionRecord) -> bool,
+        sample: impl FnMut() -> Option<u64>,
+    ) -> Option<u32> {
+        self.retire_with(observed, sample, |_, _| {})
+    }
+
+    /// Process the observed prefix, then clean that prefix in order.
+    /// The caller owns the ring across both passes. No slot may be
+    /// reused between the high and deferred publication of that slot.
+    pub fn retire_with(
+        &mut self,
         mut observed: impl FnMut(&SubmissionRecord) -> bool,
         mut sample: impl FnMut() -> Option<u64>,
+        mut publish: impl FnMut(crate::paging::completion::Phase, &SubmissionRecord),
     ) -> Option<u32> {
+        use crate::paging::completion::Phase;
+        let first = self.start;
         let mut fence = None;
         while let Some(&record) = self.front() {
             // A failed intervention can leave software abort flags
@@ -503,17 +519,28 @@ impl Tracking {
                 fence = Some(record.fence);
                 self.state.last_sequence = record.sequence;
                 self.state.fence = record.fence;
-                self.state.cleanup_fence = record.fence;
             }
             if record.issued {
                 self.state.outstanding = self.state.outstanding.saturating_sub(1);
                 self.state.processed = record.sequence;
-                self.state.cleaned = record.sequence;
                 if let Some(ticks) = sample() {
                     self.completion_ticks = ticks;
                 }
             }
+            if record.eligible() {
+                publish(Phase::Processed, &record);
+            }
             self.start = self.start.wrapping_add(1);
+        }
+        for offset in 0..self.start.wrapping_sub(first) {
+            let record = &self.records[Self::slot(first.wrapping_add(offset))];
+            if record.issued {
+                self.state.cleaned = record.sequence;
+            }
+            if record.eligible() {
+                publish(Phase::Cleaned, record);
+                self.state.cleanup_fence = record.fence;
+            }
         }
         fence
     }

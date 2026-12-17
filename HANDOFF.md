@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 20:56 UTC · P512 · preserve paging publication on retirement
+
+- Base 1f29017. Typed snapshots of paging sequence and callback survive private-buffer reuse. The channel observer processes and then cleans the proven prefix with manager-owned progress and resident NT events. No change to GP submission, semaphore observation, OS callback timing or completion eligibility.
+- Controlled 621.01 retirement and record-copy comparison passed 4,096 paired and 8,192 single-phase controls for the fields in parity.md §8. The two-record callback had zero event calls before the fix and three after it. Windows 6/6 and both hosts 183 callbacks. First candidate exceeded the PE stack limit. Final maximum 904 bytes after moving shared record construction out of the decoding frame. Existing LNK4216.
+- Still no hardware run. Investigate 2472 before loading another package. Continue with ISR and DPC receiver, queue and pending gates, mapped progress, event owner and service, then FillVirtual/TransferVirtual packet and per-adapter budget discrepancies. Steam runs only on Eric's interactive desktop. The console last showed only nvrdptest.
+
+---
+
 ## 2026-12-17 20:42 UTC · P511 · paging packet state
 
 - Base fa824da. BuildPagingBuffer now preserves per-call deltas and manager sequence, uses independent context and reservation inputs, honors both semaphore formats and checks continuation ownership before writing. Private memory contains no raw callback or mapping addresses. Two synthetic regressions, including three signals → 84 bytes → virtual submit → rejected missing-channel cleanup, pass. The existing queue fixtures now run their fills through Build.

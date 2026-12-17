@@ -80,6 +80,14 @@ unsafe extern "system" fn IoGetDeviceProperty(
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn KeInitializeEvent(e: *mut KEvent, ty: u32, state: u8) {
+    if ty == 0 {
+        assert!(state <= 1);
+        unsafe {
+            *e = KEvent::zeroed();
+            (*e).opaque[0] = u64::from(state);
+        }
+        return;
+    }
     assert_eq!((ty, state), (1, 0));
     DEVICE.with_borrow_mut(|d| {
         d.event = e as usize;
