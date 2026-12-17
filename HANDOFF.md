@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 20:02 UTC · P509 · ordinary allocation access and residency audit
+
+- Base 5473cdb. The miniport now uses the actual OS and negotiated provider versions for common selector and existing-system-memory rules. Core covers 1418D12A0, 1418D19F0, and both publication words and alignment from 1418D5260 with supplied caps and option inputs. The live path still publishes the existing subset of flags pending the missing providers.
+- Offline zero differences in 11,616 + 8,192 + 4,096 cases. Two callback regression tests failed on 5473cdb, pass here. 176 callbacks on host and Windows, 10 new core tests, 6/6 Windows gates, maximum frame 952, preexisting LNK4216. No install or GPU run.
+- Next use parity.md §8 C10a operation 15. 1419977C0 → 14199D760 and second-stage routing, additive multipass progress, address and segment lifecycle under the allocation lock, including failure and teardown. Follow G+2220 class 174E21 +8B8, 20800160h, dependent C19/C78 and the remaining V2E0 validation gates. Keep the 2472 incident stop in force until the implicated path and hardware state have been accounted for. Only use Eric's desktop for Steam tests.
+
+---
+
 ## 2026-12-17 19:42 UTC · P508 · ordinary layout before placement
 
 - Base 6aa4753. See parity.md §8 C10a and W02. Implemented 621.01 1418D086F through the pre-query normalizer 1418CE5C0, action 12h request/alternate construction, page/size selection and instance arithmetic at the service boundary. Corrected the offline comparison to include 1418D12A0, and separated adapter mode from service availability.

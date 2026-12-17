@@ -3590,7 +3590,14 @@ unsafe fn create_allocation_record(
             .p_private_driver_data
             .cast::<[u8; AllocationInput::PRIVATE_BYTES]>()
     };
-    let input = AllocationInput::decode(pdata)?;
+    let input = AllocationInput::decode_for(
+        pdata,
+        nv_win_core::wddm_state::allocation::access::Versions {
+            major: ctx.platform.os.major,
+            build: ctx.platform.os.build,
+            provider: ctx.model.provider(),
+        },
+    )?;
     let policy = &input.policy;
     let placement = policy.placement;
     let aperture = nv_win_core::rmapi::coherent_aperture_bytes(

@@ -15,6 +15,7 @@ use crate::gpu::rc_watchdog::RcWatchdog;
 use crate::gpu::sync_timeline::SyncTimeline;
 use crate::gpu::MmioAccess;
 use crate::mmu::{self, Aperture, Architecture, VaSpace, K4};
+use allocation::access::{State as Access, Versions};
 use nv_win_abi::NvStatus;
 
 pub const MAX_WDDM_DEVICES: usize = 64;
@@ -366,52 +367,39 @@ pub struct AllocationPolicy {
     pub alignment: u32,
 }
 
-/// Project NVIDIA private attributes onto the miniport's local and
-/// aperture segments. 621.01 0x1418ca132, 0x1418d15fb, 0x1418d1a39,
-/// 0x1418d1b07..0x1418d1bc6, 0x1418d52e7..0x1418d532e.
-/// Mixed, indexed and reserved providers require separate adapter state.
-pub fn allocation_policy(
+// Initial segment and access projection for the current two providers.
+// This path does not claim a result for unknown C19/C78, RM alignment,
+// or the later advanced placement and residency flags.
+fn allocation_policy(
     attributes: u64,
     usage: u32,
     selectors: crate::segments::Selectors,
-    nvgl: bool,
-) -> AllocationPolicy {
-    const CPU_VISIBLE: u32 = 1;
-    const CACHED: u32 = 4;
-    const EXISTING: u32 = 0x10;
-    // 621.01 0x1418d1a19 primes CpuVisible before placement restrictions.
-    // 0x1418d5372..0x1418d538a independently publishes attribute 59
-    // as FlagsWddm2.HistoryBuffer, including for aperture allocations.
-    const HISTORY_BUFFER: u32 = 0x4000;
-    let history = attributes & (1u64 << 59) != 0;
-    let history_flag = if history { HISTORY_BUFFER } else { 0 };
-    let pin_local = !nvgl && attributes & 0x400 != 0;
-    let existing = !nvgl && attributes & 0x0100_0000 != 0;
-    let sel = selectors.normalize(pin_local, existing, usage);
-    let placement = sel.resolve(attributes & (1 << 12) != 0);
-    let cached = sel.read & 0x40 != 0;
-    let no_host_access = attributes & 0x800 != 0;
-    let local_only = pin_local || usage & 0x24_0000 != 0;
-    let mut flags = history_flag;
-    if cached {
-        flags |= CACHED | CPU_VISIBLE;
-    } else if !local_only && (history || !no_host_access) {
-        flags |= CPU_VISIBLE;
-    }
-    if existing {
-        flags |= EXISTING;
-    }
-    let host_aligned = sel.read & 1 == 0 || cached;
-    AllocationPolicy {
-        placement,
+    prebuilt: bool,
+    versions: Option<Versions>,
+) -> Result<AllocationPolicy, nv_win_abi::NtStatus> {
+    let mut state = Access {
+        attributes,
+        selectors,
+        usage,
+        secondary: 0,
+        internal: (attributes as u32 >> 8) & 0x10000,
+        extension: 0,
+    };
+    state.selectors.fold();
+    state.after_admission(attributes & 0x400 != 0, versions)?;
+    state.restrict_host(None, prebuilt)?;
+    let sel = state.selectors;
+    let host_aligned = sel.read & 1 == 0 || sel.read & 0x40 != 0;
+    Ok(AllocationPolicy {
+        placement: sel.resolve(attributes & (1 << 12) != 0),
         selectors: sel,
-        flags,
-        alignment: if !nvgl && no_host_access && host_aligned {
+        flags: state.host_flags(),
+        alignment: if attributes & 0x800 != 0 && host_aligned {
             0x10000
         } else {
             0x1000
         },
-    }
+    })
 }
 
 /// Ordinary single-adapter allocation state at the placement boundary.
@@ -444,6 +432,19 @@ impl AllocationInput {
     // Validated dwords are unaligned. The size at +ce is a later
     // serialization result, never an input to the constructor maximum.
     pub fn decode(p: &mut [u8]) -> Result<Self, nv_win_abi::NtStatus> {
+        Self::decode_inner(p, None)
+    }
+
+    /// The Windows entry point supplies the actual OS and negotiated
+    /// provider version before resolving placement or allocating storage.
+    pub fn decode_for(p: &mut [u8], versions: Versions) -> Result<Self, nv_win_abi::NtStatus> {
+        Self::decode_inner(p, Some(versions))
+    }
+
+    fn decode_inner(
+        p: &mut [u8],
+        versions: Option<Versions>,
+    ) -> Result<Self, nv_win_abi::NtStatus> {
         use nv_win_abi::NtStatus;
         let selectors = crate::segments::Selectors::decode(p).ok_or(NtStatus::INVALID_PARAMETER)?;
         let word = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
@@ -475,7 +476,7 @@ impl AllocationInput {
             0 => 0x7810_0000,
             n => n,
         };
-        let nvgl = word(12) == 0x4e56_474c;
+        let prebuilt = word(0xee) != 0;
         if attrs & 0x180 == 0x180 && attrs & (1 << 30) == 0 {
             if layout {
                 p[0x146..0x14e].copy_from_slice(&selected.to_le_bytes());
@@ -499,7 +500,7 @@ impl AllocationInput {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         Ok(Self {
-            policy: allocation_policy(attrs, usage, selectors, nvgl),
+            policy: allocation_policy(attrs, usage, selectors, prebuilt, versions)?,
             extent: raw,
             rows,
             flags: attrs,
@@ -2126,7 +2127,7 @@ mod tests {
         }
     }
 
-    fn simple_policy(attributes: u64, usage: u32, selector: u32, nvgl: bool) -> AllocationPolicy {
+    fn simple_policy(attributes: u64, usage: u32, selector: u32) -> AllocationPolicy {
         let s = selector as u8;
         allocation_policy(
             attributes,
@@ -2137,8 +2138,10 @@ mod tests {
                 preferred: s.isolate_lowest_one(),
                 explicit: 0,
             },
-            nvgl,
+            false,
+            None,
         )
+        .unwrap()
     }
 
     #[test]
@@ -3062,16 +3065,13 @@ mod tests {
             (1, 0x40000, 0x4000), // usage restricts CPU visibility
             (1, 0x200000, 0x4000),
         ] {
-            let policy = simple_policy(history | 0x800, usage, preference, false);
+            let policy = simple_policy(history | 0x800, usage, preference);
             assert_eq!(policy.flags, expected);
         }
-        assert_eq!(
-            simple_policy(history | 0x0100_0000, 0, 2, false).flags,
-            0x4011
-        );
-        assert_eq!(simple_policy(history, 0, 2, true).flags, 0x4001);
+        assert_eq!(simple_policy(history | 0x0100_0000, 0, 2).flags, 0x4011);
+        assert_eq!(simple_policy(history, 0, 2).flags, 0x4001);
         for bit in 0..64 {
-            let flags = simple_policy(1u64 << bit, 0, 2, false).flags;
+            let flags = simple_policy(1u64 << bit, 0, 2).flags;
             assert_eq!(flags & 0x4000 != 0, bit == 59);
         }
     }
@@ -3081,14 +3081,11 @@ mod tests {
         let surface = standard_surface(1, 1920, 1080, 32).unwrap();
         assert_eq!(surface.pitch, 7680);
         assert_eq!(surface.attributes, 0x80a);
-        let primary = simple_policy(surface.attributes, surface.usage, surface.segments, false);
+        let primary = simple_policy(surface.attributes, surface.usage, surface.segments);
         assert_eq!((primary.placement.read, primary.flags), (2, 0));
-        assert_eq!(simple_policy(0x800, 0x240000, 0x41, false).flags, 0);
-        assert_eq!(
-            simple_policy(0x800, 0x81008000, 0x40, false).placement.read,
-            1
-        );
-        assert_eq!(simple_policy(0x800, 0, 1, true).placement.preferred, 2);
+        assert_eq!(simple_policy(0x800, 0x240000, 0x41).flags, 0);
+        assert_eq!(simple_policy(0x800, 0x81008000, 0x40).placement.read, 1);
+        assert_eq!(simple_policy(0x800, 0, 1).placement.preferred, 2);
     }
 
     #[test]
@@ -3098,7 +3095,7 @@ mod tests {
         assert_eq!((stage.pitch, stage.rows), (256, 9));
         assert_eq!((shadow.pitch, shadow.rows), (128, 16));
         for surface in [stage, shadow] {
-            let policy = simple_policy(surface.attributes, surface.usage, surface.segments, false);
+            let policy = simple_policy(surface.attributes, surface.usage, surface.segments);
             assert_eq!((policy.placement.read, policy.flags), (1, 5));
         }
         assert!(standard_surface(3, u32::MAX, 1080, 32).is_none());

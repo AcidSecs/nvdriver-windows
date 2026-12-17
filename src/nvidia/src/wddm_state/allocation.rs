@@ -1,6 +1,7 @@
 //! R620 WDDM allocation ownership (621.01). The OS reference returned
 //! by AcquireHandleData and the persistent references here are independent.
 
+pub mod access;
 pub mod layout;
 pub mod placement;
 pub mod query;

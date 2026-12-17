@@ -81,9 +81,9 @@ impl Selectors {
         })
     }
 
-    /// 1418d12a0 restricts writes before folding bit 3. Used after the
-    /// header and selector admission checks, with ordinary adapter policy.
-    pub fn normalize(mut self, force_local: bool, existing: bool, usage: u32) -> Self {
+    /// 1418d12a0..13da. In particular, (read=2, write=8) does
+    /// not grant write access even though 8 folds to 2.
+    pub(crate) fn fold(&mut self) {
         fn fold(s: u8) -> u8 {
             if s & 8 == 0 {
                 s
@@ -101,20 +101,12 @@ impl Selectors {
         if self.preferred == 0 {
             self.preferred = 2;
         }
-        if force_local {
-            self.read = 1;
-            self.write = 1;
-        }
-        if existing {
-            self.read &= !1;
-            self.write &= !1;
-        }
-        if usage & 0x24_0000 != 0 {
-            self.read = 1;
-            self.write = 1;
-            self.preferred = 1;
-        }
-        self
+    }
+
+    pub(crate) fn force(&mut self, value: u8) {
+        self.read = value;
+        self.write = value;
+        self.preferred = value;
     }
 
     /// 1419389c0, 1418cee60 and 1418d1665. A nonzero explicit ID on

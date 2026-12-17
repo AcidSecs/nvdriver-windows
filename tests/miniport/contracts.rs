@@ -4294,3 +4294,68 @@ fn device_group_lifetime_on_probe_and_firmware_failures() {
         }
     });
 }
+
+#[test]
+fn existing_system_memory_uses_os_build_before_allocation_publication() {
+    with_adapter(|ctx| {
+        for tag in [0x4e56_4458u32, 0x4e56_474c] {
+            for (attrs, usage, selectors) in
+                [(0, 0, [1, 1, 1]), (2, 0, [3, 3, 1]), (0, 4, [3, 3, 1])]
+            {
+                ctx.platform.os.major = 10;
+                ctx.platform.os.build = 17069;
+                let mut p = private_allocation(selectors);
+                p[12..16].copy_from_slice(&tag.to_le_bytes());
+                p[0x10] = attrs;
+                p[0x13] = 1;
+                p[0x20] = usage;
+                let saved = p;
+                let mut info: DxgkAllocationInfo = unsafe { core::mem::zeroed() };
+                info.private_driver_data_size = p.len() as u32;
+                info.p_private_driver_data = p.as_mut_ptr().cast();
+                info.flags = 0x100;
+                let result = unsafe { create_allocation_record(ctx, &mut info) };
+                if result.is_ok() {
+                    unsafe { release_allocation_record(ctx, info.h_allocation) };
+                }
+                assert_eq!(result, Err(NtStatus::INVALID_PARAMETER));
+                assert!(info.h_allocation.is_null());
+                assert_eq!(info.flags, 0x100);
+                assert_eq!(info.p_private_driver_data, p.as_mut_ptr().cast());
+                assert_eq!(p, saved);
+            }
+        }
+    });
+}
+
+#[test]
+fn allocation_placement_uses_provider_instead_of_adapter_version() {
+    with_adapter(|ctx| {
+        for (adapter, provider, attrs, usage, expected) in [
+            (0x3000, 0x2fff, 0u64, 4u32, 1u8),
+            (0x2fff, 0x3000, 0, 4, 2),
+            (0x3000, 0x3000, 0x800, 4, 1),
+            (0x3000, 0x2fff, 0, 0x0100_0014, 2),
+            (0x3000, 0x2fff, 0, 0x0104_0014, 1),
+        ] {
+            ctx.model = driver_settings::DeviceModel::existing(adapter, provider);
+            let mut p = private_allocation([2, 2, 2]);
+            p[0x10..0x18].copy_from_slice(&attrs.to_le_bytes());
+            p[0x20..0x24].copy_from_slice(&usage.to_le_bytes());
+            let mut info: DxgkAllocationInfo = unsafe { core::mem::zeroed() };
+            info.private_driver_data_size = p.len() as u32;
+            info.p_private_driver_data = p.as_mut_ptr().cast();
+            unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+            unsafe { release_allocation_record(ctx, info.h_allocation) };
+            let mask = if expected == 1 { 2 } else { 1 };
+            assert_eq!(
+                (
+                    info.supported_read_segment_set,
+                    info.supported_write_segment_set
+                ),
+                (mask, mask)
+            );
+            assert_eq!([p[0x72], p[0x76], p[0x7a]], [expected; 3]);
+        }
+    });
+}
