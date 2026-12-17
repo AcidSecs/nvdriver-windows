@@ -333,6 +333,7 @@ pub struct WddmAdapterContext {
     pub gsp_lock: AtomicU32,
     // Owned by this adapter. gp_lane uses 8 * NodeOrdinal + EngineOrdinal.
     lanes: [SchedulerLane; GP_LANES],
+    dpc: scheduler::dpc::Delivery,
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
     device_group: rm_pool::DeviceGroup,
@@ -3940,6 +3941,7 @@ impl SchedulerLane {
 }
 
 struct SyncNotifyCtx<'a> {
+    dpc: &'a scheduler::dpc::Delivery,
     dxgk_interface: &'a DxgkInterface,
     lane: &'a SchedulerLane,
     data: DxgkArgCbNotifyInterruptData,
@@ -3993,6 +3995,7 @@ unsafe extern "system" fn sync_notify_dma(context: Pvoid) -> u8 {
     // 140e260e0 then 140e25130. QueueDpc can find an existing DPC.
     unsafe {
         notify(iface.device_handle, &mut s.data);
+        s.dpc.published();
         queue(iface.device_handle);
     }
     1
@@ -4008,6 +4011,7 @@ unsafe fn synchronize_dma(
         return false;
     };
     let mut payload = SyncNotifyCtx {
+        dpc: &ctx.dpc,
         dxgk_interface: &ctx.dxgk_interface,
         lane,
         data,
@@ -6579,20 +6583,38 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     if miniport_device_context.is_null() {
         return;
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    {
-        let _guard = unsafe { ctx.state_lock.lock_at_dpc() };
-        if !ctx.gsp_session.is_null() {
-            let gsp = unsafe { &mut *ctx.gsp_session };
-            if gsp.ready {
-                let _ = gsp.msgq_used(&ctx.bar0_map);
+    // The single physical adapter links to itself (1418c1e73).
+    // Keep field borrows disjoint across callbacks and use the state
+    // lock only for adapter-owned data at DISPATCH_LEVEL.
+    let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    let (dpc, access, lock, iface) = unsafe {
+        (
+            &(*adapter).dpc,
+            &(*adapter).access,
+            &(*adapter).state_lock,
+            &(*adapter).dxgk_interface,
+        )
+    };
+    dpc.service(
+        Some((access, dpc)),
+        || {
+            let _guard = unsafe { lock.lock_at_dpc() };
+            if let Some(gsp) = unsafe { (*adapter).gsp_session.as_ref() } {
+                if gsp.ready {
+                    let _ = gsp.msgq_used(unsafe { &(*adapter).bar0_map });
+                }
             }
-        }
-        ctx.wddm_state.record_dpc_completed();
-    }
-    if let Some(notify_dpc) = ctx.dxgk_interface.dxgk_cb_notify_dpc {
-        unsafe { notify_dpc(ctx.dxgk_interface.device_handle) };
-    }
+        },
+        || {
+            if let Some(notify) = iface.dxgk_cb_notify_dpc {
+                {
+                    let _guard = unsafe { lock.lock_at_dpc() };
+                    unsafe { (*adapter).wddm_state.record_dpc_completed() };
+                }
+                unsafe { notify(iface.device_handle) };
+            }
+        },
+    );
 }
 
 /// PASSIVE_LEVEL. 1418878c0, 14196e950. Do not discard references

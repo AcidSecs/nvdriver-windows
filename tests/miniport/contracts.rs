@@ -1401,6 +1401,7 @@ fn diagnostics_sample_before_buffer_checks_and_only_publish_complete_records() {
 
 #[derive(Default)]
 struct InterruptTrace {
+    delivered: usize,
     packets: std::vec::Vec<[u32; 6]>,
     dpcs: usize,
     fail_sync: bool,
@@ -4705,5 +4706,87 @@ fn paging_retirement_uses_both_private_snapshots_before_coalescing_fences() {
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].1, events[2].1);
         assert_ne!(events[0].1, events[1].1);
+    });
+}
+
+unsafe extern "system" fn dpc_notify(handle: Handle) {
+    unsafe { (*handle.cast::<InterruptTrace>()).delivered += 1 };
+}
+unsafe extern "system" fn already_queued(handle: Handle) -> u8 {
+    unsafe { (*handle.cast::<InterruptTrace>()).dpcs += 1 };
+    0
+}
+fn invoke_dpc(ctx: &mut WddmAdapterContext) {
+    crate::host::set_irql(2);
+    unsafe { dxgk_ddi_dpc_routine(from_mut(ctx).cast()) };
+    crate::host::set_irql(0);
+}
+fn emit_fence(ctx: &WddmAdapterContext, node: u32, fence: u32) {
+    let i = gp_lane(node, 0).unwrap();
+    ctx.lanes[i].submitted.store(fence, Ordering::Release);
+    ctx.lanes[i]
+        .observed
+        .store((1u64 << 32) | u64::from(fence), Ordering::Release);
+    unsafe { notify_dma_completed_sync(ctx, fence, node, 0) };
+}
+
+#[test]
+fn dpc_requires_a_delivered_interrupt_and_only_consumes_it_once() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.dxgk_interface.dxgk_cb_notify_dpc = Some(dpc_notify);
+        invoke_dpc(ctx);
+        let idle = trace.delivered;
+        trace.fail_sync = true;
+        emit_fence(ctx, 0, 1);
+        invoke_dpc(ctx);
+        let failed = trace.delivered;
+        trace.fail_sync = false;
+        emit_fence(ctx, 0, 1);
+        emit_fence(ctx, 2, 49);
+        invoke_dpc(ctx);
+        let first = trace.delivered;
+        invoke_dpc(ctx);
+        assert_eq!(trace.dpcs, 2);
+        assert_eq!((idle, failed, first, trace.delivered), (0, 0, 1, 1));
+        assert_eq!(ctx.wddm_state.dpcs_completed, 1);
+    });
+}
+
+#[test]
+fn preempt_and_dma_updates_retain_pending_when_queue_reports_false() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.dxgk_interface.dxgk_cb_notify_dpc = Some(dpc_notify);
+        ctx.dxgk_interface.dxgk_cb_queue_dpc = Some(already_queued);
+        submit_preempt(ctx, 0, 3);
+        invoke_dpc(ctx);
+        let preempted = trace.delivered;
+        emit_fence(ctx, 2, 49);
+        invoke_dpc(ctx);
+        let completed = trace.delivered;
+        invoke_dpc(ctx);
+        assert_eq!((trace.packets.len(), trace.dpcs), (2, 2));
+        assert_eq!((preempted, completed, trace.delivered), (1, 2, 2));
+    });
+}
+
+#[test]
+fn dpc_suppression_retains_the_pending_report_for_an_eligible_pass() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.dxgk_interface.dxgk_cb_notify_dpc = Some(dpc_notify);
+        emit_fence(ctx, 0, 2);
+        for (phase, reason) in [(2, 1), (3, 1), (1, 2), (2, 2), (2, 3), (3, 3)] {
+            ctx.access = Access::new(true, phase, reason, 0);
+            invoke_dpc(ctx);
+        }
+        let suppressed = trace.delivered;
+        ctx.access = Access::new(true, 3, 2, 0);
+        invoke_dpc(ctx);
+        assert_eq!((suppressed, trace.delivered), (0, 1));
     });
 }

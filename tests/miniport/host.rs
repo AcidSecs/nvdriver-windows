@@ -270,3 +270,15 @@ unsafe extern "system" fn KeSetEvent(
     // Model the notification bit only in the synthetic event storage.
     unsafe { AtomicUsize::from_ptr(event.cast::<usize>()) }.swap(1, Ordering::AcqRel) as i32
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeAcquireSpinLockAtDpcLevel(lock: *mut KSpinLock) {
+    assert_eq!(TEST_IRQL.get(), 2);
+    unsafe { KeAcquireSpinLockRaiseToDpc(lock) };
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeReleaseSpinLockFromDpcLevel(lock: *mut KSpinLock) {
+    assert_eq!(TEST_IRQL.get(), 2);
+    unsafe { KeReleaseSpinLock(lock, 2) };
+}

@@ -41,6 +41,20 @@ impl Access {
         self.phase.load(Ordering::Acquire) == 0 && self.bound()
     }
 
+    /// 140e252a0..2d9. Linked adapter state is independent of the
+    /// tracking pointer and the RM binding. The two phase reads on
+    /// reason one are separate. Neither consumes the exception latch.
+    pub fn dpc(&self) -> bool {
+        let reason = self.reason.load(Ordering::Acquire);
+        if reason == 1 && matches!(self.phase.load(Ordering::Acquire), 2 | 3) {
+            return false;
+        }
+        !matches!(
+            (self.phase.load(Ordering::Acquire), reason),
+            (1 | 2, 2) | (2 | 3, 3)
+        )
+    }
+
     pub fn latch(&self) -> u32 {
         self.latch.load(Ordering::SeqCst)
     }

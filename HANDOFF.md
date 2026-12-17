@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 21:04 UTC · P513 · registered DPC handoff
+
+- Base 09d9022. Pending publication after NotifyInterrupt, DPC admission, activity across callback and clear before NotifyDpc now follow registered 621.01 1400BD4A0 → 140DF52C0 → 140E25280. The V48 private routine has different ordering. See parity.md §8.
+- 6,912 controlled DPC traces matched with supplied tracking and queue results. Three regressions fixed. Both hosts 186 callbacks, Windows 6/6, 904 bytes maximum, existing LNK4216. No live hardware test. Pending trigger and release do not establish real DMA completion or a fix for 2472.
+- Next verify FillVirtual and TransferVirtual, including private cursor, allocation metadata, multipass, byte budget, widths and outstanding service. Continue Y13 interrupt source, private DPC and reset analysis. Keep the guest on its existing driver pending diagnosis.
+
+---
+
 ## 2026-12-17 20:56 UTC · P512 · preserve paging publication on retirement
 
 - Base 1f29017. Typed snapshots of paging sequence and callback survive private-buffer reuse. The channel observer processes and then cleans the proven prefix with manager-owned progress and resident NT events. No change to GP submission, semaphore observation, OS callback timing or completion eligibility.

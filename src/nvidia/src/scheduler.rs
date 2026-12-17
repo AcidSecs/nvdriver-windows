@@ -1,6 +1,7 @@
 //! Legacy WDDM scheduler state. Each adapter owns one instance per
 //! (node, physical engine). The ISR never waits for a DISPATCH_LEVEL lock.
 pub mod capabilities;
+pub mod dpc;
 pub mod query;
 pub mod reset;
 
