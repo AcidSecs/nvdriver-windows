@@ -405,3 +405,732 @@ fn open_allocation_rejects_a_bad_second_item_and_out_of_range_subresource() {
         }
     });
 }
+
+// 621.01 141955a00 / 1419b5bd0 and indexed KMT control on the same
+// single-member GB202 guest. Output4 has a pointer and a caller stride.
+fn segment_query(ctx: &mut WddmAdapterContext, kind: u32, out: &mut [u8]) -> i32 {
+    let mut input = 0u64;
+    let mut q: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+    q.r#type = kind;
+    q.input_data = from_mut(&mut input).cast();
+    q.input_data_size = if kind == 11 { 4 } else { 8 };
+    q.output_data = out.as_mut_ptr().cast();
+    q.output_data_size = out.len() as u32;
+    unsafe { dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), &mut q) }
+}
+
+#[test]
+fn disabled_pbmm_does_not_write_the_modern_queries() {
+    with_adapter(|ctx| {
+        for kind in [42, 43, 45] {
+            let mut count = [0x77; 8];
+            assert_eq!(
+                segment_query(ctx, kind, &mut count),
+                NtStatus::INVALID_PARAMETER.raw()
+            );
+            assert_eq!(count, [0x77; 8]);
+        }
+        let mut absent = [0u8; 0x28];
+        assert_eq!(
+            segment_query(ctx, 4, &mut absent),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(absent, [0; 0x28]);
+    });
+}
+
+#[test]
+fn segment_query_preserves_zero_stride_on_the_count_pass() {
+    with_adapter(|ctx| {
+        let mut h = [0; 0x28];
+        assert_eq!(segment_query(ctx, 11, &mut h), 0);
+        assert_eq!(&h[..4], &2u32.to_le_bytes());
+        assert_eq!(&h[0x20..], &[0; 8]);
+        assert_eq!(&h[0x10..0x14], &1u32.to_le_bytes());
+    });
+}
+
+#[test]
+fn segment_provider_exports_the_coherent_aperture_before_bar1() {
+    with_adapter(|ctx| {
+        ctx.adapter.bar1.physical_address = 0x3828_0000_0000;
+        ctx.adapter.bar1.size = 32u64 << 30;
+        for stride in [0x58usize, 0x60, 0x68] {
+            let mut h = [0; 0x28];
+            let mut desc = [0u8; 0xd8];
+            desc[stride * 2..].fill(0xa5);
+            h[..4].copy_from_slice(&2u32.to_le_bytes());
+            h[8..16].copy_from_slice(&(desc.as_mut_ptr() as usize).to_le_bytes());
+            h[0x20..].copy_from_slice(&stride.to_le_bytes());
+            assert_eq!(segment_query(ctx, 11, &mut h), 0);
+            let flags = |off| u32::from_le_bytes(desc[off..off + 4].try_into().unwrap());
+            assert_eq!(flags(0) & 0x180095, 0x100091);
+            assert_eq!(flags(stride) & 0x180095, 0x080004);
+            assert_eq!(&h[0x10..0x14], &1u32.to_le_bytes());
+            assert_eq!(&desc[0x28..0x30], &[0; 8]);
+            assert_eq!(
+                &desc[stride + 0x28..stride + 0x30],
+                &ctx.adapter.bar1.physical_address.to_le_bytes()
+            );
+            assert!(desc[stride * 2..].iter().all(|&v| v == 0xa5));
+        }
+    });
+}
+
+#[test]
+fn descriptor_writes_preserve_caller_flags_and_unused_fields() {
+    let mut desc = [0x55; 0x68];
+    fill_segment_descriptor4(0, 0, 0, Some(0x4_0000_0000), &mut desc).unwrap();
+    assert_eq!(&desc[4..8], &[0x55; 4]);
+    assert_eq!(desc[3], 0x55);
+    assert_eq!(&desc[0x30..0x38], &[0x55; 8]);
+    assert_eq!(&desc[0x38..0x3c], &[0; 4]);
+    assert_eq!(&desc[0x40..0x58], &[0x55; 0x18]);
+    assert_eq!(&desc[0x60..], &[0x55; 8]);
+}
+
+#[test]
+fn paging_table_levels_use_the_provider_roles_and_keep_implicit_system_memory() {
+    with_adapter(|ctx| {
+        let entries = [0u64, 1, 2].map(|id| DxgkPte {
+            flags: 1 | (id << 5),
+            page_address: 0x820,
+        });
+        for level in [0, 1, 2, 3] {
+            let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 8];
+            let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+            arg.operation = 11;
+            let u = unsafe {
+                &mut *arg
+                    .payload
+                    .as_mut_ptr()
+                    .cast::<DxgkBuildPagingUpdatePageTable>()
+            };
+            u.page_table_level = level;
+            u.page_table_address_lo = out.as_mut_ptr() as u64;
+            u.p_page_table_entries = entries.as_ptr();
+            u.num_page_table_entries = 3;
+            assert_eq!(
+                unsafe {
+                    dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+                },
+                0
+            );
+            let low = match level {
+                0 => [0x68d, 0x68d, 0x681],
+                _ => [0x1c, 0x1c, 0x12],
+            };
+            for (i, bits) in low.into_iter().enumerate() {
+                let index = if level == 1 { 2 * i + 1 } else { i };
+                assert_eq!(out[index], 0x820000 | bits, "level {level} segment {i}");
+            }
+        }
+    });
+}
+
+fn private_allocation(selectors: [u8; 3]) -> [u8; 0x24a] {
+    let mut private = [0u8; 0x24a];
+    private[..4].copy_from_slice(&nv_win_abi::wddm::NVL_ESC_SIGNATURE.to_le_bytes());
+    private[4..8].copy_from_slice(&0x0001_0004u32.to_le_bytes());
+    private[8..12].copy_from_slice(&0x24au32.to_le_bytes());
+    private[12..16].copy_from_slice(&0x4e56_4458u32.to_le_bytes());
+    private[0x72] = selectors[0];
+    private[0x76] = selectors[1];
+    private[0x7a] = selectors[2];
+    private[0x112..0x116].copy_from_slice(&4096u32.to_le_bytes());
+    private
+}
+
+// Private payload at +10. Selectors at +72/+76/+7a are inputs from
+// the UMD. The write mask is restricted to the read mask at 1418d12d3.
+fn check_placement(selectors: [u8; 3], explicit: u8, kind: u32, expected: [u32; 4]) {
+    with_adapter(move |ctx| {
+        let mut private = private_allocation(selectors);
+        private[0x7e] = explicit;
+        if kind == 5 {
+            private[0x17] |= 1;
+        }
+        private[0x1e6..0x1ea].copy_from_slice(&kind.to_le_bytes());
+        let mut info: DxgkAllocationInfo = unsafe { core::mem::zeroed() };
+        info.p_private_driver_data = private.as_mut_ptr().cast();
+        info.private_driver_data_size = private.len() as u32;
+        let id =
+            unsafe { create_allocation_record(ctx, &mut info) }.expect("valid ordinary placement");
+        let stored = ctx.wddm_state.describe_allocation(id).unwrap();
+        let output = [
+            info.supported_read_segment_set,
+            info.supported_write_segment_set,
+            info.preferred_segment,
+            info.eviction_segment_set,
+        ];
+        unsafe { release_allocation_record(ctx, info.h_allocation) };
+        assert_eq!(output, expected, "selectors {selectors:?}");
+        assert_eq!(stored.segment_id, expected[2] & 31);
+    });
+}
+
+#[test]
+fn independent_read_write_and_public_eviction_masks() {
+    check_placement([3, 1, 1], 0, 0, [3, 2, 2, 1]);
+    check_placement([3, 2, 2], 0, 0, [3, 1, 1, 1]);
+    check_placement([1, 3, 1], 0, 0, [2, 2, 2, 1]);
+}
+
+#[test]
+fn private_masks_encode_both_preference_orders_and_the_fifth_slot() {
+    check_placement([3, 3, 1], 0, 0, [3, 3, 0x0100_1002, 1]);
+    check_placement([3, 3, 2], 0, 0, [3, 3, 0x0200_2001, 1]);
+    check_placement([0x43, 0x43, 1], 0, 0, [3, 3, 0x0104_1002, 1]);
+    check_placement([0x42, 0x42, 2], 0, 0, [1, 1, 0x0100_1001, 1]);
+}
+
+#[test]
+fn selectors_default_translate_and_obey_explicit_segment_override() {
+    check_placement([0, 0, 2], 0, 0, [1, 1, 1, 1]);
+    check_placement([8, 8, 8], 0, 0, [1, 1, 1, 1]);
+    check_placement([0x20, 0x20, 0x20], 0, 0, [1, 1, 1, 1]);
+    check_placement([3, 3, 1], 1, 5, [1, 1, 1, 1]);
+    check_placement([3, 3, 2], 2, 5, [2, 2, 2, 1]);
+    check_placement([3, 3, 1], 1, 4, [3, 3, 0x0100_1002, 1]);
+}
+
+#[test]
+fn invalid_private_allocation_does_not_publish_or_rewrite_data() {
+    with_adapter(|ctx| {
+        for case in 0..13 {
+            let mut p = private_allocation([1, 1, 1]);
+            let mut info: DxgkAllocationInfo = unsafe { core::mem::zeroed() };
+            info.private_driver_data_size = p.len() as u32;
+            info.p_private_driver_data = p.as_mut_ptr().cast();
+            info.allocation_priority = 0x1234;
+            match case {
+                0 => info.p_private_driver_data = null_mut(),
+                1 => info.private_driver_data_size = 0xf,
+                2 => p[0] ^= 1,
+                3 => p[6] = 2,
+                4 => p[8] -= 1,
+                5 => p[12..16].fill(0),
+                6 => p[0x75] = 1,
+                7 => p[0x77] = 1,
+                8 => p[0x7b] = 1,
+                9 => p[0x7a] = 0,
+                10 => p[0x7a] = 3,
+                11 => {
+                    p[0x22] = 1;
+                    p[0x72] |= 0x80;
+                }
+                _ => p[0x76] = 4,
+            }
+            let saved = p;
+            let status = unsafe { create_allocation_record(ctx, &mut info) };
+            if status.is_ok() {
+                unsafe { release_allocation_record(ctx, info.h_allocation) };
+            }
+            assert_eq!(status, Err(NtStatus::INVALID_PARAMETER), "case {case}");
+            assert_eq!(info.allocation_priority, 0x1234);
+            assert!(info.h_allocation.is_null());
+            assert_eq!(p, saved);
+        }
+    });
+}
+
+#[test]
+fn segment_capacity_admits_equality_and_uses_the_union() {
+    with_adapter(|ctx| {
+        ctx.adapter.bar1.physical_address = 0x3828_0000_0000;
+        ctx.adapter.bar1.size = 32 << 20;
+        for (size, selectors, ok) in [
+            (32 << 20, [1, 1, 1], true),
+            ((32 << 20) + 4096, [1, 1, 1], false),
+            ((32 << 20) + 4096, [3, 1, 1], true),
+            (4096, [0x80, 0x80, 0x80], false),
+        ] {
+            let mut private = private_allocation(selectors);
+            private[0x112..0x116].copy_from_slice(&u32::to_le_bytes(size));
+            let mut info: DxgkAllocationInfo = unsafe { core::mem::zeroed() };
+            info.private_driver_data_size = private.len() as u32;
+            info.p_private_driver_data = private.as_mut_ptr().cast();
+            let result = unsafe { create_allocation_record(ctx, &mut info) };
+            if result.is_ok() {
+                unsafe { release_allocation_record(ctx, info.h_allocation) };
+            }
+            if ok {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result, Err(NtStatus::NO_MEMORY));
+                assert!(info.h_allocation.is_null());
+            }
+        }
+    });
+}
+
+fn call_standard(
+    ctx: &mut WddmAdapterContext,
+    kind: u32,
+    index: u32,
+    data: &mut [u32; 10],
+    p: &mut [u8; 0x24a],
+) -> i32 {
+    let mut args = [
+        kind as u64,
+        data.as_mut_ptr() as u64,
+        p.as_mut_ptr() as u64,
+        p.len() as u64,
+        0,
+        u64::from(index) << 32,
+    ];
+    unsafe {
+        dxgk_ddi_get_standard_allocation_driver_data(from_mut(ctx).cast(), args.as_mut_ptr().cast())
+    }
+}
+
+#[test]
+fn unlinked_standard_allocation_has_no_adapter_mask_or_duplicate_size() {
+    with_adapter(|ctx| {
+        for (kind, selector, usage) in [(1, 1, 0x804u32), (2, 0x40, 0x1200), (3, 0x40, 0x2200)] {
+            let mut p = [0x77; 0x24a];
+            let mut data = [33, 9, 21, 60, 1, 0, 0, 0, 0, 0];
+            assert_eq!(call_standard(ctx, kind, 0, &mut data, &mut p), 0);
+            assert_eq!(&p[0x92..0x94], &[0; 2]);
+            assert_eq!(&p[0x116..0x11e], &[0; 8]);
+            assert_eq!(&p[0x20..0x24], &usage.to_le_bytes());
+            assert_eq!([p[0x72], p[0x76], p[0x7a]], [selector; 3]);
+            assert_eq!(
+                call_standard(ctx, kind, 1, &mut data, &mut p),
+                NtStatus::INVALID_PARAMETER.raw()
+            );
+        }
+    });
+}
+
+#[test]
+fn successful_allocation_clears_the_input_fields_and_preserves_priority() {
+    with_adapter(|ctx| {
+        for (input, expected) in [
+            (0u32, 0x7810_0000u32),
+            (0x7800_0000, 0x7800_0000),
+            (0xa000_0000, 0xa000_0000),
+        ] {
+            let mut p = private_allocation([1, 1, 1]);
+            p[0x8a..0x8e].copy_from_slice(&input.to_le_bytes());
+            let mut info: DxgkAllocationInfo = unsafe { core::mem::zeroed() };
+            info.p_private_driver_data = p.as_mut_ptr().cast();
+            info.private_driver_data_size = p.len() as u32;
+            info.flags2 = u32::MAX;
+            unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+            unsafe { release_allocation_record(ctx, info.h_allocation) };
+            assert_eq!(info.allocation_priority, expected);
+            assert!(info.p_private_driver_data.is_null());
+            assert_eq!(info.private_driver_data_size, 0);
+            assert_eq!(info.flags2, 0);
+        }
+    });
+}
+
+#[test]
+fn allocation_size_selects_width_and_serializes_the_final_extent() {
+    with_adapter(|ctx| {
+        for (wide, x, y, rows, pitch, expected) in [
+            (false, 0x4000, 0, 1, 4096, Some(0x4000u64)),
+            (false, 0x1000, 0, 4, 4096, Some(0x4000)),
+            (true, 0, 0x3000, 1, 4096, Some(0x3000)),
+            (false, 0x1000, 0x2000, 1, 4096, None),
+            (true, 0x2000, 0x2000, 1, 4096, None),
+        ] {
+            let mut p = private_allocation([2, 2, 2]);
+            p[0x10..0x18].copy_from_slice(&(u64::from(wide) << 50).to_le_bytes());
+            p[0x6a..0x6e].copy_from_slice(&u32::to_le_bytes(rows));
+            p[0x10e..0x112].copy_from_slice(&u32::to_le_bytes(pitch));
+            p[0x112..0x116].copy_from_slice(&u32::to_le_bytes(x));
+            p[0x116..0x11e].copy_from_slice(&u64::to_le_bytes(y));
+            p[0xce..0xd6].copy_from_slice(&0x1000u64.to_le_bytes());
+            let mut info: DxgkAllocationInfo = unsafe { core::mem::zeroed() };
+            info.p_private_driver_data = p.as_mut_ptr().cast();
+            info.private_driver_data_size = p.len() as u32;
+            let res = unsafe { create_allocation_record(ctx, &mut info) };
+            if res.is_ok() {
+                unsafe { release_allocation_record(ctx, info.h_allocation) };
+            }
+            match expected {
+                Some(n) => {
+                    res.unwrap();
+                    assert_eq!(info.size as u64, n);
+                    assert_eq!(&p[0xca..0xce], &u32::to_le_bytes(pitch));
+                    assert_eq!(&p[0xce..0xd6], &n.to_le_bytes());
+                    assert_eq!(&p[0xd6..0xde], &(n - 1).to_le_bytes());
+                }
+                None => assert_eq!(res, Err(NtStatus::INVALID_PARAMETER)),
+            }
+        }
+    });
+}
+
+#[test]
+fn legacy_segment_exports_use_fixed_layouts_without_a_stride_field() {
+    with_adapter(|ctx| {
+        ctx.adapter.bar1.physical_address = 0x3828_0000_0000;
+        ctx.adapter.bar1.size = 32 << 30;
+        for (kind, stride, flags, base) in [(2, 0x38usize, 0x30usize, 0usize), (5, 0x48, 0, 8)] {
+            let mut header = [0u8; 0x20];
+            assert_eq!(segment_query(ctx, kind, &mut header), 0);
+            assert_eq!(&header[..4], &2u32.to_le_bytes());
+            let mut table = [0x55u8; 0x98];
+            header[8..16].copy_from_slice(&(table.as_mut_ptr() as usize).to_le_bytes());
+            assert_eq!(segment_query(ctx, kind, &mut header), 0);
+            assert_eq!(&header[0x10..0x14], &1u32.to_le_bytes());
+            assert_eq!(table[flags], 0x91);
+            assert_eq!(table[stride + flags], 4);
+            assert_eq!(&table[base + 0x18..base + 0x1c], &[0; 4]);
+            assert_eq!(&table[base + 0x20..base + 0x28], &[0x55; 8]);
+            assert_eq!(
+                &table[stride + base + 8..stride + base + 16],
+                &ctx.adapter.bar1.physical_address.to_le_bytes()
+            );
+            assert!(table[2 * stride..].iter().all(|&b| b == 0x55));
+        }
+    });
+}
+
+fn allocation_word(p: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(p[offset..offset + 4].try_into().unwrap())
+}
+
+fn from_private(p: &mut [u8; 0x24a]) -> DxgkAllocationInfo {
+    let mut info: DxgkAllocationInfo = unsafe { core::mem::zeroed() };
+    info.p_private_driver_data = p.as_mut_ptr().cast();
+    info.private_driver_data_size = p.len() as u32;
+    info
+}
+
+fn round_trip_standard(ctx: &mut WddmAdapterContext, p: &mut [u8; 0x24a], preferred: u32) {
+    assert_eq!(&p[0xce..0xd6], &[0; 8]);
+    let mut info = from_private(p);
+    unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+    unsafe { release_allocation_record(ctx, info.h_allocation) };
+    if allocation_word(p, 0x1e6) == 5 {
+        // 1418d1665 overrides the masks. 1418cfbd0 still walks the
+        // original preferred selector, which is local-only in type 5.
+        assert_eq!(info.supported_read_segment_set, 1 << (preferred - 1));
+        assert_eq!(info.supported_write_segment_set, 1 << (preferred - 1));
+        assert_eq!(info.preferred_segment, if preferred == 1 { 0 } else { 2 });
+    } else {
+        assert_eq!(info.preferred_segment & 0x1f, preferred);
+    }
+    assert_eq!(&p[0xce..0xd6], &(info.size as u64).to_le_bytes());
+}
+
+#[test]
+fn standard_formats_have_separate_encoding_and_bit_count() {
+    for (format, bits, code) in [
+        (33, 0, 0x20),
+        (0x3149_5441, 0, 0x40),
+        (0x3249_5441, 0, 0x3f),
+        (0x3154_5844, 16, 0x10),
+        (0x3454_5844, 32, 0x12),
+        (0x3554_5844, 32, 0x12),
+        (27, 0, 0x42),
+        (0, 0, 0x42),
+        (116, 128, 0x2d),
+        (u32::MAX, 0, 0x42),
+    ] {
+        assert_eq!(
+            nv_win_core::surface::standard_format(format),
+            (bits, code),
+            "format {format:x}"
+        );
+    }
+}
+
+#[test]
+fn standard_linear_gdi_selects_width_and_pitch_before_creation() {
+    with_adapter(|ctx| {
+        for (subtype, fmt, height, pitch, rows, size, usage, dim, bytes, code) in [
+            (2, 21, 9, 256, 9, 0, 0x8000_2200, 3, 4, 4),
+            (5, 23, 9, 128, 9, 0, 0x8000_2200, 3, 2, 2),
+            (7, 0, 1, 33, 1, 33, 0x8100_8000, 1, 1, 0),
+            (7, 21, 9, 256, 12, 3072, 0x8100_8000, 3, 4, 4),
+        ] {
+            let mut data = [33, height, fmt, subtype, 0, 0xa5a5, 0, 0, 0, 0];
+            let mut p = [0x77; 0x24a];
+            assert_eq!(call_standard(ctx, 4, 0, &mut data, &mut p), 0);
+            assert_eq!(data[5], pitch);
+            for (offset, expected) in [
+                (0x20, usage),
+                (0x24, dim),
+                (0x6a, rows),
+                (0x6e, bytes),
+                (0x10e, pitch),
+                (0x72, 0x40),
+                (0x76, 0x40),
+                (0x7a, 0x40),
+                (0x112, size),
+                (0x116, 0),
+                (0x11a, 0),
+                (0x11e, code),
+                (0x1ca, size),
+                (0x122, if subtype == 7 { 9 } else { 8 }),
+                (0x1e6, 4),
+            ] {
+                assert_eq!(
+                    allocation_word(&p, offset),
+                    expected,
+                    "GDI {subtype}, {fmt}, +{offset:x}"
+                );
+            }
+            assert_eq!(p[0x13] & 1, u8::from(subtype == 5));
+            assert_eq!(p[0x17] & 1, 1);
+            round_trip_standard(ctx, &mut p, 1);
+        }
+    });
+}
+
+#[test]
+fn standard_shadow_and_staging_derive_size_from_pitch_and_rows() {
+    with_adapter(|ctx| {
+        for (kind, idx, rows) in [(2, 3, 16), (3, 2, 9)] {
+            let mut data = [33, 9, 21, 0, 0, 0, 0, 0, 0, 0];
+            let mut p = [0; 0x24a];
+            assert_eq!(call_standard(ctx, kind, 0, &mut data, &mut p), 0);
+            assert_eq!(data[idx], 256);
+            assert_eq!(allocation_word(&p, 0x6a), rows);
+            assert_eq!(&p[0x112..0x11e], &[0; 12]);
+            assert_eq!(allocation_word(&p, 0x1ca), 0);
+            round_trip_standard(ctx, &mut p, 1);
+        }
+    });
+}
+
+#[test]
+fn standard_type_five_uses_wide_size_and_explicit_segment() {
+    with_adapter(|ctx| {
+        for id in [1, 2] {
+            let mut p = [0x77; 0x24a];
+            let mut data = [0x20000, 0, 0, id, 0, 0, 0, 0, 0, 0];
+            assert_eq!(call_standard(ctx, 5, 0, &mut data, &mut p), 0);
+            for (offset, expected) in [
+                (0x20, 0),
+                (0x24, 0),
+                (0x28, 0),
+                (0x30, 8),
+                (0x34, 4),
+                (0x38, 1),
+                (0x3c, 0),
+                (0x40, 0),
+                (0x6a, 4096),
+                (0x6e, 0),
+                (0x7e, id),
+                (0x10e, 32),
+                (0x112, 0),
+                (0x116, 0x20000),
+                (0x11a, 0),
+                (0x1e6, 5),
+            ] {
+                assert_eq!(allocation_word(&p, offset), expected, "+{offset:x}");
+            }
+            assert_eq!(p[0x16] & 4, 4);
+            assert_eq!(p[0x17] & 1, 1);
+            round_trip_standard(ctx, &mut p, id);
+        }
+    });
+}
+
+#[test]
+fn rejected_formats_and_gdi_types_do_not_publish_success() {
+    with_adapter(|ctx| {
+        for (kind, fmt, subtype) in [
+            (1, 33, 0),
+            (2, 0, 0),
+            (4, 27, 1),
+            (4, 21, 6),
+            (4, 21, 0),
+            (4, 21, 8),
+        ] {
+            let mut p = [0x77; 0x24a];
+            let mut data = [33, 9, fmt, subtype, 0, 888, 0, 0, 0, 0];
+            assert_eq!(
+                call_standard(ctx, kind, 0, &mut data, &mut p),
+                NtStatus::INVALID_PARAMETER.raw()
+            );
+            assert_eq!(data[5], 888);
+            assert_eq!(allocation_word(&p, 0x1e6), 0);
+            assert_eq!(p[0x17] & 1, 0);
+        }
+    });
+}
+
+#[test]
+fn successful_allocations_own_separate_usage_hints() {
+    with_adapter(|ctx| {
+        let mut a = private_allocation([1; 3]);
+        let mut b = private_allocation([2; 3]);
+        let mut ai = from_private(&mut a);
+        let mut bi = from_private(&mut b);
+        unsafe {
+            create_allocation_record(ctx, &mut ai).unwrap();
+            create_allocation_record(ctx, &mut bi).unwrap();
+            for info in [&ai, &bi] {
+                assert!(!info.p_allocation_usage_hint.is_null());
+                assert_eq!(info.p_allocation_usage_hint as usize % 8, 0);
+                let bytes =
+                    core::slice::from_raw_parts(info.p_allocation_usage_hint.cast::<u8>(), 0x28);
+                assert_eq!(bytes, &[0u8; 0x28]);
+            }
+            assert_ne!(ai.p_allocation_usage_hint, bi.p_allocation_usage_hint);
+            release_allocation_record(ctx, ai.h_allocation);
+            release_allocation_record(ctx, bi.h_allocation);
+        }
+    });
+}
+
+#[test]
+fn allocation_batch_failure_releases_prefix_after_serialization() {
+    with_adapter(|ctx| {
+        let mut a = private_allocation([1; 3]);
+        let mut b = private_allocation([2; 3]);
+        b[6] = 0;
+        let saved = b;
+        let mut info = [from_private(&mut a), from_private(&mut b)];
+        let mut batch: DxgkArgCreateAllocation = unsafe { core::mem::zeroed() };
+        batch.num_allocations = 2;
+        batch.p_allocation_info = info.as_mut_ptr();
+        batch.flags = 1;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_create_allocation(from_mut(ctx).cast(), from_mut(&mut batch).cast())
+            },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert!(batch.h_resource.is_null());
+        assert!(info[0].h_allocation.is_null());
+        assert!(info[0].p_allocation_usage_hint.is_null());
+        assert!(info[0].p_private_driver_data.is_null());
+        assert_eq!(allocation_word(&a, 0x8a), 0x7810_0000);
+        assert_eq!(allocation_word(&a, 0xce), info[0].size as u32);
+        assert_eq!(b, saved);
+        assert!(!info[1].p_private_driver_data.is_null());
+    });
+}
+
+// Offline calls to the concrete layout constructed at 1418c1a74.
+// The pitch may round up to 128 while the block grid remains 64-byte based.
+#[test]
+fn standard_2d_block_layout_matches_stock_height_dispatch() {
+    with_adapter(|ctx| {
+        for (width, height, format, shift, nx, ny, pitch, size) in [
+            (33, 9, 21, 0, 3, 2, 256, 3072u64),
+            (1920, 480, 21, 3, 120, 8, 7680, 3_932_160),
+            (33, 512, 21, 4, 3, 4, 256, 98_304),
+            (33, 513, 21, 4, 3, 5, 256, 122_880),
+            (1920, 1080, 21, 4, 120, 9, 7680, 8_847_360),
+            (4097, 513, 113, 4, 513, 5, 32896, 21_012_480),
+            (16384, 16384, 116, 4, 4096, 128, 262144, 1u64 << 32),
+        ] {
+            for (kind, subtype, usage) in [
+                (1, 0, 0x804),
+                (4, 1, 0x8000_8011),
+                (4, 3, 0x8000_0010),
+                (4, 4, 0x8000_0010),
+            ] {
+                if kind == 4 && format == 116 {
+                    continue;
+                }
+                let mut data = [width, height, format, subtype, 1, 0, 0, 0, 0, 0];
+                let mut p = [0x99; 0x24a];
+                assert_eq!(call_standard(ctx, kind, 0, &mut data, &mut p), 0);
+                assert_eq!(allocation_word(&p, 0x11e) & 0x20000, 0x20000);
+                assert_eq!(allocation_word(&p, 0x20), usage);
+                assert_eq!(allocation_word(&p, 0x10e), pitch);
+                assert_eq!(allocation_word(&p, 0x112), size as u32);
+                assert_eq!(&p[0x146..0x14e], &size.to_le_bytes());
+                for (i, expected) in [0, shift, 0, nx, ny, 1, 0, 0].into_iter().enumerate() {
+                    assert_eq!(allocation_word(&p, 0x126 + 4 * i), expected);
+                }
+                if kind == 4 {
+                    assert_eq!(data[5], 0);
+                    assert_eq!([p[0x72], p[0x7a]], [3, 1]);
+                }
+                if size < 1u64 << 32 {
+                    round_trip_standard(ctx, &mut p, 2);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn gdi_format_failure_can_follow_pitch_publication() {
+    with_adapter(|ctx| {
+        for (fmt, subtype, result, pitch) in [
+            (26, 7, NtStatus::INVALID_PARAMETER.raw(), 128),
+            (33, 7, 0, 33),
+            (33, 2, NtStatus::INVALID_PARAMETER.raw(), 777),
+            (26, 2, NtStatus::INVALID_PARAMETER.raw(), 128),
+        ] {
+            let mut p = [0x77; 0x24a];
+            let mut data = [33, 1, fmt, subtype, 0, 777, 0, 0, 0, 0];
+            assert_eq!(call_standard(ctx, 4, 0, &mut data, &mut p), result);
+            assert_eq!(data[5], pitch);
+            assert_eq!(p[0x17] & 1, u8::from(result == 0));
+            assert_eq!(allocation_word(&p, 0x1e6), if result == 0 { 4 } else { 0 });
+        }
+    });
+}
+
+#[test]
+fn standard_size_query_preserves_unrelated_fields() {
+    with_adapter(|ctx| {
+        let mut args = [4u64, 0, 0, 0x5555_5555_aaaa_aaaa, 0, 0x8888_8888_7777_7777];
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_get_standard_allocation_driver_data(
+                    from_mut(ctx).cast(),
+                    args.as_mut_ptr().cast(),
+                )
+            },
+            0
+        );
+        assert_eq!(args[3], 0x5555_5555_0000_024a);
+        assert_eq!(args[5], 0x8888_8888_7777_7777);
+    });
+}
+
+#[test]
+fn post_creation_serializes_unrounded_extent_and_normalized_selectors() {
+    with_adapter(|ctx| {
+        for wide in [true, false] {
+            let mut p = private_allocation([8, 10, 8]);
+            p[0x10..0x18].copy_from_slice(&(u64::from(wide) << 50).to_le_bytes());
+            p[0x112..0x11e].fill(0);
+            p[0x6a..0x6e].copy_from_slice(&11u32.to_le_bytes());
+            p[0x10e..0x112].copy_from_slice(&128u32.to_le_bytes());
+            let mut info = from_private(&mut p);
+            unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+            unsafe { release_allocation_record(ctx, info.h_allocation) };
+            assert_eq!(info.size, 4096);
+            assert_eq!(allocation_word(&p, 0x112), if wide { 0 } else { 1408 });
+            assert_eq!(allocation_word(&p, 0x116), if wide { 1408 } else { 0 });
+            assert_eq!(allocation_word(&p, 0x11a), 0);
+            for seg in [0x72, 0x76, 0x7a] {
+                assert_eq!(allocation_word(&p, seg), 2);
+            }
+            assert_eq!(allocation_word(&p, 0xce), 4096);
+        }
+    });
+}
+
+#[test]
+fn layout_uses_packed_physical_pitch_and_preserves_generated_grid() {
+    with_adapter(|ctx| {
+        let mut p = [0u8; 0x24a];
+        let mut data = [33, 9, 21, 60, 1, 0, 0, 0, 0, 0];
+        assert_eq!(call_standard(ctx, 1, 0, &mut data, &mut p), 0);
+        assert_eq!(allocation_word(&p, 0x10e), 256);
+        let before = p;
+        let mut info = from_private(&mut p);
+        unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+        unsafe { release_allocation_record(ctx, info.h_allocation) };
+        assert_eq!(allocation_word(&p, 0x10e), 192);
+        assert_eq!(allocation_word(&p, 0xca), 192);
+        assert_eq!(&p[0x126..0x14e], &before[0x126..0x14e]);
+    });
+}

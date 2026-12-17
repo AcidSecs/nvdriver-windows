@@ -4,6 +4,10 @@
 
 mod capabilities;
 mod classes;
+/// DXGKDDI_WDDMVERSION for our registered, unlinked adapter.
+/// This is distinct from the DDI registration interface number.
+pub const WDDM_VERSION: u32 = 0x2600;
+
 pub mod controls;
 pub mod cpu;
 pub mod engines;
@@ -1886,7 +1890,7 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 5
     out[0x04C..0x050].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
     // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
-    out[0x150..0x154].copy_from_slice(&0x2600u32.to_le_bytes());
+    out[0x150..0x154].copy_from_slice(&WDDM_VERSION.to_le_bytes());
     if out.len() >= 0x218 {
         // DMA_BUFFER_BOUNDARY (100 = 0x64) matching our DMA-boundary preemption implementation
         // (stock 0x190/0xC8 requires hardware pixel/thread-group mid-buffer preemption).
@@ -1922,19 +1926,23 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < 0x28 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    // +0x00: NbSegment = 2 (Segment 1 = local VRAM BAR1; Segment 2 = coherent SysMem Aperture)
-    out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-    // 621.01 0x14193b8e6..b9f7 rejects zero. The aperture built at
-    // 0x1419b4551 may alias the coherent aperture at 0x1419b4648.
-    // The two-segment profile exposes a single aperture, descriptor 2.
-    out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+    fill_segment_header(out)
+}
+
+/// Types 2, 5 and 11 share these first 0x20 bytes. Only type 11
+/// has a stride after the paging buffer fields.
+pub fn fill_segment_header(out: &mut [u8]) -> Result<(), NvStatus> {
+    if out.len() < 0x20 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    // 141955ba7 publishes count only on the discovery pass. The
+    // descriptor pointer and caller-supplied stride survive both passes.
+    if out[8..16] == [0; 8] {
+        out[0..4].copy_from_slice(&crate::segments::COUNT.to_le_bytes());
+    }
+    out[0x10..0x14].copy_from_slice(&crate::segments::APERTURE.to_le_bytes());
     out[0x14..0x18].copy_from_slice(&crate::paging::DMA_SIZE.to_le_bytes());
     out[0x18..0x1c].copy_from_slice(&(crate::paging::PRIVATE_SIZE as u32).to_le_bytes());
-    // +0x20: Preserve caller stride (`0x58` on WDDM 2.0, `0x60`/`0x68` on newer OS builds); set 0x58 only if 0.
-    let cur_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
-    if cur_stride == 0 {
-        out[0x20..0x28].copy_from_slice(&0x58u64.to_le_bytes());
-    }
     Ok(())
 }
 
@@ -1957,9 +1965,86 @@ pub fn coherent_aperture_bytes(identity: Option<ProbedIdentity>, system_bytes: u
     system_aperture_budget(system_bytes).map(|half| half * 2)
 }
 
-/// Populates one x64 WDK `DXGK_SEGMENTDESCRIPTOR4` entry (`0x58`..`0x68` B):
-/// - `seg_index == 0` (SegmentId 1): Local VRAM segment backed by live PCIe BAR1
-/// - `seg_index == 1` (SegmentId 2): Coherent system memory aperture (`Aperture | CacheCoherent | NonLocalBudgetGroup`)
+struct SegmentDescription {
+    flags: u32,
+    size: u64,
+    limit: u64,
+    cpu: u64,
+}
+
+fn segment_description(
+    seg_index: u32,
+    bar1_phys: u64,
+    bar1_size: u64,
+    coherent_bytes: Option<u64>,
+) -> Result<SegmentDescription, NvStatus> {
+    use crate::segments;
+    if seg_index >= segments::COUNT {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let (flags, size, limit, cpu) = match seg_index + 1 {
+        segments::APERTURE => {
+            // Aperture, CacheCoherent, PreservedDuringStandby and
+            // NonLocalBudgetGroup. 1419b3e52..7a, 1419b5c6c..77.
+            let bytes = segments::aperture_bytes(coherent_bytes);
+            (0x0010_0091u32, bytes, bytes, 0)
+        }
+        segments::LOCAL => {
+            let visible = bar1_phys != 0 && bar1_size >= 1 << 20;
+            let flags = 0x0008_0000 | if visible { 4 } else { 0 };
+            (
+                flags,
+                segments::local_bytes(bar1_size),
+                0,
+                if visible { bar1_phys } else { 0 },
+            )
+        }
+        _ => return Err(NvStatus::INVALID_ARGUMENT),
+    };
+    Ok(SegmentDescription {
+        flags,
+        size,
+        limit,
+        cpu,
+    })
+}
+
+/// 621.01 V200 at 1419b5ea0 and V208 at 1419b5a10. The bank table
+/// pointer is caller-owned even when the bank count becomes zero.
+pub fn fill_legacy_segment(
+    seg_index: u32,
+    bar1_phys: u64,
+    bar1_size: u64,
+    coherent_bytes: Option<u64>,
+    version3: bool,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    let (stride, base, flag_offset, mask) = if version3 {
+        (0x48, 8, 0, 0x7ff)
+    } else {
+        (0x38, 0, 0x30, 0x3ff)
+    };
+    if out.len() < stride {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let d = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+    out[base..base + 8].fill(0);
+    out[base + 8..base + 16].copy_from_slice(&d.cpu.to_le_bytes());
+    out[base + 16..base + 24].copy_from_slice(&d.size.to_le_bytes());
+    out[base + 24..base + 28].fill(0);
+    out[base + 40..base + 48].copy_from_slice(&d.limit.to_le_bytes());
+    if version3 {
+        out[0x38..0x40].fill(0);
+    }
+    let dest = &mut out[flag_offset..flag_offset + 4];
+    let saved = u32::from_le_bytes(dest[..].try_into().unwrap());
+    dest.copy_from_slice(&((saved & !mask) | (d.flags & mask)).to_le_bytes());
+    Ok(())
+}
+
+/// 621.01 1419b5bd0, WDDM 2.x descriptor export for the two
+/// ordinary ranges. The input index is zero-based. Keep reserved bits,
+/// fields belonging to inactive capabilities and stride padding intact.
 pub fn fill_segment_descriptor4(
     seg_index: u32,
     bar1_phys: u64,
@@ -1970,46 +2055,22 @@ pub fn fill_segment_descriptor4(
     if out.len() < 0x58 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    out.fill(0);
-    match seg_index {
-        0 => {
-            // CpuVisible (0x4) | LocalBudgetGroup (0x80000)
-            let flags: u32 = if bar1_phys != 0 && bar1_size >= 0x10_0000 {
-                0x0008_0004
-            } else {
-                0x0008_0000
-            };
-            // Report usable BAR1 VRAM aperture size capped at 30 GiB on 32 GiB RTX 5090
-            // so WDDM allocations stay cleanly below top-of-VRAM GSP-RM WPR2/FRTS/heap.
-            let sz: u64 = if bar1_size >= 0x10_0000 {
-                bar1_size.min(0x0000_0007_8000_0000)
-            } else {
-                0x1000_0000
-            };
-            out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
-            out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
-            out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
-            out[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
-            out[0x28..0x30].copy_from_slice(&bar1_phys.to_le_bytes());
-        }
-        1 => {
-            // Aperture (0x1) | CacheCoherent (0x10) | NonLocalBudgetGroup (0x100000).
-            // Under WDDM 2.0 GpuMmuSupported without AccessedPhysically, VidMm automatically
-            // upgrades allocations targeting this aperture segment to implicit system memory
-            // (SegmentId = 0) with real host physical PFNs, including ExistingSysMem.
-            let flags: u32 = 0x0010_0011;
-            // Keep the earlier 8 GiB profile for devices without an R620
-            // memory measurement. The finite Windows aperture limit equals
-            // the merged size on the measured configuration.
-            let sz = coherent_bytes.unwrap_or(8u64 << 30);
-            out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
-            out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
-            out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
-            out[0x18..0x20].copy_from_slice(&sz.to_le_bytes());
-            out[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
-        }
-        _ => return Err(NvStatus::INVALID_ARGUMENT),
-    }
+    let SegmentDescription {
+        flags,
+        size,
+        limit,
+        cpu,
+    } = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+    // 1419b5c1a..5d52 owns bits 0..13, 16..20 on this interface.
+    let saved = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    out[..4].copy_from_slice(&((saved & !0x001f_3fff) | flags).to_le_bytes());
+    out[8..16].fill(0);
+    out[0x10..0x18].copy_from_slice(&size.to_le_bytes());
+    out[0x18..0x20].copy_from_slice(&limit.to_le_bytes());
+    out[0x20..0x28].fill(0);
+    out[0x28..0x30].copy_from_slice(&cpu.to_le_bytes());
+    // Absent an RM 2080133c result, both ranges have zero exclusions.
+    out[0x38..0x3c].fill(0);
     Ok(())
 }
 
@@ -3423,10 +3484,10 @@ mod tests {
         assert_eq!(u32::from_le_bytes(seg_hdr[0..4].try_into().unwrap()), 2);
         assert_eq!(
             u64::from_le_bytes(seg_hdr[0x20..0x28].try_into().unwrap()),
-            0x58
+            0
         );
         let mut seg0 = [0u8; 0x60];
-        fill_segment_descriptor4(0, 0x3828_0000_0000, 32u64 << 30, None, &mut seg0).unwrap();
+        fill_segment_descriptor4(1, 0x3828_0000_0000, 32u64 << 30, None, &mut seg0).unwrap();
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
@@ -3491,7 +3552,7 @@ mod tests {
             let size = coherent_aperture_bytes(identity, raw);
             assert_eq!(size, Some(expected));
             let mut descriptor = [0xcc; 0x68];
-            fill_segment_descriptor4(1, 0, 0, size, &mut descriptor).unwrap();
+            fill_segment_descriptor4(0, 0, 0, size, &mut descriptor).unwrap();
             for i in [0x10, 0x18] {
                 assert_eq!(descriptor[i..i + 8], expected.to_le_bytes());
             }

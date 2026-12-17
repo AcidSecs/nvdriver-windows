@@ -80,6 +80,7 @@ use nv_win_core::rmapi::{
     fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
     fill_umdriver_private_with_inventory, RmServer,
 };
+use nv_win_core::segments;
 use nv_win_core::wddm_state::{gp_lane, reserve_gp_sequence, GpContext, GP_CHANNELS, GP_LANES};
 use nv_win_core::wddm_state::{preempt_ready, scheduler_node, WddmAllocationDesc, WddmState};
 
@@ -330,6 +331,9 @@ struct WddmAllocationWrapper {
     format: u32,
     pitch: u32,
     _pad: u32,
+    // DXGK_ALLOCATIONUSAGEHINT is allocation-owned. 1418ca311 zeros
+    // 0x28 bytes. 1418d5477 publishes its address, never a stack copy.
+    usage_hint: [u64; 5],
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hHwQueue` from `DxgkDdiCreateHwQueue`.
@@ -681,6 +685,7 @@ const _: () = {
     assert!(core::mem::offset_of!(DxgkAllocationInfo, supported_read_segment_set) == 0x28);
     assert!(core::mem::offset_of!(DxgkAllocationInfo, h_allocation) == 0x38);
     assert!(core::mem::offset_of!(DxgkAllocationInfo, flags) == 0x40);
+    assert!(core::mem::offset_of!(DxgkAllocationInfo, p_allocation_usage_hint) == 0x48);
     assert!(core::mem::offset_of!(DxgkAllocationInfo, allocation_priority) == 0x50);
     assert!(size_of::<DxgkAllocationInfo>() == 0x58);
 };
@@ -2173,7 +2178,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 }
             }
             // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
-            // (D3DKMTLock2 on Segment 1) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
+            // (D3DKMTLock2 on the local segment) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
             let b1_lo_before = ctx.bar0_map.read32(0x00b8_0f60);
             if gsp.ready && b1_lo_before != u32::MAX && (b1_lo_before & 0x200) != 0 {
                 ctx.bar0_map.write32(0x00b8_0f60, 0);
@@ -2691,6 +2696,71 @@ unsafe extern "system" fn dxgk_ddi_unload() {
     unsafe { destroy_admin_device() };
 }
 
+/// Caller provides the header and, for the second pass, NbSegment
+/// writable elements at the requested stride. The two legacy layouts
+/// have no stride member. 621.01 1419523b0, 1419524a8, 141955a00.
+unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterInfo) -> NtStatusRaw {
+    use nv_win_core::rmapi::{coherent_aperture_bytes, fill_legacy_segment, fill_segment_header};
+    let modern = q.r#type == 11;
+    let header_size = if modern { 0x28 } else { 0x20 };
+    if q.output_data.is_null()
+        || (q.output_data_size as usize) < header_size
+        || (q.r#type == 2 && q.input_data.is_null())
+    {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u8>(), header_size) };
+    let ptr = unsafe { out.as_ptr().add(8).cast::<*mut u8>().read_unaligned() };
+    let (stride, len) = match q.r#type {
+        2 => (0x38, 0x38),
+        5 => (0x48, 0x48),
+        _ => (
+            usize::from_le_bytes(out[0x20..0x28].try_into().unwrap()),
+            0x58,
+        ),
+    };
+    if !ptr.is_null() {
+        let count = u32::from_le_bytes(out[..4].try_into().unwrap());
+        // Keep the FFI bounded even when a caller supplies a bad extent.
+        if count < segments::COUNT
+            || stride < len
+            || stride > isize::MAX as usize / segments::COUNT as usize
+        {
+            return NtStatus::INVALID_PARAMETER.raw();
+        }
+        let aperture =
+            coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
+        let bar = ctx.adapter.bar1;
+        for i in 0..segments::COUNT {
+            let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
+            let result = if modern {
+                fill_segment_descriptor4(i, bar.physical_address, bar.size, aperture, d)
+            } else {
+                fill_legacy_segment(
+                    i,
+                    bar.physical_address,
+                    bar.size,
+                    aperture,
+                    q.r#type == 5,
+                    d,
+                )
+            };
+            if let Err(status) = result {
+                return NtStatus::from_nv_status(status).raw();
+            }
+        }
+    }
+    let result = if modern {
+        fill_query_segment4_header(out)
+    } else {
+        fill_segment_header(out)
+    };
+    match result {
+        Ok(()) => NtStatus::SUCCESS.raw(),
+        Err(e) => NtStatus::from_nv_status(e).raw(),
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
     query: *mut DxgkArgQueryAdapterInfo,
@@ -2776,57 +2846,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
         }
         Some(
             QueryAdapterInfoType::QuerySegment
-            | QueryAdapterInfoType::QuerySegment2
             | QueryAdapterInfoType::QuerySegment3
             | QueryAdapterInfoType::QuerySegment4,
-        ) => {
-            if q.output_data.is_null() || q.output_data_size < 0x28 {
-                NtStatus::INVALID_PARAMETER.raw()
-            } else {
-                let out = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        q.output_data.cast::<u8>(),
-                        q.output_data_size as usize,
-                    )
-                };
-                // Save caller-provided pSegmentDescriptor (+0x08) and stride (+0x20) before writing header.
-                let desc_ptr = u64::from_le_bytes(out[0x08..0x10].try_into().unwrap()) as *mut u8;
-                let in_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
-                klog::record_u64x2(b"Seg4Arg", desc_ptr as u64, in_stride);
-                match fill_query_segment4_header(out) {
-                    Ok(()) => {
-                        let stride =
-                            u64::from_le_bytes(out[0x20..0x28].try_into().unwrap()) as usize;
-                        if !desc_ptr.is_null() && stride >= 0x58 {
-                            let aperture = nv_win_core::rmapi::coherent_aperture_bytes(
-                                ctx.adapter.identity,
-                                ctx.rm_server.system_memory_bytes,
-                            );
-                            let s0 = unsafe { core::slice::from_raw_parts_mut(desc_ptr, stride) };
-                            let _ = fill_segment_descriptor4(
-                                0,
-                                ctx.adapter.bar1.physical_address,
-                                ctx.adapter.bar1.size,
-                                aperture,
-                                s0,
-                            );
-                            let s1 = unsafe {
-                                core::slice::from_raw_parts_mut(desc_ptr.add(stride), stride)
-                            };
-                            let _ = fill_segment_descriptor4(
-                                1,
-                                ctx.adapter.bar1.physical_address,
-                                ctx.adapter.bar1.size,
-                                aperture,
-                                s1,
-                            );
-                        }
-                        NtStatus::SUCCESS.raw()
-                    }
-                    Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
-                }
-            }
-        }
+        ) => unsafe { query_segments(ctx, q) },
         Some(QueryAdapterInfoType::GpuMmuCaps) => {
             if q.output_data.is_null() || q.output_data_size == 0 {
                 NtStatus::INVALID_PARAMETER.raw()
@@ -3109,7 +3131,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
                 // Match DXGK_DRIVERCAPS.WDDMVersion (DXGKDDI_WDDMv2_6 = 0x2600).
-                unsafe { *q.output_data.cast::<u32>() = 0x2600 };
+                unsafe { *q.output_data.cast::<u32>() = nv_win_core::rmapi::WDDM_VERSION };
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3170,27 +3192,16 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             // Stock 0x141952cd3: STATUS_NOT_IMPLEMENTED when dirty bit tracking is disabled.
             NtStatus::NOT_IMPLEMENTED.raw()
         }
-        Some(QueryAdapterInfoType::QueryPagingBufferInfo) => {
-            if q.output_data.is_null() || q.output_data_size < 8 {
-                NtStatus::INVALID_PARAMETER.raw()
-            } else {
-                // 621.01 0x141952d55 uses the same size getter as QuerySegment4.
-                let out =
-                    unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u32>(), 2) };
-                out[0] = paging::DMA_SIZE;
-                out[1] = paging::PRIVATE_SIZE as u32;
-                NtStatus::SUCCESS.raw()
-            }
-        }
-        Some(QueryAdapterInfoType::QuerySegmentCount) => {
-            if q.output_data.is_null() || q.output_data_size < 2 {
-                NtStatus::INVALID_PARAMETER.raw()
-            } else {
-                // Stock 0x141952da9: 3 memory segments (VRAM, Aperture, SysMem).
-                unsafe { *q.output_data.cast::<u16>() = 3 };
-                NtStatus::SUCCESS.raw()
-            }
-        }
+        // The shipping 2.6 profile does not enable PBMM. The three
+        // gated queries leave all caller storage untouched on rejection
+        // (621.01 141952d38, 141952d7c, 141952f22). Type 4 goes to
+        // the default invalid-parameter branch at 141952f4e.
+        Some(
+            QueryAdapterInfoType::QuerySegment2
+            | QueryAdapterInfoType::QueryPagingBufferInfo
+            | QueryAdapterInfoType::QuerySegmentCount
+            | QueryAdapterInfoType::QueryMmuCount,
+        ) => NtStatus::INVALID_PARAMETER.raw(),
         Some(QueryAdapterInfoType::QuerySegment5) => {
             if q.output_data.is_null() || q.output_data_size == 0 {
                 NtStatus::INVALID_PARAMETER.raw()
@@ -3202,15 +3213,6 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                NtStatus::SUCCESS.raw()
-            }
-        }
-        Some(QueryAdapterInfoType::QueryMmuCount) => {
-            if q.output_data.is_null() || q.output_data_size < 2 {
-                NtStatus::INVALID_PARAMETER.raw()
-            } else {
-                // Stock 0x141952f34: 0 auxiliary MMUs.
-                unsafe { *q.output_data.cast::<u16>() = 0 };
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3235,6 +3237,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             u64::from(status as u32),
         );
     }
+    #[cfg(not(test))]
     unsafe {
         DbgPrintEx(
             DPFLTR_IHVVIDEO_ID,
@@ -3336,6 +3339,9 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             // Clear the output before dropping its backing state. No other
             // hAllocation in the caller's array belongs to this attempt.
             let raw = core::mem::replace(&mut info.h_allocation, core::ptr::null_mut());
+            // Leave published scalar fields intact but never expose
+            // the address of a usage hint after freeing the allocation.
+            info.p_allocation_usage_hint = core::ptr::null_mut();
             unsafe { release_allocation_record(ctx, raw) };
         },
     );
@@ -3355,77 +3361,33 @@ unsafe fn create_allocation_record(
     info: &mut DxgkAllocationInfo,
 ) -> Result<u32, NtStatus> {
     let adapter_ptr = core::ptr::from_mut(ctx);
-    let mut alloc_size: u64 = 0x1000;
-    let mut alloc_w: u32 = 0;
-    let mut alloc_h: u32 = 0;
-    let mut alloc_fmt: u32 = 0;
-    let mut alloc_pitch: u32 = 0;
-    let mut seg_pref: u32 = 1; // 1=VRAM, 2=SysMem, 3=VRAM|SysMem
-    let mut attributes = 0u64;
-    let mut usage = 0u32;
-    let mut is_nvgl = false;
-    if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x120 {
-        let pdata = unsafe {
-            core::slice::from_raw_parts_mut(
-                info.p_private_driver_data.cast::<u8>(),
-                info.private_driver_data_size as usize,
-            )
-        };
-        let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
-        if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
-            let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
-            let hdr_flags = u32::from_le_bytes(pdata[0x10..0x14].try_into().unwrap());
-            // "NVDX" (D3D12/DXGI), "NVGL" (Vulkan/OpenGL), or "NV**" with hdr_flags==0x80
-            // (`nvcuvid.dll` +0x6ecb VidMm-backed SysMem with pSystemMem==NULL).
-            let is_nvkm = sub_magic == 0x4e56_4b4d;
-            let is_nvdx = sub_magic == 0x4e56_4458
-                || sub_magic == 0x4e56_474c
-                || is_nvkm
-                || (sub_magic == 0x4e56_2a2a && hdr_flags == 0x80);
-            is_nvgl = sub_magic == 0x4e56_474c;
-            attributes = u64::from_le_bytes(pdata[0x10..0x18].try_into().unwrap());
-            usage = u32::from_le_bytes(pdata[0x20..0x24].try_into().unwrap());
-            if is_nvdx {
-                alloc_w = u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap());
-                alloc_h = u32::from_le_bytes(pdata[0x34..0x38].try_into().unwrap());
-                alloc_fmt = u32::from_le_bytes(pdata[0x28..0x2c].try_into().unwrap());
-                alloc_pitch = u32::from_le_bytes(pdata[0x10e..0x112].try_into().unwrap());
-            }
-            let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
-            let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
-            let sz_dx = if is_nvgl {
-                let s70 = u64::from(u32::from_le_bytes(pdata[0x70..0x74].try_into().unwrap()));
-                let s74 = u64::from(u32::from_le_bytes(pdata[0x74..0x78].try_into().unwrap()));
-                s70.max(s74)
-            } else if is_nvdx {
-                let s30 = u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
-                let s112 = u64::from(u32::from_le_bytes(pdata[0x112..0x116].try_into().unwrap()));
-                s30.max(s112)
-            } else {
-                0
-            };
-            let raw_sz = if sz_hi != 0 {
-                sz_hi
-            } else if sz_lo != 0 {
-                sz_lo
-            } else {
-                sz_dx
-            };
-            if raw_sz != 0 {
-                alloc_size = (raw_sz + 0xfff) & !0xfff;
-            }
-            // For chunked NVGL allocations (e.g. 72 MiB split into 32 MiB chunks via `sz_hi`),
-            // `nvoglv64.dll` (`0xA7E207`) reads back `pdata[+0xCE]` to know how many bytes
-            // this chunk satisfied and loops to allocate remaining chunks when `< total`.
-            if is_nvdx && (sz_lo == 0 || (is_nvgl && sz_hi != 0 && sz_hi < sz_lo)) {
-                pdata[0xce..0xd6].copy_from_slice(&alloc_size.to_le_bytes());
-            }
-            seg_pref = u32::from_le_bytes(pdata[0x72..0x76].try_into().unwrap());
-        }
+    use nv_win_core::wddm_state::AllocationInput;
+    if info.p_private_driver_data.is_null()
+        || info.private_driver_data_size as usize != AllocationInput::PRIVATE_BYTES
+    {
+        return Err(NtStatus::INVALID_PARAMETER);
     }
-    // DXGK_CREATEALLOCATIONFLAGS defines only Resource. Placement
-    // and host access depend on the per-allocation descriptor.
-    let policy = nv_win_core::wddm_state::allocation_policy(attributes, usage, seg_pref, is_nvgl);
+    // SAFETY: VidMm supplies this writable private buffer for the full
+    // callback. The fixed size was validated before making a reference.
+    let pdata = unsafe {
+        &mut *info
+            .p_private_driver_data
+            .cast::<[u8; AllocationInput::PRIVATE_BYTES]>()
+    };
+    let input = AllocationInput::decode(pdata)?;
+    let policy = &input.policy;
+    let placement = policy.placement;
+    let aperture = nv_win_core::rmapi::coherent_aperture_bytes(
+        ctx.adapter.identity,
+        ctx.rm_server.system_memory_bytes,
+    );
+    if !placement.fits(
+        input.size,
+        segments::local_bytes(ctx.adapter.bar1.size),
+        segments::aperture_bytes(aperture),
+    ) {
+        return Err(NtStatus::NO_MEMORY);
+    }
     // Acquire wrapper storage before registering state. Pool operations
     // must stay outside the adapter state lock.
     let raw = unsafe {
@@ -3442,13 +3404,13 @@ unsafe fn create_allocation_record(
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.create_allocation(&WddmAllocationDesc {
             device_handle: 0,
-            size: alloc_size,
-            alignment: 0x1000,
-            prefer_vram: policy.preferred == 1,
-            width: alloc_w,
-            height: alloc_h,
-            pitch: alloc_pitch,
-            format: alloc_fmt,
+            size: input.size,
+            alignment: policy.alignment,
+            prefer_vram: placement.preferred & 31 == segments::LOCAL,
+            width: input.width,
+            height: input.height,
+            pitch: input.pitch,
+            format: input.format,
         })
     };
     let handle = match entry {
@@ -3457,8 +3419,8 @@ unsafe fn create_allocation_record(
             unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
             klog::record(
                 b"CrAlErr",
-                alloc_size,
-                u64::from(seg_pref),
+                input.size,
+                u64::from(placement.preferred),
                 u64::from(e.0),
                 0,
             );
@@ -3469,25 +3431,31 @@ unsafe fn create_allocation_record(
         let w = raw.cast::<WddmAllocationWrapper>();
         (*w).adapter = adapter_ptr;
         (*w).handle = handle;
-        (*w).width = alloc_w;
-        (*w).size = alloc_size;
-        (*w).height = alloc_h;
-        (*w).format = alloc_fmt;
-        (*w).pitch = alloc_pitch;
+        (*w).width = input.width;
+        (*w).size = input.size;
+        (*w).height = input.height;
+        (*w).format = input.format;
+        (*w).pitch = input.pitch;
         (*w)._pad = 0;
+        (*w).usage_hint = [0; 5];
     }
+    // 1418d5291 starts publication with a clean 0x58-byte entry.
+    // Do not clear the pointer or any outputs on an earlier failure.
+    *info = unsafe { core::mem::zeroed() };
     info.alignment = policy.alignment;
-    info.size = alloc_size as usize;
-    info.pitch_aligned_size = 0;
-    info.hinted_bank = 0;
-    info.preferred_segment = policy.preferred;
-    info.supported_read_segment_set = policy.segments;
-    info.supported_write_segment_set = policy.segments;
-    info.eviction_segment_set = policy.eviction;
+    info.size = input.size as usize;
+    info.preferred_segment = placement.preferred;
+    info.supported_read_segment_set = placement.read;
+    info.supported_write_segment_set = placement.write;
+    info.eviction_segment_set = placement.eviction;
     info.flags = policy.flags;
-    info.physical_adapter_index = 0;
     info.h_allocation = raw;
-    info.allocation_priority = 0x7800_0000; // D3DDDI_ALLOCATIONPRIORITY_NORMAL
+    // SAFETY: the nonpaged wrapper remains live until DestroyAllocation.
+    info.p_allocation_usage_hint = unsafe {
+        core::ptr::addr_of_mut!((*raw.cast::<WddmAllocationWrapper>()).usage_hint).cast()
+    };
+    info.allocation_priority = input.priority;
+    input.write_back(pdata);
     Ok(handle)
 }
 
@@ -4424,11 +4392,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
         (cw.handle, cw.node_ordinal)
     };
-    let ap = if arg.segment_id == 1 {
-        Aperture::Video
-    } else {
-        Aperture::SystemCoherent
-    };
+    let ap = segments::gmmu_aperture(arg.segment_id);
     let members = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.gp_members(ctx_h)
@@ -4701,60 +4665,6 @@ unsafe extern "system" fn dxgk_ddi_signal_monitored_fence(
     NtStatus::SUCCESS.raw()
 }
 
-fn standard_format(fmt: u32) -> (u32, u32) {
-    // Exact stock nvlddmkm.sys 0x1418cdec0 D3DDDIFORMAT -> BPP lookup table
-    let bpp: u32 = match fmt {
-        0 => 0,
-        28 | 41 | 50 | 85 => 8,
-        23 | 24 | 25 | 26 | 40 | 51 | 70 | 80 | 81 | 111 | 0x4742_4752 | 0x3154_5844 => 16,
-        21 | 22 | 31 | 32 | 34 | 35 | 64 | 75 | 77 | 112 | 114 | 119 => 32,
-        36 | 113 | 115 => 64,
-        116 => 128,
-        _ => 32,
-    };
-
-    // Exact stock nvlddmkm.sys 0x1418ccbb0 D3DDDIFORMAT -> NV_SURFACE_FORMAT lookup table
-    let nv_fmt = match fmt {
-        0 => 0x42,
-        21 => 0x07,           // A8R8G8B8
-        22 => 0x09,           // X8R8G8B8
-        23 => 0x06,           // R5G6B5
-        24 => 0x04,           // X1R5G5B5
-        25 => 0x03,           // A1R5G5B5
-        26 => 0x05,           // A4R4G4B4
-        28 => 0x24,           // A8
-        31 => 0x36,           // A2B10G10R10
-        32 | 33 => 0x20,      // A8B8G8R8 / X8B8G8R8
-        34 => 0x0b,           // G16R16
-        35 => 0x35,           // A2R10G10B10
-        36 => 0x2a,           // A16B16G16R16
-        40 | 51 => 0x25,      // A8P8 / A8L8
-        41 | 50 | 85 => 0x00, // P8 / L8
-        64 => 0x27,
-        70 | 80 => 0x16, // D16
-        75 => 0x17,      // D24S8
-        77 => 0x19,      // D24X8
-        81 => 0x01,      // L16
-        111 => 0x37,     // R16F
-        112 => 0x2c,     // G16R16F
-        113 => 0x29,     // A16B16G16R16F
-        114 => 0x2b,     // R32F
-        115 => 0x32,     // G32R32F
-        116 => 0x2d,     // A32B32G32R32F
-        119 => 0x8b,
-        0x3131_7833 => 0x43,
-        0x3154_5844 => 0x10,               // DXT1
-        0x3254_5844 | 0x3354_5844 => 0x11, // DXT2/3
-        0x3454_5844 | 0x3554_5844 => 0x12, // DXT4/5
-        0x3149_5441 => 0x40,               // ATI1
-        0x3249_5441 => 0x3f,               // ATI2
-        0x3631_7833 => 0x28,
-        0x4742_4752 => 0x2f, // RGBG
-        _ => 0x42,
-    };
-    (bpp, nv_fmt)
-}
-
 unsafe extern "system" fn dxgk_ddi_get_standard_allocation_driver_data(
     miniport_device_context: Pvoid,
     args: Pvoid,
@@ -4784,158 +4694,32 @@ unsafe extern "system" fn dxgk_ddi_get_standard_allocation_driver_data(
     if a.std_type == 6 {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    // Exact stock nvlddmkm.sys (0x1418c9d5f): AllocationPrivateDriverDataSize = 0x24a ("NVDA"/"NVKM").
-    const NVKM_PRIV_SIZE: u32 = 0x24a;
+    use nv_win_core::{surface, wddm_state::AllocationInput};
+    const BYTES: usize = AllocationInput::PRIVATE_BYTES;
+    // A null output only asks for the allocation-private size (1418c9d5f).
     if a.p_alloc_priv.is_null() {
-        a.alloc_priv_size = NVKM_PRIV_SIZE;
-        a.res_priv_size = 0;
+        a.alloc_priv_size = BYTES as u32;
         return NtStatus::SUCCESS.raw();
     }
-    if a.alloc_priv_size < NVKM_PRIV_SIZE {
-        a.alloc_priv_size = NVKM_PRIV_SIZE;
+    if (a.alloc_priv_size as usize) < BYTES {
+        a.alloc_priv_size = BYTES as u32;
         return NtStatus::BUFFER_TOO_SMALL.raw();
     }
-    let out = unsafe { core::slice::from_raw_parts_mut(a.p_alloc_priv, NVKM_PRIV_SIZE as usize) };
-    out.fill(0);
-    // Stock 0x1418c90a9..0x1418c90ea: NVDA / 0x10004 / 0x24a / NVKM header
-    out[0x00..0x04].copy_from_slice(&nv_win_abi::wddm::NVL_ESC_SIGNATURE.to_le_bytes()); // "NVDA"
-    out[0x04..0x08].copy_from_slice(&0x0001_0004u32.to_le_bytes());
-    out[0x08..0x0c].copy_from_slice(&NVKM_PRIV_SIZE.to_le_bytes());
-    out[0x0c..0x10].copy_from_slice(&0x4e56_4b4du32.to_le_bytes()); // "NVKM"
-    out[0x8a..0x8e].copy_from_slice(&0x7810_0000u32.to_le_bytes());
-    let adapter_mask: u16 = 1u16.checked_shl(a.phys_adapter_idx.min(7)).unwrap_or(1);
-    out[0x92..0x94].copy_from_slice(&adapter_mask.to_le_bytes());
-
-    let mut nvda_flags: u64 = 0x0100_0000_0000_0000; // bit 56: StandardAllocation (stock 0x1418c9268)
-    let mut width: u32 = 0;
-    let mut height: u32 = 0;
-    let mut pitch: u32 = 0;
-    let mut aligned_h: u32 = 0;
-    let mut bpp_bytes: u32 = 4;
-    let mut seg_pref: u32 = 1; // VRAM default
-    let mut nv_fmt: u32 = 0;
-    let mut total_size: u64 = 0x1000;
-
-    if !a.p_type_data.is_null() {
-        let d = a.p_type_data.cast::<u32>();
-        match a.std_type {
-            1 | 2 | 3 => {
-                width = unsafe { *d };
-                height = unsafe { *d.add(1) };
-                // Staging has an output pitch in the third word. Only
-                // primary and shadow supply a D3DDDIFORMAT in that word.
-                let (bits, format) = if a.std_type == 3 {
-                    (32, 9)
-                } else {
-                    standard_format(unsafe { *d.add(2) })
-                };
-                nv_fmt = format;
-                let Some(layout) =
-                    nv_win_core::wddm_state::standard_surface(a.std_type, width, height, bits)
-                else {
-                    return NtStatus::INVALID_PARAMETER.raw();
-                };
-                bpp_bytes = bits >> 3;
-                pitch = layout.pitch;
-                aligned_h = layout.rows;
-                total_size = u64::from(pitch) * u64::from(aligned_h);
-                seg_pref = layout.segments;
-                nvda_flags |= layout.attributes;
-                out[0x20..0x24].copy_from_slice(&layout.usage.to_le_bytes());
-                out[0x122..0x126].copy_from_slice(&8u32.to_le_bytes());
-                let size_code: u32 = match bpp_bytes {
-                    1..=4 => bpp_bytes,
-                    8 => 5,
-                    16 => 6,
-                    _ => 0,
-                };
-                out[0x11e..0x122].copy_from_slice(&size_code.to_le_bytes());
-                match a.std_type {
-                    1 => {
-                        let source = unsafe { *d.add(5) };
-                        let numerator = unsafe { *d.add(3) };
-                        let denominator = unsafe { *d.add(4) };
-                        out[0x48..0x4c].copy_from_slice(&source.to_le_bytes());
-                        out[0x50..0x54].copy_from_slice(&numerator.to_le_bytes());
-                        out[0x54..0x58].copy_from_slice(&denominator.to_le_bytes());
-                    }
-                    2 => unsafe { *d.add(3) = pitch },
-                    _ => unsafe { *d.add(2) = pitch },
-                }
-            }
-            4 => {
-                // D3DKMDT_STANDARDALLOCATION_GDISURFACE (4, stock 0x1418c9285..0x1418c9813)
-                // D3DKMDT_GDISURFACEDATA: +0x00 Width, +0x04 Height, +0x08 Format, +0x0c Type, +0x10 Flags, +0x14 Pitch (OUT)
-                width = unsafe { *d.add(0) };
-                height = unsafe { *d.add(1) };
-                let fmt = unsafe { *d.add(2) };
-                let gdi_type = unsafe { *d.add(3) };
-                let (bpp, nv_surface) = standard_format(fmt);
-                nv_fmt = nv_surface;
-                if gdi_type == 7 {
-                    // D3DKMDT_GDISURFACE_TEXTURE_CROSSADAPTER (7, stock 0x1418c96f5..0x1418c9808)
-                    if bpp != 0 {
-                        bpp_bytes = bpp >> 3;
-                        pitch = (width.saturating_mul(bpp_bytes) + 0x7f) & !0x7f;
-                        aligned_h = (height + 3) & !3;
-                    } else {
-                        // Format == 0 (D3D12 CrossAdapter linear buffer/texture): Width = byte size, Height = 1
-                        bpp_bytes = 1;
-                        pitch = width;
-                        aligned_h = height.max(1);
-                    }
-                    // Stock 0x1418c9752: write computed Pitch back to pCreateGdiSurfaceData->Pitch!
-                    unsafe { *d.add(5) = pitch };
-                    total_size = u64::from(pitch)
-                        .saturating_mul(u64::from(aligned_h))
-                        .max(0x10000);
-                    seg_pref = 0x40; // SysMem / CrossAdapter aperture
-                    nvda_flags |= 0x800; // CrossAdapter bit (stock 0x1418c974d / 0x1418c9791)
-                    out[0x20..0x24].copy_from_slice(&0x8100_8000u32.to_le_bytes());
-                    out[0x122..0x126].copy_from_slice(&9u32.to_le_bytes());
-                } else {
-                    bpp_bytes = (bpp >> 3).max(1);
-                    pitch = (width.saturating_mul(bpp_bytes) + 0x7f) & !0x7f;
-                    aligned_h = height.max(1);
-                    unsafe { *d.add(5) = pitch };
-                    total_size = u64::from(pitch)
-                        .saturating_mul(u64::from(aligned_h))
-                        .max(0x1000);
-                    seg_pref = 1;
-                    out[0x122..0x126].copy_from_slice(&8u32.to_le_bytes());
-                }
-            }
-            _ => {
-                return NtStatus::INVALID_PARAMETER.raw();
-            }
-        }
+    // SAFETY: VidMm owns the validated output for this call. Each input
+    // below is a separate, naturally aligned WDK type-specific structure.
+    let out = unsafe { &mut *a.p_alloc_priv.cast::<[u8; BYTES]>() };
+    surface::initialize(out);
+    if a.phys_adapter_idx != 0 || a.p_type_data.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
     }
-
-    let sz32 = total_size.min(u32::MAX as u64) as u32;
-    out[0x10..0x18].copy_from_slice(&nvda_flags.to_le_bytes());
-    out[0x24..0x28].copy_from_slice(&0x3u32.to_le_bytes());
-    out[0x28..0x2c].copy_from_slice(&nv_fmt.to_le_bytes());
-    out[0x30..0x34].copy_from_slice(&width.to_le_bytes());
-    out[0x34..0x38].copy_from_slice(&height.to_le_bytes());
-    out[0x38..0x3c].copy_from_slice(&1u32.to_le_bytes());
-    out[0x3c..0x40].copy_from_slice(&1u32.to_le_bytes());
-    out[0x40..0x48].copy_from_slice(&1u64.to_le_bytes());
-    out[0x6a..0x6e].copy_from_slice(&aligned_h.to_le_bytes());
-    out[0x6e..0x72].copy_from_slice(&bpp_bytes.to_le_bytes());
-    out[0x72..0x76].copy_from_slice(&seg_pref.to_le_bytes());
-    out[0x76..0x7a].copy_from_slice(&seg_pref.to_le_bytes());
-    out[0x7a..0x7e].copy_from_slice(&seg_pref.to_le_bytes());
-    out[0xce..0xd6].copy_from_slice(&total_size.to_le_bytes());
-    out[0x10e..0x112].copy_from_slice(&pitch.to_le_bytes());
-    out[0x112..0x116].copy_from_slice(&sz32.to_le_bytes());
-    out[0x116..0x11e].copy_from_slice(&total_size.to_le_bytes());
-    out[0x1ca..0x1ce].copy_from_slice(&sz32.to_le_bytes());
-    out[0x1e6..0x1ea].copy_from_slice(&a.std_type.to_le_bytes());
-
-    a.alloc_priv_size = NVKM_PRIV_SIZE;
-    a.res_priv_size = 0;
-    NtStatus::SUCCESS.raw()
+    let Some(words) = surface::input_words(a.std_type) else {
+        return NtStatus::INVALID_PARAMETER.raw();
+    };
+    // SAFETY: Access only the required prefix of the selected member.
+    let data = unsafe { core::slice::from_raw_parts_mut(a.p_type_data.cast::<u32>(), words) };
+    surface::generate(out, a.std_type, data).raw()
 }
+
 unsafe extern "system" fn dxgk_ddi_create_context(
     h_device: Pvoid,
     args: *mut DxgkArgCreateContext,
@@ -5038,7 +4822,11 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         arg.h_context = raw;
         arg.context_info = DxgkContextInfo {
             dma_buffer_size: if needs_dma_buf { 0x10000 } else { 0 },
-            dma_buffer_segment_set: if needs_dma_buf { 2 } else { 0 },
+            dma_buffer_segment_set: if needs_dma_buf {
+                segments::APERTURE_MASK
+            } else {
+                0
+            },
             dma_buffer_private_data_size: if (arg.flags & 1) != 0 { 0 } else { 0x4000 },
             allocation_list_size: if needs_dma_buf { 0x200 } else { 0 },
             patch_location_list_size: 0,
@@ -5274,17 +5062,12 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     let src = unsafe { *upd.p_page_table_entries.add(if repeat { 0 } else { i }) };
                     let zero_pte = (src.flags & 2) != 0;
                     let valid = (src.flags & 1) != 0 && !zero_pte;
-                    // GPU L2 caching (VOLATILE=0) is ONLY coherent with CPU writes for local VRAM (seg == 1, BAR1).
-                    // SysMem (Aperture::SystemCoherent) MUST be VOLATILE=1 (cached=false in GPU L2) on PCIe GPUs
-                    // so GPU reads always snoop CPU cache and never hit stale GPU L2 lines for pushbuffers/GPFIFO/PTEs!
-                    let cached = ((src.flags >> 5) & 0x1f) == 1;
-                    let ro = (src.flags & 8) != 0;
+                    // Only the local range is GPU L2 cached. Both
+                    // implicit and aperture PFNs require CPU coherency.
                     let seg = ((src.flags >> 5) & 0x1f) as u32;
-                    let ap = if seg == 1 {
-                        Aperture::Video
-                    } else {
-                        Aperture::SystemCoherent
-                    };
+                    let ap = segments::gmmu_aperture(seg);
+                    let cached = ap == Aperture::Video;
+                    let ro = (src.flags & 8) != 0;
                     let pa = src.page_address << 12;
                     let idx = start + i;
                     // Exact Blackwell GMMU Ver3 sparse/zero encodings (gh100/gb100 dev_mmu.h):

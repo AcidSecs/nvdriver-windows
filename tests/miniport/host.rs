@@ -122,3 +122,8 @@ extern "system" fn KeStallExecutionProcessor(_: u32) {}
 extern "system" fn KeDelayExecutionThread(_: i8, _: u8, _: *const i64) -> crate::nt::NtStatusRaw {
     0
 }
+
+#[unsafe(no_mangle)]
+extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
+    std::process::id() as usize as crate::nt::Handle
+}

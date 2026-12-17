@@ -357,9 +357,8 @@ pub fn standard_surface(kind: u32, width: u32, height: u32, bits: u32) -> Option
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AllocationPolicy {
-    pub preferred: u32,
-    pub segments: u32,
-    pub eviction: u32,
+    pub placement: crate::segments::Placement,
+    selectors: crate::segments::Selectors,
     pub flags: u32,
     pub alignment: u32,
 }
@@ -367,11 +366,11 @@ pub struct AllocationPolicy {
 /// Project NVIDIA private attributes onto the miniport's local and
 /// aperture segments. 621.01 0x1418ca132, 0x1418d15fb, 0x1418d1a39,
 /// 0x1418d1b07..0x1418d1bc6, 0x1418d52e7..0x1418d532e.
-/// Native RM has additional per-adapter and independent read/write policy.
+/// Mixed, indexed and reserved providers require separate adapter state.
 pub fn allocation_policy(
     attributes: u64,
     usage: u32,
-    preference: u32,
+    selectors: crate::segments::Selectors,
     nvgl: bool,
 ) -> AllocationPolicy {
     const CPU_VISIBLE: u32 = 1;
@@ -383,54 +382,146 @@ pub fn allocation_policy(
     const HISTORY_BUFFER: u32 = 0x4000;
     let history = attributes & (1u64 << 59) != 0;
     let history_flag = if history { HISTORY_BUFFER } else { 0 };
-    let mut mask = preference & 0xeb;
-    if mask & 8 != 0 {
-        mask = (mask & !8) | 2;
-    }
-    let force_local = !nvgl && (usage & 0x24_0000 != 0 || attributes & 0x400 != 0);
+    let pin_local = !nvgl && attributes & 0x400 != 0;
     let existing = !nvgl && attributes & 0x0100_0000 != 0;
-    if force_local {
-        mask = 1;
-    } else if existing {
-        mask &= !1;
-    }
-    let cached = mask & 0x40 != 0;
+    let sel = selectors.normalize(pin_local, existing, usage);
+    let placement = sel.resolve(attributes & (1 << 12) != 0);
+    let cached = sel.read & 0x40 != 0;
     let no_host_access = attributes & 0x800 != 0;
-    // Preserve the two-segment miniport's aperture placement for
-    // mixed cross-adapter storage. A local-only primary must stay local.
-    let aperture = mask & 1 == 0 && mask & 0x42 != 0 || (!nvgl && cached && no_host_access);
-    if aperture {
-        let mut flags = if cached {
-            CACHED | CPU_VISIBLE
-        } else if history || !no_host_access {
-            CPU_VISIBLE
+    let local_only = pin_local || usage & 0x24_0000 != 0;
+    let mut flags = history_flag;
+    if cached {
+        flags |= CACHED | CPU_VISIBLE;
+    } else if !local_only && (history || !no_host_access) {
+        flags |= CPU_VISIBLE;
+    }
+    if existing {
+        flags |= EXISTING;
+    }
+    let host_aligned = sel.read & 1 == 0 || cached;
+    AllocationPolicy {
+        placement,
+        selectors: sel,
+        flags,
+        alignment: if !nvgl && no_host_access && host_aligned {
+            0x10000
         } else {
-            0
+            0x1000
+        },
+    }
+}
+
+/// Ordinary single-adapter allocation state at the placement boundary.
+/// Keep the private caller buffer alive separately from DXGK_ALLOCATIONINFO,
+/// whose input pointer and length are cleared on successful publication.
+pub struct AllocationInput {
+    pub policy: AllocationPolicy,
+    // A+60 is the surface extent. A+68 includes page rounding.
+    extent: u64,
+    wide: bool,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: u32,
+    pub priority: u32,
+}
+
+impl AllocationInput {
+    pub const PRIVATE_BYTES: usize = 0x24a;
+
+    // 1418d6130, 1418ca0ac..11f, 1418ca2ba, 1418ca528..595.
+    // Validated dwords are unaligned. The size at +ce is a later
+    // serialization result, never an input to the constructor maximum.
+    pub fn decode(p: &mut [u8]) -> Result<Self, nv_win_abi::NtStatus> {
+        use nv_win_abi::NtStatus;
+        let selectors = crate::segments::Selectors::decode(p).ok_or(NtStatus::INVALID_PARAMETER)?;
+        let word = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
+        let attrs = u64::from_le_bytes(p[0x10..0x18].try_into().unwrap());
+        let usage = word(0x20);
+        let wide = attrs & (1 << 50) != 0;
+        let x = word(0x112);
+        let y = u64::from_le_bytes(p[0x116..0x11e].try_into().unwrap());
+        let standard_type = word(0x1e6);
+        let layout = word(0x11e) & 0x20000 != 0;
+        if (attrs & (1 << 46) != 0 && attrs & 6 == 0)
+            || (y != 0 && (!wide || x != 0))
+            || (wide && y > u64::from(u32::MAX) && standard_type != 5)
+            || (standard_type == 5 && attrs & (1 << 56) == 0)
+        {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let selected = if wide { y } else { u64::from(x) };
+        let pitch = if layout {
+            crate::surface::physical_pitch(word(0x126), word(0x132))
+        } else {
+            word(0x10e)
         };
-        if existing {
-            flags |= EXISTING;
+        let rows = word(0x6a);
+        let width = word(0x30);
+        let height = word(0x34);
+        let format = word(0x28);
+        let priority = match word(0x8a) {
+            0 => 0x7810_0000,
+            n => n,
+        };
+        let nvgl = word(12) == 0x4e56_474c;
+        if attrs & 0x180 == 0x180 && attrs & (1 << 30) == 0 {
+            if layout {
+                p[0x146..0x14e].copy_from_slice(&selected.to_le_bytes());
+            } else if pitch == 0 {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
         }
-        AllocationPolicy {
-            preferred: 2,
-            segments: 2,
-            eviction: 0,
-            flags: flags | history_flag,
-            alignment: if !nvgl && no_host_access {
-                0x10000
-            } else {
-                0x1000
-            },
+        if (attrs & (1 << 51) != 0 && !layout) || (attrs & (1 << 39) != 0 && attrs & (1 << 24) == 0)
+        {
+            return Err(NtStatus::INVALID_PARAMETER);
         }
-    } else {
-        let fallback = mask & 0x42 != 0;
-        let cpu_visible = !force_local && (history || !no_host_access);
-        AllocationPolicy {
-            preferred: 1,
-            segments: if fallback { 3 } else { 1 },
-            eviction: if fallback { 2 } else { 0 },
-            flags: history_flag | if cpu_visible { CPU_VISIBLE } else { 0 },
-            alignment: 0x1000,
+        let raw = if layout {
+            selected
+        } else {
+            selected.max(u64::from(pitch.wrapping_mul(rows)))
+        };
+        // Ordinary placement uses 4 KiB granularity. Indexed, tiled and
+        // promoted page modes have additional provider layout transforms.
+        let size = raw.checked_add(0xfff).ok_or(NtStatus::INVALID_PARAMETER)? & !0xfff;
+        if size == 0 {
+            return Err(NtStatus::INVALID_PARAMETER);
         }
+        Ok(Self {
+            policy: allocation_policy(attrs, usage, selectors, nvgl),
+            extent: raw,
+            wide,
+            size,
+            width,
+            height,
+            pitch,
+            format,
+            priority,
+        })
+    }
+
+    /// 1418d0a15..a29 and 1418d5c48..ca3. Full P, not payload P+10.
+    pub fn write_back(&self, p: &mut [u8; Self::PRIVATE_BYTES]) {
+        // V+A8 and V+D8 at 1418d5a52..a99. The wide destination
+        // zero-extends the same 32-bit getter. Preserve the other field.
+        p[0x10e..0x112].copy_from_slice(&self.pitch.to_le_bytes());
+        let extent = self.extent as u32;
+        if self.wide {
+            p[0x116..0x11e].copy_from_slice(&u64::from(extent).to_le_bytes());
+        } else {
+            p[0x112..0x116].copy_from_slice(&extent.to_le_bytes());
+        }
+        // 1418d5acb publishes the normalized private selectors, not
+        // the subsequent segment masks in DXGK_ALLOCATIONINFO.
+        let sel = self.policy.selectors;
+        p[0x72..0x76].copy_from_slice(&u32::from(sel.read).to_le_bytes());
+        p[0x76..0x7a].copy_from_slice(&u32::from(sel.write).to_le_bytes());
+        p[0x7a..0x7e].copy_from_slice(&u32::from(sel.preferred).to_le_bytes());
+        p[0xca..0xce].copy_from_slice(&self.pitch.to_le_bytes());
+        p[0xce..0xd6].copy_from_slice(&self.size.to_le_bytes());
+        p[0xd6..0xde].copy_from_slice(&self.size.wrapping_sub(1).to_le_bytes());
+        p[0x8a..0x8e].copy_from_slice(&self.priority.to_le_bytes());
     }
 }
 
@@ -961,8 +1052,8 @@ impl CpuHostApertureMap {
 }
 
 /// One-based segment IDs from fill_segment_descriptor4.
-pub const WDDM_SEGMENT_VRAM: u32 = 1;
-pub const WDDM_SEGMENT_APERTURE: u32 = 2;
+pub const WDDM_SEGMENT_VRAM: u32 = crate::segments::LOCAL;
+pub const WDDM_SEGMENT_APERTURE: u32 = crate::segments::APERTURE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WddmDeviceEntry {
@@ -1869,6 +1960,21 @@ impl Default for WddmState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn simple_policy(attributes: u64, usage: u32, selector: u32, nvgl: bool) -> AllocationPolicy {
+        let s = selector as u8;
+        allocation_policy(
+            attributes,
+            usage,
+            crate::segments::Selectors {
+                read: s,
+                write: s,
+                preferred: s.isolate_lowest_one(),
+                explicit: 0,
+            },
+            nvgl,
+        )
+    }
+
     #[test]
     fn paging_dispatch_matches_wdk_26_and_621_rejections() {
         use PagingOperation::*;
@@ -2790,16 +2896,16 @@ mod tests {
             (1, 0x40000, 0x4000), // usage restricts CPU visibility
             (1, 0x200000, 0x4000),
         ] {
-            let policy = allocation_policy(history | 0x800, usage, preference, false);
+            let policy = simple_policy(history | 0x800, usage, preference, false);
             assert_eq!(policy.flags, expected);
         }
         assert_eq!(
-            allocation_policy(history | 0x0100_0000, 0, 2, false).flags,
+            simple_policy(history | 0x0100_0000, 0, 2, false).flags,
             0x4011
         );
-        assert_eq!(allocation_policy(history, 0, 2, true).flags, 0x4001);
+        assert_eq!(simple_policy(history, 0, 2, true).flags, 0x4001);
         for bit in 0..64 {
-            let flags = allocation_policy(1u64 << bit, 0, 2, false).flags;
+            let flags = simple_policy(1u64 << bit, 0, 2, false).flags;
             assert_eq!(flags & 0x4000 != 0, bit == 59);
         }
     }
@@ -2809,14 +2915,14 @@ mod tests {
         let surface = standard_surface(1, 1920, 1080, 32).unwrap();
         assert_eq!(surface.pitch, 7680);
         assert_eq!(surface.attributes, 0x80a);
-        let primary = allocation_policy(surface.attributes, surface.usage, surface.segments, false);
-        assert_eq!((primary.segments, primary.flags), (1, 0));
-        assert_eq!(allocation_policy(0x800, 0x240000, 0x41, false).flags, 0);
+        let primary = simple_policy(surface.attributes, surface.usage, surface.segments, false);
+        assert_eq!((primary.placement.read, primary.flags), (2, 0));
+        assert_eq!(simple_policy(0x800, 0x240000, 0x41, false).flags, 0);
         assert_eq!(
-            allocation_policy(0x800, 0x81008000, 0x40, false).segments,
-            2
+            simple_policy(0x800, 0x81008000, 0x40, false).placement.read,
+            1
         );
-        assert_eq!(allocation_policy(0x800, 0, 1, true).preferred, 1);
+        assert_eq!(simple_policy(0x800, 0, 1, true).placement.preferred, 2);
     }
 
     #[test]
@@ -2826,9 +2932,8 @@ mod tests {
         assert_eq!((stage.pitch, stage.rows), (256, 9));
         assert_eq!((shadow.pitch, shadow.rows), (128, 16));
         for surface in [stage, shadow] {
-            let policy =
-                allocation_policy(surface.attributes, surface.usage, surface.segments, false);
-            assert_eq!((policy.segments, policy.flags), (2, 5));
+            let policy = simple_policy(surface.attributes, surface.usage, surface.segments, false);
+            assert_eq!((policy.placement.read, policy.flags), (1, 5));
         }
         assert!(standard_surface(3, u32::MAX, 1080, 32).is_none());
         assert!(standard_surface(2, 10, u32::MAX, 32).is_none());
@@ -2861,8 +2966,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(alloc.size, 0x2_0000);
-        assert_eq!(alloc.segment_id, 1);
-        assert_eq!(WDDM_SEGMENT_APERTURE, 2);
+        assert_eq!(alloc.segment_id, 2);
+        assert_eq!(WDDM_SEGMENT_APERTURE, 1);
         assert_eq!(st.describe_allocation(alloc.handle), Some(alloc));
 
         let ctx = st.create_context(dev, 0, 1).unwrap();
