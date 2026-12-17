@@ -169,6 +169,8 @@ fn non_vsync_does_not_alias_the_vsync_mask() {
 
 fn context(ctx: &mut WddmAdapterContext) -> WddmContextWrapper {
     WddmContextWrapper {
+        class: 1,
+        primary_flags: 4,
         adapter: from_mut(ctx),
         handle: 0xc0000001,
         node_ordinal: 0,
@@ -1881,5 +1883,344 @@ fn physical_caps_only_write_the_conditional_vpr_dword_on_success() {
             NtStatus::INVALID_PARAMETER.raw()
         );
         assert_eq!(out, [0x99; 32]);
+    });
+}
+
+fn context_info_example(flags: u32, expected: u32) {
+    with_adapter(move |ctx| {
+        ctx.os_build = 26300;
+        ctx.preemption_caps.bits = (1 << 0x2d) | (1 << 0x32);
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+        arg.flags = flags;
+        arg.node_ordinal = if flags & 1 != 0 { 2 } else { 0 };
+        arg.engine_affinity = 1;
+        let result = unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) };
+        assert_eq!(result, 0);
+        assert!(!arg.h_context.is_null());
+        let size = arg.context_info.dma_buffer_private_data_size;
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(arg.h_context) }, 0);
+        assert_eq!(size, expected);
+    });
+}
+
+#[test]
+fn system_context_reserves_the_paging_private_block() {
+    context_info_example(1, paging::PRIVATE_SIZE as u32);
+}
+
+#[test]
+fn non_system_context_uses_the_same_build_specific_private_size() {
+    context_info_example(4, 0x1190);
+}
+
+fn ordinary_payload() -> [u8; 0xdf5] {
+    let mut p = [0u8; 0xdf5];
+    p[..4].copy_from_slice(&0x4e56_4441u32.to_le_bytes());
+    p[6] = 1;
+    p[8..12].copy_from_slice(&0xdf5u32.to_le_bytes());
+    p[0x0c..0x10].copy_from_slice(&0x4e56_4458u32.to_le_bytes());
+    p[0x10] = 2;
+    p[0x14] = 8;
+    p[0x20] = 1;
+    p[0xd6f..0xdc2].fill(0xa5);
+    p[0xdc1] = 0;
+    p
+}
+
+#[test]
+fn private_creation_never_manufactures_channel_identifiers() {
+    with_adapter(|ctx| {
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+        let mut data = ordinary_payload();
+        arg.engine_affinity = 1;
+        arg.flags = 4;
+        arg.private_driver_data = data.as_mut_ptr().cast();
+        arg.private_driver_data_size = data.len() as u32;
+        arg.context_info.paging_companion_node_id = 0xabcdef01;
+        arg.context_info.reserved = 0x11223344;
+        arg.context_info.caps = 0x100;
+        let result = unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) };
+        assert_eq!(result, 0);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(arg.h_context) }, 0);
+        let mut expected = ordinary_payload();
+        expected[0xd70..0xdc1].fill(0);
+        assert_eq!(&data[0xd6f..0xdc2], &expected[0xd6f..0xdc2]);
+        assert_eq!(arg.context_info.paging_companion_node_id, 0xabcdef01);
+        assert_eq!(arg.context_info.reserved, 0x11223344);
+        assert_eq!(arg.context_info.caps, 0x101);
+    });
+}
+
+#[test]
+fn context_shape_fails_before_publishing_a_handle_or_channel() {
+    with_adapter(|ctx| {
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        for (n, offset, value) in [
+            (0xdb4usize, 0x10, 2),
+            (0xdf5, 6, 2),
+            (0xdf5, 0x10, 1),
+            (0xdf5, 0xdf1, 3),
+        ] {
+            let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+            let mut data = ordinary_payload();
+            data[offset] = value;
+            let before = data;
+            arg.engine_affinity = 1;
+            arg.flags = 4;
+            arg.private_driver_data = data.as_mut_ptr().cast();
+            arg.private_driver_data_size = n as u32;
+            let result = unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) };
+            if result == 0 {
+                unsafe { dxgk_ddi_destroy_context(arg.h_context) };
+            }
+            assert_eq!(result, NtStatus::NO_MEMORY.raw());
+            assert!(arg.h_context.is_null());
+            assert_eq!(data, before);
+        }
+    });
+}
+
+#[test]
+fn private_context_capability_choice_belongs_to_the_device() {
+    with_adapter(|ctx| {
+        for first in [false, true] {
+            let mut dev = WddmDeviceWrapper {
+                adapter: from_mut(ctx),
+                handle: ctx.wddm_state.create_device(0).unwrap(),
+            };
+            for b in [first, first, !first, first] {
+                let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+                let mut data = ordinary_payload();
+                data[0x15] = if b { 0x40 } else { 0 };
+                let before = data;
+                arg.engine_affinity = 1;
+                arg.flags = 4;
+                arg.private_driver_data = data.as_mut_ptr().cast();
+                arg.private_driver_data_size = data.len() as u32;
+                arg.context_info.caps = 0x80;
+                let result =
+                    unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) };
+                if result == 0 {
+                    assert_eq!(unsafe { dxgk_ddi_destroy_context(arg.h_context) }, 0);
+                }
+                if b == first {
+                    assert_eq!(result, 0);
+                } else {
+                    assert_eq!(result, NtStatus::NO_MEMORY.raw());
+                    assert!(arg.h_context.is_null());
+                    assert_eq!(data, before);
+                }
+                assert_eq!(arg.context_info.caps, 0x81 | (u32::from(first) << 1));
+            }
+            let _ = ctx.wddm_state.destroy_device(dev.handle);
+        }
+    });
+}
+
+#[test]
+fn ordinary_virtual_addressing_preserves_dma_capacity_and_clears_lists() {
+    with_adapter(|ctx| {
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        for (requested, expected) in [
+            (0, 0x3000),
+            (1, 1),
+            (0x2fff, 0x2fff),
+            (0x3000, 0x3000),
+            (0x3001u32, 0x3000),
+        ] {
+            let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+            let mut data = ordinary_payload();
+            data[0x24..0x28].copy_from_slice(&requested.to_le_bytes());
+            data[0x28..0x30].fill(7);
+            arg.flags = 4;
+            arg.engine_affinity = 1;
+            arg.private_driver_data = data.as_mut_ptr().cast();
+            arg.private_driver_data_size = data.len() as u32;
+            let status = unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) };
+            assert_eq!(status, 0);
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(arg.h_context) }, 0);
+            let out = arg.context_info;
+            assert_eq!(
+                (out.dma_buffer_size, out.dma_buffer_segment_set),
+                (expected, 1)
+            );
+            assert_eq!(
+                (out.allocation_list_size, out.patch_location_list_size),
+                (0, 0)
+            );
+        }
+    });
+}
+
+#[test]
+fn context_dispatch_rejection_keeps_the_callers_handle() {
+    with_adapter(|ctx| {
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        for (node, flags) in [(0, 0x10), (5, 4), (u32::MAX, 4)] {
+            let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+            arg.node_ordinal = node;
+            arg.flags = flags;
+            arg.engine_affinity = 1;
+            let original = from_mut(&mut dev).cast();
+            arg.h_context = original;
+            let result = unsafe { dxgk_ddi_create_context(original, &mut arg) };
+            if result == 0 {
+                unsafe { dxgk_ddi_destroy_context(arg.h_context) };
+            }
+            assert_eq!(result, NtStatus::NO_MEMORY.raw());
+            assert_eq!(arg.h_context, original);
+        }
+    });
+}
+
+#[test]
+fn system_context_uses_physical_not_logical_ownership() {
+    with_adapter(|ctx| {
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        let mut contexts = [core::ptr::null_mut(); 2];
+        for node in [0usize, 1] {
+            let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+            arg.node_ordinal = node as u32;
+            arg.flags = 5;
+            arg.engine_affinity = 1;
+            assert_eq!(
+                unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) },
+                0
+            );
+            let c = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
+            assert_eq!(ctx.wddm_state.system_context(), Some(c.handle));
+            assert_eq!(ctx.wddm_state.context_count(), node as u32 + 1);
+            contexts[node] = arg.h_context;
+        }
+        for c in contexts {
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(c) }, 0);
+            assert_eq!(ctx.wddm_state.system_context(), None);
+        }
+        assert_eq!(ctx.wddm_state.context_count(), 0);
+    });
+}
+
+#[test]
+fn ordinary_context_honors_legacy_build_and_unmodified_caps() {
+    with_adapter(|ctx| {
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        ctx.os_build = 0x4501;
+        let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+        arg.flags = 5;
+        arg.engine_affinity = 1;
+        arg.context_info.caps = 0x8002;
+        assert_eq!(
+            unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) },
+            0
+        );
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(arg.h_context) }, 0);
+        assert_eq!(arg.context_info.dma_buffer_private_data_size, 0x1198);
+        assert_eq!(arg.context_info.caps, 0x8003);
+    });
+}
+
+#[test]
+fn ordinary_private_peer_lookup_is_independent_of_group_mode() {
+    with_adapter(|ctx| {
+        let device = ctx.wddm_state.create_device(0).unwrap();
+        let other = ctx.wddm_state.create_device(0).unwrap();
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: device,
+        };
+        let request = |dev: &mut WddmDeviceWrapper, node: u32, name: u32, peer: Option<u32>| {
+            let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+            let mut data = ordinary_payload();
+            data[0x20..0x24].copy_from_slice(&name.to_le_bytes());
+            if let Some(wanted) = peer {
+                data[0x15] |= 0x80;
+                data[0xd54..0xd58].copy_from_slice(&wanted.to_le_bytes());
+            }
+            arg.engine_affinity = 1;
+            arg.flags = 4;
+            arg.node_ordinal = node;
+            arg.private_driver_data = data.as_mut_ptr().cast();
+            arg.private_driver_data_size = data.len() as u32;
+            let before = data;
+            let result = unsafe { dxgk_ddi_create_context(from_mut(dev).cast(), &mut arg) };
+            if result == 0 {
+                assert!(!arg.h_context.is_null());
+                Some(arg.h_context)
+            } else {
+                assert_eq!(result, NtStatus::NO_MEMORY.raw());
+                assert!(arg.h_context.is_null());
+                assert_eq!(before, data);
+                None
+            }
+        };
+        let release = |c| assert_eq!(unsafe { dxgk_ddi_destroy_context(c) }, 0);
+        assert!(request(&mut dev, 0, 2, Some(10)).is_none());
+        let first = request(&mut dev, 0, 10, None).unwrap();
+        dev.handle = other;
+        assert!(request(&mut dev, 0, 2, Some(10)).is_none());
+        dev.handle = device;
+        assert!(request(&mut dev, 1, 2, Some(10)).is_none());
+        release(request(&mut dev, 0, 2, Some(10)).unwrap());
+        let second = request(&mut dev, 0, 10, None).unwrap();
+        assert!(request(&mut dev, 0, 2, Some(10)).is_none());
+        release(second);
+        release(request(&mut dev, 0, 2, Some(10)).unwrap());
+        release(first);
+        assert!(request(&mut dev, 0, 2, Some(10)).is_none());
+        assert_eq!(ctx.wddm_state.context_count(), 0);
+    });
+}
+
+#[test]
+fn private_role_and_source_rejections_do_not_publish_or_latch() {
+    with_adapter(|ctx| {
+        let mut dev = WddmDeviceWrapper {
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        for (at, value) in [(0x18, 8), (0x18, 16), (0xd64, 2), (0x14, 2), (0x14, 0)] {
+            let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+            let mut data = ordinary_payload();
+            data[at] = value;
+            let before = data;
+            arg.engine_affinity = 1;
+            arg.flags = 4;
+            arg.private_driver_data = data.as_mut_ptr().cast();
+            arg.private_driver_data_size = data.len() as u32;
+            arg.context_info.caps = 0x82;
+            let result = unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) };
+            if result == 0 {
+                unsafe { dxgk_ddi_destroy_context(arg.h_context) };
+            }
+            assert_eq!(result, NtStatus::NO_MEMORY.raw());
+            assert!(arg.h_context.is_null());
+            assert_eq!(arg.context_info.caps, 0x82);
+            assert_eq!(ctx.wddm_state.context_count(), 0);
+            assert_eq!(data, before);
+        }
+        assert!(ctx.wddm_state.select_context_cap(dev.handle, true));
     });
 }

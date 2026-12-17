@@ -9,10 +9,12 @@ use crate::nt::{
 use core::{
     mem::size_of,
     ptr::{from_mut, null_mut},
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicU32, AtomicU8, Ordering},
 };
 use nv_win_core::settings::{self, DriverKey, DriverRegistry, Value};
 
+static BUILD: AtomicU32 = AtomicU32::new(0);
+static PREEMPTION: AtomicU8 = AtomicU8::new(0);
 static VPR_SETTING: AtomicU8 = AtomicU8::new(0);
 const KEY_READ: u32 = 0x20019;
 const DRIVER_REG_KEY_PARAMETERS: u32 = 0;
@@ -122,8 +124,19 @@ pub(super) unsafe fn init(driver: *mut DriverObject, path: &UnicodeString) {
     version.size = size_of::<OsVersionInfoEx>() as u32;
     unsafe { RtlGetVersion(&mut version) };
     let registry = Registry { driver, path };
+    BUILD.store(version.build, Ordering::Release);
     let value = settings::vpr_setting(&registry, version.major, version.build);
     VPR_SETTING.store(value, Ordering::Release);
+    let cfg = settings::preemption_settings(&registry, version.major, version.build);
+    PREEMPTION.store(cfg.packed(), Ordering::Release);
+}
+
+pub(super) fn os_build() -> u32 {
+    BUILD.load(Ordering::Acquire)
+}
+
+pub(super) fn preemption() -> settings::PreemptionSettings {
+    settings::PreemptionSettings::unpack(PREEMPTION.load(Ordering::Acquire))
 }
 
 pub(super) fn vpr_setting() -> u8 {
@@ -196,17 +209,20 @@ mod tests {
         }
         let name = unsafe { &*name };
         let text = unsafe { core::slice::from_raw_parts(name.buffer, (name.length / 2) as usize) };
-        if text
-            .iter()
-            .copied()
-            .ne(settings::VPR_PAGING_CONTEXT.encode_utf16())
-        {
+        let names =
+            core::iter::once(settings::VPR_PAGING_CONTEXT).chain(settings::PREEMPTION_NAMES);
+        let Some(which) = names
+            .into_iter()
+            .position(|s| text.iter().copied().eq(s.encode_utf16()))
+        else {
             return -1;
-        }
+        };
+        event(6, which as u32);
         let p = unsafe { &mut *out.cast::<PartialValue>() };
         p.kind = if key as usize == 1 { 3 } else { 5 };
         p.len = if key as usize == 1 { 3 } else { 4 };
-        p.data[..4].copy_from_slice(&257u32.to_le_bytes());
+        let value = [257u32, 0x100, 2, 3, 4, 5, 0x101][which];
+        p.data[..4].copy_from_slice(&value.to_le_bytes());
         unsafe {
             *used = 12 + p.len;
         }
@@ -238,20 +254,28 @@ mod tests {
         unsafe { init(core::ptr::dangling_mut::<DriverObject>(), &path) };
         let setting = vpr_setting();
         VPR_SETTING.store(0, Ordering::Release);
+        let cfg = preemption();
+        assert_eq!(os_build(), 25849);
+        BUILD.store(0, Ordering::Release);
+        PREEMPTION.store(0, Ordering::Release);
         assert_eq!(setting, 1);
+        assert!(!cfg.mid_buffer() && cfg.asynchronous() && cfg.scg());
+        assert!(cfg.copy_engine() && !cfg.cuda() && cfg.kernel_reset());
         EVENTS.with(|s| {
-            assert_eq!(
-                &*s.borrow(),
-                &[
-                    (5, 284),
+            let mut expected = std::vec![(5, 284)];
+            for i in 0..7 {
+                expected.extend([
                     (1, 0x20019),
                     (3, 1),
+                    (6, i),
                     (4, 1),
                     (2, 0x20019),
                     (3, 2),
-                    (4, 2)
-                ]
-            )
+                    (6, i),
+                    (4, 2),
+                ]);
+            }
+            assert_eq!(*s.borrow(), expected);
         });
     }
 }

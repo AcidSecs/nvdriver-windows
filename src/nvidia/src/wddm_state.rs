@@ -4,6 +4,8 @@
 //! Backed in-place inside `WddmAdapterContext` (NonPagedPool) in `kernel-wddm/src/dxgk.rs`
 //! with zero kernel stack allocation.
 
+pub mod context;
+
 use crate::channels::{GpEntry, HostFormat};
 use crate::fifo;
 use crate::gpu::chip_arch::ArchFamily;
@@ -539,15 +541,7 @@ pub struct GpContext {
 impl GpContext {
     pub fn decode(data: &[u8]) -> Option<Self> {
         let word = |i: usize| Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?));
-        if data.len() != 0xdf5
-            || word(0)? != nv_win_abi::wddm::NVL_ESC_SIGNATURE
-            || data[6..8] != 1u16.to_le_bytes()
-            || word(8)? != 0xdf5
-            || word(12)? == 0
-            || !matches!(word(16)?, 2..=8 | 10)
-        {
-            return None;
-        }
+        context::Factory::Ordinary.classify(0, Some(data))?;
         let flags = word(0x14)?;
         Some(Self {
             mode: ((flags >> 5) & 7) as u8,
@@ -1095,6 +1089,7 @@ pub const WDDM_SEGMENT_APERTURE: u32 = crate::segments::APERTURE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WddmDeviceEntry {
+    context_cap: u8,
     process: u32,
     pub in_use: bool,
     pub handle: u32,
@@ -1104,6 +1099,7 @@ pub struct WddmDeviceEntry {
 impl WddmDeviceEntry {
     const fn empty() -> Self {
         Self {
+            context_cap: 0,
             process: 0,
             in_use: false,
             handle: 0,
@@ -1184,6 +1180,7 @@ impl WddmAllocationEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WddmContextEntry {
+    system: bool,
     // Copied under the adapter state lock. Paging must never borrow the
     // live hardware manager or create DMA objects while updating a root.
     root_pa: u64,
@@ -1204,6 +1201,7 @@ pub struct WddmContextEntry {
 impl WddmContextEntry {
     const fn empty() -> Self {
         Self {
+            system: false,
             gp: GpContext {
                 mode: 0,
                 index: 0,
@@ -1230,6 +1228,7 @@ impl WddmContextEntry {
 pub struct WddmState {
     next_device_handle: u32,
     next_alloc_handle: u32,
+    system_context: u32,
     next_context_handle: u32,
     next_process_handle: u32,
     next_hw_queue_handle: u32,
@@ -1261,6 +1260,7 @@ impl WddmState {
         Self {
             next_device_handle: 0xD000_0001,
             next_alloc_handle: 0xA000_0001,
+            system_context: 0,
             next_context_handle: 0xC000_0001,
             next_process_handle: 0xB000_0001,
             next_hw_queue_handle: 0xE000_0001,
@@ -1324,6 +1324,7 @@ impl WddmState {
         let handle = self.next_device_handle;
         self.next_device_handle = self.next_device_handle.wrapping_add(1);
         *slot = WddmDeviceEntry {
+            context_cap: 0,
             process,
             in_use: true,
             handle,
@@ -1349,6 +1350,9 @@ impl WddmState {
         }
         for c in &mut self.contexts {
             if c.in_use && c.device_handle == device_handle {
+                if c.system {
+                    self.system_context = 0;
+                }
                 *c = WddmContextEntry::empty();
             }
         }
@@ -1436,6 +1440,7 @@ impl WddmState {
         let handle = self.next_context_handle;
         self.next_context_handle = self.next_context_handle.wrapping_add(1);
         *slot = WddmContextEntry {
+            system: false,
             gp: GpContext::default(),
             root_pa: 0,
             private_pde: 0,
@@ -1451,6 +1456,61 @@ impl WddmState {
             preempt_fence_id: 0,
         };
         Ok(handle)
+    }
+
+    /// Caller serializes this with device creation and destruction.
+    /// 141927aa0 chooses once per device, even across context teardown.
+    pub fn select_context_cap(&mut self, device: u32, requested: bool) -> bool {
+        let Some(dev) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.in_use && d.handle == device)
+        else {
+            return false;
+        };
+        let choice = if requested { 1 } else { 2 };
+        if dev.context_cap == 0 {
+            dev.context_cap = choice;
+        }
+        dev.context_cap == choice
+    }
+
+    /// 140e0f13a..279 and 140e1cca0. Name uniqueness is evaluated
+    /// in the device and physical namespace before comparing the node.
+    pub fn has_context_peer(&self, handle: u32, name: u32) -> bool {
+        let Some(from) = self
+            .contexts
+            .iter()
+            .find(|c| c.in_use && c.handle == handle)
+        else {
+            return false;
+        };
+        self.gp_by_name(from, name)
+            .is_some_and(|i| self.contexts[i].node_ordinal == from.node_ordinal)
+    }
+
+    pub fn context_count(&self) -> u32 {
+        self.contexts.iter().filter(|c| c.in_use).count() as u32
+    }
+
+    /// One exposed physical adapter. The slot at +6740 is indexed
+    /// independently of the logical node. A class-zero teardown
+    /// clears it unconditionally (1419043c0 and 14190a79f).
+    pub fn publish_system_context(&mut self, handle: u32) -> bool {
+        let Some(c) = self
+            .contexts
+            .iter_mut()
+            .find(|c| c.in_use && c.handle == handle)
+        else {
+            return false;
+        };
+        c.system = true;
+        self.system_context = handle;
+        true
+    }
+
+    pub fn system_context(&self) -> Option<u32> {
+        (self.system_context != 0).then_some(self.system_context)
     }
 
     /// 621.01 0x140e1cca0: the private ID lives in the device's
@@ -1571,12 +1631,16 @@ impl WddmState {
     }
 
     pub fn set_standalone_members(&mut self, handle: u32, wire: &[u8]) {
+        self.publish_standalone_members(handle, ordinary_members(wire));
+    }
+
+    pub fn publish_standalone_members(&mut self, handle: u32, members: u32) {
         if let Some(c) = self
             .contexts
             .iter_mut()
             .find(|c| c.in_use && c.handle == handle && c.gp_valid && matches!(c.gp.mode, 0 | 4))
         {
-            c.standalone = ordinary_members(wire);
+            c.standalone = members;
         }
     }
     /// The context handle and process handle are in distinct namespaces.
@@ -1645,6 +1709,9 @@ impl WddmState {
     pub fn destroy_context(&mut self, context_handle: u32) -> NvStatus {
         for c in &mut self.contexts {
             if c.in_use && c.handle == context_handle {
+                if c.system {
+                    self.system_context = 0;
+                }
                 *c = WddmContextEntry::empty();
                 return NvStatus::OK;
             }

@@ -68,6 +68,87 @@ pub fn vpr_setting<R: DriverRegistry>(registry: &R, major: u32, build: u32) -> u
     driver_dword(registry, major, build, VPR_PAGING_CONTEXT).unwrap_or(0) as u8
 }
 
+/// One-byte settings in 1461e3110, stored as predicates after applying
+/// the matching OS tests. Configured values use only their low byte.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreemptionSettings(u8);
+
+pub const PREEMPTION_NAMES: [&str; 6] = [
+    "EnableMidBufferPreemption",
+    "EnableAsyncMidBufferPreemption",
+    "EnableSCGMidBufferPreemption",
+    "EnableCEPreemption",
+    "DisableCudaContextPreemption",
+    "EnableKMBufferResetEngineOnNonSLI",
+];
+
+impl PreemptionSettings {
+    /// 140e0db40, 140e0dbb0 and 140e0dbf0 use unsigned comparisons.
+    pub fn from_bytes(major: u32, build: u32, values: [u8; 6]) -> Self {
+        let [mid, asynchronous, scg, copy, disable_cuda, kernel] = values;
+        let enabled = [
+            major >= 10 && build >= 0x2b2a && mid != 0,
+            asynchronous != 0,
+            scg != 0,
+            copy != 0,
+            major >= 10 && build >= 0x3f7c && disable_cuda == 0,
+            kernel != 0,
+        ];
+        let mut bits = 0;
+        for (index, flag) in enabled.into_iter().enumerate() {
+            bits |= u8::from(flag) << index;
+        }
+        Self(bits)
+    }
+
+    pub const fn packed(self) -> u8 {
+        self.0
+    }
+    pub const fn unpack(bits: u8) -> Self {
+        Self(bits)
+    }
+    pub fn mid_buffer(self) -> bool {
+        self.0 & 1 != 0
+    }
+    pub fn asynchronous(self) -> bool {
+        self.0 & 2 != 0
+    }
+    pub fn scg(self) -> bool {
+        self.0 & 4 != 0
+    }
+    pub fn copy_engine(self) -> bool {
+        self.0 & 8 != 0
+    }
+    pub fn cuda(self) -> bool {
+        self.0 & 16 != 0
+    }
+    pub fn kernel_reset(self) -> bool {
+        self.0 & 32 != 0
+    }
+}
+
+pub fn preemption_settings<R: DriverRegistry>(
+    registry: &R,
+    major: u32,
+    build: u32,
+) -> PreemptionSettings {
+    // 1461e5a5f..74, 1461e5af5, 1461e5b1f..39.
+    let mut entries = [
+        u8::from(major >= 10 && build >= 0x2b2a),
+        1,
+        0,
+        1,
+        u8::from(major < 10 || build < 0x42ad),
+        0,
+    ];
+    for (name, value) in PREEMPTION_NAMES.into_iter().zip(&mut entries) {
+        if let Some(data) = driver_dword(registry, major, build, name) {
+            *value = data as u8;
+        }
+    }
+    PreemptionSettings::from_bytes(major, build, entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

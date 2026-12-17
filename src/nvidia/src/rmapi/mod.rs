@@ -1950,6 +1950,16 @@ const NODES: [EngineNode; crate::wddm_state::SCHEDULER_NODES as usize] = [
     },
 ];
 
+/// Use the same engine identity for context creation, metadata and
+/// the UMD table. This exposes the current logical subset only.
+pub fn context_descriptor(
+    ordinal: u32,
+    caps: crate::scheduler::capabilities::Capabilities,
+) -> Option<(u32, u32)> {
+    let role = NODES.get(ordinal as usize)?.id;
+    Some((role, caps.context_flags(role)?))
+}
+
 /// The parallel attachment area contains two bitmaps, one byte per
 /// ordinal and 31 records (0x141956a38..c87). Do not compact the records
 /// or copy stock ordinals. The UMD looks them up via the ID-to-ordinal
@@ -2012,9 +2022,42 @@ pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvSta
     Ok(())
 }
 
+/// Follow the native single-device +108, +10, +380 route through
+/// 141969569, 14196bd43 and 1418b2752. Use the same BUS index 0
+/// provider as the adapter private snapshot. Other GPU profiles and
+/// the virtual RM path require their own initializers.
+pub fn native_preemption(
+    identity: ProbedIdentity,
+    settings: crate::settings::PreemptionSettings,
+) -> crate::scheduler::capabilities::Capabilities {
+    let mut caps = crate::scheduler::capabilities::Capabilities::default();
+    if capabilities::gb202(Some(identity)) {
+        caps.update(
+            settings,
+            WDDM_VERSION,
+            capabilities::bus_entry(0, 0),
+            false,
+            0,
+        );
+    }
+    caps
+}
+
 /// Populates exact x64 WDK `DXGK_DRIVERCAPS` (`DXGKQAITYPE_DRIVERCAPS = 1`, `0x23c..0x250` B).
 /// Offsets compiler-verified against WDK `10.0.28000.0\shared\d3dkmddi.h`.
 pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
+    fill_driver_caps(
+        out,
+        crate::scheduler::capabilities::Capabilities::default(),
+        None,
+    )
+}
+
+pub fn fill_driver_caps(
+    out: &mut [u8],
+    caps: crate::scheduler::capabilities::Capabilities,
+    type_one_flags: Option<u32>,
+) -> Result<(), NvStatus> {
     if out.len() < 0x154 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -2043,10 +2086,11 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
     out[0x150..0x154].copy_from_slice(&WDDM_VERSION.to_le_bytes());
     if out.len() >= 0x218 {
-        // DMA_BUFFER_BOUNDARY (100 = 0x64) matching our DMA-boundary preemption implementation
-        // (stock 0x190/0xC8 requires hardware pixel/thread-group mid-buffer preemption).
-        out[0x210..0x214].copy_from_slice(&100u32.to_le_bytes());
-        out[0x214..0x218].copy_from_slice(&100u32.to_le_bytes());
+        // 141951702 checks both the capability and a live, mapped
+        // role-1 descriptor. Missing descriptor => DMA boundary.
+        let (graphics, compute) = caps.granularity(type_one_flags);
+        out[0x210..0x214].copy_from_slice(&graphics.to_le_bytes());
+        out[0x214..0x218].copy_from_slice(&compute.to_le_bytes());
     }
     if out.len() >= 0x220 {
         // Exact stock nvlddmkm.sys 0x1419516f4..0x14195178b:

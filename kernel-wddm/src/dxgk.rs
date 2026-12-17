@@ -80,7 +80,7 @@ use nv_win_core::mmu::{
 };
 use nv_win_core::paging;
 use nv_win_core::rmapi::{
-    dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
+    dispatch_escape, fill_driver_caps, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
     fill_umdriver_private_with_inventory, RmServer,
 };
@@ -263,7 +263,10 @@ pub struct WddmAdapterContext {
     pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
     pub adapter_luid: u64,
+    os_build: u32,
     vpr_setting: u8,
+    preemption_settings: nv_win_core::settings::PreemptionSettings,
+    preemption_caps: scheduler::capabilities::Capabilities,
     pub bar1_pa: u64,
     pub bar1_size: u64,
     // Reserved under state_lock across physical and virtual submission.
@@ -297,6 +300,8 @@ struct WddmDeviceWrapper {
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hContext` from `DxgkDdiCreateContext`.
 #[repr(C)]
 struct WddmContextWrapper {
+    class: u32,
+    primary_flags: u16,
     adapter: *mut WddmAdapterContext,
     handle: u32,
     node_ordinal: u32,
@@ -1834,7 +1839,9 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         core::ptr::write_bytes(ctx, 0, 1);
         let c = &mut *ctx;
         c.physical_device_object = physical_device_object;
+        c.os_build = driver_settings::os_build();
         c.vpr_setting = driver_settings::vpr_setting();
+        c.preemption_settings = driver_settings::preemption();
         c.dxgk_interface = DxgkInterface::empty();
         c.state_lock = SpinLock::uninit();
         c.state_lock.init();
@@ -2217,6 +2224,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     }
 
+    ctx.preemption_caps = nv_win_core::rmapi::native_preemption(identity, ctx.preemption_settings);
     set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
     unsafe { start_hw_completion_poller(ctx) };
 
@@ -2827,7 +2835,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                match fill_driver_caps_baseline(out) {
+                // No verified mid-buffer role-1 descriptor in this topology.
+                match fill_driver_caps(out, ctx.preemption_caps, None) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
@@ -4518,24 +4527,50 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     }
     let ctx = unsafe { &mut *dev.adapter };
     let arg = unsafe { &mut *args };
-    let handle = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        match ctx
-            .wddm_state
-            .create_context(dev.handle, arg.node_ordinal, arg.engine_affinity)
-        {
-            Ok(h) => h,
-            Err(nv_err) => {
-                klog::record(
-                    b"CrCxErr",
-                    u64::from(arg.node_ordinal),
-                    u64::from(arg.flags),
-                    u64::from(nv_err.0),
-                    0,
-                );
-                return NtStatus::from_nv_status(nv_err).raw();
-            }
+    use nv_win_core::wddm_state::{
+        context::{self, Creation, Factory, Ordinary},
+        ordinary_members,
+    };
+    let rejected = NtStatus::NO_MEMORY.raw();
+    // 140e0ec03..ee3c checks dispatch before touching hContext. There
+    // is one physical member. Out-of-range bits are diagnostic if bit
+    // zero is also present. Hardware queues are not advertised.
+    let Some((role, descriptor)) =
+        nv_win_core::rmapi::context_descriptor(arg.node_ordinal, ctx.preemption_caps)
+    else {
+        return rejected;
+    };
+    if arg.engine_affinity & 1 == 0
+        || Factory::select(arg.flags, false, descriptor) != Some(Factory::Ordinary)
+    {
+        return rejected;
+    }
+    arg.h_context = core::ptr::null_mut();
+    let private = if arg.private_driver_data.is_null() {
+        None
+    } else {
+        let len = arg.private_driver_data_size as usize;
+        if len != Factory::Ordinary.input_size() {
+            return rejected;
         }
+        // SAFETY: dxgkrnl supplies a writable CreateContext buffer for
+        // this call. Decode at PASSIVE_LEVEL, outside state_lock.
+        Some(unsafe { core::slice::from_raw_parts_mut(arg.private_driver_data.cast::<u8>(), len) })
+    };
+    let Some(request) = Ordinary::decode(arg.flags, descriptor, private.as_deref()) else {
+        return rejected;
+    };
+    if !request.matches_role(role) {
+        return rejected;
+    }
+    let gp = match private.as_deref() {
+        Some(p) if request.class != 0 => {
+            let Some(gp) = GpContext::decode(p) else {
+                return rejected;
+            };
+            Some((gp, ordinary_members(p)))
+        }
+        _ => None,
     };
     let raw = unsafe {
         ExAllocatePool2(
@@ -4545,81 +4580,86 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         )
     };
     if raw.is_null() {
+        return rejected;
+    }
+    let primary_flags = request.primary_flags();
+    let mut caps = arg.context_info.caps;
+    let admission = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_context(handle);
-        return NtStatus::INSUFFICIENT_RESOURCES.raw();
-    }
-    let is_gdi = (arg.flags & 0x2) != 0;
-    let is_va = (arg.flags & 0x4) != 0;
-    let needs_dma_buf = !is_va || is_gdi;
-    unsafe {
-        let w = raw.cast::<WddmContextWrapper>();
-        (*w).adapter = dev.adapter;
-        (*w).handle = handle;
-        (*w).node_ordinal = arg.node_ordinal;
-        // 621.01 0x141904659, the exposed adapter count here is one.
-        (*w).physical_adapter = if arg.engine_affinity == 0 {
-            0
-        } else {
-            arg.engine_affinity.trailing_zeros()
-        };
-        if !arg.private_driver_data.is_null() && arg.private_driver_data_size >= 0x0db4 {
-            let pdata = core::slice::from_raw_parts_mut(
-                arg.private_driver_data.cast::<u8>(),
-                arg.private_driver_data_size as usize,
-            );
-            let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
-            if let Some(info) = GpContext::decode(pdata) {
-                let ok = {
-                    let _guard = ctx.state_lock.lock_raise_to_dpc();
-                    if ctx.wddm_state.bind_gp(handle, info) {
-                        ctx.wddm_state.set_standalone_members(handle, pdata);
+        let state = &mut ctx.wddm_state;
+        state
+            .create_context(dev.handle, arg.node_ordinal, arg.engine_affinity)
+            .ok()
+            .and_then(|handle| {
+                let accepted = request
+                    .preference
+                    .is_none_or(|b| state.select_context_cap(dev.handle, b));
+                caps = context::context_caps(caps, Factory::Ordinary, request.preference, accepted);
+                if accepted
+                    && request
+                        .peer
+                        .is_none_or(|name| state.has_context_peer(handle, name))
+                {
+                    let bound = gp.is_none_or(|(info, members)| {
+                        if !state.bind_gp(handle, info) {
+                            return false;
+                        }
+                        state.publish_standalone_members(handle, members);
                         true
-                    } else {
-                        let _ = ctx.wddm_state.destroy_context(handle);
-                        false
+                    });
+                    if bound {
+                        // The current topology uses a fresh primary. No
+                        // per-adapter shared-channel fallback is published.
+                        let channel = Some(primary_flags as u8);
+                        if let Some(limits) = request.requested.resolve(
+                            request.mode,
+                            channel,
+                            true,
+                            state.context_count(),
+                        ) && (request.class != 0 || state.publish_system_context(handle))
+                        {
+                            return Some((handle, limits));
+                        }
                     }
-                };
-                if !ok {
-                    klog::record(
-                        b"CtxReject",
-                        u64::from(handle),
-                        u64::from(info.mode) << 8 | u64::from(info.index),
-                        u64::from(info.name),
-                        u64::from(info.parent),
-                    );
-                    ExFreePoolWithTag(raw, NVWIN_POOL_TAG);
-                    return NtStatus::INSUFFICIENT_RESOURCES.raw();
                 }
-            }
-            let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
-            if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE
-                && (sub_magic == 0x4e56_4458 || sub_magic == 0x4e56_474c)
-            {
-                pdata[0x0d70..0x0d74].copy_from_slice(&handle.to_le_bytes());
-                pdata[0x0d74..0x0d78].copy_from_slice(&1u32.to_le_bytes());
-                pdata[0x0d80..0x0d84].copy_from_slice(&1u32.to_le_bytes());
-                pdata[0x0d90..0x0d98].copy_from_slice(&u64::from(handle).to_le_bytes());
-                pdata[0x0dac..0x0db0].copy_from_slice(&0x10000u32.to_le_bytes());
-                pdata[0x0db0..0x0db4].copy_from_slice(&0x4000u32.to_le_bytes());
-            }
-        }
-        arg.h_context = raw;
-        arg.context_info = DxgkContextInfo {
-            dma_buffer_size: if needs_dma_buf { 0x10000 } else { 0 },
-            dma_buffer_segment_set: if needs_dma_buf {
-                segments::APERTURE_MASK
-            } else {
-                0
-            },
-            dma_buffer_private_data_size: if (arg.flags & 1) != 0 { 0 } else { 0x4000 },
-            allocation_list_size: if needs_dma_buf { 0x200 } else { 0 },
-            patch_location_list_size: 0,
-            reserved: 0,
-            caps: 1, // NoPatchingRequired
-            paging_companion_node_id: 0,
-        };
+                let _ = state.destroy_context(handle);
+                None
+            })
+    };
+    arg.context_info.caps = caps;
+    let Some((handle, limits)) = admission else {
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        return rejected;
+    };
+    let sizes = Creation::Ordinary {
+        limits,
+        class: request.class,
+        physical: 0,
     }
+    .finish(descriptor, arg.flags & 4 != 0);
+    let out = &mut arg.context_info;
+    out.dma_buffer_size = sizes.dma;
+    out.allocation_list_size = sizes.allocations;
+    out.patch_location_list_size = sizes.patches;
+    out.dma_buffer_segment_set = segments::APERTURE_MASK;
+    out.dma_buffer_private_data_size = context::private_capacity(ctx.os_build);
+    if let Some(p) = private {
+        // Channel IDs and provider values are not available at this
+        // point. Do not expose a software context handle in their place.
+        context::write_private_channel(p, None);
+    }
+    // SAFETY: one fresh allocation, published only after all fallible steps.
+    unsafe {
+        raw.cast::<WddmContextWrapper>().write(WddmContextWrapper {
+            adapter: dev.adapter,
+            handle,
+            node_ordinal: arg.node_ordinal,
+            physical_adapter: 0,
+            class: request.class,
+            primary_flags,
+        })
+    };
+    arg.h_context = raw;
     klog::record(
         b"CreateCtx",
         u64::from(handle),

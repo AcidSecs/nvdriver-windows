@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Context creation and reset prerequisites · 2026-12-17 UTC
+
+Based on 7a7443273e56d78744d0f1d5c7b67351c6c76a01. Windows release 75/75, six gates passed with 856 bytes maximum stack, no SIMD. See parity.md §8 for the seven initial context failures, two private-role and peer failures, independent controls and synthetic slice results. System and non-system contexts now reserve the same build-dependent DMA private capacity. This does not establish the incoming submission size or resolve the 2472 watchdog.
+
+Next connect the isolated scheduler reset state to enqueue, hardware issue, retirement and cancellation before replacing the DDI behavior. Keep hardware observation distinct from reporting. The old reset path still writes artificial fence progress. Continue the peer, channel provider and recovery sweeps. The 140155990 reason-2e dispatch selects 140155b27. No installation or rebind since the crash. Guest reboots and normal testing are authorized. Review recovery and the exact validated package before the next bounded live run. Keep the crash stop condition, document the test plan here first and verify hardware state. Use Eric's console session for Steam.
+
+---
+
 ## Physical-adapter paging caps · 2026-12-17 UTC
 
 From 09dcb2011533ec7cf1747afb4c03298aa3b0db31. No additional hardware run. Query 15 now preserves unrelated flags and conditionally writes the VPR paging node. The prior 0eh literal asserted a separate paging-context requirement unconditionally. Both physical and driver caps use the same selected paging node. See parity.md §8 for 2,400 query and 10,080 registry fixtures. Two release suites passed 64/64 and validation passed 6/6 with an 856-byte maximum frame. The installed guest package remains 2472. Do not treat the VPR difference as proven cause of either 141h dump.

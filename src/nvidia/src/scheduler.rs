@@ -1,5 +1,8 @@
 //! Legacy WDDM scheduler state. Each adapter owns one instance per
 //! (node, physical engine). The ISR never waits for a DISPATCH_LEVEL lock.
+pub mod capabilities;
+pub mod reset;
+
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// 140e2e95f uses the sign of the subtraction. The separate 140e25810
@@ -239,6 +242,13 @@ pub struct SubmissionRecord {
     pub context: u32,
     pub flags: u32,
     pub status: u32,
+    // QPC at 140e3ab22 and 140e3ae8e. Neither is a GPU timestamp.
+    pub enqueue_ticks: u64,
+    pub issue_ticks: u64,
+    pub private_kind: u32,
+    pub context_mode: u32,
+    pub channel: u32,
+    pub channel_flags: u16,
     pub private_present: bool,
     pub issued: bool,
     pub finished: bool,
@@ -253,11 +263,21 @@ impl SubmissionRecord {
             context,
             flags: 0,
             status: 0,
+            enqueue_ticks: 0,
+            issue_ticks: 0,
+            private_kind: 6,
+            context_mode: 0,
+            channel: 0,
+            channel_flags: 0,
             private_present,
             issued: false,
             finished: false,
             withdrawn: false,
         }
+    }
+
+    pub fn ordinary_channel(&self) -> bool {
+        self.channel != 0 && self.channel_flags & 0x404 == 0
     }
 
     pub fn check_channel(&mut self, channel: bool, context_valid: bool) -> bool {
