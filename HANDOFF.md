@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2469 verified control readbacks · 2026-12-17 UTC
+
+Checkout [37c0a90](https://github.com/nvdriver/nvdriver-windows/commit/37c0a9048f22c90d9f0bee945c5b46049b0aeae4), signed driver from 140a780e0d826ebd61b69a199654fbeb0978c355 and c077c225aa79c1112e9f965460f40f5d0bf43bb2. Candidate 2469 SHA-256 C2C646CDED716FBF35B5FD73FD53A1DB2EF87F6D34FBE09D5AA2EC137A844F55 is now installed on boot 20261216-194232. Previous 2468 remains available. Stock default 621.01 boot 20261216-193513. Matched display and guest configuration as below. No new alerts.
+
+See [control measurements](parity.md#signed-2469--boot-20261216-194232-guest-time). Identical pixel and heap results, 159 differing matched event buckets and 402 NVDX ranges. R620 receiver matched and 113/113, 73/73 pairs against a partial model. The observer does not yet see stock firmware traffic. No game FPS claims. Continue mapping segment order across all placement, paging and MMU paths and the SW subordinate that sets DMA sizes. Do not increase local capacity without proving every reservation.
+
+---
+
 ## Matched completions before switching to 2469 · 2026-12-17 UTC
 
 Stock boot 20261216-193513, head before observer correction 6cceacff6b0392597de5ed99ef0263c3d61c8ab6. Default control readbacks passed including 33,554,432 heap words, all four compute/draw variants and 4096 direct/copy pixels. The private-query observer reported a difference as expected. Repeat the paired reference and candidate procedure below with schema 2 on both sides. Record coverage gaps separately. Same signed 2469 from 140a780e0d826ebd61b69a199654fbeb0978c355 / c077c225aa79c1112e9f965460f40f5d0bf43bb2, SHA-256 C2C646CDED716FBF35B5FD73FD53A1DB2EF87F6D34FBE09D5AA2EC137A844F55. Check guest health before and after each bounded workload and stop the experiment on any new alert, timeout or dump.
