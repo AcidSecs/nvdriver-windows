@@ -20,6 +20,7 @@ pub mod nvlink;
 pub mod ofa_nvjpg;
 pub mod pre_gsp;
 pub mod rc_watchdog;
+pub mod registers;
 pub mod rtd3_pm;
 pub mod sync_timeline;
 pub mod video_falcon;

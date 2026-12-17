@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 · GB202 register and KGSP attempt logic
+
+Added the zero-aperture GB202 read path and per-attempt controller in the portable core. Matched 12,744 synthetic stock replays of selected calls, outcomes and mutations. Windows 6/6, largest stack 952, existing LNK4216, 160 miniport tests on Windows and Linux. No deployment.
+
+Next remove unsupported resets and BAR1 probe, enforce terminal GSP failure through the WDDM boundary and establish safe retention of DMA after failure. Resolve mapping, mode and recovery providers before enabling new live accesses. See parity.md §8. Boot postprocessing, full DMA, registry, PCI, transport, hang 2472 and all validation on the card remain open. Avoid a hot rebind.
+
+---
+
 ## W02 · ordinary PCI snapshot and identity inputs, 2026-12-17
 
 AddDevice acquires BUS_INTERFACE_STANDARD and RemoveDevice drops the reference. StartDevice obtains a separate 256-byte snapshot via the WDK property and PnP path. Hardware startup now passes the complete location to the GSP encoder and derives the integer ID separately. No PCI header writes. Verified 1,496 synthetic acquisition cases and 7,168 ID/location derivations, 160 miniport tests on both hosts, Windows 6/6 and largest frame 952, LNK4216. No live deployment. Manager-wide registration, valid zero, reset, command ownership, and GSP state still open.
