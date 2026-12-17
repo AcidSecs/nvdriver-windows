@@ -648,105 +648,59 @@ pub fn pack_gmcapi_620(
     Ok((total, elem_count))
 }
 
-/// Validates an R620 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` envelope and returns `(nvdm_type, nvdm_payload)`.
-/// Works for both `NVDM_TYPE_RM_RPC` (`0x25`) and `NVDM_TYPE_GMCAPI` (`0x26`).
-pub fn unpack_raw_620(frame: &[u8], encrypted: bool) -> Result<(u8, &[u8]), Error> {
-    let hdr_bytes = if encrypted {
-        MSG_ELEM_HDR_620_WITH_ENC
-    } else {
-        MSG_ELEM_HDR_620_NO_ENC
-    };
-    if frame.len() < hdr_bytes {
+/// Version and vendor precede magic and the SEEN decision (140647d19).
+pub(super) fn transport_type(frame: &[u8]) -> Result<(u8, bool), Error> {
+    if frame.len() < 16 {
         return Err(Error::BufferTooSmall);
     }
-    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-    if magic == MCTP_MAGIC_SEEN {
-        return Err(Error::StaleMessage);
-    }
-    if magic != MCTP_MAGIC {
-        return Err(Error::BadSignature);
-    }
-    let mctp_payload_size = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-    let mctp_hdr = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    let nvdm_hdr = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
-    if mctp_header_version(mctp_hdr) != MCTP_HEADER_VERSION_1 as u8 {
+    if mctp_header_version(rd_u32(frame, 8)) != MCTP_HEADER_VERSION_1 as u8 {
         return Err(Error::BadVersion);
     }
-    if nvdm_header_vendor_id(nvdm_hdr) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
+    let nvdm = rd_u32(frame, 12);
+    if nvdm_header_vendor_id(nvdm) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
         return Err(Error::BadSignature);
     }
-    if mctp_payload_size < hdr_bytes || mctp_payload_size > frame.len() {
-        return Err(Error::BadLength);
-    }
-    let nvdm_size_off = if encrypted { 0x20 } else { 0x10 };
-    let nvdm_size = u32::from_le_bytes([
-        frame[nvdm_size_off],
-        frame[nvdm_size_off + 1],
-        frame[nvdm_size_off + 2],
-        frame[nvdm_size_off + 3],
-    ]) as usize;
-    let end = hdr_bytes.checked_add(nvdm_size).ok_or(Error::BadLength)?;
-    if end > frame.len() {
-        return Err(Error::BadLength);
-    }
-    Ok((nvdm_header_type(nvdm_hdr), &frame[hdr_bytes..end]))
+    let seen = match rd_u32(frame, 0) {
+        MCTP_MAGIC => false,
+        MCTP_MAGIC_SEEN => true,
+        _ => return Err(Error::BadSignature),
+    };
+    Ok((nvdm_header_type(nvdm), seen))
 }
 
-/// Validates and unpacks an R620 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` frame.
-pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeader, &[u8]), Error> {
-    let hdr_bytes = if encrypted {
+/// Validate the physical MCTP and NVDM spans. An RPC continuation may
+/// declare a logical length larger than this one physical record.
+pub fn unpack_raw_620(frame: &[u8], encrypted: bool) -> Result<(u8, &[u8]), Error> {
+    let hdr = if encrypted {
         MSG_ELEM_HDR_620_WITH_ENC
     } else {
         MSG_ELEM_HDR_620_NO_ENC
     };
-    if frame.len() < hdr_bytes + RPC_HEADER_BYTES {
+    if frame.len() < hdr {
         return Err(Error::BufferTooSmall);
     }
-    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-    if magic == MCTP_MAGIC_SEEN {
+    let outer = rd_u32(frame, 4) as usize;
+    if !(hdr..=MSG_ELEM_MAX_BYTES.min(frame.len())).contains(&outer) {
+        return Err(Error::BadLength);
+    }
+    let (kind, seen) = transport_type(frame)?;
+    if seen {
         return Err(Error::StaleMessage);
     }
-    if magic != MCTP_MAGIC {
-        return Err(Error::BadSignature);
-    }
-    let mctp_payload_size = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-    let mctp_hdr = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    let nvdm_hdr = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
-    if mctp_header_version(mctp_hdr) != MCTP_HEADER_VERSION_1 as u8 {
-        return Err(Error::BadVersion);
-    }
-    if nvdm_header_vendor_id(nvdm_hdr) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
-        return Err(Error::BadSignature);
-    }
-    if mctp_payload_size < hdr_bytes || mctp_payload_size > frame.len() {
-        return Err(Error::BadLength);
-    }
-    let nvdm_size_off = if encrypted { 0x20 } else { 0x10 };
-    let nvdm_size = u32::from_le_bytes([
-        frame[nvdm_size_off],
-        frame[nvdm_size_off + 1],
-        frame[nvdm_size_off + 2],
-        frame[nvdm_size_off + 3],
-    ]) as usize;
-    let rpc = RpcHeader::decode(&frame[hdr_bytes..])?;
-    let rpc_len = rpc.length as usize;
-    let rpc_max = if encrypted {
-        RPC_MAX_LENGTH_620_ENCRYPTED
-    } else {
-        RPC_MAX_LENGTH_620
-    };
-    if !(RPC_HEADER_BYTES..=rpc_max).contains(&rpc_len) || rpc_len > nvdm_size {
-        return Err(Error::BadLength);
-    }
-    let total = hdr_bytes.checked_add(rpc_len).ok_or(Error::BadLength)?;
-    if total > frame.len() {
-        return Err(Error::BadLength);
-    }
-    Ok((
-        nvdm_header_type(nvdm_hdr),
-        rpc,
-        &frame[hdr_bytes + RPC_HEADER_BYTES..total],
-    ))
+    let size = rd_u32(frame, hdr - 8) as usize;
+    let body = frame[hdr..outer].get(..size).ok_or(Error::BadLength)?;
+    Ok((kind, body))
+}
+
+/// Decode a self-contained RPC. Use unpack_raw_620 for primary records
+/// carrying a logical length that spans more than one physical message.
+pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeader, &[u8]), Error> {
+    let (kind, body) = unpack_raw_620(frame, encrypted)?;
+    let rpc = RpcHeader::decode(body)?;
+    let payload = body
+        .get(RPC_HEADER_BYTES..rpc.length as usize)
+        .ok_or(Error::BadLength)?;
+    Ok((kind, rpc, payload))
 }
 
 /// Ring-buffer page arithmetic for one GSP-RM command or status queue.
@@ -767,13 +721,14 @@ impl QueueRing {
     }
 
     pub const fn free_pages(&self) -> u32 {
-        if self.pages <= 1 {
-            return 0;
+        match super::gsp_queue::CommandCursor::from_counters(
+            self.pages,
+            self.write_ptr,
+            self.read_ptr,
+        ) {
+            Some(cursor) => cursor.available(),
+            None => 0,
         }
-        let w = self.write_ptr % self.pages;
-        let r = self.read_ptr % self.pages;
-        let used = if w >= r { w - r } else { self.pages - r + w };
-        self.pages - 1 - used
     }
 
     pub fn reserve(&mut self, elem_pages: u32) -> Result<u32, Error> {
@@ -781,14 +736,19 @@ impl QueueRing {
             return Err(Error::QueueFull);
         }
         let start = self.write_ptr % self.pages;
-        self.write_ptr = ((start as u64 + elem_pages as u64) % self.pages as u64) as u32;
+        self.write_ptr = self.write_ptr.wrapping_add(elem_pages);
         Ok(start)
     }
 
     pub fn consume(&mut self, elem_pages: u32) {
-        if self.pages != 0 {
-            let r = self.read_ptr % self.pages;
-            self.read_ptr = ((r as u64 + elem_pages as u64) % self.pages as u64) as u32;
+        if let Some(cursor) = super::gsp_queue::MessageCursor::from_counters(
+            self.pages,
+            self.read_ptr,
+            self.write_ptr,
+        ) {
+            if elem_pages <= cursor.available() {
+                self.read_ptr = self.read_ptr.wrapping_add(elem_pages);
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Only the timing, pool and spinlock primitives used by the offline callbacks.
+//! Offline timing, pool, DMA, BAR and spinlock primitives for the miniport tests.
 //! No entry point, driver imports, hardware, display or device file access.
 use crate::nt::{KSpinLock, Kirql};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -71,4 +71,54 @@ unsafe extern "system" fn ExFreePoolWithTag(ptr: crate::nt::Pvoid, _: u32) {
 extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
     static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     NOW.fetch_add(10, Ordering::Relaxed)
+}
+
+// Only the queue tests use these mappings. The addresses are synthetic
+// identifiers and every read/write goes to ordinary test process memory.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn MmMapIoSpaceEx(_: u64, n: usize, _: u32) -> crate::nt::Pvoid {
+    unsafe { ExAllocatePool2(0, n, 0) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn MmUnmapIoSpace(p: crate::nt::Pvoid, _: usize) {
+    unsafe { ExFreePoolWithTag(p, 0) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn MmAllocateContiguousMemorySpecifyCache(
+    n: usize,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u32,
+) -> crate::nt::Pvoid {
+    unsafe { ExAllocatePool2(0, n, 0) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn MmFreeContiguousMemorySpecifyCache(
+    p: crate::nt::Pvoid,
+    _: usize,
+    _: u32,
+) {
+    unsafe { ExFreePoolWithTag(p, 0) }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn MmGetPhysicalAddress(_: crate::nt::Pvoid) -> u64 {
+    0x1000
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn KeGetCurrentIrql() -> Kirql {
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn KeStallExecutionProcessor(_: u32) {}
+
+#[unsafe(no_mangle)]
+extern "system" fn KeDelayExecutionThread(_: i8, _: u8, _: *const i64) -> crate::nt::NtStatusRaw {
+    0
 }

@@ -3054,7 +3054,7 @@ mod tests {
                     read_ring_pages(cmdq_ring, self.ring_pages, self.cmdq_tail, 1, &mut tmp)
                         .unwrap();
                     let (_t, rpc, pl) = unpack_message_620(&tmp, false).unwrap();
-                    self.cmdq_tail = (self.cmdq_tail + 1) % self.ring_pages;
+                    self.cmdq_tail = self.cmdq_tail.wrapping_add(1);
                     if !saw_any {
                         orig_func = rpc.function;
                         orig_seq = rpc.sequence;
