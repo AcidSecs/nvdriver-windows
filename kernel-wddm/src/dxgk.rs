@@ -5161,19 +5161,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
         PagingOperation::NotifyResidency => {
-            // DXGK_OPERATION_NOTIFY_RESIDENCY (stock 0x14194aeb6):
-            // Track allocation residency transitions cleanly.
-            #[repr(C)]
-            struct NotifyResidencyArgs {
-                h_allocation: Pvoid,
-                seg_id: u32,
-                _pad0: u32,
-                seg_offset: u64,
-                flags: u32,
-            }
-            let nr = unsafe { &*(arg.payload.as_ptr().cast::<NotifyResidencyArgs>()) };
-            if (nr.flags & 1) != 0 {
-                crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            if let Err(status) = unsafe { allocation::notify(ctx, arg) } {
+                return status.raw();
             }
         }
         PagingOperation::SignalMonitoredFence => {

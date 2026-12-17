@@ -1,6 +1,8 @@
 //! WDDM paging DMA for the GB202 copy engine. Build uses the CPU cursor.
 //! Relative descriptors acquire their GPU base at SubmitCommandVirtual.
 //! 621.01 141994e80, 14194ab60, 141995660, 140e3807c and 140e2ff30.
+pub mod residency;
+
 use crate::channels::{GpEntry, HostFormat};
 // 621.01 14194abb7. Independent of the UMD inline list size.
 pub const DESCRIPTORS: usize = 384;

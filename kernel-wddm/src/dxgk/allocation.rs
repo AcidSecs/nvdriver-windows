@@ -4,6 +4,7 @@
 
 use super::*;
 use core::ptr::{addr_of_mut, null_mut};
+use nv_win_core::paging::residency;
 use nv_win_core::wddm_state::{allocation as model, AllocationInput, WddmAllocationEntry};
 
 type Private = [u8; AllocationInput::PRIVATE_BYTES];
@@ -114,6 +115,7 @@ pub(super) struct Backing {
     pub usage_hint: [u64; 5],
     input: AllocationInput,
     metadata: model::Metadata,
+    residency: residency::Resident,
     rows: u32,
     // state_lock protects next. The resident mutex protects the
     // per-allocation list and retirement against a pinned concurrent Open.
@@ -177,6 +179,7 @@ pub(super) unsafe fn register(
         addr_of_mut!((*a).input).write(input);
         addr_of_mut!((*a).entry).write(entry);
         addr_of_mut!((*a).metadata).write(model::Metadata::capture(p));
+        addr_of_mut!((*a).residency).write((*a).metadata.initial_residency());
         (*a).rows = u32::from_le_bytes(p[0x6a..0x6e].try_into().unwrap());
         (*a).metadata.publish(&(*a).input, p);
         (*a).mutex.init();
@@ -217,6 +220,56 @@ unsafe fn lookup(ctx: *mut WddmAdapterContext, value: Pvoid) -> Option<Pin> {
             a = (*a).next;
         }
         None
+    }
+}
+
+/// Operation 15 on the current single-member profile. VidMm owns the
+/// context and paging arguments for this PASSIVE_LEVEL callback. Resolve
+/// the allocation through the registry before touching its contents.
+pub(super) unsafe fn notify(
+    ctx: *mut WddmAdapterContext,
+    q: &mut DxgkArgBuildPagingBuffer,
+) -> Result<(), NtStatus> {
+    unsafe {
+        let system = q
+            .h_system_context
+            .cast::<WddmContextWrapper>()
+            .as_ref()
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
+        if system.adapter != ctx || system.physical_adapter != 0 {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let pin = lookup(ctx, q.payload[0] as Pvoid).ok_or(NtStatus::INVALID_PARAMETER)?;
+        let a = pin.0;
+        let _guard = (*a).mutex.acquire().ok_or(NtStatus::UNSUCCESSFUL)?;
+        if (*a).retired {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        // No pending B+208 object is installed on this profile. The
+        // association walk is a separate service, never silently skip it.
+        if (*a).count != 0 {
+            return Err(NtStatus::NOT_SUPPORTED);
+        }
+        let request = residency::Request {
+            segment: q.payload[1] as u32,
+            offset: q.payload[2],
+            resident: q.payload[3] & 1 != 0,
+        };
+        let input = (*a).metadata.residency_input(&(*a).input);
+        (*a).residency
+            .ordinary(request, &mut q.multipass_offset, input, (*a).input.flags)
+    }
+}
+
+#[cfg(test)]
+pub(super) unsafe fn registration(
+    ctx: *mut WddmAdapterContext,
+    value: Pvoid,
+) -> Option<residency::Resident> {
+    unsafe {
+        let pin = lookup(ctx, value)?;
+        let _guard = (*pin.0).mutex.acquire()?;
+        Some((*pin.0).residency)
     }
 }
 
@@ -575,8 +628,14 @@ unsafe fn open_one(
         }
         model::validate_private(&*data.cast::<Private>(), (*d).opens.reject_shared)?;
         if rebuild {
+            // Take a coherent snapshot while pinned. Drop the mutex before
+            // allocating H or entering link, which acquires it again.
+            let cached = {
+                let _guard = (*a).mutex.acquire().ok_or(NtStatus::UNSUCCESSFUL)?;
+                (*a).residency.cached
+            };
             (*a).metadata
-                .publish(&(*a).input, &mut *data.cast::<Private>());
+                .reopen(&(*a).input, cached, &mut *data.cast::<Private>());
         }
         let h = allocate::<Opening>();
         if h.is_null() {

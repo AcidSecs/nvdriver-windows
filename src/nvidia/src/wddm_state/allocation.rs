@@ -288,6 +288,31 @@ impl Metadata {
         }
     }
 
+    /// B+1c8 spans two of the 16-byte blocks copied by 1418ca284..299.
+    /// It belongs to the allocation and survives eviction.
+    pub fn initial_residency(&self) -> crate::paging::residency::Resident {
+        crate::paging::residency::Resident {
+            cached: u64::from_le_bytes(self.record[0x2c..0x34].try_into().unwrap()),
+            ..Default::default()
+        }
+    }
+
+    pub fn residency_input(&self, input: &AllocationInput) -> crate::paging::residency::Allocation {
+        crate::paging::residency::Allocation {
+            size: input.size,
+            usage: self.surface.words[0],
+            secondary: self.attributes2,
+        }
+    }
+
+    /// Open with reconstruction enabled copies the current B+1c8 into
+    /// payload +d6..dd at 1418d5c5c..c86. The original layout bytes are
+    /// immutable and are still used for unrelated fields.
+    pub fn reopen(&self, input: &AllocationInput, cached: u64, p: &mut Private) {
+        self.publish(input, p);
+        p[0xe6..0xee].copy_from_slice(&cached.to_le_bytes());
+    }
+
     /// 1418d5a30. Never decode an Open destination as a creation request.
     /// Read its width selector before restoring the stored attributes.
     pub fn publish(&self, input: &AllocationInput, p: &mut Private) {

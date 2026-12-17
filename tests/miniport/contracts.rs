@@ -4359,3 +4359,153 @@ fn allocation_placement_uses_provider_instead_of_adapter_version() {
         }
     });
 }
+
+fn residency_call(ctx: &mut WddmAdapterContext, q: &mut DxgkArgBuildPagingBuffer) -> i32 {
+    unsafe { dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(q).cast()) }
+}
+
+fn residency_case(run: impl FnOnce(&mut WddmAdapterContext, &mut DxgkArgBuildPagingBuffer) + Send) {
+    with_adapter(move |ctx| {
+        ctx.access.bind();
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut private = private_allocation([2; 3]);
+        private[0x112..0x116].copy_from_slice(&0x5000u32.to_le_bytes());
+        private[0xe6..0xee].copy_from_slice(&0x1234_5678_abcdef01u64.to_le_bytes());
+        let mut info = from_private(&mut private);
+        unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut dma = Page([0; 4096]);
+        let mut data = [0u64; paging::PRIVATE_SIZE / 8];
+        arg.p_dma_buffer = dma.0.as_mut_ptr().cast();
+        arg.dma_size = dma.0.len() as u32;
+        arg.p_dma_buffer_private_data = data.as_mut_ptr().cast();
+        arg.dma_buffer_private_data_size = paging::PRIVATE_SIZE as u32;
+        arg.dma_buffer_gpu_va = 0x400000;
+        arg.operation = 15;
+        arg.h_system_context = from_mut(&mut c).cast();
+        arg.payload[0] = info.h_allocation as u64;
+        arg.payload[1] = 2;
+        arg.payload[2] = 0x4000;
+        run(ctx, &mut arg);
+        unsafe { release_allocation_record(ctx, info.h_allocation) };
+    });
+}
+
+#[test]
+fn residency_followup_consumes_pages_even_without_dma() {
+    residency_case(|ctx, q| {
+        q.multipass_offset = 6;
+        assert_eq!(residency_call(ctx, q), 0);
+        assert_eq!(q.multipass_offset, 11);
+        assert_eq!(residency_call(ctx, q), 0);
+        assert_eq!(q.multipass_offset, 11);
+    });
+}
+
+fn reopened_address(ctx: &mut WddmAdapterContext, a: Pvoid) -> u64 {
+    let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+    resolve_to(ctx, a, 0);
+    let mut p = [[0u8; 0x24a]];
+    let mut items = open_items(&mut p);
+    assert_eq!(try_open(d, &mut items, 0, 1), 0);
+    try_close(d, &[items[0].h_device_specific_allocation]);
+    assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+    u64::from_le_bytes(p[0][0xe6..0xee].try_into().unwrap())
+}
+
+#[test]
+fn residency_registration_survives_eviction_in_reopened_descriptor() {
+    residency_case(|ctx, q| {
+        let a = q.payload[0] as Pvoid;
+        let before = reopened_address(ctx, a);
+        q.payload[2] = 0x2_0000_4000;
+        q.payload[3] = 1;
+        let p = q.p_dma_buffer;
+        let capacity = q.dma_size;
+        let reg = residency_call(ctx, q);
+        let active = unsafe { allocation::registration(ctx, a) }.unwrap();
+        let registered = reopened_address(ctx, a);
+        let mid = q.multipass_offset;
+        q.multipass_offset = 0;
+        q.payload[3] = 0;
+        let release = residency_call(ctx, q);
+        let evicted = reopened_address(ctx, a);
+        let inactive = unsafe { allocation::registration(ctx, a) }.unwrap();
+        assert_eq!(
+            (active.address, active.members, active.segment),
+            ([q.payload[2]; 2], 1, 2)
+        );
+        assert_eq!(
+            (inactive.address, inactive.members, inactive.segment),
+            ([0; 2], 0, 15)
+        );
+        assert_eq!(before, 0x1234_5678_abcdef01);
+        assert_eq!((reg, release), (0, 0));
+        assert_eq!((registered, evicted), (q.payload[2], q.payload[2]));
+        assert_eq!((mid, q.multipass_offset), (10, 10));
+        assert_eq!((q.p_dma_buffer, q.dma_size), (p, capacity));
+        assert_eq!(
+            unsafe { (*a.cast::<allocation::Backing>()).refs.count() },
+            2
+        );
+    });
+}
+
+#[test]
+fn residency_rejection_drops_lookup_pin_without_publishing_state() {
+    residency_case(|ctx, q| {
+        let a = q.payload[0] as Pvoid;
+        let b = a.cast::<allocation::Backing>();
+        let initial = unsafe { allocation::registration(ctx, a) }.unwrap();
+        q.multipass_offset = 1;
+        q.payload[3] = 1;
+        crate::host::set_irql(2);
+        let failed = residency_call(ctx, q);
+        crate::host::set_irql(0);
+        assert_eq!(failed, NtStatus::UNSUCCESSFUL.raw());
+        assert_eq!(unsafe { (*b).refs.count() }, 2);
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        resolve_to(ctx, a, 0);
+        let mut p = [[0; 0x24a]];
+        let mut items = open_items(&mut p);
+        assert_eq!(try_open(d, &mut items, 0, 0), 0);
+        assert_eq!(residency_call(ctx, q), NtStatus::NOT_SUPPORTED.raw());
+        assert_eq!(q.multipass_offset, 1);
+        assert_eq!(unsafe { allocation::registration(ctx, a) }, Some(initial));
+        assert_eq!(unsafe { (*b).refs.count() }, 3);
+        unsafe { release_allocation_record(ctx, a) };
+        assert_eq!(residency_call(ctx, q), NtStatus::INVALID_PARAMETER.raw());
+        assert_eq!(q.multipass_offset, 1);
+        assert_eq!(unsafe { (*b).refs.count() }, 1);
+        try_close(d, &[items[0].h_device_specific_allocation]);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert!(unsafe { allocation::registration(ctx, a) }.is_none());
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn residency_registration_rejects_foreign_context_before_lookup() {
+    residency_case(|ctx, q| {
+        let mut other = context(ctx);
+        let original = q.h_system_context;
+        q.payload[3] = 1;
+        for member in [0, 1] {
+            other.adapter = if member == 0 {
+                null_mut()
+            } else {
+                from_mut(ctx)
+            };
+            other.physical_adapter = member;
+            q.h_system_context = from_mut(&mut other).cast();
+            assert_eq!(residency_call(ctx, q), NtStatus::INVALID_PARAMETER.raw());
+            assert_eq!(q.multipass_offset, 0);
+        }
+        q.h_system_context = original;
+        assert_eq!(residency_call(ctx, q), 0);
+        assert_eq!(q.multipass_offset, 10);
+    });
+}

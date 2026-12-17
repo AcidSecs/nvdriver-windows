@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 20:27 UTC · P510 · residency and descriptor ownership
+
+- Base 2320042. Replaced operation 15's unconditional resident flush for the bounded ordinary profile. Verified registration and eviction under a pinned backing and serialization of the retained address into a new Open destination. See parity.md §8 C10a for unsupported providers and differences. Never enable new notification flags on the strength of these tests.
+- 20,480 controlled comparisons, twelve new core tests and four miniport regressions. All 180 callback tests passed on host and Windows. Six Windows gates passed with largest stack 952 and preexisting LNK4216. No install or hardware probe.
+- Next trace the private paging builder through SubmitCommandVirtual and downstream publication. Recover the independent sequence, origin, capacity and progress fields. Test Build→Submit chains for an 84-byte fill and three signals. 2472 is still unexplained, with no proof the 84-byte request failed in either case. Retain the previous hardware stop and all crash evidence. Continue the provider and firmware audit in parallel. Use Eric's interactive session for any eventual Steam runs.
+
+---
+
 ## 2026-12-17 20:02 UTC · P509 · ordinary allocation access and residency audit
 
 - Base 5473cdb. The miniport now uses the actual OS and negotiated provider versions for common selector and existing-system-memory rules. Core covers 1418D12A0, 1418D19F0, and both publication words and alignment from 1418D5260 with supplied caps and option inputs. The live path still publishes the existing subset of flags pending the missing providers.
