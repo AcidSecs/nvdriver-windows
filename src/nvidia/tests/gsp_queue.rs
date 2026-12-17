@@ -281,13 +281,78 @@ fn partial_command_staging_times_out_without_releasing_the_prefix() {
 }
 
 #[test]
-fn physical_chunk_may_be_shorter_than_the_logical_rpc() {
+fn primary_chunk_is_independently_decodable() {
     let rpc = RpcHeader::request(func::GSP_RM_CONTROL, 0x18000, 14, 0);
     let mut frame = vec![0; MSG_PAGE_BYTES];
     let (length, _) = pack_rpc_chunk_620(&mut frame, NVDM_TYPE_RM_RPC, &rpc, &[8; 24]).unwrap();
     let (kind, body) = unpack_raw_620(&frame[..length], false).unwrap();
     assert_eq!(kind, NVDM_TYPE_RM_RPC);
     assert_eq!(body.len(), RPC_HEADER_BYTES + 24);
-    assert_eq!(RpcHeader::decode(body).unwrap(), rpc);
-    assert_eq!(unpack_message_620(&frame, false), Err(Error::BadLength));
+    let expected = RpcHeader {
+        length: body.len() as u32,
+        ..rpc
+    };
+    assert_eq!(RpcHeader::decode(body).unwrap(), expected);
+    assert_eq!(unpack_message_620(&frame, false).unwrap().1, expected);
+}
+
+#[test]
+fn failed_command_publication_consumes_only_the_rpc_sequence() {
+    let mut io = Registers::from_samples(&[0, 1]);
+    let mut q = RingIndices::new(1);
+    q.next_seq = u32::MAX - 1;
+    let mut mem = vec![0; MSG_PAGE_BYTES];
+    let mut scratch = mem.clone();
+    for (n, expected) in [Ok(u32::MAX - 1), Err(NvStatus(3)), Ok(0)]
+        .into_iter()
+        .enumerate()
+    {
+        let result = send_rpc_620(
+            &mut io,
+            &mut q,
+            0,
+            &mut mem,
+            &mut scratch,
+            0x4c,
+            &[n as u8],
+            0,
+        );
+        assert_eq!(result, expected);
+    }
+    assert_eq!(q.next_seq, 1);
+    assert_eq!(
+        io.writes,
+        [(NV_PGSP_QUEUE_HEAD_0, 1), (NV_PGSP_QUEUE_HEAD_0, 2)]
+    );
+}
+
+#[test]
+fn packed_first_record_exposes_only_fragment_bytes() {
+    let mut mem = vec![0; MSG_PAGE_BYTES];
+    let h = RpcHeader::request(0x4c, 0x30000, 13, 0);
+    let (len, _) = pack_rpc_chunk_620(&mut mem, NVDM_TYPE_RM_RPC, &h, &[2; 44]).unwrap();
+    let (_, primary, bytes) = unpack_message_620(&mem[..len], false).unwrap();
+    assert_eq!((primary.length, bytes), (76, &[2; 44][..]));
+}
+
+#[test]
+fn fragmented_send_reports_provider_failure_after_the_primary() {
+    let mut io = Registers::from_samples(&[0]);
+    let mut q = RingIndices::new(1);
+    let mut mem = vec![0; MSG_PAGE_BYTES];
+    let mut scratch = mem.clone();
+    let result = send_rpc_fragmented_620(
+        &mut io,
+        &mut q,
+        0,
+        &mut mem,
+        &mut scratch,
+        0x4c,
+        &[5; 96],
+        0,
+        96,
+    );
+    assert_eq!(result, Err(NvStatus(0xffff)));
+    assert_eq!(q.next_seq, 2);
+    assert_eq!(io.writes, [(NV_PGSP_QUEUE_HEAD_0, 1)]);
 }

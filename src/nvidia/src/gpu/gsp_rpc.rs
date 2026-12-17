@@ -126,7 +126,51 @@ pub const RM_ALLOC_HEADER_BYTES: usize = 0x20;
 /// Fixed payload byte size of `FREE` (`func::FREE = 0x0a`).
 pub const FREE_PAYLOAD_BYTES: usize = 0x10;
 
-/// Exact 40-byte `rpc_gsp_rm_control_v03_00` header (`nvdriver` `[A]`).
+/// 621.01 1402c0d20, 1400f4700 and 1401125b0. Resolve the public
+/// class by the high WORD, then the full command in its export map.
+/// These are all matches with method bit 800h, including inherited
+/// classes. A missing export starts with zero metadata.
+pub const fn control_request_flags(cmd: u32, effective_flags: u32) -> u32 {
+    let returns_on_error = matches!(
+        cmd,
+        0x0000_0607
+            | 0x0073_0108
+            | 0x0073_1341
+            | 0x0073_1343
+            | 0x0073_137d
+            | 0x0073_1383
+            | 0x00f8_0103
+            | 0x00f8_0104
+            | 0x00fe_0101
+            | 0x2080_1238
+            | 0x2080_f313
+            | 0xa082_0129
+            | 0xa084_0105
+    );
+    (returns_on_error as u32) | ((effective_flags & 4) >> 1)
+}
+
+/// 1402e3e24..86 and 1402e440b..43c. Only the ordinary single
+/// record route preserves the special result ff100009h.
+pub const fn rpc_status(raw: u32, fragmented: bool) -> NvStatus {
+    if raw >= 0xff00_0000 && (fragmented || raw != 0xff10_0009) {
+        NvStatus(0xffff)
+    } else {
+        NvStatus(raw)
+    }
+}
+
+/// Convert an error from the provider send call, independently of
+/// RPC result or returned method status (1402e398c, 1402e4157).
+pub const fn send_status(status: NvStatus) -> NvStatus {
+    if status.0 == 3 {
+        NvStatus(0xffff)
+    } else {
+        status
+    }
+}
+
+/// Fixed body prefix at RPC offset 20h (1402fdb04..b47).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmControlHeader {
     pub client: u32,
@@ -134,9 +178,29 @@ pub struct RmControlHeader {
     pub cmd: u32,
     pub status: u32,
     pub params_size: u32,
+    pub flags: u32,
+    pub metadata: [u32; 2],
 }
 
 impl RmControlHeader {
+    pub const fn request(
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params_size: u32,
+        effective_flags: u32,
+    ) -> Self {
+        Self {
+            client,
+            object,
+            cmd,
+            status: 0,
+            params_size,
+            flags: control_request_flags(cmd, effective_flags),
+            metadata: [0; 2],
+        }
+    }
+
     pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         let total = RM_CONTROL_HEADER_BYTES
             .checked_add(params.len())
@@ -144,38 +208,77 @@ impl RmControlHeader {
         if out.len() < total || self.params_size as usize != params.len() {
             return Err(Error::BufferTooSmall);
         }
-        for b in &mut out[..RM_CONTROL_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
+        let words = [
+            self.client,
+            self.object,
+            self.cmd,
+            self.status,
+            self.params_size,
+            self.flags,
+            self.metadata[0],
+            self.metadata[1],
+            0,
+            0,
+        ];
+        for (field, value) in out[..RM_CONTROL_HEADER_BYTES]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(words)
+        {
+            field.copy_from_slice(&value.to_le_bytes());
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.object.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.cmd.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.params_size.to_le_bytes());
         out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
         Ok(total)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+    /// Separate physical bounds from the returned length. A flat
+    /// control and a converted parameter block have different owners.
+    pub fn read_prefix(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < RM_CONTROL_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
         let rd =
             |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            client: rd(0x00),
-            object: rd(0x04),
-            cmd: rd(0x08),
-            status: rd(0x0c),
-            params_size: rd(0x10),
-        };
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(hdr.params_size as usize)
+        Ok(Self {
+            client: rd(0),
+            object: rd(4),
+            cmd: rd(8),
+            status: rd(12),
+            params_size: rd(16),
+            flags: rd(20),
+            metadata: [rd(24), rd(28)],
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+        let header = Self::read_prefix(bytes)?;
+        let n = header.params_size as usize;
+        let params = bytes[RM_CONTROL_HEADER_BYTES..]
+            .get(..n)
             .ok_or(Error::BadLength)?;
-        if total > bytes.len() {
-            return Err(Error::BadLength);
+        Ok((header, params))
+    }
+
+    /// 1402fdc3b..cc7. Apply to a complete, untransformed reply
+    /// only. No partial writes on short input. The returned size is
+    /// used by the converted route, not by the flat copy.
+    pub fn finish_flat(
+        transport: NvStatus,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<NvStatus, Error> {
+        if transport.0 != 0 {
+            return Ok(transport);
         }
-        Ok((hdr, &bytes[RM_CONTROL_HEADER_BYTES..total]))
+        let result = Self::read_prefix(body)?;
+        if result.status == 0 || result.flags & 1 != 0 {
+            let data = body[RM_CONTROL_HEADER_BYTES..]
+                .get(..out.len())
+                .ok_or(Error::BufferTooSmall)?;
+            out.copy_from_slice(data);
+        }
+        Ok(NvStatus(result.status))
     }
 }
 
@@ -389,15 +492,20 @@ impl RecoveryEvent {
 
 impl RpcHeader {
     pub const fn request(function: u32, payload_bytes: u32, sequence: u32, gfid: u32) -> Self {
+        // 140648dba versus 1402e4020. The continuation starts
+        // with a cleared 20h-byte header. The 1401b3550 provider
+        // assigns the sequence independently for every fragment.
+        let continuation = function == func::CONTINUATION_RECORD;
+        let result = if continuation { 0 } else { RPC_RESULT_SENTINEL };
         Self {
             header_version: RPC_HEADER_VERSION,
             signature: RPC_SIGNATURE,
             length: payload_bytes.saturating_add(RPC_HEADER_BYTES as u32),
             function,
-            rpc_result: RPC_RESULT_SENTINEL,
-            rpc_result_private: RPC_RESULT_SENTINEL,
+            rpc_result: result,
+            rpc_result_private: result,
             sequence,
-            cpu_rm_gfid: gfid,
+            cpu_rm_gfid: if continuation { 0 } else { gfid },
         }
     }
 
@@ -585,36 +693,22 @@ pub fn pack_message_620(
     Ok((total, elem_count))
 }
 
-/// Packs one R620 MCTP+NVDM RPC frame where `rpc.length` may exceed `RPC_HEADER_BYTES + chunk.len()`
-/// for the primary frame of a multi-record `CONTINUATION_RECORD` (`0x47`) transfer.
+/// 1402e3f9a. Both the outer transport and inner RPC lengths
+/// describe this fragment, including the first of several records.
 pub fn pack_rpc_chunk_620(
     frame: &mut [u8],
     nvdm_type: u8,
     rpc: &RpcHeader,
     chunk: &[u8],
 ) -> Result<(usize, u32), Error> {
-    let chunk_rpc_len = RPC_HEADER_BYTES
-        .checked_add(chunk.len())
-        .ok_or(Error::BadLength)?;
-    if chunk_rpc_len > RPC_MAX_LENGTH_620 {
+    if chunk.len() > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES {
         return Err(Error::BadLength);
     }
-    let total = MSG_ELEM_HDR_620_NO_ENC
-        .checked_add(chunk_rpc_len)
-        .ok_or(Error::BadLength)?;
-    let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
-    if frame.len() < total {
-        return Err(Error::BufferTooSmall);
-    }
-    frame[..MSG_ELEM_HDR_620_NO_ENC].fill(0);
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
-    frame[0x10..0x14].copy_from_slice(&(chunk_rpc_len as u32).to_le_bytes());
-    rpc.encode(&mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES])?;
-    frame[MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES..total].copy_from_slice(chunk);
-    Ok((total, elem_count))
+    let part = RpcHeader {
+        length: (RPC_HEADER_BYTES + chunk.len()) as u32,
+        ..*rpc
+    };
+    pack_message_620(frame, nvdm_type, &part, chunk, false, None)
 }
 
 /// Packs an R620 MCTP+NVDM `NVDM_TYPE_GMCAPI` (`0x26`) command frame (`0x18` MCTP header +
@@ -1402,6 +1496,8 @@ pub struct ContinuationAssembler {
     received_bytes: usize,
     received_primary: bool,
     primary_status: u32,
+    last_status: u32,
+    fragmented: bool,
 }
 
 impl ContinuationAssembler {
@@ -1413,6 +1509,8 @@ impl ContinuationAssembler {
             received_bytes: 0,
             received_primary: false,
             primary_status: RPC_RESULT_SENTINEL,
+            last_status: RPC_RESULT_SENTINEL,
+            fragmented: false,
         }
     }
 
@@ -1422,6 +1520,22 @@ impl ContinuationAssembler {
 
     pub const fn received_bytes(&self) -> usize {
         self.received_bytes
+    }
+
+    /// 1401b26de..26ee requires both keys for every record.
+    pub const fn matches(&self, header: &RpcHeader) -> bool {
+        let expected = if self.received_primary {
+            func::CONTINUATION_RECORD
+        } else {
+            self.expected_func
+        };
+        header.function == expected && header.sequence == self.expected_seq
+    }
+
+    /// 1402e440b uses the last transfer, even if an earlier fragment
+    /// carried a different result.
+    pub const fn result(&self) -> NvStatus {
+        rpc_status(self.last_status, self.fragmented)
     }
 
     pub const fn primary_status(&self) -> NvStatus {
@@ -1452,6 +1566,8 @@ impl ContinuationAssembler {
             &mut out[self.received_bytes..self.received_bytes + take],
             &payload[..take],
         );
+        self.last_status = hdr.rpc_result;
+        self.fragmented |= hdr.function == func::CONTINUATION_RECORD;
         self.received_bytes += take;
         self.expected_seq = self.expected_seq.wrapping_add(1);
         Ok(self.is_complete())
@@ -1600,6 +1716,8 @@ mod tests {
             client: 0xc200_0006,
             object: 0xabcd_2080,
             cmd: 0x2080_121b,
+            flags: 3,
+            metadata: [0x20400, 1],
             status: 0,
             params_size: 8,
         };
@@ -1646,7 +1764,7 @@ mod tests {
             0xabcd_2080
         );
 
-        // 3. pack_rpc_chunk_620 preserves total rpc.length across split continuation chunks
+        // 3. The length of the physical chunk replaces the original total.
         let rpc = RpcHeader::request(func::GSP_RM_CONTROL, 0x18000, 1, 0);
         let chunk = [0x5au8; 64];
         let mut frame = [0u8; MSG_PAGE_BYTES];
@@ -1659,7 +1777,7 @@ mod tests {
         let (nvdm_t, raw) = unpack_raw_620(&frame[..flen], false).unwrap();
         assert_eq!(nvdm_t, NVDM_TYPE_RM_RPC);
         let dec_rpc = RpcHeader::decode(raw).unwrap();
-        assert_eq!(dec_rpc.length, 0x18000 + RPC_HEADER_BYTES as u32);
+        assert_eq!(dec_rpc.length, (chunk.len() + RPC_HEADER_BYTES) as u32);
         assert_eq!(&raw[RPC_HEADER_BYTES..], &chunk);
     }
 }

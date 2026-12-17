@@ -406,9 +406,10 @@ impl GspRuntimeSession {
             None,
         )
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        // 1401b3550 commits the sequence before 1401b9e90, even
+        // when an occupied ring prevents publication.
+        self.rpc_seq = seq.wrapping_add(1);
         self.enqueue_scratch_cmdq(bar0, total, pages)?;
-        // Linux nvdriver PR #791: advance rpc_seq only after publication succeeds.
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
         Ok(seq)
     }
 
@@ -1776,48 +1777,45 @@ impl GspRuntimeSession {
         Ok(())
     }
 
-    /// Helper that encodes `self.wire_buf[..len]` as one or more R620 `NVDM_TYPE_RM_RPC` (`0x25`)
-    /// frames (using `CONTINUATION_RECORD` `0x47` when `len > 60 KiB`) and enqueues them onto `cmdq`.
+    /// 1402e3ed0. The plaintext provider sets C=10000h-18h in
+    /// 1401b53a5. Each RPC, including every continuation, uses 20h
+    /// bytes of C before the body. Zero-length requests still send once.
     #[inline(never)]
     fn push_wire_rpc(
         &mut self,
-        bar0: Option<&mut MappedBar0>,
+        mut bar0: Option<&mut MappedBar0>,
         function: u32,
         len: usize,
     ) -> Result<u32, NvStatus> {
-        const MAX_CHUNK: usize = 60 * 1024;
-        let start_seq = self.rpc_seq;
-        let first_take = len.min(MAX_CHUNK);
-        let first_seq = self.rpc_seq;
-        let first_hdr = RpcHeader::request(function, first_take as u32, first_seq, 0);
-        let (total, pages) = pack_rpc_chunk_620(
-            &mut self.scratch,
-            NVDM_TYPE_RM_RPC,
-            &first_hdr,
-            &self.wire_buf[..first_take],
-        )
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let mut bar0_opt = bar0;
-        self.enqueue_scratch_cmdq(bar0_opt.as_deref_mut(), total, pages)?;
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
-
-        let mut off = first_take;
-        while off < len {
-            let take = (len - off).min(MAX_CHUNK);
-            let cseq = self.rpc_seq;
-            let chdr = RpcHeader::request(func::CONTINUATION_RECORD, take as u32, cseq, 0);
-            let (ctotal, cpages) = pack_rpc_chunk_620(
+        use nv_win_core::gpu::gsp_rpc::{send_status, RPC_MAX_LENGTH_620};
+        if len > self.wire_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let mut off = 0;
+        let first = self.rpc_seq;
+        loop {
+            let n = (len - off).min(RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES);
+            let op = if off == 0 {
+                function
+            } else {
+                func::CONTINUATION_RECORD
+            };
+            let header = RpcHeader::request(op, n as u32, self.rpc_seq, 0);
+            let (total, pages) = pack_rpc_chunk_620(
                 &mut self.scratch,
                 NVDM_TYPE_RM_RPC,
-                &chdr,
-                &self.wire_buf[off..off + take],
+                &header,
+                &self.wire_buf[off..off + n],
             )
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-            self.enqueue_scratch_cmdq(bar0_opt.as_deref_mut(), ctotal, cpages)?;
             self.rpc_seq = self.rpc_seq.wrapping_add(1);
-            off += take;
+            self.enqueue_scratch_cmdq(bar0.as_deref_mut(), total, pages)
+                .map_err(send_status)?;
+            off += n;
+            if off == len {
+                return Ok(first);
+            }
         }
-        Ok(start_seq)
     }
 
     /// Helper that encodes `self.wire_buf[..len]` as an R620 `NVDM_TYPE_GMCAPI` (`0x26`) command
@@ -1903,98 +1901,57 @@ impl GspRuntimeSession {
         if total > self.wire_buf.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let req_hdr = RmControlHeader {
-            client,
-            object,
-            cmd,
-            status: 0,
-            params_size: params.len() as u32,
-        };
-        let encoded_len = {
-            let mut hdr_bytes = [0u8; RM_CONTROL_HEADER_BYTES];
-            hdr_bytes[0x00..0x04].copy_from_slice(&req_hdr.client.to_le_bytes());
-            hdr_bytes[0x04..0x08].copy_from_slice(&req_hdr.object.to_le_bytes());
-            hdr_bytes[0x08..0x0c].copy_from_slice(&req_hdr.cmd.to_le_bytes());
-            hdr_bytes[0x0c..0x10].copy_from_slice(&0u32.to_le_bytes());
-            hdr_bytes[0x10..0x14].copy_from_slice(&req_hdr.params_size.to_le_bytes());
-            self.wire_buf[..RM_CONTROL_HEADER_BYTES].copy_from_slice(&hdr_bytes);
-            self.wire_buf[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
-            total
-        };
+        let req_hdr = RmControlHeader::request(client, object, cmd, params.len() as u32, 0);
+        let encoded_len = req_hdr
+            .encode(params, &mut self.wire_buf)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
         let dl = now_us().saturating_add(500_000);
-        let mut got_primary = false;
-        let mut expected_total = 0usize;
-        let mut received = 0usize;
+        use nv_win_core::gpu::gsp_rpc::{rpc_status, ContinuationAssembler, RPC_MAX_LENGTH_620};
+        let fragmented = total > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
+        let mut parts = ContinuationAssembler::new(func::GSP_RM_CONTROL, seq, total);
         while now_us() < dl {
             let left = dl.saturating_sub(now_us());
             match self.recv_msg_620(bar0, left.min(25_000))? {
-                None => {}
-                Some(Msg620::Rpc(rpc, plen))
-                    if !got_primary
-                        && rpc.function == func::GSP_RM_CONTROL
-                        && rpc.sequence == seq =>
-                {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    if rpc.rpc_result != 0 {
-                        return Ok(NvStatus(rpc.rpc_result));
-                    }
-                    if plen < RM_CONTROL_HEADER_BYTES || pstart + plen > self.scratch.len() {
-                        return Err(NvStatus::INVALID_DATA);
-                    }
-                    let rep_psize = u32::from_le_bytes(
-                        self.scratch[pstart + 0x10..pstart + 0x14]
-                            .try_into()
-                            .unwrap(),
-                    ) as usize;
-                    // Never publish a truncated or oversized inventory, even
-                    // if a valid-looking count survived a short reply.
-                    if matches!(
-                        cmd,
-                        nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
-                            | nv_win_core::rmapi::engines::STUBBED_CE_CMD
-                    ) && rep_psize != params.len()
-                    {
-                        return Err(NvStatus::INVALID_DATA);
-                    }
-                    expected_total = RM_CONTROL_HEADER_BYTES
-                        .checked_add(rep_psize)
+                Some(Msg620::Rpc(rpc, plen)) if parts.matches(&rpc) => {
+                    let start = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let data = self
+                        .scratch
+                        .get(start..start + plen)
                         .ok_or(NvStatus::INVALID_DATA)?;
-                    if expected_total > self.wire_buf.len() {
-                        return Err(NvStatus::INVALID_DATA);
+                    if !fragmented {
+                        let status = rpc_status(rpc.rpc_result, false);
+                        // A smaller returned length field cannot shrink a
+                        // flat caller buffer. Physically short replies are
+                        // never permission to read past received storage.
+                        return RmControlHeader::finish_flat(status, data, params)
+                            .map_err(|_| NvStatus::INVALID_DATA);
                     }
-                    let take = plen.min(expected_total);
-                    self.wire_buf[..take].copy_from_slice(&self.scratch[pstart..pstart + take]);
-                    received = take;
-                    got_primary = true;
-                    if received >= expected_total {
-                        let (rep_hdr, rep_params) =
-                            RmControlHeader::decode(&self.wire_buf[..received])
-                                .map_err(|_| NvStatus::INVALID_DATA)?;
-                        let copy_len = rep_params.len().min(params.len());
-                        params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
-                        return Ok(NvStatus(rep_hdr.status));
+                    // 1402e41ad. This primary ends the entire exchange.
+                    if rpc.function == func::GSP_RM_CONTROL
+                        && rpc.length == RPC_HEADER_BYTES as u32
+                        && rpc.rpc_result == 0x51
+                    {
+                        return Ok(NvStatus(0x51));
                     }
-                }
-                Some(Msg620::Rpc(rpc, plen))
-                    if got_primary && rpc.function == func::CONTINUATION_RECORD =>
-                {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    if pstart + plen > self.scratch.len() {
-                        return Err(NvStatus::INVALID_DATA);
+                    if rpc.length as usize > RPC_MAX_LENGTH_620
+                        || rpc.length as usize != plen + RPC_HEADER_BYTES
+                    {
+                        return Err(NvStatus(0x40));
                     }
-                    let rem = expected_total.saturating_sub(received);
-                    let take = plen.min(rem);
-                    self.wire_buf[received..received + take]
-                        .copy_from_slice(&self.scratch[pstart..pstart + take]);
-                    received += take;
-                    if received >= expected_total {
-                        let (rep_hdr, rep_params) =
-                            RmControlHeader::decode(&self.wire_buf[..received])
-                                .map_err(|_| NvStatus::INVALID_DATA)?;
-                        let copy_len = rep_params.len().min(params.len());
-                        params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
-                        return Ok(NvStatus(rep_hdr.status));
+                    if parts
+                        .push(&rpc, data, &mut self.wire_buf)
+                        .map_err(|_| NvStatus::INVALID_DATA)?
+                    {
+                        // The terminal transport result precedes any
+                        // inspection of the assembled RM return status.
+                        let status = parts.result();
+                        return RmControlHeader::finish_flat(
+                            status,
+                            &self.wire_buf[..parts.received_bytes()],
+                            params,
+                        )
+                        .map_err(|_| NvStatus::INVALID_DATA);
                     }
                 }
                 Some(Msg620::Rpc(rpc, plen)) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {

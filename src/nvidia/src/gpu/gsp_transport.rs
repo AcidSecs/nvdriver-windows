@@ -133,10 +133,12 @@ pub fn send_rpc_620(
     let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
     let (total_len, _) = pack_message_620(scratch, NVDM_TYPE_RM_RPC, &rpc, payload, false, None)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    // 1401b3560..6d reserves sequence before calling the sender.
+    // The page cursor still advances only on successful publication.
+    indices.next_seq = seq.wrapping_add(1);
     indices
         .tx
         .send(&mut port, cmdq_ring, &scratch[..total_len], &mut NoWait)?;
-    indices.next_seq = seq.wrapping_add(1);
     if let Some(next_phase) = indices.phase.advance(function) {
         indices.phase = next_phase;
     }
@@ -195,8 +197,9 @@ pub fn send_rpc_fragmented_620(
             scratch,
             hdr.function,
             chunk,
-            gfid,
-        )?;
+            hdr.cpu_rm_gfid,
+        )
+        .map_err(crate::gpu::gsp_rpc::send_status)?;
         packets += 1;
     }
     Ok((start_seq, packets))
@@ -220,10 +223,18 @@ pub fn recv_rpc_reassembled_620(
         let Some((_, rpc, plen)) = recv_rpc_620(io, indices, queue_id, msgq_ring, scratch)? else {
             return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
         };
+        // Consume unmatched frames without appending their
+        // payload to this response (1401b26de..2753).
+        if !asm.matches(&rpc) {
+            continue;
+        }
+        if rpc.function == func::GSP_RM_CONTROL && plen == 0 && rpc.rpc_result == 0x51 {
+            return Ok((NvStatus(0x51), 0));
+        }
         asm.push(&rpc, &scratch[pstart..pstart + plen], out_payload)
             .map_err(|_| NvStatus::INVALID_DATA)?;
     }
-    Ok((asm.primary_status(), asm.received_bytes()))
+    Ok((asm.result(), asm.received_bytes()))
 }
 
 /// Host abstraction driving both BAR0 MMIO and synchronized DMA command/message rings.

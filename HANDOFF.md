@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## GSP flat controls and transport · 2026-12-17 UTC
+
+Based on d6a496fb1390b4a7652437b9c537ce7cb2d13e05. Both hosts 99/99 callbacks, Windows 6/6, maximum stack frame 952 bytes. See parity.md §8 for the initial ten miniport and three core queue regressions, plus independent instruction replays. The command cursor and the RPC sequence obey different failure rules. The core and miniport now distinguish partial replies, transport and method failures, return bits and matching continuations. The nominal plaintext payload limit is 65,480 bytes.
+
+Still offline since 2472. Continue C09b root and channel lifetime with paging, Y15 restart and W02 cache/physical intervention. 1402b9f60 selects 906f0102h transport and 1418a90f0 must reestablish providers before restart reconciliation. Resolve the 2472 stall before a signed install. No physical recovery, stability or performance claim.
+
+---
+
 ## Scheduler timing and reset ownership · 2026-12-17 UTC
 
 Based on 9e7a72475910b28c1facd0532d5e8a69671102e1. Host and Windows 89/89 release callbacks. All six Windows gates passed with 952-byte maximum stack. See parity.md §8 for 621.01 replay counts, including 12,816 synchronized worker cases. The new timing, dependency and reset paths preserve observed DMA progress. Rejected resets no longer overwrite device releases. Pending primary or sibling DMA still requires real intervention. A failed adapter reset can trigger a Windows bugcheck.

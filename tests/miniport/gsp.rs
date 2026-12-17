@@ -116,17 +116,276 @@ fn two_turns_publish_all_63_slots_and_do_not_overwrite_an_unread_page() {
         s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[0xff]),
         Err(NvStatus(3))
     );
-    assert_eq!(s.rpc_seq, cap);
+    assert_eq!(s.rpc_seq, cap + 1);
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), cap);
     let first = s.queues.cmdq_entry(0) as usize;
     let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
     assert_eq!(mem[first + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES], 0);
     f.bar.write32(NV_PGSP_CMDQ_TAIL_0, cap);
-    for seq in cap..2 * cap {
+    for seq in cap + 1..=2 * cap {
         assert_eq!(
             s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[seq as u8]),
             Ok(seq)
         );
     }
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 2 * cap);
+}
+
+// Synthetic plaintext GSP messages, with no PCI or firmware access.
+// Exercise the same queue, caller buffer and result as the miniport.
+const METHOD: u32 = 0x906f_0102;
+fn control_exchange(
+    cmd: u32,
+    rm: u32,
+    flags: u32,
+    returned: u32,
+    transport: u32,
+) -> (Result<NvStatus, NvStatus>, [u8; 16], [u32; 10]) {
+    const H: usize = 0x28;
+    let mut f = Fixture::new();
+    let mut body = [0u8; H + 16];
+    for (i, v) in [11, 22, cmd, rm, returned, flags, 0x800, 0]
+        .iter()
+        .enumerate()
+    {
+        body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    body[H..].fill(0xcc);
+    let first = body.len();
+    let mut r = RpcHeader::request(func::GSP_RM_CONTROL, first as u32, 0, 0);
+    r.rpc_result = transport;
+    pack_message_620(f.page(0), NVDM_TYPE_RM_RPC, &r, &body[..first], false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    let mut arg = [0x5a; 16];
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, cmd, &mut arg);
+    let start = s.queues.cmdq_entry(0) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    let header = core::array::from_fn(|i| {
+        u32::from_le_bytes(mem[start + i * 4..start + i * 4 + 4].try_into().unwrap())
+    });
+    (status, arg, header)
+}
+
+#[test]
+fn failed_inline_control_preserves_the_input_without_return_data() {
+    let (result, data, _) = control_exchange(METHOD, 0x56, 2, 16, 0);
+    assert_eq!((result, data), (Ok(NvStatus(0x56)), [0x5a; 16]));
+}
+
+#[test]
+fn failed_segmented_control_checks_the_same_return_bit() {
+    for flags in [0, 1, 2, 3] {
+        long_control(false, 0, 0, 0x57, flags);
+    }
+}
+
+#[test]
+fn error_copyback_method_has_an_explicit_request_bit() {
+    for (cmd, expected) in [(METHOD, 0), (0x0073_0108, 1), (0xa084_0105, 1)] {
+        let (result, data, header) = control_exchange(cmd, 0x56, 1, 16, 0);
+        assert_eq!((result, data), (Ok(NvStatus(0x56)), [0xcc; 16]));
+        assert_eq!(header, [11, 22, cmd, 0, 16, expected, 0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn flat_copyback_uses_the_complete_request_extent() {
+    let (result, data, _) = control_exchange(METHOD, 0, 0, 4, 0);
+    assert_eq!((result, data), (Ok(NvStatus::OK), [0xcc; 16]));
+}
+
+#[test]
+fn generic_control_uses_transport_status_before_method_copyback() {
+    for (raw, want) in [
+        (0x56, 0x56),
+        (0xff10_0009, 0xff10_0009),
+        (0xff00_0000, 0xffff),
+        (u32::MAX, 0xffff),
+    ] {
+        let (result, data, _) = control_exchange(METHOD, 0, 1, 16, raw);
+        assert_eq!((result, data), (Ok(NvStatus(want)), [0x5a; 16]));
+    }
+}
+
+#[test]
+fn failed_rpc_send_consumes_the_sequence_and_keeps_the_ring_cursor() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    for n in 0..s.queues.count {
+        assert_eq!(
+            s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
+            Ok(n)
+        );
+    }
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    s.rpc_seq = u32::MAX;
+    assert_eq!(
+        s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
+        Err(NvStatus(3))
+    );
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+    assert_eq!(s.rpc_seq, 0);
+}
+
+fn expect_fragments(len: usize) {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.rpc_seq = u32::MAX;
+    for (i, b) in s.wire_buf[..len].iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let result = s.push_wire_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, len);
+    assert_eq!(result, Ok(u32::MAX));
+    let mut page = 0;
+    let mut pos = 0;
+    let mut seq = u32::MAX;
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    const BODY: usize = 0x10000 - 0x18 - 0x20;
+    while pos < len {
+        let take = (len - pos).min(BODY);
+        let start = s.queues.cmdq_entry(page) as usize + 0x18;
+        let h = RpcHeader::decode(&mem[start..start + 0x20]).unwrap();
+        let (op, status) = if pos == 0 {
+            (func::GSP_RM_CONTROL, u32::MAX)
+        } else {
+            (0x47, 0)
+        };
+        assert_eq!(
+            (h.function, h.length, h.sequence),
+            (op, take as u32 + 0x20, seq)
+        );
+        assert_eq!(
+            (h.rpc_result, h.rpc_result_private, h.cpu_rm_gfid),
+            (status, status, 0)
+        );
+        assert!(mem[start + 0x20..start + 0x20 + take] == s.wire_buf[pos..pos + take]);
+        seq = seq.wrapping_add(1);
+        page += ((take + 0x38) as u32).div_ceil(4096);
+        pos += take;
+    }
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), page);
+    assert_eq!(s.rpc_seq, seq);
+}
+
+#[test]
+fn command_capacity_includes_exact_transport_and_rpc_headers() {
+    for len in [1, 61440, 61441, 65479, 65480, 65481, 130960, 130961, 131072] {
+        expect_fragments(len);
+    }
+}
+
+#[test]
+fn continuation_headers_have_fresh_status_and_no_primary_gfid() {
+    use nv_win_core::gpu::gsp_rpc::ContinuationSplitter;
+    let mut chunks = ContinuationSplitter::new(0x4c, &[1; 45], u32::MAX, 33, 64).unwrap();
+    let (a, _) = chunks.next_chunk().unwrap();
+    let (b, _) = chunks.next_chunk().unwrap();
+    assert_eq!(
+        (a.cpu_rm_gfid, a.rpc_result, a.sequence),
+        (33, u32::MAX, u32::MAX)
+    );
+    assert_eq!(
+        (
+            b.function,
+            b.sequence,
+            b.cpu_rm_gfid,
+            b.rpc_result,
+            b.rpc_result_private
+        ),
+        (0x47, 0, 0, 0, 0)
+    );
+    assert!(chunks.next_chunk().is_none());
+}
+
+// A full-size response spans sixteen data pages. The terminal
+// continuation is the only source for the final transport result.
+fn long_control(early: bool, first_result: u32, last_result: u32, method_result: u32, flags: u32) {
+    let mut f = Fixture::new();
+    const N: usize = 65_456;
+    const PREFIX: usize = 65_480;
+    let mut reply = std::vec![0xcc;0x28+N];
+    for (i, value) in [11, 22, METHOD, method_result, N as u32, flags, 0, 0, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        reply[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let seq = u32::MAX;
+    let mut h = RpcHeader::request(0x4c, PREFIX as u32, seq, 0);
+    h.rpc_result = first_result;
+    let mut pages = std::vec![0u8;65536];
+    let (_, count) = pack_message_620(
+        &mut pages,
+        NVDM_TYPE_RM_RPC,
+        &h,
+        &reply[..PREFIX],
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(count, 16);
+    for slot in 0..count {
+        let o = slot as usize * 4096;
+        f.page(slot).copy_from_slice(&pages[o..o + 4096]);
+    }
+    let mut slot = count;
+    if early {
+        let mut stale = RpcHeader::request(0x47, 16, 1, 0);
+        stale.rpc_result = 0;
+        pack_message_620(
+            f.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &stale,
+            &[0x4d; 16],
+            false,
+            None,
+        )
+        .unwrap();
+        slot += 1;
+    }
+    let mut part = RpcHeader::request(0x47, 16, 0, 0);
+    part.rpc_result = last_result;
+    pack_message_620(
+        f.page(slot),
+        NVDM_TYPE_RM_RPC,
+        &part,
+        &reply[PREFIX..],
+        false,
+        None,
+    )
+    .unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, slot + 1);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.rpc_seq = seq;
+    let mut params = std::vec![0x84;N];
+    let st = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut params);
+    let want = match last_result {
+        0 => method_result,
+        0xff00_0000..=u32::MAX => 0xffff,
+        other => other,
+    };
+    assert_eq!(st, Ok(NvStatus(want)));
+    let result_byte = if last_result == 0 && (method_result == 0 || flags & 1 != 0) {
+        0xcc
+    } else {
+        0x84
+    };
+    assert!(params.iter().all(|x| *x == result_byte));
+    assert_eq!(s.rpc_seq, 1);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), slot + 1);
+}
+
+#[test]
+fn expected_wrapped_continuation_cannot_be_replaced_by_a_future_sequence() {
+    long_control(true, 0, 0, 0, 0);
+}
+
+#[test]
+fn segmented_transport_returns_final_result_before_control_copyback() {
+    for (first, last) in [(0, 0x51), (0, 0xff10_0009), (0xffff, 0), (0x56, 0x65)] {
+        long_control(false, first, last, 0, 0);
+    }
 }
