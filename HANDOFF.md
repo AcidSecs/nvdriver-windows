@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 21:52 UTC • bounded message comparison before further installs
+
+- Source base 3be85bddabfe91a05fd1b7646f3bd05a7cafae83. Pending TransferVirtual work remains offline and incomplete. The previous watcher's symmetric queue assumption excludes the ordinary stock geometry. Record only differences, coverage and health.
+- Guest rechecked on boot 20261217-002411, running signed oem363.inf 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB from the 8ef090711833d03a0adbef2ad27edfbbe37b75b7 installation test. This is the reboot following the diagnosed hot transition 141/116. No newer watchdog observed. Node 0 fence 1 then node 2 paging fence 49 remain unexplained.
+- Plan on this boot only after gates and guard. Inspect passive VFIO BAR visibility and shared GSP queue geometry at idle. If verified, monitor one bounded D3D12 direct and copy readback lab_pair.exe (431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3), with DxgKrnl counts and no raw transcript. Guard guest before and after. Stop on any new incident, timeout, reset or alert. No install, rebinding, forced reset or active driver edits in this step. This is a healthy-boot control, not a reproduction of hot startup.
+
+---
+
 ## 2026-12-17 21:36 UTC · P515 · serialized paging dispatcher
 
 - Base cf13daa. Added admission, adapter and paging mutex order, separate stop count and call counters, event clearing and core stop/rollback/retry. WDDM 2.6. Missing local services still report errors. Relevant 621.01 dispatch and four private enumeration/transfer callers are documented in parity.md §8.
