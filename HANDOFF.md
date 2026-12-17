@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:07 UTC • check actual progress commands on 2472
+
+- Validated ba666b8f11e52b57540cc2f092b653121fe09eb1. Two 2472 controls on 20261217-002411 each returned correct pixels, all 73 firmware pairs and zero differences between the two Windows histograms and firmware shapes. Previous 141/116 records preserved. No new incident. Holding only normalized keys in memory.
+- Next one bounded lab_pair.exe test on unchanged oem363.inf 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB, with passive inspection limited to matched live channel allocations, their declared USERD, independently matched page-directory binding and owner-checked KMD GP/fence pages. No application buffers or full transcripts. Record gaps and aggregates. Run the normal display, signature, log and dump checks. Stop on any incident.
+- REA 140E546C0 separates ordinary completion at the 508h descriptor from earlier progress at 52Ch. Generic modern stock emits a release and two notification methods. Resolve exact branch parameters per engine. Do not extrapolate to crash or alter the KMD from generic evidence alone.
+
+---
+
 ## 2026-12-17 22:02 UTC • P517 passive comparison
 
 - Parent 310fa09cbf24f4b06aefb9b82ef0c81143df5ff3. Running signed 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB remains the original package, with no image or configuration change. The first bounded control on the recovered boot passed and observed 73 paired firmware messages and 6 DMA ends. No new dump, alert or reset. The KVM MMIO tracepoint saw none of these direct-mapped GPU accesses.
