@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Before the 621.01 to 2468 switch · 2026-12-17 UTC
+
+Stock controls on 20261216-184613 passed the readback checks and the repeat of the DxgKrnl histogram. One unmatched context end in both repeats remains an attribution gap. The observer recovered all 141 allocation lifetimes and all six queue submissions and progress events. No GSP pair was exposed to the existing observer. The code and signed SYS for the planned switch are unchanged from d71ebeeea667c399c3c0a6ff8c48ab442c42608b. The remaining tests follow the two plans below, including reference data held in memory during the normal restart. Keep 2467 for rollback. Distinguish the on-disk staged SYS from subsequent unsigned validation builds.
+
+---
+
 ## Additional allocation and scheduler controls for 2468 · 2026-12-17 UTC
 
 The signed package and stock hashes, source revisions, reboot and failure rules in the plan below still apply. On 621.01 boot 20261216-184613 the bounded heap, compute/draw and direct/copy controls passed. GSP status is N/A and the R620 queue was unobservable. Do not infer a stock firmware transcript. The old boot checker saw a timestamp correction during restart. Confirmed the actual new boot, unlocked WTS session, running stock image, MTT, disabled audio, clean System log and dump checks independently. The previous driver was healthy.

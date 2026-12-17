@@ -33,6 +33,8 @@ try {
         cargo test --workspace
         if ($LASTEXITCODE -ne 0) { return }
         cargo test --release --locked --manifest-path (Join-Path $RepoRoot "tests\miniport\Cargo.toml")
+        if ($LASTEXITCODE -ne 0) { return }
+        python (Join-Path $RepoRoot "tools\test_compare_dxgkrnl.py")
     }
 
     Invoke-Step "5/6 build pure-Rust WDDM .sys (kernel-wddm)" {
