@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Matched recovery query and allocation headers · 2026-12-17 UTC
+
+Validated source 39a238c61666cc410fd8c64ec015fa490b996f98. On the existing stock VFIO boot 20261216-204247 with NVIDIA 32.0.16.2101, SHA-256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, keep MTT 1920×1080, unlocked console and Audiosrv disabled and stopped. No driver switch. Last verified rollback 20.0.16.2470.
+
+Use probe SHA-256 BC5AF40FD1A4224986F8DE8D04359EBE65DABAFA699E68AB5CAC7A5EA8DC5475. Query 0100002bh with current adapter, [0,0] and two initial fills, [0,1] and [1,0]. Check returned header and counters without generating any fault or reset. Repeat the seven VA allocations, fourteen controls, frees and client cleanup from the previous comparison, now checking common headers too. Keep differences and aggregate counts. No new mappings or changes to firmware.
+
+Use separate checks for guest health before and after (16 s each) and cap the user-mode probe at 20 s. Diagnose any failed call, fault, timeout or dump before continuing.
+
+---
+
 ## Device and explicit VA comparison · 2026-12-17 UTC
 
 Validated Rust source a529286dee1eb09db179ebed46e6c7292d12724d. Existing boot 20261216-204247 on the Windows VFIO guest, NVIDIA 32.0.16.2101, SHA-256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Keep MTT 1920×1080, unlocked console, Audiosrv disabled and stopped. The last verified custom rollback remains 20.0.16.2470. No switch during this run.
