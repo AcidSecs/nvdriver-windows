@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Stock scheduler control · boot 20261216-193218 guest time
+
+Continuing the [2469 procedure](#r620-transfer-and-matched-scheduler-controls--2026-12-17-utc) from 6a4fb2c296e8ea365622b0a9f750087edcb5d560. Active stock 621.01 hash matches. No alerts. Hardware scheduling enabled in dxdiag. The 2468 RX descriptor check passed. The indexed segment probe found the reversed order and a 1,467 MiB local capacity gap, recorded in parity.md. Proceed with stock default and temporary software scheduler controls, restore, then candidate. Guard guest settings and recheck health after each restart. The original override must be absent before creating the restore marker. If interrupted during the diagnostic, check the guest marker and the actual scheduling state before resuming.
+
+---
+
 ## R620 transfer and matched scheduler controls · 2026-12-17 UTC
 
 Implementation [140a780](https://github.com/nvdriver/nvdriver-windows/commit/140a780e0d826ebd61b69a199654fbeb0978c355), packaging c077c225aa79c1112e9f965460f40f5d0bf43bb2. Windows 6/6 before signing. Offline checks passed with 8 ABI, 115 core, 12 queue, 19 miniport, 6 ETW and 7 hygiene tests. Maximum frame 824 bytes. These are planned hardware checks, pending observation.
