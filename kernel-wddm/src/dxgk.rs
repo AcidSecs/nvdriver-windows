@@ -65,7 +65,7 @@ use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicBool, AtomicU64};
 use nv_win_abi::wddm::{
     is_supported_dxgk_interface_version, QueryAdapterInfoType,
-    DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
+    DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
     IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_COMPACT_SIZE,
     UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
@@ -74,6 +74,7 @@ use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
+use nv_win_core::mmu::process::{Reservation, ReservationPolicy};
 use nv_win_core::mmu::{
     encode_dual_pde0_v3, encode_pde_v3, encode_pte_v3_with_kind, Aperture, Protection, Pte,
     V3_PDE_INVALID,
@@ -86,6 +87,7 @@ use nv_win_core::rmapi::{
 };
 use nv_win_core::scheduler::{self, Observation, Preemption};
 use nv_win_core::segments;
+use nv_win_core::wddm_state::publication::{Access, Publication};
 use nv_win_core::wddm_state::{gp_lane, reserve_gp_sequence, GpContext, GP_CHANNELS, GP_LANES};
 use nv_win_core::wddm_state::{preempt_ready, scheduler_node, WddmAllocationDesc, WddmState};
 
@@ -203,7 +205,33 @@ const _: () = {
     assert!(offset_of!(DxgkInterface, dxgk_cb_query_vid_pn_interface) == 0x90);
 };
 
+type ReserveRange = unsafe extern "system" fn(Handle, *mut Reservation) -> NtStatusRaw;
+
+// 1400a998e. The original prefix remains valid on a shorter interface.
+// Read only this trailing function pointer, after version and size checks.
+#[repr(C)]
+struct DxgkInterfaceV2 {
+    prefix: DxgkInterface,
+    intervening: [Pvoid; 15],
+    reserve: Option<ReserveRange>,
+}
+const _: () = {
+    assert!(size_of::<DxgkInterface>() == 0xa0);
+    assert!(offset_of!(DxgkInterfaceV2, reserve) == 0x118);
+    assert!(size_of::<DxgkInterfaceV2>() == 0x120);
+};
+
 impl DxgkInterface {
+    unsafe fn reserve_callback(interface: *const Self) -> Option<ReserveRange> {
+        let prefix = unsafe { &*interface };
+        if prefix.version < DXGKDDI_INTERFACE_VERSION_WDDM2_0
+            || (prefix.size as usize) < size_of::<DxgkInterfaceV2>()
+        {
+            return None;
+        }
+        unsafe { (*interface.cast::<DxgkInterfaceV2>()).reserve }
+    }
+
     pub const fn empty() -> Self {
         Self {
             size: 0,
@@ -260,6 +288,9 @@ pub struct PendingD3dSub {
 pub struct WddmAdapterContext {
     pub physical_device_object: *mut DeviceObject,
     pub dxgk_interface: DxgkInterface,
+    reserve_range: Option<ReserveRange>,
+    reservation_extra: u64,
+    access: Access,
     dispatch_mutex: crate::sync::DispatchMutex,
     pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
@@ -591,8 +622,22 @@ pub struct DxgkArgCreateProcess {
     pub h_dxgk_process: Pvoid,
     pub h_kmd_process: Pvoid,
     pub flags: u32,
-    pub _pad: u32,
+    pub num_pasid: u32,
+    pub pasids: *const u32,
+    pub vm_worker: Pvoid,
+    pub process_name_length: u32,
+    pub process_name: *const u16,
 }
+const _: () = {
+    assert!(size_of::<DxgkArgCreateProcess>() == 0x38);
+    assert!(offset_of!(DxgkArgCreateProcess, h_kmd_process) == 8);
+    assert!(offset_of!(DxgkArgCreateProcess, flags) == 0x10);
+    assert!(offset_of!(DxgkArgCreateProcess, num_pasid) == 0x14);
+    assert!(offset_of!(DxgkArgCreateProcess, pasids) == 0x18);
+    assert!(offset_of!(DxgkArgCreateProcess, vm_worker) == 0x20);
+    assert!(offset_of!(DxgkArgCreateProcess, process_name_length) == 0x28);
+    assert!(offset_of!(DxgkArgCreateProcess, process_name) == 0x30);
+};
 
 /// WDDM `DXGKARG_GETROOTPAGETABLESIZE` (`+0x00`: `NumberOfPte` in/out, `+0x04`: `PhysicalAdapterIndex`).
 #[repr(C)]
@@ -1257,7 +1302,7 @@ pub struct DriverInitializationData {
 
 // Compile-time layout proofs verified 1:1 against WDK 10.0.28000.0 `km\dispmprt.h`.
 const _: () = {
-    assert!(size_of::<DriverInitializationData>() == DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3);
+    assert!(size_of::<DriverInitializationData>() == DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2);
     assert!(offset_of!(DriverInitializationData, version) == 0x000);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_add_device) == 0x008);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_start_device) == 0x010);
@@ -1880,7 +1925,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if unsafe { (*dxgk_interface).size } < size_of::<DxgkInterface>() as u32 {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
     ctx.dxgk_interface = unsafe { *dxgk_interface };
+    ctx.reserve_range = unsafe { DxgkInterface::reserve_callback(dxgk_interface) };
+    ctx.reservation_extra = 0;
+    ctx.access = Access::default();
     if !dxgk_start_info.is_null() {
         let si = unsafe { &*dxgk_start_info };
         ctx.adapter_luid =
@@ -1988,6 +2039,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     };
 
+    // The host RM is attached to this adapter after PCI and BAR admission.
+    // As at 1400f6b69, this is independent of subsequent GSP startup.
+    ctx.access.bind();
     klog::record(
         b"ProbeOK",
         u64::from(identity.boot0),
@@ -2164,6 +2218,15 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
                 });
                 gsp.r620_engines = Some(ctx.rm_server.engines);
+                // 1400f6475, 1401b6db4 and 140564ee0. This physical
+                // adapter's R620 client completed GSP_INIT. A PCI ID
+                // or the presence of firmware alone is insufficient.
+                ctx.reservation_extra = ReservationPolicy {
+                    gsp_managed: true,
+                    flag_5475: false,
+                    flag_547f: false,
+                }
+                .extra();
                 if status != nv_win_abi::NvStatus::OK {
                     klog::record(b"EngQuery", u64::from(status.0), u64::from(last_cmd), 0, 0);
                 }
@@ -2247,6 +2310,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { stop_hw_completion_poller(ctx) };
@@ -2284,6 +2348,7 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { stop_hw_completion_poller(ctx) };
@@ -2648,7 +2713,7 @@ unsafe extern "system" fn dxgk_ddi_query_engine_status(
 // fence or modifying a channel. Sample IRQL outside the state lock.
 fn check_engine_reset(ctx: &WddmAdapterContext, node: u32, engine: u32) -> Result<(), NtStatus> {
     ctx.rm_server.recovery.begin_engine_reset(
-        ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started,
+        engine == 0 && ctx.access.engine_reset(),
         node,
         engine,
         SpinLock::current_irql(),
@@ -3369,28 +3434,18 @@ unsafe extern "system" fn dxgk_ddi_create_device(
     args: *mut DxgkArgCreateDevice,
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::NO_MEMORY.raw();
     }
-    let adapter_ptr = miniport_device_context.cast::<WddmAdapterContext>();
-    let ctx = unsafe { &mut *adapter_ptr };
+    let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    let ctx = unsafe { &mut *adapter };
     let arg = unsafe { &mut *args };
-    let process = if arg.h_kmd_process.is_null() {
-        0
-    } else {
-        let p = unsafe { &*arg.h_kmd_process.cast::<WddmProcessWrapper>() };
-        if p.adapter != adapter_ptr {
-            return NtStatus::INVALID_PARAMETER.raw();
-        }
-        p.handle
-    };
-    let device = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.create_device_for_process(arg.flags, process)
-    };
-    let handle = match device {
-        Ok(h) => h,
-        Err(nv_err) => return NtStatus::from_nv_status(nv_err).raw(),
-    };
+    // 14187d8da clears only the device on rejection. Once past admission
+    // 141921091-099 clears both handles on factory failure.
+    if !ctx.access.device() {
+        arg.h_device = core::ptr::null_mut();
+        return NtStatus::NO_MEMORY.raw();
+    }
+    let owner = arg.h_kmd_process;
     let raw = unsafe {
         ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
@@ -3398,33 +3453,67 @@ unsafe extern "system" fn dxgk_ddi_create_device(
             NVWIN_POOL_TAG,
         )
     };
-    if raw.is_null() {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_device(handle);
-        return NtStatus::INSUFFICIENT_RESOURCES.raw();
+    if !raw.is_null() {
+        let handle = {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            let process = if owner.is_null() {
+                Some(0)
+            } else {
+                ctx.wddm_state.process_owner(owner as usize)
+            };
+            process.and_then(|process| {
+                ctx.wddm_state
+                    .create_device_for_process(arg.flags, process)
+                    .ok()
+            })
+        };
+        if let Some(handle) = handle {
+            unsafe {
+                raw.cast::<WddmDeviceWrapper>()
+                    .write(WddmDeviceWrapper { adapter, handle })
+            };
+            arg.h_device = raw;
+            arg.h_kmd_process = owner;
+            klog::record(b"CreateDev", u64::from(handle), u64::from(arg.flags), 0, 0);
+            return NtStatus::SUCCESS.raw();
+        }
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
     }
-    unsafe {
-        let w = raw.cast::<WddmDeviceWrapper>();
-        (*w).adapter = adapter_ptr;
-        (*w).handle = handle;
-        arg.h_device = raw;
-    }
-    klog::record(b"CreateDev", u64::from(handle), u64::from(arg.flags), 0, 0);
-    NtStatus::SUCCESS.raw()
+    arg.h_device = core::ptr::null_mut();
+    arg.h_kmd_process = core::ptr::null_mut();
+    NtStatus::NO_MEMORY.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_destroy_device(h_device: Pvoid) -> NtStatusRaw {
     if h_device.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::SUCCESS.raw();
     }
     let w = unsafe { &*h_device.cast::<WddmDeviceWrapper>() };
-    if !w.adapter.is_null() {
+    if w.adapter.is_null() {
+        return NtStatus::SUCCESS.raw();
+    }
+    {
         let ctx = unsafe { &mut *w.adapter };
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_device(w.handle);
     }
     unsafe { ExFreePoolWithTag(h_device, NVWIN_POOL_TAG) };
     NtStatus::SUCCESS.raw()
+}
+
+// 14187d038-0d6 and 141882c78. The allocation DDIs have a smaller
+// set of permitted failure statuses than the escape dispatcher.
+fn allocation_status(status: NtStatus) -> NtStatus {
+    if status.is_success()
+        || matches!(
+            status,
+            NtStatus::NO_MEMORY | NtStatus::INVALID_PARAMETER | NtStatus::GRAPHICS_DRIVER_MISMATCH
+        )
+    {
+        status
+    } else {
+        NtStatus::INVALID_PARAMETER
+    }
 }
 
 unsafe extern "system" fn dxgk_ddi_create_allocation(
@@ -3437,6 +3526,10 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
     let adapter_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     let ctx = unsafe { &mut *adapter_ptr };
     let arg = unsafe { &mut *args.cast::<DxgkArgCreateAllocation>() };
+    if !ctx.access.running() {
+        arg.h_resource = core::ptr::null_mut();
+        return NtStatus::NO_MEMORY.raw();
+    }
     if arg.num_allocations == 0 || arg.p_allocation_info.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -3457,11 +3550,9 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         },
     );
     match first {
-        Ok(Some(handle)) if arg.flags & 1 != 0 && arg.h_resource.is_null() => {
-            arg.h_resource = (0x5245_0000usize | handle as usize) as Pvoid;
-        }
+        // 14187d170 writes the resource only on admission failure.
         Ok(_) => {}
-        Err(status) => return status.raw(),
+        Err(status) => return allocation_status(status).raw(),
     }
     NtStatus::SUCCESS.raw()
 }
@@ -3585,7 +3676,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_allocation(
     args: Pvoid,
 ) -> NtStatusRaw {
     if miniport_device_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args.cast::<DxgkArgDestroyAllocation>() };
@@ -3637,8 +3728,18 @@ unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid)
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let arg = unsafe { &*args.cast::<DxgkArgOpenAllocation>() };
-    if arg.p_open_allocation.is_null() {
+    let device = unsafe { &*h_device.cast::<WddmDeviceWrapper>() };
+    if arg.p_open_allocation.is_null() || device.adapter.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
+    }
+    if !unsafe { (*device.adapter).access.running() } {
+        // 141882c57 clears just the first output. Never dereference an empty list.
+        if arg.num_allocations != 0 {
+            unsafe {
+                (*arg.p_open_allocation).h_device_specific_allocation = core::ptr::null_mut()
+            };
+        }
+        return NtStatus::NO_MEMORY.raw();
     }
     if arg.num_allocations > 0 {
         let list = unsafe {
@@ -3741,55 +3842,117 @@ unsafe extern "system" fn dxgk_ddi_create_process(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let adapter_ptr = miniport_device_context.cast::<WddmAdapterContext>();
-    let ctx = unsafe { &mut *adapter_ptr };
-    let family = ctx
-        .adapter
-        .identity
-        .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    let handle = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        match ctx.wddm_state.create_process(family) {
-            Ok(h) => h,
-            Err(e) => return NtStatus::from_nv_status(e).raw(),
+    let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    let version = nv_win_core::rmapi::WDDM_VERSION;
+    let arg = unsafe { &mut *args };
+    arg.h_kmd_process = core::ptr::null_mut();
+    let os = arg.h_dxgk_process as u64;
+    let flags = arg.flags;
+    let (cached, family, reserve, device, extra) = {
+        let ctx = unsafe { &mut *adapter };
+        if let Err(status) = ctx.access.process(version, flags, !arg.vm_worker.is_null()) {
+            return status.raw();
         }
-    };
-    let raw = unsafe {
-        ExAllocatePool2(
-            POOL_FLAG_NON_PAGED,
-            size_of::<WddmProcessWrapper>(),
-            NVWIN_POOL_TAG,
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let cached = match ctx.wddm_state.cached_process(flags) {
+            Ok(cached) => cached,
+            Err(status) => return status.raw(),
+        };
+        (
+            cached,
+            ctx.adapter
+                .identity
+                .map_or(ArchFamily::Blackwell2, |id| id.arch_family),
+            ctx.reserve_range,
+            ctx.dxgk_interface.device_handle,
+            ctx.reservation_extra,
         )
     };
-    if raw.is_null() {
+    let mut pending = if let Some(pending) = cached {
+        pending
+    } else {
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                size_of::<WddmProcessWrapper>(),
+                NVWIN_POOL_TAG,
+            )
+        };
+        if raw.is_null() {
+            return NtStatus::NO_MEMORY.raw();
+        }
+        let result = {
+            let ctx = unsafe { &mut *adapter };
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            ctx.wddm_state
+                .prepare_process(family, raw as usize, os, flags)
+        };
+        match result {
+            Ok(pending) => {
+                unsafe {
+                    raw.cast::<WddmProcessWrapper>().write(WddmProcessWrapper {
+                        adapter,
+                        handle: pending.handle(),
+                    })
+                };
+                pending
+            }
+            Err(status) => {
+                unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+                return status.raw();
+            }
+        }
+    };
+
+    // WDK restricts this callback to process creation at PASSIVE_LEVEL.
+    // Keep the pinned process, no adapter borrow or lock across the call.
+    let result = pending.reserve(version, flags, extra, |request| match reserve {
+        Some(callback) => NtStatus(unsafe { callback(device, request) }),
+        None => NtStatus::NOT_SUPPORTED,
+    });
+    let handle = pending.handle();
+    let publication = {
+        let ctx = unsafe { &mut *adapter };
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_process(handle);
-        return NtStatus::INSUFFICIENT_RESOURCES.raw();
+        ctx.wddm_state
+            .finish_process(pending, os, result == NtStatus::SUCCESS)
+    };
+    match publication {
+        Publication::Published(token) => {
+            unsafe { (*args).h_kmd_process = token as Pvoid };
+            klog::record(b"CreateProc", u64::from(handle), 0, 0, 0);
+            NtStatus::SUCCESS.raw()
+        }
+        Publication::Release(token) => {
+            unsafe { ExFreePoolWithTag(token as Pvoid, NVWIN_POOL_TAG) };
+            NtStatus::NO_MEMORY.raw()
+        }
+        Publication::Retained => NtStatus::NO_MEMORY.raw(),
     }
-    unsafe {
-        let w = raw.cast::<WddmProcessWrapper>();
-        (*w).adapter = adapter_ptr;
-        (*w).handle = handle;
-        (*args).h_kmd_process = raw;
-    }
-    klog::record(b"CreateProc", u64::from(handle), 0, 0, 0);
-    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_destroy_process(
     miniport_device_context: Pvoid,
     h_kmd_process: Pvoid,
 ) -> NtStatusRaw {
-    if miniport_device_context.is_null() || h_kmd_process.is_null() {
+    if miniport_device_context.is_null()
+        || h_kmd_process.is_null()
+        || h_kmd_process as u32 == 0xdead_cafe
+    {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let w = unsafe { &*h_kmd_process.cast::<WddmProcessWrapper>() };
-    {
+    let result = {
+        let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_process(w.handle);
+        ctx.wddm_state.release_process(h_kmd_process as usize)
+    };
+    match result {
+        Ok(Publication::Release(token)) => unsafe {
+            ExFreePoolWithTag(token as Pvoid, NVWIN_POOL_TAG)
+        },
+        Ok(_) => {}
+        Err(status) => return status.raw(),
     }
-    unsafe { ExFreePoolWithTag(h_kmd_process, NVWIN_POOL_TAG) };
     NtStatus::SUCCESS.raw()
 }
 

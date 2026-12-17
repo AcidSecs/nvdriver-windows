@@ -5,6 +5,7 @@
 //! with zero kernel stack allocation.
 
 pub mod context;
+pub mod publication;
 
 use crate::channels::{GpEntry, HostFormat};
 use crate::fifo;
@@ -1235,6 +1236,9 @@ pub struct WddmState {
     next_device_handle: u32,
     next_alloc_handle: u32,
     system_context: u32,
+    system_process: u32,
+    system_device: u32,
+    registration: [publication::Registration; MAX_WDDM_PROCESSES],
     next_context_handle: u32,
     next_process_handle: u32,
     next_hw_queue_handle: u32,
@@ -1267,6 +1271,9 @@ impl WddmState {
             next_device_handle: 0xD000_0001,
             next_alloc_handle: 0xA000_0001,
             system_context: 0,
+            system_process: 0,
+            system_device: 0,
+            registration: [publication::Registration::EMPTY; MAX_WDDM_PROCESSES],
             next_context_handle: 0xC000_0001,
             next_process_handle: 0xB000_0001,
             next_hw_queue_handle: 0xE000_0001,
@@ -1329,6 +1336,10 @@ impl WddmState {
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let handle = self.next_device_handle;
         self.next_device_handle = self.next_device_handle.wrapping_add(1);
+        // 141920ff7 assigns on successful creation only.
+        if flags & 1 != 0 {
+            self.system_device = handle;
+        }
         *slot = WddmDeviceEntry {
             context_cap: 0,
             process,
@@ -1348,7 +1359,20 @@ impl WddmState {
         else {
             return NvStatus::OBJECT_NOT_FOUND;
         };
+        // 141921584 tests D.vD8 without a pointer comparison.
+        if dev.flags & 1 != 0 {
+            self.system_device = 0;
+        }
+        let owner = dev.process;
         *dev = WddmDeviceEntry::empty();
+        // Count the surviving links under the same state lock as unlink.
+        // Unlike device publication this eviction *does* compare identity.
+        if owner != 0
+            && owner == self.system_process
+            && !self.devices.iter().any(|d| d.in_use && d.process == owner)
+        {
+            self.system_process = 0;
+        }
         for a in &mut self.allocations {
             if a.in_use && a.device_handle == device_handle {
                 *a = WddmAllocationEntry::empty();
@@ -1802,30 +1826,41 @@ impl WddmState {
     /// Creates a WDDM 2.0 per-process GPU `VaSpace` (`DxgkDdiCreateProcess`).
     #[inline(never)]
     pub fn create_process(&mut self, family: ArchFamily) -> Result<u32, NvStatus> {
-        let slot = self
+        let index = self.allocate_process(family)?;
+        Ok(self.processes[index].process_handle)
+    }
+
+    fn allocate_process(&mut self, family: ArchFamily) -> Result<usize, NvStatus> {
+        let index = self
             .processes
-            .iter_mut()
-            .find(|p| !p.in_use)
+            .iter()
+            .position(|p| !p.in_use)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let slot = &mut self.processes[index];
         let handle = self.next_process_handle;
         self.next_process_handle = self.next_process_handle.wrapping_add(1);
         *slot = VaSpace::empty();
         slot.in_use = true;
         slot.process_handle = handle;
         slot.arch = Architecture::from_arch_family(family);
-        Ok(handle)
+        Ok(index)
     }
 
     /// Destroys a WDDM 2.0 process `VaSpace` (`DxgkDdiDestroyProcess`).
     #[inline(never)]
     pub fn destroy_process(&mut self, process_handle: u32) -> NvStatus {
-        for p in &mut self.processes {
-            if p.in_use && p.process_handle == process_handle {
-                *p = VaSpace::empty();
-                return NvStatus::OK;
-            }
+        let Some(index) = self
+            .processes
+            .iter()
+            .position(|p| p.in_use && p.process_handle == process_handle)
+        else {
+            return NvStatus::OBJECT_NOT_FOUND;
+        };
+        if self.registration[index].token != 0 {
+            return NvStatus::STATE_IN_USE;
         }
-        NvStatus::OBJECT_NOT_FOUND
+        self.detach_process(index);
+        NvStatus::OK
     }
 
     /// Internal PDB storage for `family`. WDK sizing uses [`mmu::root_table_bytes`].

@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## S06, W01, W02 · 2026-12-17 12:21 UTC
+
+The current milestone covers process and device admission, reservations through DxgkCbReserveGpuVirtualAddress, publication lifetime, allocation admission and R620 startup. GSP_INIT matches the 64-bit ID, checks capacity and status, decodes 47 tags, selects interface versions and publishes only after success. See parity.md §8 for addresses, independent synthetic replays and open work. Windows validation 6/6, largest frame 952, 126 callback tests. No new driver load or FPS result.
+
+Next implement the 140e9a5a8 backing allocation and 60h-byte device-specific Open/Close lifetimes. Trace A.V20, deferred destruction, OS Acquire/ReleaseHandleData, private reconstruction and the paging write path. Disambiguate the initial configuration provider and +778 retry policy before hardware use. The existing PCI reset/retry path has no equivalent proven in this error path. Keep partial DMA pinned pending confirmed halt. Do not rebind after the 2472 bugcheck until the timeout, root mappings and reset/restart path are understood. Use Eric's desktop for game runs once safe. Keep audio stopped. User goal-prompt.md remains untracked by design.
+
+---
+
 ## C09b and C10a · 2026-12-17 UTC
 
 Staged clean-room VidMm and RM core implementation of stock geometry, per-process VA reservations, banked root binding, directory writes, failure semantics, reuse and NotifyEviction withdrawal. Windows 6/6, largest frame 952, 99 callbacks and 11 new tests in addition to existing coverage. Synthetic stock replay matched 2,880 geometry states, 3,072 root sequences and 4,054 reservation/provider states. Details and PE addresses are in parity.md §8. Production still advertises CPU paging. Do not switch to three levels until the actual GPU update method, mappings, per-process RM hierarchy and channels are operational together.

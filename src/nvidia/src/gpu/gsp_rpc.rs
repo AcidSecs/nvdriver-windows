@@ -7,6 +7,13 @@
 
 use nv_win_abi::NvStatus;
 
+#[path = "gsp_init.rs"]
+mod gsp_init;
+#[path = "gsp_interfaces.rs"]
+mod gsp_interfaces;
+pub use gsp_init::{InitEffect, R620StaticConfig};
+pub use gsp_interfaces::R620Interfaces;
+
 /// `rpc_message_header_v` byte size (`0x20`).
 pub const RPC_HEADER_BYTES: usize = 0x20;
 /// `header_version` (`3 << 24`).
@@ -435,6 +442,7 @@ impl BootPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    InvalidArgument,
     BufferTooSmall,
     BadVersion,
     BadSignature,
@@ -1143,101 +1151,12 @@ impl GspStaticConfigInfo {
         })
     }
 
-    /// Decodes an R620 `GMCAPI_CMD_GSP_INIT` (`0x0101_0001`) 64-bit TLV response stream
-    /// (walker verified at `621.01` `0x14064a0e0`, tag table at `0x1401b35a0`) into
-    /// `GspStaticConfigInfo`.
+    /// Standalone projection for offline clients. Live sessions use their resident
+    /// [`R620StaticConfig`] so the full destination never occupies a kernel stack frame.
     pub fn decode_r620_gsp_init_tlv(bytes: &[u8]) -> Result<Self, Error> {
-        let mut out = Self::default();
-        let word_count = bytes.len() / 8;
-        let mut wi = 0usize;
-        while wi < word_count {
-            let hdr = rd_u64(bytes, wi * 8);
-            wi += 1;
-            let tag = (hdr & 0xffff) as u32;
-            let kind = ((hdr >> 28) & 0xf) as u8;
-            let hi32 = (hdr >> 32) as u32;
-            match kind {
-                0 => {
-                    // Inline u32 for `tag`.
-                    match tag {
-                        0x0ff0 => out.internal_client = hi32,
-                        0x0ff1 => out.internal_device = hi32,
-                        0x0ff2 => out.internal_subdevice = hi32,
-                        _ => {}
-                    }
-                }
-                1 => {
-                    // `hi32` contiguous u32 tags (`tag + i`).
-                    let count = hi32 as usize;
-                    let extra_words = count.saturating_mul(4).div_ceil(8);
-                    if wi + extra_words > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    let base_off = wi * 8;
-                    for i in 0..count {
-                        let v = rd_u32(bytes, base_off + i * 4);
-                        match tag.wrapping_add(i as u32) {
-                            0x0ff0 => out.internal_client = v,
-                            0x0ff1 => out.internal_device = v,
-                            0x0ff2 => out.internal_subdevice = v,
-                            _ => {}
-                        }
-                    }
-                    wi += extra_words;
-                }
-                2 => {
-                    // `hi32` contiguous u64 tags (`tag + i`).
-                    let count = hi32 as usize;
-                    if wi + count > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    let base_off = wi * 8;
-                    for i in 0..count {
-                        let v = rd_u64(bytes, base_off + i * 8);
-                        match tag.wrapping_add(i as u32) {
-                            0x1010 => out.fb_length = v,
-                            0x1020 => out.bar1_pde_base = v,
-                            0x1021 => out.bar2_pde_base = v,
-                            0x1080 => out.vmmu_segment_size = v,
-                            _ => {}
-                        }
-                    }
-                    wi += count;
-                }
-                3 => {
-                    // Byte/string blob (`hi32` bytes).
-                    let byte_len = hi32 as usize;
-                    let extra_words = byte_len.div_ceil(8);
-                    if wi + extra_words > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    let base_off = wi * 8;
-                    if tag == 0x2000 {
-                        let n = byte_len.min(out.gpu_name.len());
-                        copy_slice(&mut out.gpu_name[..n], &bytes[base_off..base_off + n]);
-                    }
-                    wi += extra_words;
-                }
-                4 => {
-                    // Single-tag u32 array (`hi32` elements).
-                    let extra_words = (hi32 as usize).saturating_mul(4).div_ceil(8);
-                    if wi + extra_words > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    wi += extra_words;
-                }
-                5 => {
-                    // Single-tag u64 array (`hi32` elements).
-                    let count = hi32 as usize;
-                    if wi + count > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    wi += count;
-                }
-                _ => return Err(Error::BadVersion),
-            }
-        }
-        Ok(out)
+        let mut config = R620StaticConfig::default();
+        config.decode(bytes, |_| {})?;
+        Ok(config.info())
     }
 }
 

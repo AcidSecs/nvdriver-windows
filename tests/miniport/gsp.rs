@@ -389,3 +389,209 @@ fn segmented_transport_returns_final_result_before_control_copyback() {
         long_control(false, first, last, 0, 0);
     }
 }
+
+impl Fixture {
+    fn inject_init(&mut self, slot: u32, sequence: u64, status: u32, data: &[u8]) {
+        let hdr = GmcApiHeader::response(gmcapi_cmd::GSP_INIT, data.len() as u32, sequence, status);
+        pack_gmcapi_620(self.page(slot), &hdr, data).unwrap();
+    }
+
+    fn wait_init(&mut self, count: u32, expected: u32) -> Result<(), NvStatus> {
+        self.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+        let s = unsafe { &mut *self.session };
+        s.phase = BootPhase::RegistrySent;
+        s.wait_for_init(&mut self.bar, expected, 5000)
+    }
+}
+
+#[test]
+fn init_reply_must_match_both_command_and_the_entire_sequence() {
+    let mut f = Fixture::new();
+    f.inject_init(0, 0x1_0000_0002, 0, &0x0100_0000_0000_0ff0u64.to_le_bytes());
+    f.inject_init(1, 1, 0x42, &[]);
+    f.inject_init(2, 2, 0, &0x0abc_0010_0000_0ff0u64.to_le_bytes());
+    assert_eq!(f.wait_init(3, 2), Ok(()));
+    let s = unsafe { &*f.session };
+    assert_eq!(s.static_info.internal_client, 0x0abc0010);
+    assert!(s.ready);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 3);
+}
+
+#[test]
+fn init_event_does_not_replace_the_command_reply() {
+    let mut f = Fixture::new();
+    let mut rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 5, 0);
+    rpc.rpc_result = 0;
+    pack_message_620(f.page(0), NVDM_TYPE_RM_RPC, &rpc, &[], false, None).unwrap();
+    f.inject_init(1, 7, 0x42, &[]);
+    assert_eq!(f.wait_init(2, 7), Err(NvStatus(0x42)));
+    assert!(!unsafe { (*f.session).ready });
+}
+
+#[test]
+fn init_reply_decoder_errors_do_not_publish_readiness() {
+    for (record, status) in [
+        (0x0000_0000_6000_0001u64, 0x24),
+        (0x0000_0001_2000_0001, 0x5b),
+        (0x0000_0001_0001_0ff0, 0x1f),
+    ] {
+        let mut f = Fixture::new();
+        f.inject_init(0, 7, 0, &record.to_le_bytes());
+        assert_eq!(f.wait_init(1, 7), Err(NvStatus(status)));
+        assert!(!unsafe { (*f.session).ready });
+    }
+}
+
+#[test]
+fn init_correlates_despite_missing_diagnostic_response_bit() {
+    let mut f = Fixture::new();
+    let mut hdr = GmcApiHeader::request(gmcapi_cmd::GSP_INIT, 0, 7, 0x1d);
+    hdr.command |= 0x8000_0000;
+    pack_gmcapi_620(f.page(0), &hdr, &[]).unwrap();
+    f.inject_init(1, 7, 0x42, &[]);
+    assert_eq!(f.wait_init(2, 7), Err(NvStatus(0x1d)));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 1);
+}
+
+#[test]
+fn init_enforces_request_capacity_before_command_status() {
+    let mut f = Fixture::new();
+    let hdr = GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 0xc001, 7, 0x42);
+    pack_gmcapi_620(f.page(0), &hdr, &[]).unwrap();
+    assert_eq!(f.wait_init(1, 7), Err(NvStatus(0x9e)));
+    assert!(!unsafe { (*f.session).ready });
+}
+
+#[test]
+fn init_never_decodes_a_truncated_reply_as_success() {
+    let mut f = Fixture::new();
+    let hdr = GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 8, 7, 0);
+    pack_gmcapi_620(f.page(0), &hdr, &[]).unwrap();
+    assert!(f.wait_init(1, 7).is_err());
+    assert!(!unsafe { (*f.session).ready });
+}
+
+impl Fixture {
+    fn inject_legacy_event(&mut self, slot: u32, function: u32, result: u32) {
+        // A valid older protocol stream targeting a word in the fake BAR.
+        let words = [4u32, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x200, 0x1234_5678];
+        let payload = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<std::vec::Vec<_>>();
+        let mut rpc = RpcHeader::request(function, payload.len() as u32, 37, 0);
+        rpc.rpc_result = result;
+        pack_message_620(
+            self.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &payload,
+            false,
+            None,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn init_unmatched_legacy_event_failure_is_diagnostic() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::GSP_INIT_DONE, 0x1d);
+    f.inject_init(1, 9, 0x42, &[]);
+    assert_eq!(f.wait_init(2, 9), Err(NvStatus(0x42)));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 2);
+}
+
+#[test]
+fn init_r620_does_not_run_the_older_cpu_sequencer() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::GSP_RUN_CPU_SEQUENCER, 0);
+    f.inject_init(1, 9, 0x42, &[]);
+    assert_eq!(f.wait_init(2, 9), Err(NvStatus(0x42)));
+    assert_eq!(f.bar.read32(0x200), 0);
+}
+
+#[test]
+fn init_r620_rpc_waits_also_leave_legacy_cpu_events_inert() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::GSP_RUN_CPU_SEQUENCER, 0);
+    let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, 0, 0, 0);
+    rpc.rpc_result = 0;
+    pack_message_620(f.page(1), NVDM_TYPE_RM_RPC, &rpc, &[], false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    assert_eq!(
+        s.send_live_rpc(&mut f.bar, func::GSP_RM_CONTROL, &mut [], 5000),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(f.bar.read32(0x200), 0);
+}
+
+#[test]
+fn r620_init_error_keeps_ordered_external_effects_and_pinned_dma() {
+    let mut f = Fixture::new();
+    let stream = [
+        0x300b_0000_0000_0210_u64,
+        0x1807_0000_0000_0210,
+        0x0000_0001_2000_1050,
+        0x0000_0001_0000_0042,
+        0x0000_0abc_0000_0ff0,
+        0x0000_0000_6000_0001,
+        0x2e0d_0000_0000_0210,
+    ]
+    .into_iter()
+    .flat_map(u64::to_le_bytes)
+    .collect::<std::vec::Vec<_>>();
+    f.inject_init(0, 4, 0, &stream);
+    let s = unsafe { &mut *f.session };
+    s.ucodes_radix3_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    assert!(s.ucodes_radix3_dma.is_some());
+    assert_eq!(f.wait_init(1, 4), Err(NvStatus(0x24)));
+    let s = unsafe { &*f.session };
+    assert!(!s.ready);
+    assert!(s.ucodes_radix3_dma.is_some());
+    assert_eq!(s.sizing_unit, 0x0000_0001_0000_0042);
+    assert_eq!(s.interfaces.version(), 0x1807_0000);
+    assert_eq!(s.interfaces.secondary(0xa0), Some(0x1807));
+    assert_eq!(s.config.info().internal_client, 0xabc);
+    assert_eq!(s.static_info.internal_client, 0);
+}
+
+#[test]
+fn r620_init_success_replaces_stale_config_and_retires_dma() {
+    let mut f = Fixture::new();
+    f.inject_init(
+        0,
+        u32::MAX as u64,
+        0,
+        &0x0123_4567_0000_0ff2u64.to_le_bytes(),
+    );
+    let s = unsafe { &mut *f.session };
+    s.config
+        .decode(&0x0100_0000_0000_0ff0u64.to_le_bytes(), |_| {})
+        .unwrap();
+    s.static_info = s.config.info();
+    s.ucodes_radix3_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    assert!(s.ucodes_radix3_dma.is_some());
+    s.wait_for_init(&mut f.bar, u32::MAX, 0)
+        .expect_err("queue is empty");
+    assert!(!s.ready);
+    assert!(s.ucodes_radix3_dma.is_some());
+    assert_eq!(f.wait_init(1, u32::MAX), Ok(()));
+    let s = unsafe { &*f.session };
+    assert_eq!(s.internal_subdevice, 0x0123_4567);
+    assert_eq!(s.static_info.internal_client, 0);
+    assert!(s.ucodes_radix3_dma.is_none());
+    assert!(s.ready);
+    assert_eq!(s.phase, BootPhase::Ready);
+}
+
+#[test]
+fn r620_init_completion_precedes_sampled_timeout() {
+    let mut f = Fixture::new();
+    f.inject_init(0, 5, 0x42, &[]);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.wait_for_init(&mut f.bar, 5, 0), Err(NvStatus(0x42)));
+}

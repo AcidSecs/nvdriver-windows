@@ -13,14 +13,17 @@ pub const DXGKDDI_INTERFACE_VERSION_WDDM2_0: u32 = 0x5023;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_4: u32 = 0x9006;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_5: u32 = 0xA00B;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_6: u32 = 0xB004;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM2_7: u32 = 0xB004;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM3_0: u32 = 0xE003;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM3_1: u32 = 0xF003;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM3_2: u32 = 0x10004;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM3_3: u32 = 0x11007;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_7: u32 = 0xC004;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_8: u32 = 0xD001;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_9: u32 = 0xE003;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM3_0: u32 = 0xF003;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM3_1: u32 = 0x10004;
+/// 26100 DDI revision chosen by 621.01 at 1461e2570 and 1461e6ac1.
+/// The 28000 revision 11008h is also accepted by 1400e257c.
+pub const DXGKDDI_INTERFACE_VERSION_WDDM3_2: u32 = 0x11007;
 
-/// Exact `sizeof(DRIVER_INITIALIZATION_DATA)` zeroed and passed by `621.47` `nvlddmkm.sys`.
-pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3: usize = 0x608;
+/// Size of the 621.01 DRIVER_INITIALIZATION_DATA registration buffer.
+pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2: usize = 0x608;
 
 /// Internal IOCTLs sent to `\Device\DxgKrnl` by `displib!DxgkInitialize` (`0x1400e285c`/`0x1400e2c5e`)
 /// to retrieve the 8-byte `pfnDxgkInitialize` kernel function pointer.
@@ -1327,13 +1330,50 @@ mod tests {
     use core::mem::{align_of, offset_of, size_of};
 
     #[test]
+    fn registration_versions_match_the_26100_header_and_r620_dispatcher() {
+        assert_eq!(
+            [
+                DXGKDDI_INTERFACE_VERSION_WDDM2_0,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_4,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_5,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_6,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_7,
+                DXGKDDI_INTERFACE_VERSION_WDDM3_0,
+                DXGKDDI_INTERFACE_VERSION_WDDM3_1,
+                DXGKDDI_INTERFACE_VERSION_WDDM3_2
+            ],
+            [0x5023, 0x9006, 0xa00b, 0xb004, 0xc004, 0xf003, 0x10004, 0x11007]
+        );
+        assert_eq!(
+            [
+                DXGKDDI_INTERFACE_VERSION_WDDM2_8,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_9
+            ],
+            [0xd001, 0xe003]
+        );
+        for v in [
+            0xc004,
+            0xd001,
+            0xe003,
+            0xf003,
+            0x10004,
+            0x11007,
+            0x11008,
+            u32::MAX,
+        ] {
+            assert!(is_supported_dxgk_interface_version(v));
+        }
+        for v in [0xb001, 0xc003, 0x10003, 0x11006] {
+            assert!(!is_supported_dxgk_interface_version(v));
+        }
+    }
+
+    #[test]
     fn wddm_and_rea_escape_layouts() {
         assert!(is_supported_dxgk_interface_version(
             DXGKDDI_INTERFACE_VERSION_WDDM3_2
         ));
-        assert!(is_supported_dxgk_interface_version(
-            DXGKDDI_INTERFACE_VERSION_WDDM3_3
-        ));
+        assert!(is_supported_dxgk_interface_version(0x11008));
         assert!(!is_supported_dxgk_interface_version(0x10002)); // pre-REA wrong guess
 
         assert_eq!(size_of::<PciResourceBar>(), 24);

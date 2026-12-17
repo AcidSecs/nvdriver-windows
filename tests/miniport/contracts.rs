@@ -356,6 +356,7 @@ fn preemption_and_timeout_no_adapter_skip_dispatch() {
 #[test]
 fn missing_allocation_private_data_cannot_publish_an_opening() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut device = WddmDeviceWrapper {
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
@@ -380,6 +381,7 @@ fn missing_allocation_private_data_cannot_publish_an_opening() {
 #[test]
 fn open_allocation_rejects_a_bad_second_item_and_out_of_range_subresource() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut device = WddmDeviceWrapper {
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
@@ -991,6 +993,7 @@ fn successful_allocations_own_separate_usage_hints() {
 #[test]
 fn allocation_batch_failure_releases_prefix_after_serialization() {
     with_adapter(|ctx| {
+        ctx.access.bind();
         let mut a = private_allocation([1; 3]);
         let mut b = private_allocation([2; 3]);
         b[6] = 0;
@@ -1162,6 +1165,7 @@ fn recovery_counts_distinct_adapters_and_engines_without_consuming_them() {
     };
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let p = from_mut(ctx).cast();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
@@ -1204,6 +1208,7 @@ fn collect_debug_info_rejects_absent_outer_arguments() {
 fn engine_reset_orders_physical_node_and_irql_and_preserves_rejected_outputs() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let p = from_mut(ctx).cast();
         let nodes = nv_win_core::wddm_state::SCHEDULER_NODES;
         for (node, engine, irql, status) in [
@@ -2237,6 +2242,7 @@ fn reset_rejects_an_accepted_but_unissued_paging_record() {
     // before the mapped-progress and group recovery phases.
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
         ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
@@ -2273,6 +2279,7 @@ fn reset_rejects_an_accepted_but_unissued_paging_record() {
 fn reset_preserves_device_observations(engine: bool) {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
         ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
@@ -2336,6 +2343,7 @@ fn adapter_reset_does_not_produce_gpu_completion() {
 fn synchronized_engine_reset_does_not_consume_work_on_sync_failure() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
         trace.fail_sync = true;
@@ -2354,6 +2362,7 @@ fn synchronized_engine_reset_does_not_consume_work_on_sync_failure() {
 fn idle_engine_reset_acknowledges_without_interrupt_even_without_a_channel() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
         ctx.lanes[0].preemption.request(17);
@@ -2374,6 +2383,7 @@ fn idle_engine_reset_acknowledges_without_interrupt_even_without_a_channel() {
 fn admitted_paging_has_a_private_snapshot_without_a_false_issue_timestamp() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
         let mut c = context(ctx);
         c.policy.class = 0;
@@ -2402,6 +2412,7 @@ fn admitted_paging_has_a_private_snapshot_without_a_false_issue_timestamp() {
 fn missing_hw_reset_provider_never_reports_success() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let mut arg = [0u32, 0, 0x5555];
         assert_eq!(
             unsafe { dxgk_ddi_reset_hw_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) },
@@ -2479,6 +2490,7 @@ fn engine_status_preserves_reserved_bits_and_uses_the_oldest_pending_issue() {
 fn reset_with_queued_work(whole_adapter: bool) {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
         ctx.preemption_caps.bits |= 1 << 0x2d;
@@ -2553,6 +2565,7 @@ fn adapter_clean_up_discards_deferred_work_and_acknowledges_preemption() {
 fn active_dma_requires_recovery_before_cleanup() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
         let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 3, 7, true);
@@ -2574,6 +2587,7 @@ fn active_dma_requires_recovery_before_cleanup() {
 fn adapter_requires_a_matching_release_from_each_sibling() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
         assert!(!ctx.hw_exec.is_null());
         let mut value = 8u64;
@@ -2609,6 +2623,7 @@ fn adapter_requires_a_matching_release_from_each_sibling() {
 fn failed_hardware_recovery_pins_the_aborted_record() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
         let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 8, 11, true);
@@ -2627,5 +2642,462 @@ fn failed_hardware_recovery_pins_the_aborted_record() {
         assert!(ctx.tracking[0].unresolved_dma());
         assert_eq!(ctx.tracking[0].outstanding(), 1);
         assert!(trace.packets.is_empty());
+    });
+}
+
+#[test]
+fn publication_null_device_is_distinct_from_null_process() {
+    let mut device: DxgkArgCreateDevice = unsafe { core::mem::zeroed() };
+    let mut process: DxgkArgCreateProcess = unsafe { core::mem::zeroed() };
+    device.h_device = 0x1234usize as Pvoid;
+    process.h_kmd_process = 0x4567usize as Pvoid;
+    assert_eq!(
+        unsafe { dxgk_ddi_create_process(null_mut(), &mut process) },
+        NtStatus::INVALID_PARAMETER.raw()
+    );
+    assert_eq!(process.h_kmd_process as usize, 0x4567);
+    assert_eq!(
+        unsafe { dxgk_ddi_create_device(null_mut(), &mut device) },
+        NtStatus::NO_MEMORY.raw()
+    );
+    assert_eq!(device.h_device as usize, 0x1234);
+}
+
+#[test]
+fn publication_unavailable_device_preserves_input_owner() {
+    with_adapter(|ctx| {
+        let mut device: DxgkArgCreateDevice = unsafe { core::mem::zeroed() };
+        let mut owner = WddmProcessWrapper {
+            adapter: ctx,
+            handle: 0x874,
+        };
+        device.h_device = 0x1234usize as Pvoid;
+        device.h_kmd_process = from_mut(&mut owner).cast();
+        let original = device.h_kmd_process;
+        let result = unsafe { dxgk_ddi_create_device(from_mut(ctx).cast(), &mut device) };
+        assert_eq!(
+            (result, device.h_device, device.h_kmd_process),
+            (NtStatus::NO_MEMORY.raw(), null_mut(), original)
+        );
+    });
+}
+
+#[test]
+fn publication_unavailable_process_clears_only_the_output() {
+    with_adapter(|ctx| {
+        let mut process: DxgkArgCreateProcess = unsafe { core::mem::zeroed() };
+        process.h_dxgk_process = 0x1234usize as Pvoid;
+        process.h_kmd_process = 0x4567usize as Pvoid;
+        process.flags = 4;
+        let adapter = from_mut(ctx).cast();
+        let result = unsafe { dxgk_ddi_create_process(adapter, &mut process) };
+        let actual = (
+            result,
+            process.h_dxgk_process as usize,
+            process.h_kmd_process.is_null(),
+            process.flags,
+        );
+        if result == 0 {
+            unsafe { dxgk_ddi_destroy_process(adapter, process.h_kmd_process) };
+        }
+        assert_eq!(actual, (NtStatus::NO_MEMORY.raw(), 0x1234, true, 4));
+    });
+}
+
+#[test]
+fn publication_null_device_release() {
+    assert_eq!(
+        unsafe { dxgk_ddi_destroy_device(null_mut()) },
+        NtStatus::SUCCESS.raw()
+    );
+}
+
+#[test]
+fn publication_allocation_rejects_before_batch_validation() {
+    with_adapter(|ctx| {
+        let mut a: DxgkArgCreateAllocation = unsafe { core::mem::zeroed() };
+        a.h_resource = 0x6789usize as Pvoid;
+        let status =
+            unsafe { dxgk_ddi_create_allocation(from_mut(ctx).cast(), from_mut(&mut a).cast()) };
+        assert_eq!(
+            (status, a.h_resource),
+            (NtStatus::NO_MEMORY.raw(), null_mut())
+        );
+    });
+}
+
+#[test]
+fn publication_allocation_distinguishes_pool_and_adapter_failures() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let mut private = private_allocation([1; 3]);
+        let mut info = from_private(&mut private);
+        let mut a: DxgkArgCreateAllocation = unsafe { core::mem::zeroed() };
+        a.h_resource = 0x6789usize as Pvoid;
+        a.num_allocations = 1;
+        a.p_allocation_info = &mut info;
+        crate::host::fail_next_allocation();
+        let status =
+            unsafe { dxgk_ddi_create_allocation(from_mut(ctx).cast(), from_mut(&mut a).cast()) };
+        assert_eq!(
+            (status, a.h_resource as usize),
+            (NtStatus::NO_MEMORY.raw(), 0x6789)
+        );
+        ctx.access.unbind();
+        let status =
+            unsafe { dxgk_ddi_create_allocation(from_mut(ctx).cast(), from_mut(&mut a).cast()) };
+        assert_eq!(
+            (status, a.h_resource as usize),
+            (NtStatus::NO_MEMORY.raw(), 0)
+        );
+    });
+}
+
+#[test]
+fn publication_allocation_owns_storage_independent_of_the_model_table() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let desc = WddmAllocationDesc {
+            device_handle: 0,
+            size: 4096,
+            alignment: 4096,
+            prefer_vram: false,
+            width: 1,
+            height: 1,
+            pitch: 4,
+            format: 0,
+        };
+        for _ in 0..nv_win_core::wddm_state::MAX_WDDM_ALLOCATIONS {
+            ctx.wddm_state.create_allocation(&desc).unwrap();
+        }
+        for flags in [0, 1] {
+            for resource in [0, 0x6789usize] {
+                let mut private = private_allocation([1; 3]);
+                let mut info = from_private(&mut private);
+                let mut a: DxgkArgCreateAllocation = unsafe { core::mem::zeroed() };
+                a.h_resource = resource as Pvoid;
+                a.num_allocations = 1;
+                a.p_allocation_info = &mut info;
+                a.flags = flags;
+                let adapter = from_mut(ctx).cast();
+                assert_eq!(
+                    unsafe { dxgk_ddi_create_allocation(adapter, from_mut(&mut a).cast()) },
+                    0
+                );
+                assert!(!info.h_allocation.is_null());
+                let mut destroy: DxgkArgDestroyAllocation = unsafe { core::mem::zeroed() };
+                destroy.num_allocations = 1;
+                destroy.p_allocation_list = &info.h_allocation;
+                destroy.h_resource = a.h_resource;
+                assert_eq!(
+                    unsafe { dxgk_ddi_destroy_allocation(adapter, from_mut(&mut destroy).cast()) },
+                    0
+                );
+                assert_eq!(a.h_resource as usize, resource);
+            }
+        }
+    });
+}
+
+#[test]
+fn publication_null_allocation_teardown() {
+    assert_eq!(
+        unsafe { dxgk_ddi_destroy_allocation(null_mut(), null_mut()) },
+        0
+    );
+}
+
+#[derive(Default)]
+struct RangeProbe {
+    requests: std::vec::Vec<Reservation>,
+    statuses: std::vec::Vec<i32>,
+    nested_release: Option<(*mut WddmAdapterContext, Pvoid)>,
+    released: Option<i32>,
+}
+
+unsafe extern "system" fn reserve_probe(device: Handle, request: *mut Reservation) -> i32 {
+    let probe = unsafe { &mut *device.cast::<RangeProbe>() };
+    let r = unsafe { &mut *request };
+    let status = probe
+        .statuses
+        .get(probe.requests.len())
+        .copied()
+        .unwrap_or(0);
+    probe.requests.push(*r);
+    if let Some((adapter, h)) = probe.nested_release.take() {
+        probe.released = Some(unsafe { dxgk_ddi_destroy_process(adapter.cast(), h) });
+    }
+    r.start = r.base + 0x2000_0000;
+    r.flags |= 0x400;
+    status
+}
+
+fn publication_fixture(ctx: &mut WddmAdapterContext, probe: &mut RangeProbe) -> Pvoid {
+    ctx.access.bind();
+    ctx.dxgk_interface.device_handle = from_mut(probe).cast();
+    ctx.reserve_range = Some(reserve_probe);
+    ctx.reservation_extra = 0x2000_0000;
+    from_mut(ctx).cast()
+}
+
+fn create_owner(adapter: Pvoid, os: usize, flags: u32) -> Result<Pvoid, i32> {
+    let mut arg: DxgkArgCreateProcess = unsafe { core::mem::zeroed() };
+    arg.h_kmd_process = 0x321usize as Pvoid;
+    arg.h_dxgk_process = os as Pvoid;
+    arg.flags = flags;
+    let result = unsafe { dxgk_ddi_create_process(adapter, &mut arg) };
+    assert_eq!(arg.h_dxgk_process as usize, os);
+    assert_eq!(arg.flags, flags);
+    if result == 0 {
+        assert!(!arg.h_kmd_process.is_null());
+        Ok(arg.h_kmd_process)
+    } else {
+        assert!(arg.h_kmd_process.is_null());
+        Err(result)
+    }
+}
+
+fn create_owner_device(adapter: Pvoid, owner: Pvoid, flags: u32) -> Result<Pvoid, i32> {
+    let mut arg: DxgkArgCreateDevice = unsafe { core::mem::zeroed() };
+    arg.h_device = 0xb54usize as Pvoid;
+    arg.h_kmd_process = owner;
+    arg.flags = flags;
+    let result = unsafe { dxgk_ddi_create_device(adapter, &mut arg) };
+    if result == 0 {
+        assert_eq!(arg.h_kmd_process, owner);
+        assert!(!arg.h_device.is_null());
+        Ok(arg.h_device)
+    } else {
+        assert!(arg.h_device.is_null() && arg.h_kmd_process.is_null());
+        Err(result)
+    }
+}
+
+#[test]
+fn publication_interface_tail_needs_both_version_and_extent() {
+    let mut v: DxgkInterfaceV2 = unsafe { core::mem::zeroed() };
+    v.reserve = Some(reserve_probe);
+    for (version, size, available) in [
+        (0x5022, 0x120, false),
+        (0x5023, 0x11f, false),
+        (0x5023, 0x120, true),
+        (0xb004, 0x170, true),
+    ] {
+        v.prefix.version = version;
+        v.prefix.size = size;
+        let result = unsafe { DxgkInterface::reserve_callback(from_mut(&mut v).cast()) };
+        assert_eq!(result.is_some(), available);
+    }
+    let short = DxgkInterface::empty();
+    assert!(unsafe { DxgkInterface::reserve_callback(&short) }.is_none());
+}
+
+#[test]
+fn publication_reservations_and_failures_preserve_the_ddi_contract() {
+    with_adapter(|ctx| {
+        let mut probe = RangeProbe::default();
+        let a = publication_fixture(ctx, &mut probe);
+        assert_eq!(
+            create_owner(a, 42, 4),
+            Err(NtStatus::INVALID_PARAMETER.raw())
+        );
+        crate::host::fail_next_allocation();
+        assert_eq!(create_owner(a, 42, 0), Err(NtStatus::NO_MEMORY.raw()));
+        assert!(probe.requests.is_empty());
+        probe.statuses = std::vec![1, 0];
+        let p = create_owner(a, 42, 0).unwrap();
+        assert_eq!(probe.requests.len(), 2);
+        let r = &probe.requests;
+        assert_eq!(
+            (r[0].process, r[0].size, r[0].base, r[0].flags),
+            (42, 0xe0000000, 0x20000000, 1)
+        );
+        assert_eq!(
+            (r[1].process, r[1].size, r[1].base, r[1].flags),
+            (42, 0x120000000, 0x100000000, 0x400)
+        );
+        assert!(r.iter().all(|x| x.alignment == 0x20000000 && x.start == 0));
+        let handle = ctx.wddm_state.process_owner(p as usize).unwrap();
+        let ranges = ctx.wddm_state.process_ranges(handle).unwrap();
+        assert_eq!(
+            (ranges.user.start, ranges.private.start),
+            (0x4000_0000, 0x1_2000_0000)
+        );
+        crate::host::fail_next_allocation();
+        assert_eq!(create_owner_device(a, p, 1), Err(NtStatus::NO_MEMORY.raw()));
+        assert_eq!(ctx.wddm_state.system_device(), None);
+        assert_eq!(unsafe { dxgk_ddi_destroy_process(a, p) }, 0);
+        assert_eq!(ctx.wddm_state.process_owner(p as usize), None);
+        for statuses in [std::vec![-1], std::vec![0, -1], std::vec![0, 1]] {
+            probe.requests.clear();
+            probe.statuses = statuses;
+            for _ in 0..70 {
+                probe.requests.clear();
+                assert_eq!(create_owner(a, 42, 0), Err(NtStatus::NO_MEMORY.raw()));
+                assert_eq!(probe.requests.len(), probe.statuses.len());
+            }
+        }
+        ctx.reserve_range = None;
+        assert_eq!(create_owner(a, 7, 0), Err(NtStatus::NO_MEMORY.raw()));
+        let worker = create_owner(a, 7, 8).unwrap();
+        assert_eq!(unsafe { dxgk_ddi_destroy_process(a, worker) }, 0);
+        assert_eq!(
+            unsafe { dxgk_ddi_destroy_process(a, 0x1234_deadcafeusize as Pvoid) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+    });
+}
+
+#[test]
+fn publication_system_reuse_and_last_device_invalidation_are_independent() {
+    with_adapter(|ctx| {
+        let mut probe = RangeProbe::default();
+        let a = publication_fixture(ctx, &mut probe);
+        let p = create_owner(a, 10, 1).unwrap();
+        let second = create_owner(a, 20, 1).unwrap();
+        assert_eq!(p, second);
+        assert_eq!(unsafe { dxgk_ddi_destroy_process(a, second) }, 0);
+        let third = create_owner(a, 30, 1).unwrap();
+        assert_eq!(third, p);
+        assert_eq!(
+            probe
+                .requests
+                .iter()
+                .map(|r| r.process)
+                .collect::<std::vec::Vec<_>>(),
+            [10, 10, 20]
+        );
+        assert!(probe
+            .requests
+            .iter()
+            .all(|r| (r.base, r.size, r.flags) == (0x20000000, 0x40000000, 0)));
+        let d1 = create_owner_device(a, p, 1).unwrap();
+        let d2 = create_owner_device(a, p, 0).unwrap();
+        let id = unsafe { (*d1.cast::<WddmDeviceWrapper>()).handle };
+        assert_eq!(ctx.wddm_state.system_device(), Some(id));
+        assert_eq!(
+            ctx.wddm_state.device_owner(id),
+            ctx.wddm_state.process_owner(p as usize)
+        );
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d1) }, 0);
+        assert_eq!(ctx.wddm_state.system_device(), None);
+        let fourth = create_owner(a, 40, 1).unwrap();
+        assert_eq!(fourth, p);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d2) }, 0);
+        let other = create_owner(a, 50, 1).unwrap();
+        assert_ne!(other, p);
+        for token in [p, third, fourth] {
+            assert_eq!(unsafe { dxgk_ddi_destroy_process(a, token) }, 0);
+        }
+        assert!(ctx.wddm_state.process_owner(p as usize).is_none());
+        let also_other = create_owner(a, 60, 1).unwrap();
+        assert_eq!(also_other, other);
+        ctx.access.unbind();
+        for token in [other, also_other] {
+            assert_eq!(unsafe { dxgk_ddi_destroy_process(a, token) }, 0);
+        }
+    });
+}
+
+#[test]
+fn publication_process_release_detaches_existing_devices_and_rejects_stale_tokens() {
+    with_adapter(|ctx| {
+        let mut probe = RangeProbe::default();
+        let a = publication_fixture(ctx, &mut probe);
+        let p = create_owner(a, 10, 1).unwrap();
+        let d = create_owner_device(a, p, 1).unwrap();
+        let id = unsafe { (*d.cast::<WddmDeviceWrapper>()).handle };
+        assert_eq!(unsafe { dxgk_ddi_destroy_process(a, p) }, 0);
+        assert_eq!(ctx.wddm_state.device_owner(id), None);
+        assert_eq!(create_owner_device(a, p, 0), Err(NtStatus::NO_MEMORY.raw()));
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert_eq!(
+            unsafe { dxgk_ddi_destroy_process(a, p) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+    });
+}
+
+#[test]
+fn publication_pending_reservation_keeps_cached_storage_alive_across_reentry() {
+    with_adapter(|ctx| {
+        let mut probe = RangeProbe::default();
+        let a = publication_fixture(ctx, &mut probe);
+        for outcome in [0, -1] {
+            probe.requests.clear();
+            probe.statuses = std::vec![0, outcome];
+            let p = create_owner(a, 75, 1).unwrap();
+            probe.nested_release = Some((a.cast(), p));
+            let next = create_owner(a, 76, 1);
+            assert_eq!(probe.released.take(), Some(0));
+            if outcome == 0 {
+                assert_eq!(next, Ok(p));
+                assert_eq!(unsafe { dxgk_ddi_destroy_process(a, p) }, 0);
+            } else {
+                assert_eq!(next, Err(NtStatus::NO_MEMORY.raw()));
+            }
+            assert!(ctx.wddm_state.process_owner(p as usize).is_none());
+        }
+    });
+}
+
+#[test]
+fn publication_recovery_latch_is_consumed_only_by_eligible_operations() {
+    with_adapter(|ctx| {
+        let a = from_mut(ctx).cast();
+        let mut q: DxgkArgCreateDevice = unsafe { core::mem::zeroed() };
+        for phase in 0..=4 {
+            for reason in 0..=6 {
+                ctx.access = Access::new(true, phase, reason, u32::MAX);
+                assert_eq!(check_engine_reset(ctx, 0, 1), Err(NtStatus::NOT_SUPPORTED));
+                assert_eq!(ctx.access.latch(), u32::MAX);
+                let blocked = phase != 0 && matches!(reason, 2 | 3);
+                assert_eq!(
+                    check_engine_reset(ctx, 99, 0),
+                    Err(if blocked {
+                        NtStatus::NOT_SUPPORTED
+                    } else {
+                        NtStatus::INVALID_PARAMETER
+                    })
+                );
+                assert_eq!(ctx.access.latch(), if blocked { u32::MAX } else { 0 });
+            }
+            ctx.access = Access::new(true, phase, 0, 1);
+            assert_eq!(check_engine_reset(ctx, 0, 0), Err(NtStatus::NOT_SUPPORTED));
+            let d = create_owner_device(a, null_mut(), 0).unwrap();
+            assert_eq!(ctx.access.latch(), 1);
+            assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+            ctx.access = Access::new(false, phase, 0, u32::MAX);
+            assert_eq!(
+                unsafe { dxgk_ddi_create_device(a, &mut q) },
+                NtStatus::NO_MEMORY.raw()
+            );
+            assert_eq!(ctx.access.latch(), if phase == 0 { u32::MAX } else { 0 });
+        }
+    });
+}
+
+#[test]
+fn publication_open_rejection_clears_only_the_first_output_before_validation() {
+    with_adapter(|ctx| {
+        let mut device = WddmDeviceWrapper {
+            adapter: ctx,
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        let mut args: DxgkArgOpenAllocation = unsafe { core::mem::zeroed() };
+        let mut items: [DxgkOpenAllocationInfo; 2] = unsafe { core::mem::zeroed() };
+        args.num_allocations = 2;
+        args.p_open_allocation = items.as_mut_ptr();
+        for access in [Access::default(), Access::new(true, 2, 0, 1)] {
+            ctx.access = access;
+            items[0].h_device_specific_allocation = 0xabcusize as Pvoid;
+            items[1].h_device_specific_allocation = 0xdefusize as Pvoid;
+            let status = unsafe {
+                dxgk_ddi_open_allocation(from_mut(&mut device).cast(), from_mut(&mut args).cast())
+            };
+            assert_eq!(status, NtStatus::NO_MEMORY.raw());
+            assert!(items[0].h_device_specific_allocation.is_null());
+            assert_eq!(items[1].h_device_specific_allocation as usize, 0xdef);
+        }
     });
 }
