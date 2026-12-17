@@ -26,6 +26,7 @@ fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
                     (&raw mut (*p).display).write(DisplayEngine::new());
                     storage.assume_init()
                 };
+                unsafe { ctx.dispatch_mutex.init() };
                 f(&mut ctx);
             })
             .unwrap()
@@ -169,8 +170,11 @@ fn non_vsync_does_not_alias_the_vsync_mask() {
 
 fn context(ctx: &mut WddmAdapterContext) -> WddmContextWrapper {
     WddmContextWrapper {
-        class: 1,
-        primary_flags: 4,
+        policy: nv_win_core::wddm_state::context::Policy {
+            class: 1,
+            primary_flags: 4,
+            limit_ms: 2000,
+        },
         adapter: from_mut(ctx),
         handle: 0xc0000001,
         node_ordinal: 0,
@@ -1159,6 +1163,8 @@ fn recovery_counts_distinct_adapters_and_engines_without_consuming_them() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
         let p = from_mut(ctx).cast();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
         let mut args = [1u32, 0, 0xabab];
         assert_eq!(
             unsafe { dxgk_ddi_reset_engine(p, args.as_mut_ptr().cast()) },
@@ -1168,7 +1174,7 @@ fn recovery_counts_distinct_adapters_and_engines_without_consuming_them() {
         assert_eq!(sample(&mut ctx.rm_server, 0), [0, 0, 10, 0]);
         assert_eq!(
             unsafe { dxgk_ddi_reset_hw_engine(p, args.as_mut_ptr().cast()) },
-            0
+            NtStatus::UNSUCCESSFUL.raw()
         );
         assert_eq!(sample(&mut ctx.rm_server, 1), [0, 0, 10, 2]);
         assert_eq!(unsafe { dxgk_ddi_reset_from_timeout(p) }, 0);
@@ -2222,5 +2228,404 @@ fn private_role_and_source_rejections_do_not_publish_or_latch() {
             assert_eq!(data, before);
         }
         assert!(ctx.wddm_state.select_context_cap(dev.handle, true));
+    });
+}
+
+#[test]
+fn reset_rejects_an_accepted_but_unissued_paging_record() {
+    // 140e36ea8 and 140e37613 reject the same outstanding record
+    // before the mapped-progress and group recovery phases.
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        ctx.lanes[16].completed.store(48, Ordering::Release);
+        ctx.lanes[16].submitted.store(48, Ordering::Release);
+        crate::host::set_ticks(12345);
+        assert_eq!(enqueue_paging_fill(ctx, &mut c, &mut private, 49), 0);
+        ctx.lanes[16].preemption.request(6);
+        let mut arg = [2u32, 0, 0xa5a5a5a5];
+        let result =
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) };
+        let result_tuple = (
+            result,
+            arg[2],
+            ctx.lanes[16].completed.load(Ordering::Acquire),
+            ctx.lanes[16].preemption.pending(),
+        );
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(
+            result_tuple,
+            (NtStatus::NOT_SUPPORTED.raw(), 0xa5a5a5a5, 48, Some(6))
+        );
+        assert_eq!(ctx.tracking[16].outstanding(), 1);
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
+        assert!(trace.packets.is_empty());
+    });
+}
+
+fn reset_preserves_device_observations(engine: bool) {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut sem = 48u64;
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.ready = true;
+        ch.node_ordinal = 2;
+        ch.context_handle = 7;
+        ch.sem_cpu_va
+            .store(from_mut(&mut sem) as u64, Ordering::Release);
+        ch.submitted_fence.store(51, Ordering::Release);
+        ch.notified_fence.store(48, Ordering::Release);
+        ctx.lanes[16].completed.store(48, Ordering::Release);
+        ctx.lanes[16].submitted.store(48, Ordering::Release);
+        // Unissued work also exists. No recovery backend in this fixture.
+        for i in 1..=3 {
+            accept_submission(&ctx.lanes[16], &mut ctx.tracking[16], i, 48 + i, 7, true);
+        }
+        let mut arg = [2u32, 0, 0xdeadbeef];
+        if engine {
+            unsafe {
+                dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast());
+            }
+        } else {
+            unsafe {
+                dxgk_ddi_reset_from_timeout(from_mut(ctx).cast());
+            }
+        }
+        let observed = unsafe {
+            (*ctx.hw_exec).channels[0]
+                .notified_fence
+                .load(Ordering::Acquire)
+        };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(
+            (
+                sem,
+                observed,
+                ctx.lanes[16].completed.load(Ordering::Acquire)
+            ),
+            (48, 48, 48)
+        );
+        assert!(trace.packets.is_empty());
+    });
+}
+
+#[test]
+fn engine_reset_does_not_produce_gpu_completion() {
+    reset_preserves_device_observations(true);
+}
+
+#[test]
+fn adapter_reset_does_not_produce_gpu_completion() {
+    reset_preserves_device_observations(false);
+}
+
+#[test]
+fn synchronized_engine_reset_does_not_consume_work_on_sync_failure() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        trace.fail_sync = true;
+        ctx.lanes[0].preemption.request(14);
+        let mut args = [0u32, 0, 0xabcd];
+        let status =
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), args.as_mut_ptr().cast()) };
+        assert_eq!(status, NtStatus::UNSUCCESSFUL.raw());
+        assert_eq!(args[2], 0xabcd);
+        assert_eq!(ctx.lanes[0].preemption.pending(), Some(14));
+        assert!(trace.packets.is_empty());
+    });
+}
+
+#[test]
+fn idle_engine_reset_acknowledges_without_interrupt_even_without_a_channel() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.lanes[0].preemption.request(17);
+        ctx.lanes[8].preemption.request(11);
+        let mut arg = [0u32, 0, 0xabcd];
+        let status =
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) };
+        assert_eq!((status, arg[2]), (0, 0));
+        assert_eq!(ctx.lanes[0].preemption.pending(), None);
+        assert_eq!(ctx.lanes[0].preemption.acknowledged(), 17);
+        assert_eq!(ctx.lanes[8].preemption.pending(), Some(11));
+        assert!(trace.packets.is_empty());
+        assert_eq!(trace.dpcs, 0);
+    });
+}
+
+#[test]
+fn admitted_paging_has_a_private_snapshot_without_a_false_issue_timestamp() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        let mut c = context(ctx);
+        c.policy.class = 0;
+        c.node_ordinal = 2;
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        crate::host::set_ticks(12345);
+        assert_eq!(enqueue_paging_fill(ctx, &mut c, &mut private, 49), 0);
+        let snapshot = *ctx.tracking[16].front().unwrap();
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!((snapshot.sequence, snapshot.fence), (1, 49));
+        assert_eq!((snapshot.enqueue_ticks, snapshot.issue_ticks), (12345, 0));
+        assert_eq!(
+            (
+                snapshot.private_kind,
+                snapshot.context_mode,
+                snapshot.channel_flags
+            ),
+            (0, 0, 4)
+        );
+        assert!(!snapshot.issued);
+    });
+}
+
+#[test]
+fn missing_hw_reset_provider_never_reports_success() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let mut arg = [0u32, 0, 0x5555];
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_hw_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(arg[2], 0x5555);
+    });
+}
+
+#[test]
+fn dependent_mask_contains_the_entire_affected_graphics_group() {
+    with_adapter(|ctx| {
+        for (node, expected) in [(0, 0x19), (1, 2), (2, 4), (3, 0x19), (4, 0x19)] {
+            for engine in [0, 1, 0xffff_ffff] {
+                let mut args = QueryDependentEngineGroup {
+                    node_ordinal: node,
+                    engine_ordinal: engine,
+                    dependent_node_ordinal_mask: u64::MAX,
+                };
+                assert_eq!(
+                    unsafe {
+                        dxgk_ddi_query_dependent_engine_group(
+                            from_mut(ctx).cast(),
+                            from_mut(&mut args).cast(),
+                        )
+                    },
+                    0
+                );
+                assert_eq!(
+                    (
+                        args.node_ordinal,
+                        args.engine_ordinal,
+                        args.dependent_node_ordinal_mask
+                    ),
+                    (node, engine, expected)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn engine_status_preserves_reserved_bits_and_uses_the_oldest_pending_issue() {
+    with_adapter(|ctx| {
+        let lane = gp_lane(2, 0).unwrap();
+        let ticket = accept_submission(&ctx.lanes[lane], &mut ctx.tracking[lane], 1, 49, 7, true);
+        let r = ctx.tracking[lane].record(ticket).unwrap();
+        r.channel = 0x1234;
+        r.issued = true;
+        r.issue_ticks = 1000;
+        let next = accept_submission(&ctx.lanes[lane], &mut ctx.tracking[lane], 2, 50, 7, true);
+        let r = ctx.tracking[lane].record(next).unwrap();
+        r.channel = 0x1234;
+        r.issued = true;
+        r.issue_ticks = 10_000_000;
+        for (node, ticks, ok) in [
+            (2, 20_000_999, 1),
+            (2, 20_001_000, 0),
+            (2, 30_000_000, 0),
+            (1, 30_000_000, 1),
+        ] {
+            crate::host::set_ticks(ticks);
+            let mut args = [node, 0, 0xa5a5_aaaau32 | (1 - ok)];
+            assert_eq!(
+                unsafe {
+                    dxgk_ddi_query_engine_status(from_mut(ctx).cast(), args.as_mut_ptr().cast())
+                },
+                0
+            );
+            assert_eq!(args, [node, 0, 0xa5a5_aaaa | ok]);
+        }
+    });
+}
+
+fn reset_with_queued_work(whole_adapter: bool) {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.preemption_caps.bits |= 1 << 0x2d;
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut c = context(ctx);
+        c.policy.class = 0;
+        c.node_ordinal = 2;
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        let i = 16;
+        let ticket = accept_submission(&ctx.lanes[i], &mut ctx.tracking[i], 1, 48, 7, true);
+        assert!(ctx.tracking[i].begin_issue(ticket, 7, 4000));
+        assert!(ctx.tracking[i].end_issue(ticket, true));
+        assert_eq!(ctx.tracking[i].retire(|_| false), Some(48));
+        ctx.gp_sequences[i] = 1;
+        ctx.lanes[i].completed.store(48, Ordering::Release);
+        crate::host::set_ticks(12345);
+        assert_eq!(enqueue_paging_fill(ctx, &mut c, &mut private, 49), 0);
+        ctx.lanes[i].preemption.request(6);
+        let mut arg = [2u32, 0, 0xdeadbeef];
+        let status = if whole_adapter {
+            unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) }
+        } else {
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) }
+        };
+        let cursors = ctx.tracking[i].cursors();
+        let record = ctx.tracking[i].front().copied();
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!(status, 0);
+        assert_eq!(ctx.lanes[i].preemption.pending(), None);
+        assert_eq!(ctx.lanes[i].preemption.acknowledged(), 6);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
+        assert_eq!(
+            ctx.d3d_q_head.load(Ordering::Acquire),
+            u32::from(whole_adapter)
+        );
+        assert_eq!(
+            ctx.lanes[i].queued.load(Ordering::Acquire),
+            u32::from(!whole_adapter)
+        );
+        assert_eq!(
+            (cursors.processed, cursors.submitted, cursors.cleaned),
+            (1 + u32::from(whole_adapter), 2, 2)
+        );
+        assert_eq!((cursors.fence, cursors.issued_fence), (48, 48));
+        if whole_adapter {
+            assert!(record.is_none());
+            assert!(!ctx.lanes[i].tracked.load(Ordering::Acquire));
+        } else {
+            assert_eq!(arg[2], 48);
+            let r = record.unwrap();
+            assert_eq!((r.sequence, r.fence, r.flags, r.issued), (2, 49, 0, false));
+            assert!(ctx.tracking[i].begin_issue(1, 9, 13000));
+        }
+        assert_eq!(ctx.lanes[i].completed.load(Ordering::Acquire), 48);
+        assert!(trace.packets.is_empty());
+    });
+}
+
+#[test]
+fn engine_equal_fences_do_not_cancel_the_deferred_record() {
+    reset_with_queued_work(false)
+}
+
+#[test]
+fn adapter_clean_up_discards_deferred_work_and_acknowledges_preemption() {
+    reset_with_queued_work(true)
+}
+
+#[test]
+fn active_dma_requires_recovery_before_cleanup() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 3, 7, true);
+        assert!(ctx.tracking[0].begin_issue(ticket, 7, 10));
+        assert!(ctx.tracking[0].end_issue(ticket, false));
+        let mut arg = [0u32, 0, 0xabc];
+        let engine =
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) };
+        let whole = unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) };
+        assert_ne!(engine, 0);
+        assert_ne!(whole, 0);
+        assert!(ctx.tracking[0].unresolved_dma());
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);
+        assert!(trace.packets.is_empty());
+    })
+}
+
+#[test]
+fn adapter_requires_a_matching_release_from_each_sibling() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut value = 8u64;
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.ready = true;
+        ch.submitted_fence.store(10, Ordering::Release);
+        ch.notified_fence.store(10, Ordering::Release);
+        let sibling = &mut ch.siblings[1];
+        sibling.ready = true;
+        sibling
+            .sem_cpu_va
+            .store(from_mut(&mut value) as u64, Ordering::Release);
+        sibling.submitted_fence.store(9, Ordering::Release);
+        ctx.lanes[8].preemption.request(12);
+        let arg = from_mut(ctx).cast();
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_from_timeout(arg) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(value, 8);
+        assert_eq!(ctx.lanes[8].preemption.pending(), Some(12));
+        unsafe { core::ptr::write_volatile(&mut value, 9) };
+        let result = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        assert_eq!((result, value), (0, 9));
+        assert_eq!(ctx.lanes[8].preemption.acknowledged(), 12);
+    })
+}
+
+#[test]
+fn failed_hardware_recovery_pins_the_aborted_record() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 8, 11, true);
+        {
+            let r = ctx.tracking[0].record(ticket).unwrap();
+            r.channel_flags = 4;
+            r.context_mode = 1;
+        }
+        assert!(ctx.tracking[0].begin_issue(ticket, 12, 120));
+        assert!(ctx.tracking[0].end_issue(ticket, false));
+        let mut args = [0u32, 0, 0xffff];
+        let status =
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), args.as_mut_ptr().cast()) };
+        assert_eq!((status, args[2]), (NtStatus::UNSUCCESSFUL.raw(), 8));
+        assert_eq!(ctx.tracking[0].retire(|_| true), None);
+        assert!(ctx.tracking[0].unresolved_dma());
+        assert_eq!(ctx.tracking[0].outstanding(), 1);
+        assert!(trace.packets.is_empty());
     });
 }

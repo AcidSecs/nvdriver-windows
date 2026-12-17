@@ -432,6 +432,8 @@ unsafe extern "system" {
     pub fn KeGetCurrentIrql() -> Kirql;
     pub fn PsGetCurrentProcessId() -> Handle;
 
+    pub fn KeInitializeMutex(mutex: Pvoid, level: u32);
+    pub fn KeReleaseMutex(mutex: Pvoid, wait: u8) -> i32;
     pub fn KeInitializeEvent(event: *mut KEvent, event_type: u32, state: u8);
     pub fn KeSetEvent(event: *mut KEvent, increment: i32, wait: u8) -> i32;
     pub fn KeWaitForSingleObject(

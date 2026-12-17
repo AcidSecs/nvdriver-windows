@@ -1180,6 +1180,7 @@ impl WddmAllocationEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WddmContextEntry {
+    policy: context::Policy,
     system: bool,
     // Copied under the adapter state lock. Paging must never borrow the
     // live hardware manager or create DMA objects while updating a root.
@@ -1201,6 +1202,11 @@ pub struct WddmContextEntry {
 impl WddmContextEntry {
     const fn empty() -> Self {
         Self {
+            policy: context::Policy {
+                class: 0,
+                primary_flags: 0,
+                limit_ms: 0,
+            },
             system: false,
             gp: GpContext {
                 mode: 0,
@@ -1440,6 +1446,7 @@ impl WddmState {
         let handle = self.next_context_handle;
         self.next_context_handle = self.next_context_handle.wrapping_add(1);
         *slot = WddmContextEntry {
+            policy: context::Policy::default(),
             system: false,
             gp: GpContext::default(),
             root_pa: 0,
@@ -1487,6 +1494,23 @@ impl WddmState {
         };
         self.gp_by_name(from, name)
             .is_some_and(|i| self.contexts[i].node_ordinal == from.node_ordinal)
+    }
+
+    pub fn set_context_policy(&mut self, handle: u32, policy: context::Policy) {
+        if let Some(c) = self
+            .contexts
+            .iter_mut()
+            .find(|c| c.in_use && c.handle == handle)
+        {
+            c.policy = policy;
+        }
+    }
+
+    pub fn context_policy(&self, handle: u32) -> Option<context::Policy> {
+        self.contexts
+            .iter()
+            .find(|c| c.in_use && c.handle == handle)
+            .map(|c| c.policy)
     }
 
     pub fn context_count(&self) -> u32 {

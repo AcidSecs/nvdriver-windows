@@ -8,11 +8,14 @@ const MID_BUFFER: u64 = 1 << 0x2d;
 const ASYNC: u64 = 1 << 0x30;
 const SCG: u64 = 1 << 0x31;
 const COPY: u64 = 1 << 0x32;
+const CONTEXT_TIMEOUT: u64 = 1 << 0x38;
 const CUDA: u64 = 1 << 0x34;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     pub bits: u64,
+    /// Bit 52h of the 96-bit bitmap. Set for architectures from 1b0h.
+    pub architecture_1b0: bool,
     /// Bits 53h and 54h of the 96-bit bitmap.
     pub virtual_mid: bool,
     pub virtual_async: bool,
@@ -55,6 +58,17 @@ impl Capabilities {
         if settings.cuda() && version >= 0x2300 && self.bits & MID_BUFFER != 0 {
             self.bits |= CUDA;
         }
+        // 1418b3712, independent of the mid-buffer and CUDA gates.
+        self.bits |= CONTEXT_TIMEOUT;
+    }
+
+    /// 1418b3724..3742. Like the low bits, this is a set-only update.
+    pub fn update_architecture(&mut self, architecture: u32) {
+        self.architecture_1b0 |= architecture >= 0x1b0;
+    }
+
+    pub fn context_timeout(self) -> bool {
+        self.bits & CONTEXT_TIMEOUT != 0
     }
 
     /// Flags used by the context constructor on the current software
@@ -99,7 +113,7 @@ mod tests {
         let mut c = Capabilities::default();
         assert_eq!(c.worker(), Worker::Sequence);
         c.update(cfg, 0x2600, 3, false, 0);
-        assert_eq!(c.bits, MID_BUFFER | ASYNC | COPY | CUDA);
+        assert_eq!(c.bits, CONTEXT_TIMEOUT | MID_BUFFER | ASYNC | COPY | CUDA);
         assert_eq!(c.worker(), Worker::Fence);
         assert_eq!(c.granularity(None), (100, 100));
         assert_eq!(c.granularity(Some(0x8000)), (100, 100));
@@ -114,13 +128,18 @@ mod tests {
         c.virtual_response(0);
         assert!(!c.virtual_mid && c.virtual_async);
         c.update(cfg, 0x2600, 8, true, 0);
-        assert_eq!(c.bits, 0);
+        assert_eq!(c.bits, CONTEXT_TIMEOUT);
+        c.update_architecture(0x1af);
+        assert!(!c.architecture_1b0);
+        c.update_architecture(0x1b0);
+        c.update_architecture(0);
+        assert!(c.architecture_1b0);
         c.virtual_response(0x4000);
         c.update(cfg, 0x2100, 8, true, 0x80);
-        assert_eq!(c.bits, MID_BUFFER);
+        assert_eq!(c.bits, CONTEXT_TIMEOUT | MID_BUFFER);
         c.update(cfg, 0x2300, 8, false, 0);
-        assert_eq!(c.bits, MID_BUFFER | CUDA);
+        assert_eq!(c.bits, CONTEXT_TIMEOUT | MID_BUFFER | CUDA);
         c.update(cfg, 0x2100, 4, false, 0);
-        assert_eq!(c.bits, MID_BUFFER | CUDA | ASYNC | SCG);
+        assert_eq!(c.bits, CONTEXT_TIMEOUT | MID_BUFFER | CUDA | ASYNC | SCG);
     }
 }

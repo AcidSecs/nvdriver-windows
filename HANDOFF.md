@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Scheduler timing and reset ownership · 2026-12-17 UTC
+
+Based on 9e7a72475910b28c1facd0532d5e8a69671102e1. Host and Windows 89/89 release callbacks. All six Windows gates passed with 952-byte maximum stack. See parity.md §8 for 621.01 replay counts, including 12,816 synchronized worker cases. The new timing, dependency and reset paths preserve observed DMA progress. Rejected resets no longer overwrite device releases. Pending primary or sibling DMA still requires real intervention. A failed adapter reset can trigger a Windows bugcheck.
+
+Do not install this revision for a game run. The last live incident remains 2472. Continue with mapped sequence and restart handling (141887b90 → 1418a3890 → 14196ec80), 906f0102h routing, method selection, response handling, device quiescence, the channel lifecycle and direct observation of paging 49. Resolve the 2472 timeout before reloading. No hardware activity during this milestone. Keep Eric's interactive desktop for Steam when testing resumes.
+
+---
+
 ## Context creation and reset prerequisites · 2026-12-17 UTC
 
 Based on 7a7443273e56d78744d0f1d5c7b67351c6c76a01. Windows release 75/75, six gates passed with 856 bytes maximum stack, no SIMD. See parity.md §8 for the seven initial context failures, two private-role and peer failures, independent controls and synthetic slice results. System and non-system contexts now reserve the same build-dependent DMA private capacity. This does not establish the incoming submission size or resolve the 2472 watchdog.

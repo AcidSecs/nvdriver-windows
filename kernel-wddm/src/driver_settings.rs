@@ -13,6 +13,7 @@ use core::{
 };
 use nv_win_core::settings::{self, DriverKey, DriverRegistry, Value};
 
+static EMULATOR: AtomicU32 = AtomicU32::new(0);
 static BUILD: AtomicU32 = AtomicU32::new(0);
 static PREEMPTION: AtomicU8 = AtomicU8::new(0);
 static VPR_SETTING: AtomicU8 = AtomicU8::new(0);
@@ -129,6 +130,14 @@ pub(super) unsafe fn init(driver: *mut DriverObject, path: &UnicodeString) {
     VPR_SETTING.store(value, Ordering::Release);
     let cfg = settings::preemption_settings(&registry, version.major, version.build);
     PREEMPTION.store(cfg.packed(), Ordering::Release);
+    // DWORD at 1413bbca0. Zeroed at 1461e59ae, descriptor at 1461e331b.
+    let emu =
+        settings::driver_dword(&registry, version.major, version.build, "Emulator").unwrap_or(0);
+    EMULATOR.store(emu, Ordering::Release);
+}
+
+pub(super) fn emulator() -> bool {
+    EMULATOR.load(Ordering::Acquire) != 0
 }
 
 pub(super) fn os_build() -> u32 {
@@ -209,8 +218,9 @@ mod tests {
         }
         let name = unsafe { &*name };
         let text = unsafe { core::slice::from_raw_parts(name.buffer, (name.length / 2) as usize) };
-        let names =
-            core::iter::once(settings::VPR_PAGING_CONTEXT).chain(settings::PREEMPTION_NAMES);
+        let names = core::iter::once(settings::VPR_PAGING_CONTEXT)
+            .chain(settings::PREEMPTION_NAMES)
+            .chain(core::iter::once("Emulator"));
         let Some(which) = names
             .into_iter()
             .position(|s| text.iter().copied().eq(s.encode_utf16()))
@@ -221,7 +231,7 @@ mod tests {
         let p = unsafe { &mut *out.cast::<PartialValue>() };
         p.kind = if key as usize == 1 { 3 } else { 5 };
         p.len = if key as usize == 1 { 3 } else { 4 };
-        let value = [257u32, 0x100, 2, 3, 4, 5, 0x101][which];
+        let value = [257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100][which];
         p.data[..4].copy_from_slice(&value.to_le_bytes());
         unsafe {
             *used = 12 + p.len;
@@ -255,6 +265,8 @@ mod tests {
         let setting = vpr_setting();
         VPR_SETTING.store(0, Ordering::Release);
         let cfg = preemption();
+        assert!(emulator());
+        EMULATOR.store(0, Ordering::Release);
         assert_eq!(os_build(), 25849);
         BUILD.store(0, Ordering::Release);
         PREEMPTION.store(0, Ordering::Release);
@@ -263,7 +275,7 @@ mod tests {
         assert!(cfg.copy_engine() && !cfg.cuda() && cfg.kernel_reset());
         EVENTS.with(|s| {
             let mut expected = std::vec![(5, 284)];
-            for i in 0..7 {
+            for i in 0..8 {
                 expected.extend([
                     (1, 0x20019),
                     (3, 1),

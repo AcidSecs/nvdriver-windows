@@ -1,6 +1,7 @@
 //! Legacy WDDM scheduler state. Each adapter owns one instance per
 //! (node, physical engine). The ISR never waits for a DISPATCH_LEVEL lock.
 pub mod capabilities;
+pub mod query;
 pub mod reset;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -246,7 +247,9 @@ pub struct SubmissionRecord {
     pub enqueue_ticks: u64,
     pub issue_ticks: u64,
     pub private_kind: u32,
+    /// Context classification X+8c. This differs from GP mode X+68.
     pub context_mode: u32,
+    pub limit_ms: u32,
     pub channel: u32,
     pub channel_flags: u16,
     pub private_present: bool,
@@ -267,6 +270,7 @@ impl SubmissionRecord {
             issue_ticks: 0,
             private_kind: 6,
             context_mode: 0,
+            limit_ms: 2000,
             channel: 0,
             channel_flags: 0,
             private_present,
@@ -307,6 +311,8 @@ impl SubmissionRecord {
 /// order (140e39310, 140e41070..411cb, 140e405c0). These entries do
 /// not alias the private data supplied by the caller.
 pub struct Tracking {
+    state: reset::State,
+    completion_ticks: u64,
     start: u32,
     end: u32,
     records: [SubmissionRecord; TRACKING_LIMIT as usize],
@@ -315,6 +321,8 @@ pub struct Tracking {
 impl Tracking {
     pub const fn new() -> Self {
         Self {
+            state: reset::State::EMPTY,
+            completion_ticks: 0,
             start: 0,
             end: 0,
             records: [SubmissionRecord::new(0, 0, 0, false); TRACKING_LIMIT as usize],
@@ -322,8 +330,102 @@ impl Tracking {
     }
 
     pub fn clear(&mut self) {
+        self.state = reset::State::EMPTY;
+        self.completion_ticks = 0;
         self.start = 0;
         self.end = 0;
+    }
+
+    // Tickets refer to queue ownership (zero based). A published T
+    // refers to the new slot, so the first accepted command occupies
+    // slot 1. The record remains available to reset after dispatch.
+    fn slot(ticket: u32) -> usize {
+        (ticket.wrapping_add(1) % TRACKING_LIMIT) as usize
+    }
+
+    pub fn cursors(&self) -> reset::State {
+        self.state
+    }
+
+    pub fn progress(&self) -> query::Progress {
+        let next = self.state.processed.wrapping_add(1);
+        let r = &self.records[(next % TRACKING_LIMIT) as usize];
+        let present = r.sequence == next && r.context != 0 && r.channel != 0 && !r.withdrawn;
+        query::Progress {
+            submitted: self.state.submitted,
+            processed: self.state.processed,
+            issue_ticks: present.then_some(r.issue_ticks),
+            completion_ticks: self.completion_ticks,
+            limit_ms: r.limit_ms,
+        }
+    }
+
+    /// 140e3ae8e..af21. Publish the effective channel and time only
+    /// after the channel and launch resources are available. Submission
+    /// to hardware and its completion are later, separate events.
+    pub fn begin_issue(&mut self, ticket: u32, channel: u32, ticks: u64) -> bool {
+        let Some(record) = self.record(ticket) else {
+            return false;
+        };
+        if record.issued || record.withdrawn || record.flags & (ABORTED | REJECTED) != 0 {
+            return false;
+        }
+        record.channel = channel;
+        record.issue_ticks = ticks;
+        self.state.issued_fence = record.fence;
+        true
+    }
+
+    /// 140e3b3bf..b4f2. A negative builder outcome is still charged
+    /// to the outstanding count. An early channel rejection is not.
+    pub fn end_issue(&mut self, ticket: u32, finished: bool) -> bool {
+        let Some(record) = self.record(ticket) else {
+            return false;
+        };
+        if record.issued {
+            return false;
+        }
+        record.issued = true;
+        record.finished = finished;
+        self.state.outstanding = self.state.outstanding.wrapping_add(1);
+        true
+    }
+
+    /// The synchronized callback runs under the adapter's submission
+    /// exclusion. Reset updates neither the report nor a DMA semaphore.
+    pub fn reset(
+        &mut self,
+        worker: reset::Worker,
+        policy: reset::Policy,
+        out: &mut reset::Outcome,
+        event: impl FnMut(reset::Event),
+    ) -> bool {
+        self.state
+            .reset(worker, policy, &mut self.records, out, event)
+    }
+
+    /// Called only after the adapter has stopped dispatching and DMA
+    /// quiescence is established. A reset cannot prove GPU progress.
+    pub fn discard(&mut self) {
+        for offset in 0..self.outstanding() {
+            let record = &mut self.records[Self::slot(self.start.wrapping_add(offset))];
+            record.flags |= ABORTED;
+            record.private_present = false;
+            record.withdrawn = true;
+            record.context = 0;
+            record.channel = 0;
+        }
+        self.start = self.end;
+        self.state.processed = self.state.submitted;
+        self.state.cleaned = self.state.submitted;
+        self.state.outstanding = 0;
+    }
+
+    pub fn unresolved_dma(&self) -> bool {
+        (0..self.outstanding()).any(|off| {
+            let r = &self.records[Self::slot(self.start.wrapping_add(off))];
+            r.issued && !r.finished && r.channel != 0
+        })
     }
 
     pub fn outstanding(&self) -> u32 {
@@ -339,7 +441,8 @@ impl Tracking {
             return None;
         }
         let ticket = self.end;
-        self.records[(ticket % TRACKING_LIMIT) as usize] = record;
+        self.records[Self::slot(ticket)] = record;
+        self.state.submitted = record.sequence;
         self.end = self.end.wrapping_add(1);
         Some(ticket)
     }
@@ -348,19 +451,18 @@ impl Tracking {
         if ticket.wrapping_sub(self.start) >= self.outstanding() {
             return None;
         }
-        Some(&mut self.records[(ticket % TRACKING_LIMIT) as usize])
+        Some(&mut self.records[Self::slot(ticket)])
     }
 
     pub fn front(&self) -> Option<&SubmissionRecord> {
-        (self.start != self.end).then(|| &self.records[(self.start % TRACKING_LIMIT) as usize])
+        (self.start != self.end).then(|| &self.records[Self::slot(self.start)])
     }
 
     /// A withdrawn channel must never borrow the observation of a new
     /// channel that happens to reuse the same handle.
     pub fn withdraw(&mut self, context: u32) {
         for offset in 0..self.outstanding() {
-            let rec =
-                &mut self.records[(self.start.wrapping_add(offset) % TRACKING_LIMIT) as usize];
+            let rec = &mut self.records[Self::slot(self.start.wrapping_add(offset))];
             if rec.context == context {
                 rec.withdrawn = true;
             }
@@ -371,19 +473,45 @@ impl Tracking {
     /// particular fence-1 need not be a submission at all. The caller
     /// supplies observations from the corresponding channel under its
     /// lifetime guard. Return the newest reportable record, if any.
-    pub fn retire(&mut self, mut observed: impl FnMut(&SubmissionRecord) -> bool) -> Option<u32> {
+    pub fn retire(&mut self, observed: impl FnMut(&SubmissionRecord) -> bool) -> Option<u32> {
+        self.retire_at(observed, || None)
+    }
+
+    pub fn retire_at(
+        &mut self,
+        mut observed: impl FnMut(&SubmissionRecord) -> bool,
+        mut sample: impl FnMut() -> Option<u64>,
+    ) -> Option<u32> {
         let mut fence = None;
-        while let Some(record) = self.front() {
-            if record.flags & HOLD != 0 {
+        while let Some(&record) = self.front() {
+            // A failed intervention can leave software abort flags
+            // on a record whose DMA lifetime is still outstanding.
+            if record.flags & HOLD != 0
+                || (record.flags & (ABORTED | REJECTED) == ABORTED
+                    && record.issued
+                    && !record.finished
+                    && record.channel != 0)
+            {
                 break;
             }
             if record.flags & (ABORTED | REJECTED) == 0 {
                 if !record.eligible()
-                    || !(record.finished || (!record.withdrawn && observed(record)))
+                    || !(record.finished || (!record.withdrawn && observed(&record)))
                 {
                     break;
                 }
                 fence = Some(record.fence);
+                self.state.last_sequence = record.sequence;
+                self.state.fence = record.fence;
+                self.state.cleanup_fence = record.fence;
+            }
+            if record.issued {
+                self.state.outstanding = self.state.outstanding.saturating_sub(1);
+                self.state.processed = record.sequence;
+                self.state.cleaned = record.sequence;
+                if let Some(ticks) = sample() {
+                    self.completion_ticks = ticks;
+                }
             }
             self.start = self.start.wrapping_add(1);
         }

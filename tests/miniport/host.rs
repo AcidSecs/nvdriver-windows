@@ -137,3 +137,35 @@ extern "system" fn KeDelayExecutionThread(_: i8, _: u8, _: *const i64) -> crate:
 extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
     std::process::id() as usize as crate::nt::Handle
 }
+
+// The offline model checks the call convention and mutual exclusion
+// on the dedicated queue guard. No other dispatcher objects use this
+// wait in the host fixtures.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeInitializeMutex(m: crate::nt::Pvoid, level: u32) {
+    debug_assert_eq!(level, 0);
+    unsafe { m.cast::<usize>().write(0) };
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeWaitForSingleObject(
+    m: crate::nt::Pvoid,
+    reason: u32,
+    mode: i8,
+    alert: u8,
+    timeout: *const i64,
+) -> i32 {
+    debug_assert_eq!((reason, mode, alert), (0, 0, 0));
+    debug_assert!(timeout.is_null());
+    let word = unsafe { AtomicUsize::from_ptr(m.cast()) };
+    while word.swap(1, Ordering::Acquire) != 0 {
+        std::thread::yield_now();
+    }
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeReleaseMutex(m: crate::nt::Pvoid, wait: u8) -> i32 {
+    debug_assert_eq!(wait, 0);
+    let old = unsafe { AtomicUsize::from_ptr(m.cast()) }.swap(0, Ordering::Release);
+    debug_assert_eq!(old, 1);
+    0
+}

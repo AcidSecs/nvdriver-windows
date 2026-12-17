@@ -17,6 +17,8 @@ EXPORTS
     KeBugCheckEx
     KeDelayExecutionThread
     KeGetCurrentIrql
+    KeInitializeMutex
+    KeReleaseMutex
     KeInitializeEvent
     KeInitializeSpinLock
     KeQueryUnbiasedInterruptTime

@@ -83,3 +83,46 @@ impl Drop for SpinLockDpcGuard<'_> {
         unsafe { KeReleaseSpinLockFromDpcLevel(self.lock.raw.get()) };
     }
 }
+
+/// A dispatcher mutex in nonpaged, fixed-address adapter storage.
+/// Windows x64 KMUTEX aliases KMUTANT (38h, guest nt!_KMUTANT).
+/// 1418a4871 initializes it, 140e38cf2 waits, 140e37c65 releases.
+#[repr(transparent)]
+pub struct DispatchMutex(UnsafeCell<[u64; 7]>);
+
+// SAFETY: acquisition, ownership and serialization are managed by NT.
+unsafe impl Sync for DispatchMutex {}
+
+impl DispatchMutex {
+    /// Initialize exactly once after allocating the adapter. The caller
+    /// keeps the mutex resident at this address until the last release.
+    pub unsafe fn init(&self) {
+        unsafe { crate::nt::KeInitializeMutex(self.0.get().cast(), 0) };
+    }
+
+    /// The caller must be the passive worker or a PASSIVE_LEVEL DDI in
+    /// thread context. Never acquire under the node spinlock or at DPC.
+    #[must_use]
+    pub unsafe fn acquire(&self) -> Option<DispatchGuard<'_>> {
+        if SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
+            return None;
+        }
+        let status = unsafe {
+            crate::nt::KeWaitForSingleObject(self.0.get().cast(), 0, 0, 0, core::ptr::null())
+        };
+        // A non-alertable kernel wait has no timeout. STATUS_ABANDONED
+        // transfers ownership but the former owner's work is suspect.
+        if status == 0x80 {
+            unsafe { crate::nt::KeReleaseMutex(self.0.get().cast(), 0) };
+        }
+        (status == 0).then(|| DispatchGuard(self, core::marker::PhantomData))
+    }
+}
+
+// A KMUTEX can be released only by the acquiring thread.
+pub struct DispatchGuard<'a>(&'a DispatchMutex, core::marker::PhantomData<*mut ()>);
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { crate::nt::KeReleaseMutex(self.0 .0.get().cast(), 0) };
+    }
+}

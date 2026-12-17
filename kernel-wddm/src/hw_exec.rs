@@ -2879,6 +2879,7 @@ impl HwExecManager {
         engine_ordinal: u32,
         bar1_pa: u64,
         bar1_size: u64,
+        begin_issue: impl FnOnce() -> bool,
     ) -> Option<bool> {
         let (prefix, setup) = split_gp_prefix(pre_gp, indexed);
         let lim = sub_n.min(GP_CHANNELS);
@@ -2924,6 +2925,11 @@ impl HwExecManager {
                 bar1_size,
             )?
         };
+        // Staging can still fail or request a retry. From this point
+        // forward the scheduler must retain issue ownership.
+        if !begin_issue() {
+            return None;
+        }
         if let Some(gate) = sync {
             self.channels[ch_idx].siblings[GP_PRODUCER]
                 .submitted_fence

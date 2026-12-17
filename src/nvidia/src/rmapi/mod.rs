@@ -1950,6 +1950,12 @@ const NODES: [EngineNode; crate::wddm_state::SCHEDULER_NODES as usize] = [
     },
 ];
 
+/// 1419a9830 obtains the descriptor type for the caller and every
+/// dependent node from the active inventory.
+pub fn dependent_nodes(ordinal: u32) -> Option<u64> {
+    crate::scheduler::query::dependent_mask(&NODES.each_ref().map(|n| n.id), ordinal)
+}
+
 /// Use the same engine identity for context creation, metadata and
 /// the UMD table. This exposes the current logical subset only.
 pub fn context_descriptor(
@@ -2032,6 +2038,7 @@ pub fn native_preemption(
 ) -> crate::scheduler::capabilities::Capabilities {
     let mut caps = crate::scheduler::capabilities::Capabilities::default();
     if capabilities::gb202(Some(identity)) {
+        caps.update_architecture(identity.boot_id.architecture);
         caps.update(
             settings,
             WDDM_VERSION,

@@ -236,6 +236,7 @@ pub struct Ordinary {
     pub preference: Option<bool>,
     pub peer: Option<u32>,
     role_request: u32,
+    timeout_flags: u32,
     pub mode: u32,
 }
 
@@ -252,6 +253,7 @@ impl Ordinary {
             mode: 0,
             peer: None,
             role_request: 0,
+            timeout_flags: 0,
         };
         let mut class_eight = false;
         if let Some(p) = private {
@@ -267,6 +269,7 @@ impl Ordinary {
                 }
                 request.mode = (b >> 5) & 7;
                 request.role_request = word(0x18)? & 0x18;
+                request.timeout_flags = b & ((1 << 21) | (1 << 26));
             }
             if b & 0x8000 != 0 {
                 request.peer = Some(word(0xd54)?);
@@ -278,6 +281,20 @@ impl Ordinary {
             return None;
         }
         Some(request)
+    }
+
+    /// 141903b19..3b7a and 141903df0..3e08. Native capability
+    /// 38h controls admission independently of the extended limit.
+    pub fn timing(self, cap38: bool) -> Option<u32> {
+        let compute = self.timeout_flags & (1 << 21) != 0;
+        if compute && (self.class != 5 || !cap38) {
+            return None;
+        }
+        Some(crate::scheduler::query::timeout_ms(
+            self.timeout_flags & (1 << 26) != 0,
+            cap38,
+            compute,
+        ))
     }
 
     /// 141903954..39f9 requires the mapped ordinal for the selected
@@ -302,6 +319,15 @@ impl Ordinary {
             0x404
         }
     }
+}
+
+/// Copy only stable policy fields. Queued work cannot rely on a
+/// CreateContext wrapper or a caller private pointer staying valid.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Policy {
+    pub class: u32,
+    pub primary_flags: u16,
+    pub limit_ms: u32,
 }
 
 #[cfg(test)]

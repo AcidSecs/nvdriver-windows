@@ -82,6 +82,20 @@ impl Outcome {
 }
 
 impl State {
+    pub const EMPTY: Self = Self {
+        submitted: 0,
+        processed: 0,
+        cleaned: 0,
+        last_sequence: 0,
+        issued_fence: 0,
+        fence: 0,
+        cleanup_fence: 0,
+        first_sequence: 0,
+        alternate_fence: 0,
+        alternate_pending: false,
+        outstanding: 0,
+    };
+
     pub fn idle(&self, worker: Worker) -> bool {
         match worker {
             Worker::Sequence => self.processed == self.submitted,
