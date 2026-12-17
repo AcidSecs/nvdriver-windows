@@ -22,3 +22,7 @@ Distilled durable truths and rejected ideas from `perf/optimization_status.md`. 
 Check every active node and the Windows watchdog reports. The game process continued accumulating CPU time after GPU progress stalled on 2430. Treat a missing fresh Cyberpunk benchmark summary, hardware stall or black capture as a failed run. Validate the desktop first. DxgKrnl rejected shared local CPU-visible allocations and incompatible managed primary flags while idle on 2430.
 
 Togges on the MTT display held 124.00 FPS across three 15-second windows with `SyncInterval=0`, VSync off and `FrameRateLimit=0`. A separate control disabled UE4 smoothing and fixed timing in Engine.ini in addition to those settings. The same stock driver then exceeded 770 FPS in the same tutorial scene. Preserve both config files for the comparison. A zero DXGI interval alone cannot establish an uncapped workload. Starting a screenshot task could pause gameplay. Keep the same foreground guard alive for the entire session, and check the scene before and after measurement.
+
+## 2026-12-17 · Frame pacing on MTT
+
+The game's reported minimum FPS uses different statistics from individual frame durations. On 2471 the first run reported a 12.590 minimum but the frame log yielded a 10.061 FPS 1% low. Keep paired frame logs and summaries, and exclude the entire visual pass from timing. The gap against 621.01 survives the improved control responses tested so far. FPS alone cannot distinguish power, scheduling, submission and presentation costs.

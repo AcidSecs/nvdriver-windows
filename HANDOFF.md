@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2471 game comparison · 2026-12-17 UTC
+
+Under ccc73a5ffdafe821ede465682880b2cc28252fea the Cyberpunk 2077 2.51 High benchmark completed three clean runs. Median average 20.454 FPS, 1% low 9.471 FPS. One separate in-world capture appears in [README](README.md). See [scoreboard](perf/scoreboard.md) for the historical stock comparison and file checks. A fresh stock pass remains pending. GPU telemetry from constant fields remains inadmissible.
+
+Continue the bounded plan below on the same signed 2471 boot and hardware, source 3dcf212aeeda7f9e0f7cb72894f5c5d9259cab39, package 19bbe468bc513331fcd759d36cec7a07a0ab686b, SYS SHA-256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. Check signed image, session, health, settings and foreground. Use the prior Togges lab slot B, save the exact two current settings files before temporarily disabling frame smoothing and fixed-rate limits, then restore and hash-check. Leave accessibility and image quality choices intact. Record uncapped measurements only after confirming the scene and interval. For Goose check the actual options and log capped samples separately. Keep Wobbly Life pending until Steam is signed in. No credentials or sign-in screenshots.
+
+---
+
 ## Verified 2471 and matched game plan · 2026-12-17 UTC
 
 Installed verified source 3dcf212aeeda7f9e0f7cb72894f5c5d9259cab39, package 19bbe468bc513331fcd759d36cec7a07a0ab686b, SYS SHA-256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB, boot 20261216-215832. All checks under 100469d passed on 2471. Four quiet counter queries, eight implicit controls and fourteen explicit VA controls, object creation and teardown matched stock. Measured differences remain in [parity.md](parity.md), including 71 DxgKrnl event groups. Verified rollback 2470. Keep the host running, MTT 1920×1080, guest VFIO RTX 5090, console unlocked and Audiosrv disabled and stopped.

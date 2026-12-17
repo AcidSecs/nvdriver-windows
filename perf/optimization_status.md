@@ -111,3 +111,7 @@ Recorded the first matched Togges D3D12 tutorial comparison with engine caps dis
 The [application observer](../tools/observe_private.md) found a status mismatch for NVDX. After fixing full response initialization, stock differed in three words out of 15. Reproducing processor information from CPUID and Windows counters removed two more. Node count remains different. The CPU information query now matched twice on the reference VM. No benchmark ran under CDB. There is no measured speedup for these correctness changes.
 
 Untitled Goose Game on 2458 requested SyncInterval 1 on all 894 DXGI presents across three 15-second captures. The median window average was 20.00 FPS. A short stock check also requested interval 1. Exclude these recordings from the uncapped results. Wobbly Life ran its D3D11 menu on the RTX 5090 but remained at save loading without a signed-in Steam session. No Wobbly Life screenshot or FPS result qualifies from that test.
+
+## 2026-12-17 · Cyberpunk 2077 on signed 2471
+
+Recorded a correctness baseline following RM, mapping and recovery changes on 3dcf212. Three clean 1920×1080 runs gave 20.454 FPS median and 9.471 FPS median 1% low. The historical 621.01 control gave 70.499 and 57.937. Build 2457 gave 20.727 and 8.870. The change in average from 2457 is within 2471's 1.95% spread. No performance change accepted. Use the [reproduction and raw summaries](scoreboard.md) to compare the next fresh stock series. Confirm clock sources and submission timings before selecting a performance change.

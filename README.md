@@ -79,11 +79,11 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 
 ### RTX 5090 gaming verification on MTT at 1920×1080
 
-Cyberpunk 2077 2.51 completed three uncapped High runs per driver in the RTX 5090 Windows guest. The [six game reports](perf/scoreboard.md) matched on all 58 comparable fields.
+Build 2471 completed three uncapped Cyberpunk 2077 2.51 High runs in the RTX 5090 Windows guest. All 58 comparable fields agreed with the December 16 stock series. See the [run averages and 1% lows](perf/scoreboard.md).
 
 | Workload | NVIDIA 621.01 median | nvdriver median (build) | Relative FPS |
 |---|---:|---:|---:|
-| Cyberpunk 2077 built-in benchmark | 70.50 | 20.73 (2457) | 0.294× |
+| Cyberpunk 2077 built-in benchmark | 70.50 | 20.45 (2471) | 0.290× |
 | Togges D3D12 tutorial | 791.11 | 61.67 (2458) | 0.078× |
 
 Build 2457 restored GPU memory clearing across partial paging submissions. Two separate visual checks showed normal lighting in the sampled scenes. This is a timing baseline. Pixel equivalence and a four-game score remain open. See the [WDDM audit](analysis/closed-driver-621/wddm-submission-audit.md) for the readback test, validation and remaining coverage.
@@ -92,9 +92,9 @@ Togges measures application presents during three 15-second windows in one stati
 
 #### In-world captures on MTT
 
-| Cyberpunk 2077 built-in scene · 2457 | Togges tutorial · 2458 | Untitled Goose Game · 2458 |
+| Cyberpunk 2077 built-in scene · 2471 | Togges tutorial · 2458 | Untitled Goose Game · 2458 |
 |---|---|---|
-| [![Sunlit street in the Cyberpunk benchmark](assets/cyberpunk-2457.png)](assets/cyberpunk-2457.png) | [![Walk prompt over the first platform](assets/togges-2458.png)](assets/togges-2458.png) | [![Goose on the garden path](assets/goose-2458.png)](assets/goose-2458.png) |
+| [![Palm trees and towers in the Cyberpunk benchmark](assets/cyberpunk-2471.png)](assets/cyberpunk-2471.png) | [![Walk prompt over the first platform](assets/togges-2458.png)](assets/togges-2458.png) | [![Goose on the garden path](assets/goose-2458.png)](assets/goose-2458.png) |
 
 Each image opens the original 1920×1080 frame. The Goose captures requested VSync and are excluded from the uncapped table. Wobbly Life has no verified in-world frame from the current MTT run.
 
@@ -102,7 +102,7 @@ Each image opens the original 1920×1080 frame. The Goose captures requested VSy
 
 Build 2467 passes all six validation gates. On the same RTX 5090, 2467 and NVIDIA 621.01 agreed on the 13 ordered engine IDs, both availability masks, the segment count and both aperture limits. Three queries on each driver now return the same 140 class IDs in order. The port uses the measured single-GB202 inventory. Both drivers denied the user-mode property query, leaving its payload untested.
 
-The [paired probe](tools/observe_private.md#compare-the-same-full-nvdx-query-across-boots) found 4,673 differing bytes when the two installations answered the same 52,728-byte private adapter request. The raw total includes per-process and per-boot differences. Both drivers identified their own caller and adapter correctly. The [workload observer](tools/observe_private.md#compare-the-complete-first-request) separately checked the first real request in Togges and a direct/copy test. The Rust responder matched 2467 on Togges. The direct/copy test differed by one CPU-speed byte. NVIDIA exposed 17 scheduler nodes while the port supports five, and the port still reports fixed clock values. See the [audit and measurements](analysis/closed-driver-621/wddm-submission-audit.md#installed-build-2467). The FPS table covers the earlier measured builds.
+The [paired probe](tools/observe_private.md#compare-the-same-full-nvdx-query-across-boots) found 4,673 differing bytes when the two installations answered the same 52,728-byte private adapter request. The raw total includes per-process and per-boot differences. Both drivers identified their own caller and adapter correctly. The [workload observer](tools/observe_private.md#compare-the-complete-first-request) separately checked the first real request in Togges and a direct/copy test. The Rust responder matched 2467 on Togges. The direct/copy test differed by one CPU-speed byte. NVIDIA exposed 17 scheduler nodes while the port supports five, and the port still reports fixed clock values. See the [audit and measurements](analysis/closed-driver-621/wddm-submission-audit.md#installed-build-2467). The [2471 follow-up](parity.md#8-implementation-and-validation-log) recorded 4,668 differing bytes in 402 ranges and 71 differing DxgKrnl event groups. Six validation gates passed. The node count, clocks and local memory limit still differ.
 
 ### Historical RTX 5090 results on VirtIO GPU DOD
 

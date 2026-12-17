@@ -2,9 +2,29 @@
 
 ## MTT Virtual Display Driver at 1920×1080
 
+### Cyberpunk 2077 2.51, 2026-12-17
+
+**Build 2471 reached 20.454 FPS** against the previous day's 70.499 FPS stock control. That is 0.290× stock on the same RTX 5090. The stock reference below is the 621.01 series from the next section. Each row summarizes three complete runs. We recovered the original frame logs for both earlier series by matching their saved summary hashes.
+
+| Driver | Run averages (FPS) | Median average | Median 1% low | Spread |
+|---|---|---:|---:|---:|
+| 621.01 (Dec 16) | 70.509, 70.197, 70.499 | 70.499 | 57.937 | 0.44% |
+| 2457 (Dec 16) | 20.727, 20.792, 20.698 | 20.727 | 8.870 | 0.45% |
+| 2471 (Dec 17) | 20.454, 20.598, 20.200 | 20.454 | 9.471 | 1.95% |
+
+The 2471 runs produced 1,369, 1,380 and 1,362 frames. All 58 comparable game report fields agreed, including High textures, FSR 2, 1920×1080, VSync off and no FPS clamp. The settings file SHA-256 was `80c95f0ddd581e75897242a4d3a8fa8cf84e17591a01d53ff60c4d725f5d7498`. We excluded the separate [visual pass](../assets/cyberpunk-2471.png). The game still reported 30,720 MiB and an unknown driver version. A fresh stock run, visual equivalence and reliable under-load GPU telemetry remain open.
+
+Use the game's own `summary.json` and adjacent `frames.csv` from each result directory, or export them as `NAME.json` and `NAME-frames.csv`. From the repository root run the following command with your six paths.
+
+```sh
+python perf/harness/compare_cyberpunk.py --stock s1.json s2.json s3.json --candidate c1.json c2.json c3.json
+```
+
+The [comparison](harness/compare_cyberpunk.py) checks report settings, frame indices, counts and duration. Each run's 1% low is 1,000 divided by the frame time in ms at zero-based index ⌊0.99 × N⌋ in ascending order. A spread above 10% suppresses the ratio and requests a repeat. The [file checks](harness/test_compare_cyberpunk.py) use synthetic reports.
+
 ### Cyberpunk 2077 2.51, 2026-12-16
 
-Medians were **70.499 FPS on stock** and **20.727 FPS on 2457** (0.294×). Repeat spreads, (maximum average − minimum average) / median, were 0.44% and 0.45% respectively. The game wrote all six reports. Average FPS agrees with frame count divided by elapsed time to within 0.001. Min and max are the game's own statistics. No 1% low was measured.
+Medians were **70.499 FPS on stock** and **20.727 FPS on 2457** (0.294×). Repeat spreads, (maximum average − minimum average) / median, were 0.44% and 0.45% respectively. The game wrote all six reports. Average FPS agrees with frame count divided by elapsed time to within 0.001. Min and max are the game's own statistics. The original log omitted 1% lows. The December 17 analysis above recovers them.
 
 | Driver | Run | Frames | Seconds | Avg FPS | Min FPS | Max FPS |
 |---|---:|---:|---:|---:|---:|---:|
