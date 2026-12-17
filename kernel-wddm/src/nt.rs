@@ -40,12 +40,14 @@ pub const MM_CACHED: u32 = 1;
 pub const MM_WRITE_COMBINED: u32 = 2;
 
 pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+pub const OBJ_OPENIF: u32 = 0x80;
 pub const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
 pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const FILE_SHARE_READ: u32 = 0x0000_0001;
 pub const FILE_OPEN: u32 = 0x0000_0001;
 pub const FILE_OVERWRITE_IF: u32 = 0x0000_0005;
+pub const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x10;
 pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
@@ -88,6 +90,13 @@ pub struct UnicodeString {
     pub length: u16,
     pub maximum_length: u16,
     pub buffer: *mut u16,
+}
+
+#[repr(C)]
+pub struct AnsiString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub buffer: *mut core::ffi::c_char,
 }
 
 impl UnicodeString {
@@ -447,6 +456,23 @@ unsafe extern "system" {
         param3: usize,
         param4: usize,
     ) -> !;
+
+    pub fn IoQueryFullDriverPath(
+        driver: *mut DriverObject,
+        name: *mut UnicodeString,
+    ) -> NtStatusRaw;
+    pub fn RtlInitAnsiString(dest: *mut AnsiString, source: *const core::ffi::c_char);
+    pub fn RtlAnsiStringToUnicodeString(
+        dest: *mut UnicodeString,
+        source: *const AnsiString,
+        allocate: u8,
+    ) -> NtStatusRaw;
+    pub fn RtlCopyUnicodeString(dest: *mut UnicodeString, source: *const UnicodeString);
+    pub fn RtlAppendUnicodeStringToString(
+        dest: *mut UnicodeString,
+        source: *const UnicodeString,
+    ) -> NtStatusRaw;
+    pub fn RtlFreeUnicodeString(name: *mut UnicodeString);
 
     pub fn RtlInitUnicodeString(dest: *mut UnicodeString, source: *const u16);
 

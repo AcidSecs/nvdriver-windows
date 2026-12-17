@@ -430,6 +430,9 @@ mod tests {
     }
     #[unsafe(no_mangle)]
     unsafe extern "system" fn ZwClose(key: Handle) -> i32 {
+        if crate::firmware::tests::close_file(key) {
+            return 0;
+        }
         if boot::active() {
             return unsafe { boot::close(key) };
         }

@@ -42,6 +42,9 @@ pub struct FirmwareInputs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirmwarePolicy {
+    /// Keep the policy sample for image dispatch. The later constructor
+    /// sample must not be substituted for it.
+    pub boot42: u32,
     pub prepare: bool,
     pub tolerate_missing: bool,
     pub load_logs: bool,
@@ -68,6 +71,7 @@ impl FirmwareInputs {
             && (self.platform_override
                 || (mode & 0x30000 != 0x20000 && self.auto_for_chip(arch, config)));
         FirmwarePolicy {
+            boot42: version,
             prepare: eligible && (selector == 1 || (selector != 0 && automatic)),
             tolerate_missing: !self.platform_override && config & 16 != 0,
             load_logs: self.enable_gpu_firmware_logs.unwrap_or(2) == 1,

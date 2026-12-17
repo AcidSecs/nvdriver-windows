@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · firmware file acquisition and ownership
+
+On top of ec1b7a5. FirmwareResources::acquire reproduces the driver-relative directory, separate role inputs, conditional log and 0/2 strict-versus-tolerant decision. 4,480 synthetic matches, callback tests 165 on each host and Windows validation 6/6. The common synchronous reader now uses stock flags, EOF validation and zeroed buffers. No file loads on real hardware in this pass. The new three-file owner awaits binding to StartDevice. The older session still uses separate staged paths. Next continue the class-table and fuse gating audit, policy provenance, role-specific hardware initialization and the 2472 recovery work documented in parity.md §8.
+
+---
+
 ## W02 · PCI identity, boot probe and firmware policy
 
 On top of 0292054. The 621.01 policy and boot descriptor are separate samples. PciIdentity uses header +2 and +2E. The ordinary constructor now samples offset 4 and conditional 8F020h and retains the probe. The current live GSP entry still uses family dispatch pending file owners, platform evidence and local RM dispatch. Do not substitute a skipped client call for successful initialization. See parity.md §8 for the 38,144 synthetic comparisons, 162 callbacks per platform and 6/6 validation. Next verify driver-relative primary, raw ucode and log acquisition, then 14011FCD0 and second-stage child bring-up. Continue the 2472 pre-workload TDR investigation before hardware testing. No driver reload or hardware result at this checkpoint.

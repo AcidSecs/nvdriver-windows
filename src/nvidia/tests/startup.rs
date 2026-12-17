@@ -53,6 +53,7 @@ fn automatic_policy_respects_descriptor_flags_and_separate_logging() {
     assert_eq!(
         policy(NORMAL, GB202, 0),
         FirmwarePolicy {
+            boot42: GB202,
             prepare: false,
             tolerate_missing: true,
             load_logs: false
@@ -98,6 +99,7 @@ fn automatic_policy_respects_descriptor_flags_and_separate_logging() {
         assert_eq!(
             p,
             FirmwarePolicy {
+                boot42: GB202,
                 prepare: true,
                 tolerate_missing: false,
                 load_logs: logs == 1
@@ -133,6 +135,7 @@ fn forced_mode_platform_and_subsystem_pair_are_separate_conditions() {
     assert_eq!(
         policy(platform, GB202, 2),
         FirmwarePolicy {
+            boot42: GB202,
             prepare: true,
             tolerate_missing: false,
             load_logs: false
