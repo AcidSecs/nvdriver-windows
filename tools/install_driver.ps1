@@ -74,7 +74,9 @@ if ($Uninstall) {
 
 # Resolve package directory (supports running from unzipped release dir OR from repo tools/)
 if ([string]::IsNullOrWhiteSpace($PackageDir)) {
-    if (Test-Path (Join-Path $PSScriptRoot "nvdriver_wddm.inf")) {
+    if ($BuildFromSource) {
+        $PackageDir = Join-Path ([IO.Path]::GetTempPath()) ("nvdriver-local-" + [Guid]::NewGuid().ToString('N'))
+    } elseif (Test-Path (Join-Path $PSScriptRoot "nvdriver_wddm.inf")) {
         $PackageDir = $PSScriptRoot
     } else {
         $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -171,8 +173,13 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
 }
 
 # Wire local host DriverStore UMD paths (Direct3D / Vulkan / OpenGL) if stock NVIDIA UMDs exist
-$hostUmdDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_*\nvldumdx.dll" -ErrorAction SilentlyContinue |
-    Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
+# A local package already registers paths from its matching UMD branch.
+# Do not overwrite them with another version from the DriverStore.
+$hostUmdDir = $null
+if (!(Test-Path (Join-Path $PackageDir 'nvcubins.bin'))) {
+    $hostUmdDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_*\nvldumdx.dll" -ErrorAction SilentlyContinue |
+        Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
+}
 if ($hostUmdDir) {
     $nvldumdx = Join-Path $hostUmdDir "nvldumdx.dll"
     $nvd3d12scx = Join-Path $hostUmdDir "nvd3d12scx.dll"

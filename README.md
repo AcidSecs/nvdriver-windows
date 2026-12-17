@@ -59,6 +59,10 @@ cd nvdriver-windows
 .\tools\install_driver.ps1 -BuildFromSource
 ```
 
+In a disposable Windows test VM, the source installer stages local UMD data in a private temporary directory. When the installed NVIDIA driver uses separate NVAPI loaders, the local package includes the matching signed 32-bit and 64-bit implementations from the same DriverStore directory. Keep this package on that machine. The default `tools/package_driver.ps1` build excludes those files.
+
+After validating the SYS, run `tools/test_package_driver.ps1` to check staging and clean restaging with WDK Inf2Cat. This test does not install a driver.
+
 ---
 
 ## Live Verified RTX 5090 Workloads & Benchmarks
