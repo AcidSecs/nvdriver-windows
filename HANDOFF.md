@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## R620 transfer and matched scheduler controls · 2026-12-17 UTC
+
+Implementation [140a780](https://github.com/nvdriver/nvdriver-windows/commit/140a780e0d826ebd61b69a199654fbeb0978c355), packaging c077c225aa79c1112e9f965460f40f5d0bf43bb2. Windows 6/6 before signing. Offline checks passed with 8 ABI, 115 core, 12 queue, 19 miniport, 6 ETW and 7 hygiene tests. Maximum frame 824 bytes. These are planned hardware checks, pending observation.
+
+| Package | Verified SYS SHA-256 |
+|---|---|
+| Starting 2468 on boot 20261216-190136 and rollback, source 8e8f5ca53b7b6fd5daa81f46bea55146aa44d88a | 902217CEFFBD6B9A24141AB786230BCED9933C12CD9ADD80B6CD332C0872DE9B |
+| NVIDIA 32.0.16.2101 | 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 |
+| Candidate 20.0.16.2469 | C2C646CDED716FBF35B5FD73FD53A1DB2EF87F6D34FBE09D5AA2EC137A844F55 |
+
+2469 catalog F1717D0377CFA9A33E4ACED7E08AFAC5357B2E0524AD39E3030A68A39AC699F8 verified, INF 0CCAA379A455F3C3E9C6C1A60B8D1DAB8C28EFE40D00E5F81F662018368AE740.
+
+- Keep the same VFIO RTX 5090, MTT 1920×1080, disabled Audiosrv, and unlocked guest session. No host reboot or forced PCI reset. Check active hash, boot, alerts, dumps and compositor before and after tests. Stop affected work on any timeout, incorrect output, hang, dump, TDR or health failure. Inspect the cause before retry.
+- On 2468 check the response queue descriptor against the boot arguments and repeat the bounded direct/copy observer. Use guarded guest SetupAPI bind to stock with normal guest restart. Bind 105 s, boot 120 s. Check stock defaults, indexed segment properties and DxgKrnl events. Retain counts and differences. For diagnosis only, use the existing temporary software scheduling procedure if the original override is absent. Verify the mode using dxdiag (65 s) and actual queue events. Repeat the direct/copy and query controls. Restore the absent override from the guest marker, restart and verify the original hardware scheduling mode before other runs. No performance tests with the override.
+- On default stock and 2469, repeat the 2468 control protocol. First KMT query and identity predicates (120 s), indexed segment stats (20 s), 16 fresh 8 MiB heap readbacks (30 s), 16 frames for each of four compute/draw routes (45 s), 4096-pixel direct/copy and ETW pairing (45 s), bounded observation of identifiable R620 queues only (45 s). Hold comparison references in memory across the guarded bind and normal restart. Check cursor loss, reply pairing and reset/fault evidence. Record missing coverage separately. Use a separate plan for games.
+
+---
+
 ## Verified signed 2468 · 2026-12-17 UTC
 
 [Driver](https://github.com/nvdriver/nvdriver-windows/commit/8e8f5ca53b7b6fd5daa81f46bea55146aa44d88a) and packaging d71ebeeea667c399c3c0a6ff8c48ab442c42608b, installed SYS 902217CEFFBD6B9A24141AB786230BCED9933C12CD9ADD80B6CD332C0872DE9B. At observation the checkout was 3093b9e743cb6a0c781af2b52726cb849f47da08. Stock boot 20261216-184613 and custom boot 20261216-190136. RTX 5090 passed through to Windows, MTT 1080p, audio stopped/disabled. No new watchdog, WHEA or display failures observed. 2467 remains available for rollback.
