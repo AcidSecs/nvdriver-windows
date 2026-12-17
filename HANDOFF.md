@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Explicit VA probe length correction · 2026-12-17 UTC
+
+The live implicit control comparison matched all eight cases. Explicit allocation succeeded, returning 140 bytes. The harness stopped on comparing that count to the inner length alone. Root cleanup completed, no new alert. Compare all subsequent response lengths including the 12-byte outer header. Repeat the explicit probe below with fixed harness SHA-256 30DB7BE2019EF1C547DCD05BB69DF8FDE534A40E8ECDFC52011F8F9FCD3D774A, same source a543a868bea53e7913f4153081a4c7380fc4d1c8, stock boot 20261216-204247 and bounds.
+
+---
+
 ## VA and DMA probes on 621.01 · 2026-12-17 UTC
 
 VM boot 20261216-204247 with 32.0.16.2101, verified SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, default scheduling enabled on the same RTX 5090 and MTT display. Current Rust implementation a543a868bea53e7913f4153081a4c7380fc4d1c8 has passed the Windows 6/6 gate. See [parity.md](parity.md#8-implementation-and-validation-log) for CPU-only emulation and regression counts.
