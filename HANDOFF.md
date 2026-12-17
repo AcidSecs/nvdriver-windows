@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Stock control repeat and 2472 comparison · 2026-12-17 UTC
+
+Docs follow d91b4a21225a14184f17db0b65680a29c3240fb9. Still on stock 32.0.16.2101, boot 20261216-224355, image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. No new alerts. Goose DRS and Togges config restored and verified. See [repeat controls](perf/optimization_status.md) and [decoder findings](parity.md#8-implementation-and-validation-log). No fair speedup estimate yet. Steam has no signed-in test session.
+
+The next hardware step remains the signed 2472 comparison described below, with the 3dcf212aeeda7f9e0f7cb72894f5c5d9259cab39 kernel source, package a9100c84149177519d35199753a4b59802ee16fe and signed SYS 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. Recheck catalog, installed companion files, boot and health. Repeat 621.01 under quiet conditions before scoring either installation. Compare stock and candidate with unchanged clients. The read-only identity probe remains D14680FF3EC5B4BE8FC6CEFC7CF660F40362FC13B19154897633FA46E260D019. No identity or firmware logic changes are included in 2472. The new decoder and registration work is offline only until paired tests, source review, validation, signing and a separate live plan.
+
+---
+
 ## Stock diagnostic and paired identity plan · 2026-12-17 UTC
 
 Continue from f6e8c410f98e315ab5bbfaeeef3850f57c46e3ee with signed stock 32.0.16.2101 on boot 20261216-224355. Image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. HAGS enabled. No new health alerts. All 40 root identity checks completed, 18 diverged from the 2471 core. Memory, precision, async and graphics checks passed. Fresh Cyberpunk timing spread 20.812% requires a complete repeat. DRS dry run passed without a saved change.

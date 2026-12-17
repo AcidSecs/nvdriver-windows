@@ -123,3 +123,17 @@ Two triplets on signed 2471 gave 60.123 and 59.932 FPS versus 61.671 on 2458. Th
 ## 2026-12-17 · Fresh 621.01 Cyberpunk control, repeat required
 
 Same physical 5090, virtual MTT 1920×1080, 2.51 High. Three clean benchmark runs returned 54.155, 67.435 and 63.805 FPS with 3,479, 4,332 and 4,099 frames. Median 63.805 and median 1% low 50.787. The 20.812% spread exceeds the 10% harness limit. Exclude this series from speedup claims. The host was also busy during parts of the test. All 58 comparable fields matched. Run two persisted an FSR2 list index change with identical value. A one-line diff and exact input restoration preceded run three. Separate instrumentation verified interval zero and changing clocks and power, documented in [parity.md](../parity.md). No optimization applied.
+
+## 2026-12-17 · Repeat controls before 2472
+
+Stock 621.01, original GB202, MTT 1920×1080. Each series contains three whole built-in benchmarks or three foreground 15 s PresentMon windows. FPS is the median of per-run averages. The 1% low uses the slowest 1% of frame times in each window. The interactive windows measure presents. Telemetry was collected separately.
+
+| Case | Averages (FPS) | Median FPS | 1% low FPS | Spread |
+|---|---|---:|---:|---:|
+| Cyberpunk 2077 High, second series | 60.412, 68.421, 68.943 | 68.421 | 38.956 | 12.468% |
+| Untitled Goose Game, opening path, VSync forced off globally | 109.566, 109.143, 109.235 | 109.235 | 62.950 | 0.387% |
+| Untitled Goose Game, same path, original DRS | 60.001, 59.994, 59.991 | 59.994 | 51.111 | 0.015% |
+| Togges D3D12, tutorial Walk prompt | 488.363, 464.657, 451.921 | 464.657 | 277.995 | 7.843% |
+| Togges, same scene, same PID and swap chain | 127.371, 134.124, 129.032 | 129.032 | 35.050 | 5.233% |
+
+Cyberpunk still exceeds the 10% limit. Goose requested interval 1 in both conditions. The VSync override lifted the plateau at the refresh rate. The original setting was absent before and after the test. Togges used interval 0, flags 0 in both series. The second series coincided with 44–49 runnable tasks and 1% idle on the 32-thread host. Post-window samples changed from P0 at 2895/14001 MHz to a mix including P3 and P5. The within-series spread alone misses this change. Exclude both series from performance comparisons pending stable controls. Recheck host CPU pressure and repeat the stock baseline under comparable load. No optimization applied.
