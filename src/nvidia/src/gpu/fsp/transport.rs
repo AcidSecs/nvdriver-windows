@@ -1,5 +1,7 @@
 //! 621.01 KernelFsp transaction path. Host storage, the active clock
 //! and firmware error collection have separate owners.
+pub mod diagnostics;
+
 use super::{
     mctp_create_nvdm_header, FspReply, EMEMC_AINCR, EMEMC_AINCW, FSP_CHANNEL_BYTES, FSP_EMEMC,
     FSP_EMEMD, FSP_MSGQ_HEAD, FSP_MSGQ_TAIL, FSP_QUEUE_HEAD, FSP_QUEUE_TAIL,

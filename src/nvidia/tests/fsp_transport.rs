@@ -39,7 +39,8 @@ struct Port {
     busy: bool,
     drift: bool,
     inbox: VecDeque<Vec<u8>>,
-    after_send: Option<Vec<u8>>,
+    after_send: VecDeque<Vec<u8>>,
+    selector: u32,
 }
 impl MmioAccess for Port {
     fn read32(&self, r: u32) -> u32 {
@@ -61,6 +62,10 @@ impl MmioAccess for Port {
                 self.pos.set(i + 1);
                 u32::from_le_bytes(self.inbox[0][4 * i..4 * i + 4].try_into().unwrap())
             }
+            0x8aa378 => self.selector + 0x100,
+            0x8f0334 | 0x8f0320..=0x8f032c | 0x110040 | 0x110044 | 0x14dc | 0x110804..=0x110810 => {
+                r ^ 0x8877
+            }
             _ => panic!("unexpected read at {r:x}"),
         }
     }
@@ -70,7 +75,7 @@ impl MmioAccess for Port {
             FSP_EMEMC => self.pos.set(0),
             FSP_EMEMD => self.pos.set(self.pos.get() + 1),
             FSP_QUEUE_HEAD => {
-                if let Some(v) = self.after_send.take() {
+                if let Some(v) = self.after_send.pop_front() {
                     self.inbox.push_back(v)
                 }
             }
@@ -78,6 +83,7 @@ impl MmioAccess for Port {
                 self.inbox.pop_front().unwrap();
             }
             FSP_QUEUE_TAIL | FSP_MSGQ_TAIL => (),
+            0x8aa374 => self.selector = v,
             _ => panic!("unexpected write at {r:x}"),
         }
     }
@@ -125,7 +131,7 @@ impl Clock for Ticks {
     }
     fn pause(&mut self) {}
     fn check(&mut self) -> Check {
-        Check::Local
+        Check::Unavailable(NvStatus(0x40))
     }
 }
 #[derive(Default)]
@@ -343,7 +349,7 @@ fn prior_request_finishes_before_allocating_new_message() {
         completion: Some(&mut cb),
     });
     f.port.inbox.push_back(packet(0x15, 0x9f));
-    f.port.after_send = Some(packet(0x18, 0));
+    f.port.after_send.push_back(packet(0x18, 0));
     assert_eq!(
         f.channel().request(&mut old, 0x14, &[1, 2, 3], None),
         Ok(Some(OK_REPLY))
@@ -384,4 +390,124 @@ fn elapsed_pending_deadline_uses_final_sample_and_reports_before_new_failure() {
             Alloc(8)
         ]
     );
+}
+
+#[derive(Default)]
+struct Report {
+    offsets: Vec<u32>,
+    words: Vec<u32>,
+    firmware: Option<Vec<u8>>,
+}
+impl diagnostics::Sink for Report {
+    fn register(&mut self, offset: u32, value: u32) {
+        self.offsets.push(offset);
+        assert_eq!(value, offset ^ 0x8877);
+    }
+    fn selectors(&mut self, bytes: &[u8]) {
+        self.words = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+    }
+    fn firmware(&mut self, bytes: &[u8]) {
+        self.firmware = Some(bytes.to_vec())
+    }
+}
+
+fn diagnostic_reply(token: u8, n: u8, word: u32) -> Vec<u8> {
+    let mut bytes = vec![0; 16];
+    bytes[14] = token;
+    bytes[15] = n;
+    bytes.extend(word.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn diagnostic_scope_is_bounded_and_reuses_the_first_firmware_token() {
+    let mut f = Fixture::default();
+    f.port.after_send.extend([
+        diagnostic_reply(0x57, 2, 0x04030201),
+        diagnostic_reply(0x73, 4, 0x08070605),
+        diagnostic_reply(1, 0, 0),
+    ]);
+    let mut report = Report::default();
+    f.channel().capture(&mut report, false);
+    assert_eq!(
+        report.offsets,
+        [
+            0x8f0334, 0x8f0320, 0x8f0324, 0x8f0328, 0x8f032c, 0x110040, 0x110044, 0x14dc, 0x110804,
+            0x110808, 0x11080c, 0x110810
+        ]
+    );
+    assert_eq!(report.words, (0x150..=0x17f).collect::<Vec<_>>());
+    assert_eq!(report.firmware, Some(vec![1, 2, 5, 6, 7, 8]));
+    let events = f.events();
+    assert_eq!(events[12], Alloc(4096));
+    for i in 0..48 {
+        assert_eq!(events[13 + 2 * i], W(0x8aa374, 0x50 + i as u32));
+        assert_eq!(events[14 + 2 * i], R(0x8aa378));
+    }
+    let tx: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            if let W(FSP_EMEMD, v) = e {
+                Some(*v)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let expected: Vec<_> = [0xff01, 0x5701, 0x5701]
+        .into_iter()
+        .flat_map(|token| [0xc100_0000, 0x0016_477f, 0x0601_8000, token])
+        .collect();
+    assert_eq!(tx, expected);
+    assert_eq!(events.last(), Some(&Free));
+}
+
+#[test]
+fn diagnostic_failure_preserves_allocations_and_publication_order() {
+    let mut f = Fixture::default();
+    let mut report = Report::default();
+    f.pool.fail = true;
+    f.channel().capture(&mut report, false);
+    assert_eq!(f.events().len(), 13);
+    assert_eq!(f.events().last(), Some(&Alloc(4096)));
+    f.pool.fail = false;
+    f.port.after_send.push_back(diagnostic_reply(1, 53, 3));
+    f.channel().capture(&mut report, false);
+    assert_eq!(report.words.len(), 48);
+    assert_eq!(report.firmware, None);
+    assert_eq!(f.events().last(), Some(&Free));
+}
+
+#[test]
+fn diagnostic_capacity_guard_is_strict_and_faults_retain_previous_bytes() {
+    let mut f = Fixture::default();
+    let mut bytes = [0xf7; 104];
+    assert_eq!(
+        f.channel().diagnostic_chunks(&mut bytes[..52], false),
+        Ok(0)
+    );
+    assert!(f.events().is_empty());
+    f.port
+        .after_send
+        .extend([diagnostic_reply(1, 4, 42), vec![0; 12]]);
+    assert_eq!(
+        f.channel().diagnostic_chunks(&mut bytes, false),
+        Err(NvStatus(0x40))
+    );
+    assert_eq!(&bytes[..4], &42u32.to_le_bytes());
+    assert!(bytes[4..].iter().all(|b| *b == 0xf7));
+    assert_eq!(
+        f.channel().diagnostic_chunks(&mut bytes, false),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    let mut last_valid = diagnostic_reply(4, 52, 0);
+    last_valid.resize(68, 0);
+    f.port.after_send.push_back(last_valid);
+    assert_eq!(f.channel().diagnostic_chunks(&mut bytes, false), Ok(52));
 }

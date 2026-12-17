@@ -60,13 +60,29 @@ pub trait Clock {
             core::hint::spin_loop();
         }
     }
+    /// A52/A53/A54/A65 bypass service and timeout reporting.
+    fn aborted(&mut self) -> bool {
+        false
+    }
+    fn service(&mut self) {}
     fn check(&mut self) -> Check;
+    fn record(&mut self, _outcome: PollOutcome) {}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
-    Local,
+    /// No armed supervisor. Only implicit deadlines fall back to local time.
+    Unavailable(NvStatus),
     Supervised,
     Expired,
+}
+
+/// Distinguish local (bit 30) and supervisory (bit 31) expiration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollOutcome {
+    Running,
+    LocalTimeout,
+    SupervisorTimeout,
+    Failed(NvStatus),
 }
 
 /// A pending FSP submission carries its original deadline in D+248.
@@ -84,6 +100,25 @@ impl Deadline {
     pub fn poll(
         self,
         clock: &mut impl Clock,
+        sample: impl FnMut() -> bool,
+    ) -> Result<(), NvStatus> {
+        self.run(clock, false, sample)
+    }
+
+    /// 14011A402. An explicit interval keeps mode 8 without bit 1.
+    /// Check local time first. A missing supervisor now ends the wait.
+    pub fn poll_explicit(
+        self,
+        clock: &mut impl Clock,
+        sample: impl FnMut() -> bool,
+    ) -> Result<(), NvStatus> {
+        self.run(clock, true, sample)
+    }
+
+    fn run(
+        self,
+        clock: &mut impl Clock,
+        explicit: bool,
         mut sample: impl FnMut() -> bool,
     ) -> Result<(), NvStatus> {
         loop {
@@ -91,18 +126,32 @@ impl Deadline {
                 return Ok(());
             }
             clock.pause();
-            let expired = match clock.check() {
-                Check::Local => clock.now_ns() >= self.0,
-                Check::Supervised => false,
-                Check::Expired => true,
-            };
-            if expired {
-                return if sample() {
-                    Ok(())
+            if !clock.aborted() {
+                clock.service();
+                let outcome = if explicit && clock.now_ns() >= self.0 {
+                    PollOutcome::LocalTimeout
                 } else {
-                    Err(NvStatus::TIMEOUT)
+                    match clock.check() {
+                        Check::Unavailable(status) if explicit => PollOutcome::Failed(status),
+                        Check::Unavailable(_) if clock.now_ns() >= self.0 => {
+                            PollOutcome::LocalTimeout
+                        }
+                        Check::Unavailable(_) | Check::Supervised => PollOutcome::Running,
+                        Check::Expired => PollOutcome::SupervisorTimeout,
+                    }
                 };
+                clock.record(outcome);
+                match outcome {
+                    PollOutcome::Running => continue,
+                    PollOutcome::Failed(status) => return Err(status),
+                    PollOutcome::LocalTimeout | PollOutcome::SupervisorTimeout => {}
+                }
             }
+            return if sample() {
+                Ok(())
+            } else {
+                Err(NvStatus::TIMEOUT)
+            };
         }
     }
 }

@@ -87,7 +87,9 @@ impl Clock for Tick {
         before
     }
     fn check(&mut self) -> Check {
-        self.checks.pop_front().unwrap_or(Check::Local)
+        self.checks
+            .pop_front()
+            .unwrap_or(Check::Unavailable(NvStatus(0x40)))
     }
     fn pause(&mut self) {}
 }
@@ -272,4 +274,38 @@ fn timeout_context_depends_on_stage() {
         Report(Observation::TimedOut { low: 42, high: 73 }),
     ];
     assert_eq!(run(&steps, &latch, Ok(())), Err(NvStatus::TIMEOUT));
+}
+
+#[test]
+fn explicit_elapsed_and_missing_supervisor_have_different_final_samples() {
+    let mut clock = Tick::default();
+    let mut n = 0;
+    let explicit = Deadline::start(&mut clock, 50);
+    assert_eq!(
+        explicit.poll_explicit(&mut clock, || {
+            n += 1;
+            false
+        }),
+        Err(NvStatus(0x40))
+    );
+    assert_eq!(n, 1);
+    clock.checks.push_back(Check::Supervised);
+    let immediate = Deadline::start(&mut clock, 1);
+    assert_eq!(
+        immediate.poll_explicit(&mut clock, || {
+            n += 1;
+            n == 3
+        }),
+        Ok(())
+    );
+    assert_eq!(clock.checks.len(), 1);
+    let fallback = Deadline::start(&mut clock, 0);
+    assert_eq!(
+        fallback.poll(&mut clock, || {
+            n += 1;
+            false
+        }),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert_eq!(n, 6);
 }
