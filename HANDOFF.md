@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## W02 · R620 GSP_INIT writer, 2026-12-17
+
+Following 016c05c, gsp_boot::request covers the 621.01 request-side encoder with a caller-supplied materialized registry table. 13,136/13,136 synthetic differential cases match, including all outputs, statuses and capacity boundaries tested. Six added core tests. 151 release callback tests each host, Windows 6/6, maximum frame 952, outstanding LNK4216. No deployment.
+
+Next connect the registry-table producer, OS, address and PCI sources to the actual request and remove the old projection. 1400F1B90 sizes then recounts and fills, 1401B74A7 allocates a distinct 2000h-QWORD request. Do not mistake the zero-entry writer case for successful empty table materialization. Track PCI Command ownership, power P06, DMA backing and the 2472 crash independently. The full goal and prior precautions remain active.
+
+---
+
 ## W02 · device information ownership and BAR ranges, 2026-12-17
 
 After fc5e84e, StartDevice owns copies of the complete translated resource list and registry path. It decodes the first six port/memory ranges in order and maps the entire first memory range. Rollback, stop and removal free copied data before unmapping. 1,872 capture and 384 mapping simulations passed. 151 release miniport tests per host, Windows 6/6, stack 952, LNK4216. Synthetic results only.
