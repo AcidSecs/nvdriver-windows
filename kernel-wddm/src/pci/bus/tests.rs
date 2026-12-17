@@ -223,7 +223,10 @@ fn retained_bus_outlives_separate_pending_snapshot() {
     assert_eq!(unsafe { s.capture(pdo()) }, 1);
     assert_eq!((s.bus, s.slot, s.field_4560), (0x89ab_cdef, 0xd2, 1));
     assert_eq!(s.location(), 0x0089_abcd_0000_efd2);
-    assert_eq!(s.gpu_id(0), 0xabcd_efd2);
+    assert_eq!(
+        nv_win_core::rmapi::registered_gpu_id(s.location(), 0),
+        0xabcd_efd2
+    );
     assert_eq!(s.config, core::array::from_fn(|i| i as u8));
     assert_eq!(
         operations(),
@@ -291,13 +294,16 @@ fn all_windows_device_and_function_numbers_and_zero_key_fallback() {
         assert_eq!(unsafe { s.capture(pdo()) }, 0);
         assert_eq!(s.location(), u64::from(slot));
         assert_eq!(
-            s.gpu_id(0x1234_5678_9000),
+            nv_win_core::rmapi::registered_gpu_id(s.location(), 0x1234_5678_9000),
             if slot == 0 { 0x2345_6789 } else { slot }
         );
     }
     s.bus = 0x100_0000;
     s.slot = 0;
     assert_ne!(s.location(), 0);
-    assert_eq!(s.gpu_id(0x4000), 0);
+    assert_eq!(
+        nv_win_core::rmapi::registered_gpu_id(s.location(), 0x4000),
+        0
+    );
     assert_eq!(pool_balance(), 0);
 }

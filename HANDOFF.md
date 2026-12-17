@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Identity / S06 · wire queries and WDDM registration
+
+Based on 815c309. The miniport uses the full PCI key, separates instance ownership from manager readiness and routes both GID consumers and the adapter-private query to the negotiated client UUID. A partial response cannot publish. Controls 215h, 216h and 289h validate ordinary IDs against the appropriate owner using nonpaged snapshots. Host and Windows release callbacks 170/170, guest validation 6/6, largest frame 952. Synthetic identity matrices match 24,192 stage samples, 252 manager replies, 2,880 UUID replies and 6,120 list validations. Independent tests cover malformed replies and pool balance. No live run.
+
+Next check 204h and 202h/205h against actual device-group lifetime. Confirm 140112450, 1400F6E10, 1401A3AD0 and outer retry before extending pending registration beyond the current startup attempt. Resolve indexed UUID, local RM, phase-specific status writes, context denial, shared class publication and hardware policy. Continue the 2472 TDR and DMA investigation before another bind. Results above are synthetic. Keep gameplay on Eric's MTT console.
+
+---
+
 ## W02 / A · GB202 RM inventory and phase lists
 
 Based on 8d3bb8e. New gpu/inventory reproduces the 198 request schedule, 134 eligible instances, 120 entries per phase, 193 registrations and 189 initially active pairs. See parity.md §8 for matching synthetic runs, including 7,754 query, suppression and mutation cases. Host and guest callback tests 165/165. Windows validation 6/6. No hardware run. Next connect actual storage, child constructors and cleanup, filter inputs and the shared RM and KMT class publication. Pay attention to F48 being separate from F10, invalidation at 28D8 and suppression on the first lookup. OBJFUSE alone among nine reviewed constructors takes role before architecture. Keep the 2472 TDR hold until the root cause and recovery path are established.

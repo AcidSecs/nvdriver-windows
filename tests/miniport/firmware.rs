@@ -154,6 +154,9 @@ unsafe extern "system" fn ZwCreateFile(
     ea: Pvoid,
     n: u32,
 ) -> i32 {
+    if access & crate::nt::GENERIC_WRITE != 0 {
+        return 0xc0000022u32 as i32;
+    }
     let a = unsafe { &*attrs };
     let name = unsafe { &*a.object_name };
     let path = String::from_utf16_lossy(unsafe {
@@ -386,4 +389,36 @@ fn dispatch_and_directory_edges() {
     );
     drop(files);
     check_done(before);
+}
+
+// StopDevice may request a diagnostic flush. The fixture has no writable files.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn RtlInitUnicodeString(out: *mut UnicodeString, text: *const u16) {
+    let mut count = 0usize;
+    if !text.is_null() {
+        while count < 32766 && unsafe { *text.add(count) } != 0 {
+            count += 1;
+        }
+    }
+    let bytes = (count * 2) as u16;
+    unsafe {
+        (*out).buffer = text.cast_mut();
+        (*out).length = bytes;
+        (*out).maximum_length = if text.is_null() { 0 } else { bytes + 2 };
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ZwWriteFile(
+    _: Handle,
+    _: Handle,
+    _: Pvoid,
+    _: Pvoid,
+    _: *mut IoStatusBlock,
+    _: Pvoid,
+    _: u32,
+    _: *const i64,
+    _: *const u32,
+) -> i32 {
+    0xc0000022u32 as i32
 }

@@ -34,7 +34,8 @@ pub mod cmd {
     pub const NV0000_CTRL_CMD_GPU_GET_PROBED_IDS: u32 = 0x0000_0214;
     pub const NV0000_CTRL_CMD_GPU_ATTACH_IDS: u32 = 0x0000_0215;
     pub const NV0000_CTRL_CMD_GPU_DETACH_IDS: u32 = 0x0000_0216;
-    pub const NV0000_CTRL_CMD_GPU_GET_INIT_STATUS: u32 = 0x0000_021b;
+    pub const NV0000_CTRL_CMD_GPU_GET_INIT_STATUS: u32 = 0x0000_0203;
+    pub const NV0000_CTRL_CMD_GPU_GET_PCI_INFO: u32 = 0x0000_021b;
     pub const NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET: u32 = 0x0000_0279;
     pub const NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID: u32 = 0x0000_0289;
     pub const NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID: u32 = 0x0000_0290;
@@ -140,7 +141,6 @@ struct ChipSpecs {
     sm_count: u32,
     max_threads_per_sm: u32,
     cc_major: u32,
-    cc_minor: u32,
     pcie_gen: u32,
     pcie_lanes: u32,
     uses_gsp: bool,
@@ -158,7 +158,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 170,
             max_threads_per_sm: 1536,
             cc_major: 12,
-            cc_minor: 0,
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
@@ -172,7 +171,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 80,
             max_threads_per_sm: 2048,
             cc_major: 7,
-            cc_minor: 0,
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
@@ -186,7 +184,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 132,
             max_threads_per_sm: 2048,
             cc_major: 9,
-            cc_minor: 0,
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
@@ -200,7 +197,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 160,
             max_threads_per_sm: 2048,
             cc_major: 10,
-            cc_minor: 0,
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
@@ -214,7 +210,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 128,
             max_threads_per_sm: 1536,
             cc_major: 8,
-            cc_minor: 9,
             pcie_gen: 4,
             pcie_lanes: 16,
             uses_gsp: true,
@@ -230,7 +225,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 sm_count: 108,
                 max_threads_per_sm: 2048,
                 cc_major: 8,
-                cc_minor: 0,
                 pcie_gen: 4,
                 pcie_lanes: 16,
                 uses_gsp: true,
@@ -245,7 +239,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 82,
             max_threads_per_sm: 1536,
             cc_major: 8,
-            cc_minor: 6,
             pcie_gen: 4,
             pcie_lanes: 16,
             uses_gsp: true,
@@ -259,7 +252,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 68,
             max_threads_per_sm: 1024,
             cc_major: 7,
-            cc_minor: 5,
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: true,
@@ -275,7 +267,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 sm_count: 20,
                 max_threads_per_sm: 2048,
                 cc_major: 6,
-                cc_minor: 1,
                 pcie_gen: 3,
                 pcie_lanes: 16,
                 uses_gsp: false,
@@ -290,7 +281,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 28,
             max_threads_per_sm: 2048,
             cc_major: 6,
-            cc_minor: 1,
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
@@ -304,7 +294,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 22,
             max_threads_per_sm: 2048,
             cc_major: 5,
-            cc_minor: 2,
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
@@ -318,7 +307,6 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 224,
             max_threads_per_sm: 2048,
             cc_major: 13,
-            cc_minor: 0,
             pcie_gen: 6,
             pcie_lanes: 16,
             uses_gsp: true,
@@ -381,60 +369,6 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
         return NvStatus::INVALID_ARGUMENT;
     }
     wr32(params, 0, SYSTEM_FEATURES_UNLOCKED_MASK);
-    NvStatus::OK
-}
-
-#[inline(never)]
-fn handle_gpu_attached_ids(gpu_id: u32, params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    // Live-verified [O] on RTX 5090 621.01:
-    // - GPU_GET_ATTACHED_IDS (128B = 32 dwords): gpuIds[0] = gpu_id, [1..32] = 0xFFFFFFFF
-    // - GPU_GET_PROBED_IDS (384B = 96 dwords): gpuIds[0] = gpu_id, [1..32] & excludedGpuIds[32..64] = 0xFFFFFFFF
-    let slots = (params.len() / 4).min(64);
-    wr32(params, 0, gpu_id); // GPU 0 ID
-    for i in 1..slots {
-        wr32(params, i * 4, u32::MAX);
-    }
-    NvStatus::OK
-}
-
-#[inline(never)]
-fn handle_gpu_id_info(default_gpu_id: u32, params: &mut [u8], v2: bool) -> NvStatus {
-    if params.len() < 32 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    let gpu_id = rd32(params, 0);
-    let eff_id = if gpu_id == 0 { default_gpu_id } else { gpu_id };
-    if v2 {
-        // Live-verified [O] 32-byte NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS (621.01):
-        // +0x00 gpuId, +0x04 gpuFlags=1, +0x08 devInst=0, +0x0c subDevInst=0,
-        // +0x10 sliStatus=1, +0x14 boardId, +0x18 gpuInst=0, +0x1c numaId=-1
-        params.fill(0);
-        wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 1);
-        wr32(params, 0x10, 1);
-        wr32(params, 0x14, eff_id);
-        wr32(params, 0x1c, u32::MAX);
-    } else if params.len() >= 40 {
-        // 40-byte NV0000_CTRL_GPU_GET_ID_INFO_PARAMS: preserve caller's `szName` pointer at +0x10..+0x18.
-        wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
-        wr32(params, 0x08, 0); // deviceInstance
-        wr32(params, 0x0c, 0); // subDeviceInstance
-        wr32(params, 0x18, 1); // sliStatus
-        wr32(params, 0x1c, eff_id); // boardId
-        wr32(params, 0x20, 0); // gpuInstance
-        wr32(params, 0x24, u32::MAX); // numaId = -1
-    } else {
-        params.fill(0);
-        wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
-        wr32(params, 0x08, 0); // deviceInstance
-        wr32(params, 0x0c, 0); // subDeviceInstance
-        wr32(params, 0x10, eff_id); // boardId
-    }
     NvStatus::OK
 }
 
@@ -786,44 +720,6 @@ fn handle_thermal_temp(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_gpu_gid_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
-    // Live-verified [O] NV2080_CTRL_GPU_GET_GID_INFO_PARAMS (621.01, 268 B):
-    // +0x00 index, +0x04 flags (bit 0 = ASCII "GPU-..." format), +0x08 length, +0x0c data[...]
-    if params.len() < 28 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    let flags = rd32(params, 0x04);
-    if (flags & 1) != 0 && params.len() >= 0x0c + 41 {
-        const ASCII_GID: &[u8; 41] = b"GPU-4e562b85-aa12-0005-8001-10de00000001\0";
-        wr32(params, 0x08, ASCII_GID.len() as u32);
-        params[0x0c..0x0c + ASCII_GID.len()].copy_from_slice(ASCII_GID);
-        return NvStatus::OK;
-    }
-    wr32(params, 0x08, 16);
-    // Deterministic 16-byte GPU UUID derived from PCI device ID + SM count.
-    let uuid: [u8; 16] = [
-        0x4e,
-        0x56,
-        (specs.pci_device_id >> 8) as u8,
-        (specs.pci_device_id & 0xff) as u8,
-        (specs.sm_count & 0xff) as u8,
-        specs.cc_major as u8,
-        specs.cc_minor as u8,
-        specs.pcie_gen as u8,
-        0x80,
-        0x01,
-        0x10,
-        0xde,
-        0x00,
-        0x00,
-        0x00,
-        0x01,
-    ];
-    params[0x0c..0x1c].copy_from_slice(&uuid);
-    NvStatus::OK
-}
-
-#[inline(never)]
 fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
@@ -952,6 +848,27 @@ pub fn dispatch_rm_control_with_gpu_id(
     control_cmd: u32,
     params: &mut [u8],
 ) -> NvStatus {
+    dispatch_registered(
+        identity,
+        &super::identity::Registration::active(gpu_id),
+        None,
+        control_cmd,
+        params,
+    )
+}
+
+#[inline(never)]
+pub(super) fn dispatch_registered(
+    identity: Option<ProbedIdentity>,
+    registration: &super::identity::Registration,
+    storage: Option<super::ControlStorage>,
+    control_cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if super::identity::Registration::size(control_cmd).is_some() {
+        return registration.query(control_cmd, params, storage);
+    }
+    let gpu_id = registration.id;
     let specs = chip_specs(identity);
     match control_cmd {
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => handle_sys_build_version(params),
@@ -959,18 +876,6 @@ pub fn dispatch_rm_control_with_gpu_id(
             handle_sys_p2p_caps(params)
         }
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES => handle_sys_features(params),
-        cmd::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | cmd::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
-            handle_gpu_attached_ids(gpu_id, params)
-        }
-        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(gpu_id, params, false),
-        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => handle_gpu_id_info(gpu_id, params, true),
-        cmd::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => {
-            if params.len() < 4 {
-                return NvStatus::INVALID_ARGUMENT;
-            }
-            wr32(params, 0, 1); // bit 0 = device 0 active
-            NvStatus::OK
-        }
         cmd::NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS => {
             if params.len() < 8 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -984,12 +889,6 @@ pub fn dispatch_rm_control_with_gpu_id(
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO => {
             super::cpu::CpuInfo::EMPTY.write_control(params)
         }
-        cmd::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
-            if params.len() < 0x10c {
-                return NvStatus::INVALID_ARGUMENT;
-            }
-            NvStatus::OK
-        }
         cmd::NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS => {
             if params.len() < 16 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -1000,37 +899,6 @@ pub fn dispatch_rm_control_with_gpu_id(
         cmd::NV0000_CTRL_CMD_GPU_GET_SLI_CONFIG_INFO => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
-            }
-            NvStatus::OK
-        }
-        cmd::NV0000_CTRL_CMD_GPU_ATTACH_IDS => {
-            if params.len() >= 0x84 {
-                wr32(params, 0x80, u32::MAX); // failedId = NV0000_CTRL_GPU_INVALID_ID
-            }
-            NvStatus::OK
-        }
-        cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS
-        | cmd::NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID
-        | cmd::NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID => NvStatus::OK,
-        cmd::NV0000_CTRL_CMD_GPU_GET_INIT_STATUS => {
-            // 0x0000_021B (`NV0000_CTRL_CMD_GPU_GET_PCI_INFO`, 12 B, verified via REA on `nvml+0x34a05`):
-            // +0x00 gpuId, +0x04 domain (u32), +0x08 bus (u16), +0x0A slot (u16).
-            if params.len() >= 12 {
-                let req_id = rd32(params, 0);
-                let eff_id = if req_id != 0 { req_id } else { gpu_id };
-                let domain = (eff_id >> 16) & 0xffff;
-                let bus = ((eff_id >> 8) & 0xff) as u16;
-                let slot = (eff_id & 0xff) as u16;
-                wr32(params, 0x04, domain);
-                params[0x08..0x0a].copy_from_slice(&bus.to_le_bytes());
-                params[0x0a..0x0c].copy_from_slice(&slot.to_le_bytes());
-            }
-            NvStatus::OK
-        }
-        cmd::NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET => {
-            if params.len() >= 12 {
-                wr32(params, 0x04, 0);
-                wr32(params, 0x08, 0);
             }
             NvStatus::OK
         }
@@ -1132,7 +1000,6 @@ pub fn dispatch_rm_control_with_gpu_id(
             wr32(params, 0, u32::from(specs.uses_gsp));
             NvStatus::OK
         }
-        cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO => handle_gpu_gid_info(&specs, params),
         cmd::NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;

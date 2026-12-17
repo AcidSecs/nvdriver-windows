@@ -171,18 +171,6 @@ impl Snapshot {
             | u64::from(self.slot & 255)
     }
 
-    /// 1400F5D35..1400F5D86, 140123200/260. The public ID has
-    /// fewer domain bits than the key. Only a zero *key* takes the
-    /// page number of the first translated range.
-    pub(crate) fn gpu_id(&self, first_address: u64) -> u32 {
-        let key = self.location();
-        if key == 0 {
-            (first_address >> 12) as u32
-        } else {
-            ((key >> 32) as u32) << 16 | key as u32
-        }
-    }
-
     /// 141936B20. The retained bus interface is independent of this read.
     /// # Safety
     /// Valid PDO during a serialized StartDevice at PASSIVE_LEVEL.

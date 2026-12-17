@@ -264,6 +264,16 @@ pub struct GspRuntimeSession {
 }
 
 impl GspRuntimeSession {
+    /// 14067a750 projects the UUID from this session's resident reply.
+    /// Never expose a partial response from a failed negotiation.
+    pub(crate) fn ordinary_uuid(&self) -> Option<[u8; 16]> {
+        if self.ready && self.phase == BootPhase::Ready {
+            self.config.uuid()
+        } else {
+            None
+        }
+    }
+
     /// Allocates and zero-initializes a `GspRuntimeSession` in NonPagedPool.
     #[inline(never)]
     pub unsafe fn alloc_uninit() -> *mut Self {

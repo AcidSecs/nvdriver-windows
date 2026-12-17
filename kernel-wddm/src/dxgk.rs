@@ -19,6 +19,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub mod boot_registry;
 #[path = "driver_settings.rs"]
 mod driver_settings;
+#[path = "rm_pool.rs"]
+pub(crate) mod rm_pool;
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -87,8 +89,7 @@ use nv_win_core::mmu::{
 use nv_win_core::paging;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
-    fill_umdriver_private_with_inventory, RmServer,
+    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, RmServer,
 };
 use nv_win_core::scheduler::{self, Observation, Preemption};
 use nv_win_core::segments;
@@ -1924,7 +1925,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.gsp_session = GspRuntimeSession::alloc_uninit();
         c.hw_exec = HwExecManager::alloc_uninit();
         c.adapter = GpuAdapter::new_added();
-        c.rm_server.init_zeroed();
+        rm_pool::initialize(&mut c.rm_server);
         c.wddm_state.init_zeroed();
         c.display.init_zeroed();
         *miniport_device_context = raw;
@@ -2027,6 +2028,7 @@ unsafe fn start_gsp(
             0,
         );
         ctx.access.unbind();
+        ctx.rm_server.detach_gpu();
         ctx.adapter.stop();
         // Never reclaim memory still exposed to the device here. The
         // session survives the failed start and owns any outstanding DMA.
@@ -2077,7 +2079,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.store(0, Ordering::Release);
-    ctx.rm_server.init_zeroed();
+    rm_pool::initialize(&mut ctx.rm_server);
     // Snapshot once at PASSIVE_LEVEL, outside the RM and hardware locks.
     // 621.01 0x1401cbf20 and 0x1400fac60. The WDK all-groups query
     // supplies the sum of active masks without restricting it to group 0.
@@ -2157,8 +2159,14 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
 
     let location = ctx.pci_snapshot.location();
-    ctx.rm_server
-        .set_gpu_id(ctx.pci_snapshot.gpu_id(bar0.physical_address));
+    if ctx
+        .rm_server
+        .register_gpu(location, bar0.physical_address)
+        .is_err()
+    {
+        unsafe { release_device_info(ctx) };
+        return NtStatus::INSUFFICIENT_RESOURCES.raw();
+    }
     let identity = match ctx.adapter.start_with_pci(
         bar0,
         bar1,
@@ -2186,6 +2194,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     // The host RM is attached to this adapter after PCI and BAR admission.
     // As at 1400f6b69, this is independent of subsequent GSP startup.
+    ctx.rm_server.attach_gpu();
     klog::record(
         b"ProbeOK",
         u64::from(identity.boot0),
@@ -2210,6 +2219,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     // The live session implementation supports Blackwell2. A terminal
     // error on this path cannot fall through to adapter publication.
+    let mut uuid = None;
     if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
         let result = unsafe {
             start_gsp(ctx, |session, bar| {
@@ -2226,6 +2236,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.
         if gsp.ready && identity.gsp_abi == nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620 {
+            uuid = gsp.ordinary_uuid();
             let mut last_cmd = 0;
             let status = ctx.rm_server.engines.discover(|cmd, p| {
                 last_cmd = cmd;
@@ -2247,6 +2258,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     }
 
+    // The last available result on successful single-adapter startup.
+    // Earlier stage results are independent of instance attachment.
+    ctx.rm_server
+        .complete_gpu_init(nv_win_abi::NvStatus::OK, uuid.unwrap_or_default());
     ctx.access.bind();
     ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
         identity,
@@ -2295,6 +2310,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     if !ctx.gsp_session.is_null() {
         unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
     }
+    ctx.rm_server.unregister_gpu();
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
@@ -2924,15 +2940,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 // Private data is delivered in the output buffer. The full
                 // writer at 0x1419560f1 expects zero separate input bytes.
-                match fill_umdriver_private_with_inventory(
-                    ctx.adapter.identity,
-                    1,
-                    ctx.rm_server.gpu_id(),
-                    ctx.rm_server.cpu_info(),
-                    &ctx.rm_server.engines,
-                    ctx.rm_server.system_memory_bytes,
-                    out,
-                ) {
+                match ctx.rm_server.write_private(ctx.adapter.identity, 1, out) {
                     Ok(()) => {
                         if out.len() == UMDRIVERPRIVATE_SIZE_621
                             && ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started

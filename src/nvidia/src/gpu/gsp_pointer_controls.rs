@@ -165,6 +165,9 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
             crate::rmapi::controls::cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS
                 | crate::rmapi::controls::cmd::NV0080_CTRL_CMD_DMA_GET_CAPS
                 | crate::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+                // 1404aace0 selects a host UUID provider or cache. Forwarding
+                // to the firmware client bypasses both provider and flags.
+                | crate::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO
                 | crate::rmapi::engines::ATTR_CMD
                 | crate::rmapi::engines::STUBBED_CE_CMD
         )

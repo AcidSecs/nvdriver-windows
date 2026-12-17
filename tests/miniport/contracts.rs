@@ -3997,3 +3997,126 @@ fn gsp_start_requires_a_session_and_never_reuses_device_owned_dma() {
         assert_eq!(crate::host::pool_balance(), base);
     });
 }
+
+// 621.01 VFIO, the same 16 bytes occur in both UUID controls and the
+// UMDRIVERPRIVATE reply at +15cb. Exercise the DDI rather than a codec.
+#[test]
+fn adapter_query_uses_registered_identity_after_each_start() {
+    with_adapter(|ctx| {
+        let mut out = std::vec![0x77u8; UMDRIVERPRIVATE_SIZE_621];
+        for marker in [0x35, 0xc9] {
+            ctx.rm_server.register_gpu(0x600, 0x9000_0000).unwrap();
+            ctx.rm_server.attach_gpu();
+            ctx.rm_server
+                .complete_gpu_init(nv_win_abi::NvStatus::OK, [marker; 16]);
+            let mut q: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+            q.r#type = QueryAdapterInfoType::UmDriverPrivate as u32;
+            q.output_data = out.as_mut_ptr().cast();
+            q.output_data_size = out.len() as u32;
+            let status = unsafe { dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), &mut q) };
+            assert_eq!(status, NtStatus::SUCCESS.raw());
+            assert_eq!(out[0x15cb..0x15db], [marker; 16]);
+            ctx.rm_server.unregister_gpu();
+        }
+    });
+}
+
+#[test]
+fn stop_revokes_gpu_registration_even_without_live_gsp() {
+    with_adapter(|ctx| {
+        ctx.rm_server.register_gpu(0x600, 0x9000_0000).unwrap();
+        ctx.rm_server.attach_gpu();
+        ctx.rm_server
+            .complete_gpu_init(nv_win_abi::NvStatus::OK, [0x11; 16]);
+        let status = unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) };
+        assert_eq!(status, NtStatus::SUCCESS.raw());
+        assert_eq!(ctx.rm_server.gpu_id(), u32::MAX);
+    });
+}
+
+// 1400F6871 rolls back the instance. None of the 1400F7D10 stage
+// writers has run when KGSP fails in 1400F5740.
+#[test]
+fn early_gsp_failure_revokes_the_instance_without_publishing_a_stage_result() {
+    with_adapter(|ctx| {
+        use nv_win_abi::NvStatus;
+        ctx.rm_server.register_gpu(0x600, 0x9000_0000).unwrap();
+        ctx.rm_server.attach_gpu();
+        let missing = unsafe { start_gsp(ctx, |_, _| panic!("missing session")) };
+        assert_eq!(missing, Err(NtStatus::INSUFFICIENT_RESOURCES));
+        let mut response = [0xa5; 8];
+        response[..4].copy_from_slice(&0x600u32.to_le_bytes());
+        let status = ctx
+            .rm_server
+            .dispatch_control_params(None, 0, 0, 0x203, &mut response);
+        assert_eq!(status, NvStatus(0x40));
+        assert_eq!(response[4..], [0xa5; 4]);
+        let mut ids = [0; 128];
+        assert_eq!(
+            ctx.rm_server
+                .dispatch_control_params(None, 0, 0, 0x201, &mut ids),
+            NvStatus::OK
+        );
+        assert_eq!(ids, [0xff; 128]);
+    });
+}
+
+#[test]
+fn id_list_controls_retain_inputs_and_release_temporary_storage() {
+    use nv_win_abi::NvStatus;
+    with_adapter(|ctx| {
+        let initial = crate::host::pool_balance();
+        let rm = &mut ctx.rm_server;
+        rm_pool::initialize(rm);
+        rm.register_gpu(0x600, 0x8000_0000).unwrap();
+        for instance in [false, true] {
+            if instance {
+                rm.attach_gpu();
+            }
+            for (op, len) in [(0x215, 132usize), (0x216, 128), (0x289, 4)] {
+                let mut data = [0xff; 132];
+                data[128..].fill(0xa5);
+                let mut query = |first: u32, expected: NvStatus| {
+                    data[..4].copy_from_slice(&first.to_le_bytes());
+                    let before = data;
+                    assert_eq!(
+                        rm.dispatch_control_params(None, 0, 0, op, &mut data[..len]),
+                        expected
+                    );
+                    assert_eq!(data, before);
+                    assert_eq!(crate::host::pool_balance(), initial);
+                };
+                crate::host::fail_next_allocation();
+                if op != 0x289 {
+                    query(0xffff, NvStatus::OK);
+                }
+                query(u32::MAX, NvStatus(0x51));
+                query(0x700, NvStatus::INVALID_ARGUMENT);
+                query(
+                    0x600,
+                    if op == 0x216 && !instance {
+                        NvStatus::INVALID_ARGUMENT
+                    } else {
+                        NvStatus::OK
+                    },
+                );
+                query(
+                    u32::MAX,
+                    if op == 0x289 {
+                        NvStatus::INVALID_ARGUMENT
+                    } else {
+                        NvStatus::OK
+                    },
+                );
+                query(
+                    0xffff,
+                    if op == 0x289 {
+                        NvStatus::INVALID_ARGUMENT
+                    } else {
+                        NvStatus::OK
+                    },
+                );
+            }
+        }
+    });
+}

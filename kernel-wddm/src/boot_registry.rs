@@ -2,11 +2,11 @@
 //! All queries, borrowed paths, handles and paged tables are restricted
 //! to the synchronous PASSIVE_LEVEL startup operation.
 use super::driver_settings::{self, open_name, KEY_READ};
+use super::rm_pool::Buffer;
 use crate::nt::{
     DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag, Handle,
     IoOpenDeviceRegistryKey, IoOpenDriverRegistryKey, KeGetCurrentIrql, Pvoid, UnicodeString,
     ZwClose, ZwEnumerateValueKey, ZwQueryKey, ZwQueryValueKey, POOL_FLAG_NON_PAGED,
-    POOL_FLAG_PAGED,
 };
 use core::{
     mem::size_of,
@@ -17,7 +17,7 @@ use nv_win_abi::{NtStatus, NvStatus};
 use nv_win_core::gpu::gsp_boot::registry::{Query, Registry, Root, Sources, Storage};
 
 const PATH_TAG: u32 = u32::from_le_bytes(*b"NvLH");
-const TABLE_TAG: u32 = u32::from_le_bytes(*b"NVRM");
+
 const KEY_QUERY_VALUE: u32 = 1;
 
 struct Loaded {
@@ -129,27 +129,6 @@ impl Drop for Key {
     }
 }
 
-pub struct Buffer {
-    base: *mut u8,
-    len: usize,
-}
-impl AsRef<[u8]> for Buffer {
-    fn as_ref(&self) -> &[u8] {
-        // ExAllocatePool2 initializes the complete allocation.
-        unsafe { core::slice::from_raw_parts(self.base, self.len) }
-    }
-}
-impl AsMut<[u8]> for Buffer {
-    fn as_mut(&mut self) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.base, self.len) }
-    }
-}
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        unsafe { ExFreePoolWithTag(self.base.cast(), TABLE_TAG) };
-    }
-}
-
 fn target(buf: Option<&mut [u8]>) -> (Pvoid, u32) {
     buf.map_or((null_mut(), 0), |b| (b.as_mut_ptr().cast(), b.len() as u32))
 }
@@ -202,21 +181,9 @@ impl Registry for Provider<'_> {
         }
     }
     fn allocate(&mut self, kind: Storage, size: u32) -> Option<Buffer> {
-        if size == 0 {
-            return None;
-        }
-        let flags = match kind {
-            Storage::Query => POOL_FLAG_NON_PAGED,
-            Storage::Table => POOL_FLAG_PAGED,
-        };
-        let base = unsafe { ExAllocatePool2(flags, size as usize, TABLE_TAG) }.cast::<u8>();
-        if base.is_null() {
-            None
-        } else {
-            Some(Buffer {
-                base,
-                len: size as usize,
-            })
+        match kind {
+            Storage::Query => Buffer::nonpaged(size as usize),
+            Storage::Table => Buffer::paged(size as usize),
         }
     }
     fn metadata(&mut self, k: &Key, output: Option<&mut [u8]>) -> Query {
@@ -289,9 +256,9 @@ impl<'a> Provider<'a> {
             unit[0] = ch;
         }
         let name = UnicodeString {
-            buffer: path.base.cast(),
+            buffer: path.as_mut().as_mut_ptr().cast(),
             length: (PATH.len() * 2) as u16,
-            maximum_length: path.len as u16,
+            maximum_length: path.as_ref().len() as u16,
         };
         named(&name, null_mut())
     }

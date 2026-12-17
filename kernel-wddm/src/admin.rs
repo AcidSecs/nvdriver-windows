@@ -341,10 +341,8 @@ unsafe fn handle_admin_rm_control_nvos54(
                 .unwrap_or_else(|status| status);
             nv_win_core::rmapi::controls::finish_bus_info(st, ctx.rm_server.gpu_id(), vslice)
         } else {
-            // When live RTX 5090 GSP-RM is online, prefer live silicon GSP-RM for all flat
-            // `NV0080`/`NV2080` telemetry & hardware controls while preserving CPU-local controls
-            // (`0x2080_0406` timer correlation, `0x2080_0142` GPU ID, `0x2080_014a` RUSD probe)
-            // and explicit `nvdriver` unlock controls (`0x0080_0289` virtualization mode).
+            // The shared forwarding predicate below also keeps the R620
+            // identity provider (2080014ah) on the same path as KMT escapes.
             let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
             let can_gsp = !keep_local_first
                 && !ctx.gsp_session.is_null()
@@ -701,7 +699,7 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
     let srv_ptr = srv_raw.cast::<RmServer>();
     unsafe {
         core::ptr::write_bytes(srv_ptr, 0, 1);
-        (*srv_ptr).init_zeroed();
+        crate::dxgk::rm_pool::initialize(&mut *srv_ptr);
     }
 
     let mut dev_name = UnicodeString::empty();

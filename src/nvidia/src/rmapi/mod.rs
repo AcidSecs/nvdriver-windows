@@ -8,6 +8,8 @@ mod allocation_tests;
 mod capabilities;
 mod classes;
 mod dma;
+mod identity;
+pub use identity::ControlStorage;
 mod packet;
 pub mod recovery;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
@@ -137,11 +139,23 @@ pub struct RmServer {
     next_gpu_va: u64,
     vram_total: u64,
     vram_used: u64,
-    gpu_id: u32,
+    registration: identity::Registration,
+    control_storage: Option<ControlStorage>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     spaces: va::Spaces,
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
+}
+
+/// 1400f5d35..1400f5d86 and 140123200/260. Only a zero PCI *key*
+/// takes the page number of the first translated range. A domain
+/// whose low 16 bits vanish can yield the valid public ID zero.
+pub fn registered_gpu_id(key: u64, first_address: u64) -> u32 {
+    if key == 0 {
+        (first_address >> 12) as u32
+    } else {
+        (((key >> 32) as u32) << 16) | (key as u32 & 0xffff)
+    }
 }
 
 impl RmServer {
@@ -155,7 +169,8 @@ impl RmServer {
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
             vram_used: 0,
-            gpu_id: 0x0100,
+            registration: identity::Registration::active(0x0100),
+            control_storage: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             spaces: va::Spaces::new(),
@@ -173,14 +188,73 @@ impl RmServer {
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_used = 0;
-        self.gpu_id = 0x0100;
+        self.registration = identity::Registration::EMPTY;
     }
 
-    /// Updates the reported adapter/GPU ID (e.g. `(pci_bus << 8)` = `0x0600` on Bus 6).
+    /// Set once for the lifetime of a kernel owner, outside control dispatch.
+    pub fn set_control_storage(&mut self, storage: ControlStorage) {
+        self.control_storage = Some(storage);
+    }
+
+    /// Supply a standalone active identity for wire-only callers.
+    /// The miniport uses register_gpu to preserve the full PCI key.
     pub fn set_gpu_id(&mut self, gpu_id: u32) {
-        if gpu_id != 0 {
-            self.gpu_id = gpu_id;
+        self.registration = identity::Registration::active(gpu_id);
+    }
+
+    /// Begin a new PCI registration before starting the device. Reusing an
+    /// adapter context must never expose the previous GPU's status or UUID.
+    pub fn register_gpu(&mut self, key: u64, first_address: u64) -> Result<(), NvStatus> {
+        let next = identity::Registration::probe(key, first_address);
+        // 14010fab0 checks for a duplicate before accepting a vacant
+        // slot. This server represents the adapter's single local owner.
+        if self.registration.id == next.id || next.id == u32::MAX {
+            return Err(NvStatus(0x17));
         }
+        self.registration = next;
+        Ok(())
+    }
+
+    pub fn attach_gpu(&mut self) {
+        self.registration.attach();
+    }
+
+    pub fn detach_gpu(&mut self) {
+        self.registration.detach();
+    }
+
+    pub fn complete_gpu_init(&mut self, status: NvStatus, uuid: [u8; 16]) {
+        self.registration.complete(status, uuid);
+    }
+
+    pub fn unregister_gpu(&mut self) {
+        self.registration.remove();
+    }
+
+    #[inline(never)]
+    pub fn write_private(
+        &self,
+        identity: Option<ProbedIdentity>,
+        adapter_id: u32,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        fill_umdriver_private_with_inventory(
+            identity,
+            adapter_id,
+            self.gpu_id(),
+            &self.cpu,
+            &self.engines,
+            self.system_memory_bytes,
+            out,
+        )?;
+        // 621.01 VFIO. 275h and 2080014ah raw bytes occur exactly once
+        // at this offset in the full 621.01 private reply.
+        if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+            if let Some(uuid) = self.registration.uuid() {
+                out[0x15cb..0x15db].copy_from_slice(uuid);
+            }
+        }
+        Ok(())
     }
 
     pub fn set_cpu_info(&mut self, cpu: cpu::CpuInfo) {
@@ -192,7 +266,7 @@ impl RmServer {
     }
 
     pub const fn gpu_id(&self) -> u32 {
-        self.gpu_id
+        self.registration.id
     }
 
     /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length`.
@@ -786,7 +860,13 @@ impl RmServer {
         if cmd == controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO {
             return self.cpu.write_control(params);
         }
-        controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params)
+        controls::dispatch_registered(
+            identity,
+            &self.registration,
+            self.control_storage,
+            cmd,
+            params,
+        )
     }
 
     #[inline(never)]
@@ -978,7 +1058,7 @@ impl RmServer {
                 }
                 let info = CommonProcessAdapterInfo {
                     adapter_id: 1,
-                    gpu_id: 0x0100,
+                    gpu_id: self.gpu_id(),
                     chip_id,
                     wddm_version: 0x3300,
                     flags: controls::SYSTEM_FEATURES_UNLOCKED_MASK,
@@ -1167,7 +1247,7 @@ impl RmServer {
         let mut alloc_failed = false;
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..];
         match hdr.escape_id {
-            esc_id::KMD_QUERY_RECOVERY_STATS => return self.recovery.query(self.gpu_id, buf),
+            esc_id::KMD_QUERY_RECOVERY_STATS => return self.recovery.query(self.gpu_id(), buf),
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::KMD_GET_REGISTRY_DWORD => {
                 if payload.len() < 12 {
@@ -1376,9 +1456,9 @@ impl RmServer {
         let mut req = NvAdminEnumAdapters::decode(&buf[..NvAdminEnumAdapters::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         req.adapter_ids = [0; 32];
-        if req.mode == 1 {
+        if req.mode == 1 && self.registration.attached() {
             req.adapter_count = 1;
-            req.adapter_ids[0] = self.gpu_id;
+            req.adapter_ids[0] = self.gpu_id();
         } else {
             req.adapter_count = 0;
         }
@@ -1673,12 +1753,9 @@ pub fn fill_umdriver_private_with_inventory(
             }
         }
         let pci_bus = (gpu_id >> 8) & 0xff;
-        // Non-zero 16-byte GPU UUID at `+0x15cb` (`nvdxgdmal64.dll` `0x180002bdb`).
-        const DEFAULT_UUID: [u8; 16] = [
-            0xa1, 0x69, 0xf5, 0x77, 0x17, 0x2e, 0xbb, 0xb9, 0xce, 0x7b, 0xdb, 0x1b, 0x79, 0x29,
-            0xcf, 0xa2,
-        ];
-        out[0x15cb..0x15db].copy_from_slice(&DEFAULT_UUID);
+        // No stateless UUID. The live serializer uses the registered
+        // adapter's firmware identity after writing the common fields.
+        out[0x15cb..0x15db].fill(0);
         // WDDM DDI version checked at `+0x1763` by `621.01` `nvcuda64.dll` (`cmp eax, 0x2900`).
         out[0x1763..0x1767].copy_from_slice(&0x3200u32.to_le_bytes());
         out[0x18a3..0x18a7].copy_from_slice(&0u32.to_le_bytes());
@@ -3492,6 +3569,10 @@ mod tests {
         use controls::{cmd, NVENC_SESSIONS_UNLIMITED, P2P_CAPS_UNLOCKED_MASK};
 
         let mut srv = RmServer::new();
+        let fixture_uuid = [0x39; 16];
+        srv.register_gpu(0x600, 0x9000_0000).unwrap();
+        srv.attach_gpu();
+        srv.complete_gpu_init(NvStatus::OK, fixture_uuid);
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
             boot0: 0,
@@ -3579,7 +3660,7 @@ mod tests {
         let h_client = u32::from_le_bytes(root[0x48..0x4c].try_into().unwrap());
 
         for (c, len) in [
-            (cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO, 32usize),
+            (cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO, 268usize),
             (cmd::NV2080_CTRL_CMD_CLK_GET_INFO, 12),
             (cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS, 12),
             (cmd::NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS, 8),
@@ -3601,7 +3682,14 @@ mod tests {
             }
             .encode(&mut pkt[0x30..0x44])
             .unwrap();
+            if c == cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO {
+                pkt[0x48..0x4c].copy_from_slice(&2u32.to_le_bytes());
+            }
             srv.dispatch_nvl_escape(Some(gb202), &mut pkt).unwrap();
+            if c == cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO {
+                assert_eq!(pkt[0x4c..0x50], 16u32.to_le_bytes());
+                assert_eq!(pkt[0x50..0x60], fixture_uuid);
+            }
             let rsp = RmControlInlineHeader::decode(&pkt[0x30..0x44]).unwrap();
             assert_eq!(rsp.status, NvStatus::OK.0, "control {c:#x} failed");
         }
@@ -3977,11 +4065,15 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(pstate), 0x0000_0001); // Bitmask 1 << 0 (P0)
 
+        let mut registered = identity::Registration::active(0x100);
+        registered.complete(NvStatus::OK, [0x3f; 16]);
         let mut gid = [0u8; 268];
         gid[4..8].copy_from_slice(&1u32.to_le_bytes()); // ASCII format
         assert_eq!(
-            controls::dispatch_rm_control(
+            controls::dispatch_registered(
                 Some(gb202),
+                &registered,
+                None,
                 cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
                 &mut gid
             ),
@@ -4005,6 +4097,7 @@ mod tests {
         );
 
         let mut idv2 = [0u8; 32];
+        idv2[..4].copy_from_slice(&probed[..4]);
         assert_eq!(
             controls::dispatch_rm_control(
                 Some(gb202),
@@ -4201,7 +4294,8 @@ mod tests {
         assert_eq!(map_rep.status, NvStatus::NOT_SUPPORTED.0);
 
         // 5. NV0000 attach controls & 0x2080_0406 timer correlation & 0x0000_0101 pointer preservation
-        let mut attach = [0u8; 16];
+        let mut attach = [0xffu8; 132];
+        attach[..4].copy_from_slice(&0x600u32.to_le_bytes());
         for c in [
             cmd::NV0000_CTRL_CMD_GPU_ATTACH_IDS,
             cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS,

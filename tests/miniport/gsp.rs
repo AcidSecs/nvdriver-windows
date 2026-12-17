@@ -622,3 +622,30 @@ fn firmware_can_fill_all_127_rx_slots_then_wrap_without_touching_tx() {
         .iter()
         .all(|&x| x == 0x5d));
 }
+
+#[test]
+fn uuid_requires_a_complete_ready_reply_and_nonzero_bytes() {
+    for (marker, malformed) in [(0u8, false), (0x6a, true), (0xc7, false)] {
+        let mut f = Fixture::new();
+        let mut bytes = [marker; 32];
+        bytes[..8].copy_from_slice(&0x0000_0010_3000_2002u64.to_le_bytes());
+        bytes[24..].copy_from_slice(&0x0000_0000_6000_0001u64.to_le_bytes());
+        f.inject_init(0, 7, 0, &bytes[..if malformed { 32 } else { 24 }]);
+        assert_eq!(
+            f.wait_init(1, 7),
+            if malformed {
+                Err(NvStatus(0x24))
+            } else {
+                Ok(())
+            }
+        );
+        let s = unsafe { &mut *f.session };
+        assert_eq!(s.config.uuid(), (marker != 0).then_some([marker; 16]));
+        assert_eq!(
+            s.ordinary_uuid(),
+            (!malformed && marker != 0).then_some([marker; 16])
+        );
+        s.ready = false;
+        assert_eq!(s.ordinary_uuid(), None);
+    }
+}
