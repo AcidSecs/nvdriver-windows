@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:09 UTC • postmortem complete enough for an independent boot control
+
+- Parent f7a2e9a090e6fb38925a5c6ddeb0baa20154a5ca. Healthy recovered guest control measured 50 GP slots on six channels with one proven 801813h binding. All six primary completion packets ended in 20010008h(0). All 73 RPCs paired and last marker and release values matched on all six channels. No new incidents. Hot-install failure cause remains open.
+- The old 41 and WER 1001 belong to the original 141/116 transition and are still inside the recovered boot's event interval. Keep these records and the crash dumps. After validation and checking no other active session, perform a normal Windows guest restart only, keeping oem363.inf 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. No PnP switch, PCI reset, boot option or host change in this step.
+- Check the new boot ID, image, WHEA, driver event log, dumps, kernel alerts, MTT, audio and compositor. With all healthy, repeat one bounded checked direct/copy control with passive channel monitoring. Stop on any incident. Only after a verified boot and control consider the existing guarded return procedure to stock 32.0.16.2101 for direct message comparison. Never repeat the failing hot transition to the port as a control.
+
+---
+
 ## 2026-12-17 22:07 UTC • check actual progress commands on 2472
 
 - Validated ba666b8f11e52b57540cc2f092b653121fe09eb1. Two 2472 controls on 20261217-002411 each returned correct pixels, all 73 firmware pairs and zero differences between the two Windows histograms and firmware shapes. Previous 141/116 records preserved. No new incident. Holding only normalized keys in memory.
