@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Matched stock control · 2026-12-17 UTC
+
+Boot 20261216-202917 on 32.0.16.2101, SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Two 00801806h reads reproduced 14 byte differences vs the 2469 core. The same probe matched the installed 2469 twice. Stock readback, graphics and cross-queue probes passed. See the updated [evidence log](parity.md#8-implementation-and-validation-log) for corrected RM routing. Next follow the comparison plan below, preserving the stock reference in memory across a normal guest restart into 2470 (d1d6163a483e405c4b6c0beca64ade6768f5599f, packaging 1698f23681361e1ec099e2813536067ba80aef4f, SYS EA30F6F02E1C21DEE60411051541DD897E83183AD09328D899F5BA56C0BB7046). Verify indexed KMT, DxgKrnl, VA query, workload and transport results against the current stock controls. Use the same timeouts and stop conditions.
+
+---
+
 ## Segment roles and allocation layouts · 2026-12-17 UTC
 
 Implementation [d1d6163](https://github.com/nvdriver/nvdriver-windows/commit/d1d6163a483e405c4b6c0beca64ade6768f5599f), package revision 1698f23681361e1ec099e2813536067ba80aef4f. Windows 6/6 before signing. 8 ABI, 115 core, 12 queue, 45 miniport, 10 ETW and 7 hygiene tests, 824-byte maximum frame. Offline selector, layout and format comparisons are recorded in [parity.md](parity.md). These are planned live controls, pending observation.
