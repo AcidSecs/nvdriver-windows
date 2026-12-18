@@ -1508,7 +1508,11 @@ impl HwExecManager {
         retained: u64,
         root_ap: Aperture,
     ) -> Option<usize> {
-        if !gsp.ready || root_ap != Aperture::SystemCoherent {
+        // A new 90F1 must have the same client and Device required by
+        // owned_by on reuse and FREE. Check before reclaiming any slot.
+        let client = gsp.static_info.internal_client;
+        let device = gsp.static_info.internal_device;
+        if !gsp.ready || client == 0 || device == 0 || root_ap != Aperture::SystemCoherent {
             return None;
         }
         for v in 0..MAX_HW_VASPACES {
@@ -1516,21 +1520,13 @@ impl HwExecManager {
         }
         let idx = unsafe { self.get_or_create_vaspace(root_pd2_pa)? };
         let va = &self.vaspaces[idx];
-        if va.gsp_vaspace_handle != 0
-            && !va.owned_by(
-                gsp.static_info.internal_client,
-                gsp.static_info.internal_device,
-            )
-        {
+        if va.gsp_vaspace_handle != 0 && !va.owned_by(client, device) {
             return None;
         }
         let pde3 = encode_pde_v3(root_pd2_pa, root_ap, true).ok()?;
         let pd3 = self.vaspaces[idx].pd3_dma.as_mut()?;
         unsafe { ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3) };
         fence(Ordering::SeqCst);
-
-        let client = gsp.static_info.internal_client;
-        let device = gsp.static_info.internal_device;
 
         // 1. Allocate externally owned FERMI_VASPACE_A (0x90f1) if not yet allocated.
         if self.vaspaces[idx].gsp_vaspace_handle == 0 {

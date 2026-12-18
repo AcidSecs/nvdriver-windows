@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Initial directory admission
+
+Previous main 3cee9dae51f80f6e4bd19a205ab522539c0203f3, verified by ls-remote. 604 reproduces an unowned 90F1 command over the real bind method with a mock BAR. The new guard rejects either missing session owner before reclamation, page allocation or publication. Both successful and unresolved replies still use the original owner path. Windows passed 6/6 with 249 core and 259 miniport tests. No custom switch or rebind. The stock observations on 621.01 left all settings intact. The 2472 root cause is still open. Continue backing access and release analysis in 763.
+
+---
+
 ## 2026-12-18 · Thread timers and page-table backing
 
 Previous main d19008ac862e18cb1b5e2dc63f5d76592c782b22 verified. 603a and b retained the prior stock driver and boot. Each independently confirmed tick mode, two 1,800 ms defaults, second budget selected and rearm disabled. No health alerts. Bounded offline 140130DB0 and 140130AD0 comparisons agreed in 21,060 cases. Windows passed 6/6 with 249 core and 258 miniport tests, stack maximum 952 and zero SIMD. Thread resolution and ownership still require integration. No change to live wait duration or new custom load.

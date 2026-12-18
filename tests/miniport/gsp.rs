@@ -2363,6 +2363,39 @@ fn adapter_stop_retries_only_rejected_directory_after_service_release() {
 }
 
 #[test]
+fn initial_directory_requires_both_rm_owners_before_reserving_pages() {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::mmu::Aperture;
+
+    let check = |(client, device)| {
+        let mut f = Fixture::new();
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        let hw = unsafe { &mut *manager };
+        let handle = hw.next_rm_handle;
+        let s = unsafe { &mut *f.session };
+        s.static_info.internal_client = client;
+        s.static_info.internal_device = device;
+        s.ready = true;
+        let result =
+            unsafe { hw.bind_vaspace_live(s, &mut f.bar, 0x1234000, 0, Aperture::SystemCoherent) };
+        let observed = (
+            result,
+            hw.next_rm_handle.wrapping_sub(handle),
+            f.bar.read32(NV_PGSP_QUEUE_HEAD_0),
+            hw.vaspaces.iter().any(|v| v.in_use || v.pd4_dma.is_some()),
+        );
+        unsafe {
+            core::ptr::drop_in_place(manager);
+            ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+        }
+        observed
+    };
+    let observations = [(123, 0), (0, 234), (0, 0)].map(check);
+    assert_eq!(observations, [(None, 0, 0, false); 3]);
+}
+
+#[test]
 fn unresolved_directory_allocation_blocks_reuse_and_a_second_request() {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::{
