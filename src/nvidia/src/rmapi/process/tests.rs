@@ -11,7 +11,15 @@ const R: Handles = Handles {
 const S: Handles = Handles { client: 0x313, ..R };
 
 #[derive(Default)]
-struct TestProvider {
+struct TestProvider<'a> {
+    levels: Option<&'a [directory::Level<'a>]>,
+    mask_big: u64,
+    selector: u64,
+    prep_status: u32,
+    prepared: usize,
+    last: Option<(usize, u64, u64, u64)>,
+    context: bool,
+    context_calls: usize,
     state: (u8, u8),
     no_context: bool,
     mask: u32,
@@ -23,7 +31,7 @@ struct TestProvider {
     status: u32,
     other: usize,
 }
-impl Execution for TestProvider {
+impl Execution for TestProvider<'_> {
     fn context_present(&self) -> bool {
         !self.no_context
     }
@@ -45,7 +53,7 @@ impl Execution for TestProvider {
         }
     }
 }
-impl transport::Transport for TestProvider {
+impl transport::Transport for TestProvider<'_> {
     fn adapter_state(&self) -> (u8, u8) {
         self.state
     }
@@ -56,9 +64,36 @@ impl transport::Transport for TestProvider {
         panic!("unexpected resource message")
     }
 }
-impl Provider for TestProvider {
-    fn forwarding(&self, _: Handles) -> (bool, bool) {
-        (self.flags & 1 != 0, self.flags & 2 != 0)
+impl Provider for TestProvider<'_> {
+    fn forwarding(&self, _: Target) -> Forwarding {
+        Forwarding {
+            channel: self.flags & 1 != 0,
+            embedded: self.flags & 2 != 0,
+            local_directory: self.flags & 4 != 0,
+        }
+    }
+    fn device_context(&mut self, owner: Target) -> bool {
+        assert_eq!(owner, Target::from(R));
+        self.context_calls += 1;
+        self.context
+    }
+    fn prepare(
+        &mut self,
+        owner: Target,
+        space: Binding<'_>,
+        address: u64,
+    ) -> Result<Directory<'_>, directory::Error> {
+        assert_eq!(owner, Target::from(R));
+        self.prepared += 1;
+        self.last = Some((space.slot(), space.low(), space.page(), address));
+        if self.prep_status != 0 {
+            return Err(directory::Error::Method(NvStatus(self.prep_status)));
+        }
+        Ok(Directory {
+            levels: self.levels.ok_or(directory::Error::Unresolved)?,
+            big_mask: self.mask_big,
+            selector: self.selector,
+        })
     }
     fn request_gpu(&mut self, _: Handles) -> Option<bool> {
         assert_ne!(self.flags, 0);
@@ -67,14 +102,19 @@ impl Provider for TestProvider {
     fn forward(
         &mut self,
         route: Route,
-        owner: Handles,
+        owner: Target,
         command: u32,
         packet: &mut [u8],
     ) -> NvStatus {
-        assert_eq!(
-            (owner, command, &*packet),
-            (R, 0x0080_1812, &H.to_le_bytes()[..])
-        );
+        assert_eq!(owner, Target::from(R));
+        match command {
+            QUERY => {
+                assert_eq!(packet.len(), 208);
+                packet[20] = 42;
+            }
+            ASSOCIATE => assert_eq!(packet, H.to_le_bytes()),
+            _ => panic!("unexpected forward"),
+        }
         self.calls[usize::from(route == Route::Embedded)] += 1;
         NvStatus(self.status)
     }
@@ -92,7 +132,7 @@ fn device(ns: &mut Namespace, owner: Handles, mode: u32) {
     p[48..52].copy_from_slice(&mode.to_le_bytes());
     ns.device(owner, &mut p).unwrap();
 }
-fn setup() -> TestProvider {
+fn setup<'a>() -> TestProvider<'a> {
     TestProvider {
         mask: 1,
         ..TestProvider::default()
@@ -284,6 +324,123 @@ fn adapter_transition_blocks_registration_but_not_release() {
             let index = ns.server.device_index(R.client, R.device).unwrap();
             assert_eq!(ns.server.objects[index].va.is_some(), !blocked);
             assert_eq!(ns.free(R.client, R.client), NvStatus::OK);
+        }
+    }
+}
+#[test]
+fn query_must_resolve_assigned_va_before_provider() {
+    let mut ns = Namespace {
+        server: RmServer::new(),
+    };
+    let mut p = setup();
+    device(&mut ns, R, 2);
+    alloc(&mut ns, R, &mut p);
+    assert_eq!(bind(&mut ns, R, H, &mut p), Some(NvStatus::OK));
+    let mut packet = [0u8; 208];
+    packet[..8].copy_from_slice(&(4u64 << 30).to_le_bytes());
+    let mut send = |p: &mut TestProvider| {
+        ns.dispatch(
+            Request::Control {
+                client: R.client,
+                object: R.device,
+                command: QUERY,
+                packet: &mut packet,
+            },
+            p,
+        )
+    };
+    p.mask = 0;
+    let a = send(&mut p);
+    p.mask = 1;
+    let b = send(&mut p);
+    assert_eq!(
+        (a, b, p.other),
+        (Some(NvStatus(0x2f)), Some(NvStatus(0x40)), 0)
+    );
+}
+
+fn query(ns: &mut Namespace, p: &mut TestProvider, packet: &mut Packet) -> Option<NvStatus> {
+    ns.dispatch(
+        Request::Control {
+            client: R.client,
+            object: R.device,
+            command: QUERY,
+            packet,
+        },
+        p,
+    )
+}
+
+#[test]
+fn query_preserves_the_binding_and_does_not_resolve_by_handle_after_free() {
+    let mut ns = Namespace {
+        server: RmServer::new(),
+    };
+    let mut p = setup();
+    device(&mut ns, R, 0);
+    alloc(&mut ns, R, &mut p);
+    assert_eq!(bind(&mut ns, R, H, &mut p), Some(NvStatus::OK));
+    let mut packet = [0; 208];
+    packet[..8].copy_from_slice(&0x1_0040_0000u64.to_le_bytes());
+    p.prep_status = 0x51;
+    let initial = packet;
+    assert_eq!(query(&mut ns, &mut p, &mut packet), Some(NvStatus(0x28)));
+    assert_eq!(packet, initial);
+    let identity = p.last.unwrap();
+    assert_eq!(
+        (identity.1, identity.2, identity.3),
+        (4 << 30, 65536, 0x1_0040_0000)
+    );
+    packet[0xc8..0xcc].copy_from_slice(&H.to_le_bytes());
+    assert_eq!(query(&mut ns, &mut p, &mut packet), Some(NvStatus(0x28)));
+    assert_eq!(p.last, Some(identity));
+    assert_eq!(ns.free(R.client, H), NvStatus::OK);
+    assert_eq!(
+        query(&mut ns, &mut p, &mut packet),
+        Some(NvStatus::OBJECT_NOT_FOUND)
+    );
+    assert_eq!(p.prepared, 2);
+    p.prep_status = 0;
+    packet = initial;
+    assert_eq!(query(&mut ns, &mut p, &mut packet), None);
+    assert_eq!(p.prepared, 3);
+    assert_eq!(p.last, Some(identity));
+    assert_eq!(p.other, 0);
+}
+#[test]
+fn query_forwarding_uses_device_flags_and_device_context() {
+    for flags in 0..8 {
+        for context in [false, true] {
+            let mut ns = Namespace {
+                server: RmServer::new(),
+            };
+            let mut p = setup();
+            device(&mut ns, R, 2);
+            p.flags = flags;
+            p.context = context;
+            p.status = 0x56;
+            p.route = Some(flags & 2 == 0);
+            let mut packet = [0; 208];
+            let dispatch = flags & 5 == 1;
+            let forward = dispatch && context;
+            let status = if !dispatch {
+                0x40
+            } else if context {
+                0x56
+            } else {
+                0x1a
+            };
+            assert_eq!(query(&mut ns, &mut p, &mut packet), Some(NvStatus(status)));
+            assert_eq!(p.context_calls, usize::from(dispatch));
+            assert_eq!(
+                p.calls,
+                [
+                    usize::from(forward && flags & 2 == 0),
+                    usize::from(forward && flags & 2 != 0)
+                ]
+            );
+            assert_eq!(packet[20], if forward { 42 } else { 0 });
+            assert_eq!((p.prepared, p.other), (0, 0));
         }
     }
 }

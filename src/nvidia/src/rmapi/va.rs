@@ -172,7 +172,7 @@ fn read64(bytes: &[u8], offset: usize) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Reference(NonZeroU16);
 impl Reference {
-    fn index(self) -> usize {
+    pub(super) fn index(self) -> usize {
         usize::from(self.0.get()) - 1
     }
 }
@@ -248,6 +248,9 @@ impl Spaces {
         } else {
             slot.users -= 1;
         }
+    }
+    pub(super) fn borrowed(&self, r: Reference) -> &Space {
+        &self.slots[r.index()].space
     }
     fn space(&self, r: Reference) -> Space {
         self.slots[r.index()].space
@@ -339,12 +342,22 @@ impl RmServer {
         device: u32,
         handle: u32,
     ) -> Result<Space, NvStatus> {
-        let r = if handle == 0 {
+        let r = self.resolve_reference(client, device, handle)?;
+        Ok(self.spaces.space(r))
+    }
+
+    pub(super) fn resolve_reference(
+        &mut self,
+        client: u32,
+        device: u32,
+        handle: u32,
+    ) -> Result<Reference, NvStatus> {
+        if handle == 0 {
             if device == 0 {
                 return Err(NvStatus::INVALID_OBJECT_HANDLE);
             }
             let i = self.device_index(client, device)?;
-            self.implicit_va(i)?
+            self.implicit_va(i)
         } else {
             let o = self.objects[self.object_index(client, handle)?];
             if o.class_id != rm_class::FERMI_VASPACE_A {
@@ -354,9 +367,8 @@ impl RmServer {
             if self.objects[parent].device.mode == 1 {
                 return Err(INVALID_STATE);
             }
-            o.va.ok_or(INVALID_STATE)?
-        };
-        Ok(self.spaces.space(r))
+            o.va.ok_or(INVALID_STATE)
+        }
     }
 
     pub(super) fn alloc_va_object(

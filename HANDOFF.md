@@ -4,6 +4,54 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 02:09 UTC • private 00801809 query
+
+Based on dec0deb31fa297da110daac98bb0f2077f213bec. Windows 6/6, release miniport 199 tests on each host. 3,072 offline stock directory controls matched at the prepared-memory boundary (638,976 bytes), 828 association regressions matched. Scope and REA paths in parity.md C09b. Stock driver still running, boot 20261217-173008. Active 559a, 138 strict command groups with 92 invalidates and 45 conditional root matches. Next verify event bank 3 on the stock guest for independent target identity and correlate with paired DMA spans. Finish actual preparation, backing and mapping, ordered physical WDDM DMA and registered-channel delivery before retesting a custom bind. Earlier 2472 paging timeout remains unexplained. No hot install or x-no-mmap retry. Keep games under Eric.
+
+---
+
+## 2026-12-18 02:04:56 UTC • VFIO stock root comparison 559a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:58:04 UTC • VFIO stock root comparison 558a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:55:35 UTC • VFIO stock root comparison 557a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:54:03 UTC • VFIO stock root comparison 556a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:51:04 UTC • VFIO stock root comparison 555a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:49:38 UTC • VFIO stock root comparison 554a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:46:13 UTC • VFIO stock root comparison 553a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
 ## 2026-12-18 01:43 UTC • Private process RM messages after 58b81398731db668803ce5b747d31db620beb596
 
 Guest remains healthy stock 621.01, boot 20261217-173008. VFIO 550a paired D3D12 windows matched the offline replay for 50 strict descriptor groups, 33 groups with work bytes (three 84-byte commands). Distinguish this from live custom traffic. Open 545a and 2472. No hot install of 2472, VFIO reset or x-no-mmap.

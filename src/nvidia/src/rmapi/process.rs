@@ -1,8 +1,9 @@
 //! Private WDDM process objects. Their client and Device handles belong to a
 //! distinct server. Nothing here accepts an escape or an inline control ID.
 pub mod transport;
-use super::{rm_class, RmServer};
+use super::{rm_class, va, RmServer};
 use crate::mmu::activation::{Handles, Request, ASSOCIATE, QUERY, RESERVE};
+use crate::mmu::directory::{self, Directory, Packet};
 use nv_win_abi::NvStatus;
 
 /// 14011DA10, 140106D30. Supplied by the RM execution and lock owner
@@ -38,21 +39,68 @@ pub enum Route {
     Embedded,
 }
 
+/// Device controls are addressed by this pair, independently of a
+/// Subdevice. An explicit VA can resolve through a different parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub client: u32,
+    pub device: u32,
+}
+impl From<Handles> for Target {
+    fn from(h: Handles) -> Self {
+        Self {
+            client: h.client,
+            device: h.device,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Forwarding {
+    pub channel: bool,
+    pub embedded: bool,
+    pub local_directory: bool,
+}
+
+/// Borrowed under the namespace lock. The slot identifies the retained
+/// space across aliases, including after the original handle is freed.
+/// Slot numbers can be reused after the final release.
+pub struct Binding<'a> {
+    reference: va::Reference,
+    space: &'a va::Space,
+}
+impl Binding<'_> {
+    pub fn slot(&self) -> usize {
+        self.reference.index()
+    }
+    pub fn low(&self) -> u64 {
+        self.space.low
+    }
+    pub fn page(&self) -> u64 {
+        self.space.page
+    }
+}
+
 /// Transport and remaining process resources owned by the adapter.
 /// Control forwarding is synchronous, including in/out packet mutations.
 pub trait Provider: Execution + transport::Transport {
-    /// F80, F81 of the Device's GPU.
-    fn forwarding(&self, owner: Handles) -> (bool, bool);
+    /// F80, F81, 5475 of the Device's GPU.
+    fn forwarding(&self, owner: Target) -> Forwarding;
+    /// 140124B00 for the Device GPU (00801809).
+    fn device_context(&mut self, owner: Target) -> bool;
+    /// 14055C240 and retained backing for this space. A method error is
+    /// translated by the control, missing evidence stops dispatch.
+    fn prepare(
+        &mut self,
+        owner: Target,
+        space: Binding<'_>,
+        address: u64,
+    ) -> Result<Directory<'_>, directory::Error>;
     /// None when there is no transport context. Otherwise the F81 bit
     /// of the request GPU, which need not be the Device's GPU.
     fn request_gpu(&mut self, owner: Handles) -> Option<bool>;
-    fn forward(
-        &mut self,
-        route: Route,
-        owner: Handles,
-        command: u32,
-        packet: &mut [u8],
-    ) -> NvStatus;
+    fn forward(&mut self, route: Route, owner: Target, command: u32, packet: &mut [u8])
+        -> NvStatus;
     fn submit(&mut self, request: Request<'_>) -> NvStatus;
 }
 
@@ -144,6 +192,21 @@ impl Namespace {
                 command: ASSOCIATE,
                 packet,
             } => self.associate(owner, packet, provider),
+            Request::Control {
+                client,
+                object,
+                command: QUERY,
+                packet,
+            } => {
+                return self.query(
+                    Target {
+                        client,
+                        device: object,
+                    },
+                    packet.try_into().ok()?,
+                    provider,
+                )
+            }
             Request::Free {
                 owners,
                 handle,
@@ -160,6 +223,60 @@ impl Namespace {
             }
             other => provider.submit(other),
         })
+    }
+
+    // 14040C5E0 -> 1403D6CE0 -> 140560A70. The forwarding predicate
+    // and source of F81 here differ from 00801812.
+    fn query(
+        &mut self,
+        owner: Target,
+        packet: &mut Packet,
+        provider: &mut impl Provider,
+    ) -> Option<NvStatus> {
+        let server = &mut self.server;
+        let valid = server
+            .object_index(owner.client, owner.device)
+            .is_ok_and(|i| server.objects[i].class_id == rm_class::NV01_DEVICE_0);
+        if !valid {
+            return Some(NvStatus::INVALID_OBJECT_HANDLE);
+        }
+        if !admitted(provider) {
+            return Some(NvStatus::INVALID_LOCK_STATE);
+        }
+        let flags = provider.forwarding(owner);
+        if flags.channel && !flags.local_directory {
+            if !provider.device_context(owner) {
+                return Some(NvStatus::INSUFFICIENT_RESOURCES);
+            }
+            let route = if flags.embedded {
+                Route::Embedded
+            } else {
+                Route::Channel
+            };
+            return Some(provider.forward(route, owner, QUERY, packet));
+        }
+        let mut handle = [0; 4];
+        handle.copy_from_slice(&packet[0xc8..0xcc]);
+        let reference = match server.resolve_reference(
+            owner.client,
+            owner.device,
+            u32::from_le_bytes(handle),
+        ) {
+            Ok(r) => r,
+            Err(e) => return Some(e),
+        };
+        let space = Binding {
+            reference,
+            space: server.spaces.borrowed(reference),
+        };
+        match provider
+            .prepare(owner, space, directory::virtual_address(packet))
+            .and_then(|d| d.query(packet))
+        {
+            Ok(()) => Some(NvStatus::OK),
+            Err(directory::Error::Method(_)) => Some(NvStatus(0x28)),
+            Err(directory::Error::Unresolved) => None,
+        }
     }
 
     // 14040CAD0 -> 140849240. Lookup is scoped to the actual Device's
@@ -205,8 +322,8 @@ impl Namespace {
             server.objects[device].va = None;
             return e;
         }
-        let (channel, embedded) = provider.forwarding(owner);
-        if !channel && !embedded {
+        let flags = provider.forwarding(owner.into());
+        if !flags.channel && !flags.embedded {
             return NvStatus::OK;
         }
         // This is deliberately after publication. A transport error leaves
@@ -216,7 +333,7 @@ impl Namespace {
             Some(false) => Route::Channel,
             None => return NvStatus::INSUFFICIENT_RESOURCES,
         };
-        provider.forward(route, owner, ASSOCIATE, packet)
+        provider.forward(route, owner.into(), ASSOCIATE, packet)
     }
 }
 
