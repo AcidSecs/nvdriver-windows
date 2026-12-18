@@ -8,6 +8,7 @@
 //!
 //! Allocated exclusively in NonPagedPool to maintain `largest_stack <= 1024` and `simd_instructions == 0`.
 
+pub mod primary;
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
 use crate::gsp_session::GspRuntimeSession;
 use crate::klog;
@@ -236,6 +237,7 @@ pub struct SiblingChannel {
 
 /// Per-WDDM-context live GSP-RM Blackwell hardware channel.
 pub struct HwChannel {
+    primary: primary::Queue,
     pub in_use: bool,
     pub ready: bool,
     pub context_handle: u32,
@@ -1955,6 +1957,9 @@ impl HwExecManager {
         fence_id: u32,
         timeout_us: u64,
     ) -> (u64, u32, u64) {
+        if self.channels[ch_idx].primary_bound() {
+            return (0, 0, 0);
+        }
         let ch = &mut self.channels[ch_idx];
         let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd), Some(ref sem)) = (
             ch.gpfifo_dma.as_mut(),
@@ -2079,6 +2084,9 @@ impl HwExecManager {
         fast_spin_us: u64,
         allow_subctx: bool,
     ) -> bool {
+        if self.channels[ch_idx].primary_bound() {
+            return false;
+        }
         // Group GR0 entries by their 4 MiB subcontext pushbuffer ring (relative to subctx 0 ring base)
         // so wrapped/split multi-segment entries stay ordered on their own subcontext channel while
         // distinct subcontext rings (PB0..PB7) execute concurrently on sibling TSG channels.
@@ -2298,6 +2306,7 @@ impl HwExecManager {
     ) {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
+                self.channels[i].primary = primary::Queue::Empty;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
                 self.channels[i].submitted_fence.store(0, Ordering::Release);
@@ -2682,7 +2691,8 @@ impl HwExecManager {
         counts: &[u32],
     ) -> bool {
         let ch = &self.channels[id];
-        if !ch.ready
+        if ch.primary_bound()
+            || !ch.ready
             || ch.sem_cpu_va.load(Ordering::Acquire) == 0
             || ch.gpfifo_dma.is_none()
             || ch.userd_dma.is_none()
@@ -2836,6 +2846,9 @@ impl HwExecManager {
         bar1_size: u64,
         begin_issue: impl FnOnce() -> bool,
     ) -> Option<bool> {
+        if self.channels[ch_idx].primary_bound() {
+            return None;
+        }
         let (prefix, setup) = split_gp_prefix(pre_gp, indexed);
         let lim = sub_n.min(GP_CHANNELS);
         let ch = &self.channels[ch_idx];

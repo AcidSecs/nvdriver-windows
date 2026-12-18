@@ -5901,7 +5901,7 @@ impl RecordSource {
 }
 
 // Call after the final fallible resource check and before any PUT.
-// A pending retry must not have a dispatch timestamp or published W.
+// A retry after a partial publication must reuse the original claim.
 fn issue_record(
     lock: &SpinLock,
     records: &mut scheduler::Tracking,
@@ -6052,6 +6052,29 @@ fn retire_submissions(
 ) {
     let engine = (target.index % 8) as u32;
     let node = (target.index / 8) as u32;
+    // 140e25810, 140e40f10. A measured scheduler sequence belongs to
+    // one registered lane. The synchronized callback below is the sole
+    // publisher of each corresponding Windows fence. A stale or malformed
+    // sample cannot be reinterpreted as an observation of a private fence.
+    if node == nv_win_core::wddm_state::PAGING_NODE
+        && engine == 0
+        && let Some(hw) = hw
+        && let Some(r) = records.unprocessed_front()
+        && r.issued
+        && !r.withdrawn
+        && r.paging.is_some()
+        && let Some(id) = hw.find_channel(r.context)
+        && let ch = &hw.channels[id]
+        && r.channel == ch.chan_handle
+        && let Some(sample) = ch.primary_receipt()
+    {
+        let _ = records.observe_ticket(Observation::Polled, sample, |rec| {
+            rec.context == ch.context_handle
+                && rec.channel == ch.chan_handle
+                && rec.paging.is_some()
+                && rec.private_kind == 0
+        });
+    }
     records.observe(|r| {
         let Some(hw) = hw else {
             return false;
@@ -6060,7 +6083,8 @@ fn retire_submissions(
             return false;
         };
         let ch = &hw.channels[index];
-        ch.node_ordinal == node
+        !ch.primary_bound()
+            && ch.node_ordinal == node
             && ch.chan_handle == r.channel
             && ch.engine_ordinal.load(Ordering::Acquire) == engine
             && ch.sem_cpu_va.load(Ordering::Acquire) != 0
@@ -6139,12 +6163,19 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                         break;
                     };
                     let hw = unsafe { &mut *ctx.hw_exec };
-                    let withdrawn = {
+                    let (withdrawn, primary) = {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let Some(r) = ctx.tracking[i].record(item.ticket) else {
                             break;
                         };
-                        r.withdrawn
+                        (
+                            r.withdrawn,
+                            r.paging.is_some()
+                                && r.private_kind == 0
+                                && r.context == item.ch
+                                && r.fence == item.fence_id
+                                && r.sequence == item.sequence,
+                        )
                     };
                     let counts = &item.sub_counts[..item.sub_n as usize];
                     let inline = &item.pre_gp[..item.pre_n as usize];
@@ -6154,72 +6185,108 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                         issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
                             .then_some(true)
                     } else if let Some(ch_idx) = hw.find_channel(item.ch).filter(|_| !withdrawn) {
-                        // group_ready checks every required binding before any
-                        // PUT. Capacity and staging failures here precede launch.
-                        if !unsafe {
-                            hw.group_ready(
-                                ch_idx,
-                                item.fence_id,
-                                item.gp_count,
-                                inline.len(),
-                                item.indexed,
-                                counts,
-                            )
-                        } {
-                            break;
-                        }
-                        let channel = hw.channels[ch_idx].chan_handle;
-                        if item.legacy {
-                            if !issue_record(
-                                &ctx.state_lock,
-                                &mut ctx.tracking[i],
-                                item.ticket,
-                                channel,
-                            ) {
+                        if hw.channels[ch_idx].primary_bound() {
+                            if !primary
+                                || item.legacy
+                                || item.indexed
+                                || !counts.is_empty()
+                                || item.gp_count != 0
+                                || item.eng_ord != 0
+                                || item.node_ord != nv_win_core::wddm_state::PAGING_NODE
+                            {
                                 break;
                             }
-                            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
-                            Some(unsafe {
-                                hw.submit_async(
-                                    &mut ctx.bar0_map,
-                                    ch_idx,
-                                    inline,
-                                    item.fence_id,
-                                    item.eng_ord,
-                                    0,
-                                )
-                            })
-                        } else {
-                            let Some(done) = (unsafe {
-                                hw.submit_d3d_async(
-                                    &mut ctx.bar0_map,
-                                    ch_idx,
-                                    item.gp_va,
-                                    item.gp_count,
-                                    counts.len(),
-                                    &item.sub_counts,
-                                    &item.sub_offsets,
-                                    inline,
-                                    item.indexed,
-                                    item.sequence,
-                                    item.lane as usize,
-                                    item.fence_id,
-                                    item.eng_ord,
-                                    ctx.bar1_pa,
-                                    ctx.bar1_size,
-                                    || {
-                                        issue_record(
-                                            &ctx.state_lock,
-                                            &mut ctx.tracking[i],
-                                            item.ticket,
-                                            channel,
-                                        )
-                                    },
-                                )
-                            }) else {
-                                break;
+                            let ch = &mut hw.channels[ch_idx];
+                            let channel = ch.chan_handle;
+                            let request = scheduler::copy::primary::Request {
+                                ticket: item.ticket,
+                                sequence: item.sequence,
+                                descriptors: inline,
                             };
-                            Some(done)
+                            // A credit stall can occur after the prefix PUT.
+                            // Retain both the queue item and producer phase.
+                            if ch
+                                .issue_primary(&mut ctx.bar0_map, request, || {
+                                    issue_record(
+                                        &ctx.state_lock,
+                                        &mut ctx.tracking[i],
+                                        item.ticket,
+                                        channel,
+                                    )
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            Some(false)
+                        } else {
+                            // group_ready checks every required binding before any
+                            // PUT. Capacity and staging failures here precede launch.
+                            if !unsafe {
+                                hw.group_ready(
+                                    ch_idx,
+                                    item.fence_id,
+                                    item.gp_count,
+                                    inline.len(),
+                                    item.indexed,
+                                    counts,
+                                )
+                            } {
+                                break;
+                            }
+                            let channel = hw.channels[ch_idx].chan_handle;
+                            if item.legacy {
+                                if !issue_record(
+                                    &ctx.state_lock,
+                                    &mut ctx.tracking[i],
+                                    item.ticket,
+                                    channel,
+                                ) {
+                                    break;
+                                }
+                                crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+                                Some(unsafe {
+                                    hw.submit_async(
+                                        &mut ctx.bar0_map,
+                                        ch_idx,
+                                        inline,
+                                        item.fence_id,
+                                        item.eng_ord,
+                                        0,
+                                    )
+                                })
+                            } else {
+                                let Some(done) = (unsafe {
+                                    hw.submit_d3d_async(
+                                        &mut ctx.bar0_map,
+                                        ch_idx,
+                                        item.gp_va,
+                                        item.gp_count,
+                                        counts.len(),
+                                        &item.sub_counts,
+                                        &item.sub_offsets,
+                                        inline,
+                                        item.indexed,
+                                        item.sequence,
+                                        item.lane as usize,
+                                        item.fence_id,
+                                        item.eng_ord,
+                                        ctx.bar1_pa,
+                                        ctx.bar1_size,
+                                        || {
+                                            issue_record(
+                                                &ctx.state_lock,
+                                                &mut ctx.tracking[i],
+                                                item.ticket,
+                                                channel,
+                                            )
+                                        },
+                                    )
+                                }) else {
+                                    break;
+                                };
+                                Some(done)
+                            }
                         }
                     } else {
                         klog::record(

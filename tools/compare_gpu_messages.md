@@ -129,3 +129,17 @@ Use type 5 for one paired response on a separately owned service queue. Independ
 | Receipt | GP count, all GP entries in order, payload word count, exact DWORDs in execution order |
 
 Use zero for absent tokens. Require stable linkage, addresses, payload, final PUT and token advance before admitting a receipt. The submitter and service channel may use different aliases for the same allocation. A match covers the supplied command words and GP boundaries. The report cannot establish RM token creation, binding validity, actual doorbell activity, or device execution. Check those separately and report coverage gaps. As for the other method rows, include the corresponding type 1 scheduling observations. Bound observations to the available producer history and reject ambiguous wraps.
+
+## Compare the miniport worker
+
+The [miniport test](../tests/miniport/primary.rs) sends the request from a version 1 observation to the deferred WDDM worker. It uses the production volatile queue writer on isolated test storage. The standalone example above checks the core model separately. The worker test uses the same row format **with the Windows fence appended as one last decimal field**. Obtain it independently from the retained record at +30h. The request ticket comes from +2Ch.
+
+Run the offline fixtures with the following command.
+
+```text
+cargo test --manifest-path tests/miniport/Cargo.toml --locked --release -- contracts::primary
+```
+
+For a live comparison build the same test with `--no-run`. Set `NVWIN_PRIMARY_STREAM=1` for the test process only and pipe verified rows to its callbacks executable with `--exact dxgk::contracts::primary::primary_stream --nocapture`. Require a successful exit and one nonempty WORKER report. Malformed, truncated, unsupported or empty input fails the test. Keep excluded counts upstream. Output contains aggregate counts and first relative mismatching indices. Never persist raw rows.
+
+Admit independently verified pre-completion snapshots of the 621.01 single-member preferred paging engine. Require EDh controller flags, four tracking rows, sentinel GET, 16,384 queue entries, 10,176 usable PB DWORDs, 96 reserved entries, 64 KiB semaphore table, valid aliases and token availability. Use a verified starting slot and the saved pre-reservation PB cursor. The replay begins after adapter admission with no older work, an empty credit cache and no GPU. The observed words and slots are used only for comparison. It checks the staged commands, final PUT, kick destination value and absence of early retirement. It cannot prove startup, elapsed time, intermediate MMIO timing, cross-group dependencies, GPU completion or the cause of a TDR.

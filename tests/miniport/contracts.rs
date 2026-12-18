@@ -5747,3 +5747,6 @@ fn installed_directory_requires_coherent_readback_and_successful_release() {
     unsafe { ExFreePoolWithTag(ptr.cast(), NVWIN_POOL_TAG) };
     assert_eq!(crate::host::pool_balance(), baseline);
 }
+
+#[path = "primary.rs"]
+mod primary;

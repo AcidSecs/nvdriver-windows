@@ -251,3 +251,53 @@ fn hold_blocks_an_observed_suffix_and_cancellation_suppresses_only_its_record() 
     assert_eq!(t.cursors().cleanup_fence, 56);
     assert_eq!(t.outstanding(), 0);
 }
+
+#[test]
+fn poll_is_retained_until_callback_entry_without_reporting_a_sequence_as_a_fence() {
+    let mut t = Tracking::new();
+    let a = issue(&mut t, 1, 709);
+    let b = issue(&mut t, 2, 980);
+    let c = issue(&mut t, 3, 1307);
+    t.record(b).unwrap().channel = 10;
+    assert_eq!(
+        t.observe_ticket(Polled, 2, |r| r.channel == 9),
+        Err(TicketError::Ownership)
+    );
+    assert!(!t.ready());
+    assert!(!t.record(a).unwrap().finished);
+    t.record(b).unwrap().channel = 9;
+    assert_eq!(t.observe_ticket(Polled, 2, |r| r.channel == 9), Ok(2));
+    assert_eq!(t.cursors().processed, 0);
+    assert_eq!(t.cursors().fence, 0);
+    assert!(t.ready());
+    assert!(t.record(b).unwrap().finished);
+    assert!(!t.record(c).unwrap().finished);
+    // Synchronization failed to enter on the first attempt. The DMA
+    // observation survives, with no cleanup and no need to resample.
+    assert_eq!(t.pending_cleanup(), 0);
+    assert_eq!(t.observe_ticket(Polled, 1, |_| true), Ok(1));
+    let mut reported = Vec::new();
+    assert_eq!(
+        t.process_ready(
+            32,
+            || None,
+            |e, r, _| if e == Report {
+                reported.push(r.fence)
+            }
+        ),
+        Some(980)
+    );
+    assert_eq!(reported, [709, 980]);
+    assert_eq!(t.pending_cleanup(), 2);
+    assert_eq!(t.outstanding(), 3);
+    assert_eq!(
+        t.observe_ticket(Polled, 1, |_| true),
+        Err(TicketError::Window)
+    );
+    assert_eq!(
+        t.observe_ticket(Polled, 4, |_| true),
+        Err(TicketError::Ownership)
+    );
+    assert!(!t.ready());
+    assert_eq!(t.cursors().cleaned, 0);
+}

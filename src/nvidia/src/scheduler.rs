@@ -494,7 +494,9 @@ impl Tracking {
     pub fn unresolved_dma(&self) -> bool {
         (0..self.outstanding()).any(|off| {
             let r = &self.records[Self::slot(self.start.wrapping_add(off))];
-            r.issued && !r.finished && r.channel != 0
+            // begin_issue can precede an exposed prefix PUT. Even before
+            // end_issue, this channel can own outstanding GPU-visible work.
+            !r.finished && r.channel != 0
         })
     }
 
@@ -524,7 +526,7 @@ impl Tracking {
         Some(&mut self.records[Self::slot(ticket)])
     }
 
-    fn unprocessed_front(&self) -> Option<&SubmissionRecord> {
+    pub fn unprocessed_front(&self) -> Option<&SubmissionRecord> {
         (self.processed != self.end).then(|| &self.records[Self::slot(self.processed)])
     }
 
@@ -587,9 +589,35 @@ impl Tracking {
         sample: impl FnMut() -> Option<u64>,
         publish: impl FnMut(Retirement, &SubmissionRecord, &reset::State),
     ) -> Result<Option<u32>, TicketError> {
+        if self.state.submitted == self.state.processed {
+            return Ok(None);
+        }
+        let n = self.observe_ticket(source, ticket, |_| true)?;
+        let mut publish = publish;
+        let fence = self.process_ready(n, sample, &mut publish);
+        self.cleanup(self.pending_cleanup(), |r, s| {
+            publish(
+                Retirement::Callback(crate::paging::completion::Phase::Cleaned),
+                r,
+                s,
+            )
+        });
+        Ok(fence)
+    }
+
+    /// Validate the complete measured prefix before recording progress.
+    /// Retain the observation across a failed entry to the synchronized
+    /// callback. Only that callback may claim the process cursor. No
+    /// cleanup, timestamp or Windows notification occurs here.
+    pub fn observe_ticket(
+        &mut self,
+        source: Observation,
+        ticket: u32,
+        mut owns: impl FnMut(&SubmissionRecord) -> bool,
+    ) -> Result<u32, TicketError> {
         let cursor = self.state.processed;
         if self.state.submitted == cursor {
-            return Ok(None);
+            return Ok(0);
         }
         let delta = ticket.wrapping_sub(cursor);
         // 140e25981..ab versus 140e2e7c0. Synchronized service does
@@ -612,16 +640,13 @@ impl Tracking {
         }
         for offset in 0..delta {
             let r = &self.records[Self::slot(self.processed.wrapping_add(offset))];
-            if r.sequence != cursor.wrapping_add(offset + 1) || !r.issued || r.withdrawn {
+            if r.sequence != cursor.wrapping_add(offset + 1) || !r.issued || r.withdrawn || !owns(r)
+            {
                 return Err(TicketError::Ownership);
             }
         }
-        Ok(self.advance(
-            delta,
-            |r| ticket.wrapping_sub(r.sequence) < delta,
-            sample,
-            publish,
-        ))
+        self.mark(delta, |_| true);
+        Ok(delta)
     }
 
     /// Mark only records whose *own* channel observation has arrived.
@@ -651,7 +676,7 @@ impl Tracking {
             return true;
         }
         if r.flags & ABORTED != 0 {
-            return !r.issued || r.finished || r.channel == 0;
+            return r.finished || r.channel == 0;
         }
         r.issued && r.finished
     }
@@ -733,19 +758,11 @@ impl Tracking {
     fn advance(
         &mut self,
         limit: u32,
-        mut observed: impl FnMut(&SubmissionRecord) -> bool,
+        observed: impl FnMut(&SubmissionRecord) -> bool,
         sample: impl FnMut() -> Option<u64>,
         mut publish: impl FnMut(Retirement, &SubmissionRecord, &reset::State),
     ) -> Option<u32> {
-        for offset in 0..limit.min(self.end.wrapping_sub(self.processed)) {
-            let r = &mut self.records[Self::slot(self.processed.wrapping_add(offset))];
-            if r.eligible() && !r.finished && !r.withdrawn && observed(r) {
-                r.finished = true;
-            }
-            if !Self::can_process(r) {
-                break;
-            }
-        }
+        self.mark(limit, observed);
         let fence = self.process_ready(limit, sample, &mut publish);
         self.cleanup(self.pending_cleanup(), |r, s| {
             publish(
@@ -755,6 +772,18 @@ impl Tracking {
             )
         });
         fence
+    }
+
+    fn mark(&mut self, limit: u32, mut observed: impl FnMut(&SubmissionRecord) -> bool) {
+        for offset in 0..limit.min(self.end.wrapping_sub(self.processed)) {
+            let r = &mut self.records[Self::slot(self.processed.wrapping_add(offset))];
+            if r.eligible() && !r.finished && !r.withdrawn && observed(r) {
+                r.finished = true;
+            }
+            if !Self::can_process(r) {
+                break;
+            }
+        }
     }
 }
 

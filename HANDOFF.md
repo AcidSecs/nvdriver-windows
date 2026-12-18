@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 08:16 UTC • Primary CE submission and receipt through the deferred worker
+
+Based on b4e2c9f, Windows p582a passed all six gates with 211 miniport tests, largest stack frame 952 bytes. Stock 621.01 software boot 20261217-224035 remains active. The 582a strict real NVIDIA comparison proved a first-slot difference in 57 of 57 eligible groups against the previous worker even though the independent core model matched. The new worker and receipt path have synthetic coverage through the WDDM callbacks. The registration and mock surface are supplied by the test. No custom hardware verification of this path.
+
+Next compare independently observed submissions to tests/miniport/primary.rs. See tools/compare_gpu_messages.md. Verify the distinct scheduler and pad resource lifetimes, physical BAR1 and VA providers, initialization and quiescence, group enable and recovery before wiring the real boot registration. Do not hot install 2472. Restore the absent scheduler override after the reference work and verify effective default scheduling before benchmarks.
+
+---
+
+## 2026-12-18 07:49:30 UTC • VFIO stock and miniport worker comparison 582a
+
+Main b4e2c9f7fdbd9f4d3ec35e170750ebd8b74301e2, clean gate581 Windows 6/6, 208 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict samples to a host-only callback fixture 457ee5b9958d706bd954398f9231abf7e308174d40f4ed1768ccd6127c9ffb16 with independent expected GP response. Retain counts and differences. The fixture exercises the actual deferred worker and simulates only its initial CPU and DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
 ## 2026-12-18 07:43 UTC • Grouped token acquisition, production comparison gap
 
 581 based on c926dbc. Real Windows gate p581b passed 6/6, 231 core, 11 comparator, 208 release miniport and stack 952. The stock software-scheduler observation 581a was before these changes. Boot 20261217-224035 remains stock 621.01, diagnostic HwSchMode override pending restoration. No performance run or custom load. New token and scheduling tests are synthetic. See parity.md 696–699 for limitations including physical ownership across contexts.

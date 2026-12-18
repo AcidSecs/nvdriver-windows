@@ -15,6 +15,12 @@ pub struct MappedBar0 {
 }
 
 impl MappedBar0 {
+    pub(crate) fn contains32(&self, offset: u32) -> bool {
+        !self.base.is_null()
+            && (offset as usize)
+                .checked_add(4)
+                .is_some_and(|end| end <= self.size)
+    }
     pub const fn unmapped() -> Self {
         Self {
             base: core::ptr::null_mut(),

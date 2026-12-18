@@ -179,3 +179,182 @@ fn route_and_capacity_rejections_do_not_issue_prefix() {
     .is_err());
     assert_eq!(words, [0x555; 28]);
 }
+
+mod primary {
+    use super::*;
+    use nv_win_core::scheduler::{
+        copy::primary::{Binding, Device, Failure, Position, Producer, Request},
+        push::Writer,
+    };
+    #[derive(Default)]
+    struct Memory {
+        sink: Sink,
+        pb: Vec<(u32, Vec<u32>, usize)>,
+        loads: Vec<u64>,
+    }
+    impl Controller for Memory {
+        fn sample(&mut self, g: Get) -> u32 {
+            self.sink.sample(g)
+        }
+        fn issue(&mut self, v: Event) {
+            self.sink.issue(v);
+        }
+    }
+    impl Writer for Memory {
+        fn write(&mut self, offset: u32, words: &[u32]) {
+            self.pb
+                .push((offset, words.to_vec(), self.sink.operations.len()));
+        }
+    }
+    impl Device for Memory {
+        fn descriptor(&mut self, entry: &u64) -> u64 {
+            self.loads.push(*entry);
+            *entry
+        }
+    }
+    fn bind() -> (Binding, Layout) {
+        let (engine, channel, _, layout) = setup();
+        (
+            Binding {
+                engine,
+                channel,
+                capacity: 16384,
+                pb_base: 0x20000000,
+                usable: 10176,
+            },
+            layout,
+        )
+    }
+    const WORK: [u64; 3] = [0x400000400080, 0x5800004000c0, 0x540000400118];
+    const REQ: Request<'static> = Request {
+        ticket: 29,
+        sequence: 1,
+        descriptors: &WORK,
+    };
+    #[test]
+    fn publication_order_and_both_wraps() {
+        use Event::*;
+        let (b, l) = bind();
+        let mut q = Producer::new(b, 16382, 16384, 10056).unwrap();
+        let mut io = Memory::default();
+        assert_eq!(q.submit(&l, REQ, &mut io, || true), Ok((96, 99)));
+        let mut expected = vec![
+            Fence,
+            Slot(16382, GpEntry(0x580020000000)),
+            Fence,
+            Put(16383),
+            Doorbell,
+            Slot(16383, GpEntry(1 << 63)),
+            Sample(Get::Tracking),
+        ];
+        for i in 0..96 {
+            expected.push(Slot(i, GpEntry(0x47699234000)));
+        }
+        for (i, d) in WORK.iter().enumerate() {
+            expected.push(Slot(96 + i as u32, GpEntry(*d)));
+        }
+        assert_eq!(
+            io.pb,
+            [
+                (
+                    0,
+                    vec![
+                        0x20050017, 0x34abc180, 0x12, 0, 0, 0x1003, 0x20050017, 0x34abc500, 0x12,
+                        1, 0, 1, 0x20050017, 0x34abc3f0, 0x12, 0xfeed, 0, 0x1000, 0x2001801e, 1,
+                        0x2001800d, 0x28000000
+                    ],
+                    0
+                ),
+                (
+                    22,
+                    vec![0x20038090, 0x12, 0x34abc180, 1, 0x200180c0, 0x4c],
+                    expected.len()
+                ),
+            ]
+        );
+        expected.extend([
+            Fence,
+            Slot(99, GpEntry(0x180020000058)),
+            Fence,
+            Put(100),
+            Doorbell,
+        ]);
+        assert_eq!(io.loads, WORK);
+        assert_eq!(io.sink.operations, expected);
+        assert_eq!(
+            q.position(),
+            Position {
+                published: 100,
+                staged: 100,
+                cursor: 28
+            }
+        );
+        assert!(!q.busy());
+    }
+    #[test]
+    fn pending_never_reissues_the_record_or_the_prefix() {
+        for get in [1, 2, 3, 97, 99, 100, 101, 102] {
+            let (b, l) = bind();
+            let mut q = Producer::new(b, 0, 0, 0).unwrap();
+            let mut io = Memory::default();
+            io.sink.polls = vec![get; 8];
+            assert_eq!(
+                q.submit(&l, REQ, &mut io, || true),
+                Err(Failure::Ring(RingError::Pending))
+            );
+            assert!(q.busy());
+            let pos = q.position();
+            assert_eq!(
+                q.submit(&l, Request { ticket: 30, ..REQ }, &mut io, || panic!()),
+                Err(Failure::Ownership)
+            );
+            assert_eq!(pos, q.position());
+            io.sink.polls.clear();
+            assert_eq!(q.submit(&l, REQ, &mut io, || panic!()), Ok((98, 101)));
+            assert_eq!(
+                q.position(),
+                Position {
+                    published: 102,
+                    staged: 102,
+                    cursor: 28
+                }
+            );
+            assert_eq!(io.pb.len(), 2);
+            let count = |f: fn(&Event) -> bool| io.sink.operations.iter().filter(|e| f(e)).count();
+            assert_eq!(count(|e| matches!(e, Event::Slot(..))), 102);
+            assert_eq!(count(|e| matches!(e, Event::Doorbell)), 2);
+            assert_eq!(count(|e| matches!(e, Event::Fence)), 4);
+        }
+    }
+    #[test]
+    fn bad_mapping_or_missing_owner_cannot_publish() {
+        let (mut b, l) = bind();
+        let mut io = Memory::default();
+        let mut q = Producer::new(b, 2, 127, 10055).unwrap();
+        assert_eq!(
+            q.submit(&l, REQ, &mut io, || false),
+            Err(Failure::Ownership)
+        );
+        assert_eq!(
+            q.position(),
+            Position {
+                staged: 2,
+                published: 2,
+                cursor: 10055
+            }
+        );
+        assert!(!q.busy());
+        b.channel.mapped_bytes = 4;
+        let mut q = Producer::new(b, 2, 127, 10055).unwrap();
+        assert_eq!(
+            q.submit(&l, REQ, &mut io, || panic!()),
+            Err(Failure::Mapping)
+        );
+        assert!(io.sink.operations.is_empty() && io.pb.is_empty());
+        b.engine.flags |= 0x4000;
+        assert!(matches!(
+            Producer::new(b, 2, 127, 10055),
+            Err(Failure::Unsupported)
+        ));
+    }
+}

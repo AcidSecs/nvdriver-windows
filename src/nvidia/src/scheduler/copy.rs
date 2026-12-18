@@ -7,6 +7,8 @@ use super::{
 };
 use crate::channels::GpEntry;
 
+pub mod primary;
+
 #[derive(Clone, Copy)]
 pub struct Engine {
     pub role: u32,
@@ -254,9 +256,7 @@ impl Messages {
             messages: self,
             work,
             stage: Stage::Preamble,
-            index: 0,
-            first: 0,
-            last: 0,
+            body: Body::new(),
             prefix: pack(pb, self.prefix * 4),
             suffix: pack(end, self.suffix * 4),
         })
@@ -266,9 +266,7 @@ impl Messages {
 enum Stage {
     Preamble,
     Prefix,
-    Control,
-    Reserve,
-    Work,
+    Body,
     Suffix,
     Done,
 }
@@ -277,9 +275,7 @@ pub struct Issue<'a> {
     messages: &'a Messages,
     work: Work<'a>,
     stage: Stage,
-    index: usize,
-    first: u32,
-    last: u32,
+    body: Body,
     prefix: GpEntry,
     suffix: GpEntry,
 }
@@ -308,30 +304,15 @@ impl Issue<'_> {
                 Stage::Prefix => {
                     ring.append(io, self.prefix)?;
                     ring.publish(io);
-                    self.stage = Stage::Control;
+                    self.stage = Stage::Body;
                 }
-                Stage::Control => {
-                    ring.append(io, GpEntry(1 << 63))?;
-                    self.stage = Stage::Reserve;
-                }
-                Stage::Reserve => {
-                    ring.reserve(io, m.target, m.count)?;
-                    self.first = ring.staged();
-                    self.stage = Stage::Work;
-                }
-                Stage::Work => {
+                Stage::Body => {
                     let (list, direct) = match self.work {
                         Work::Descriptors(gp) => (gp, false),
                         Work::Direct(gp) => (gp, true),
                     };
-                    while let Some(entry) = list.get(self.index) {
-                        ring.append(io, *entry)?;
-                        if direct {
-                            ring.publish(io);
-                        }
-                        self.index += 1;
-                    }
-                    self.last = ring.staged();
+                    self.body
+                        .transfer(m, ring, io, direct, |_, i| list.get(i).copied())?;
                     // E30A90 before translating the pending CE packet.
                     io.issue(Event::Fence);
                     self.stage = Stage::Suffix;
@@ -341,8 +322,65 @@ impl Issue<'_> {
                     ring.publish(io);
                     self.stage = Stage::Done;
                 }
-                Stage::Done => return Ok((self.first, self.last)),
+                Stage::Done => return Ok(self.body.bounds()),
             }
         }
+    }
+}
+
+// Both the contiguous-interval comparator and the live PB producer
+// stage these entries in place. Preserve the exact next operation
+// after an unavailable credit, including during a wrapped reserve.
+enum Next {
+    Control,
+    Reserve,
+    Work,
+}
+
+struct Body {
+    next: Next,
+    index: usize,
+    first: u32,
+    last: u32,
+}
+impl Body {
+    const fn new() -> Self {
+        Self {
+            next: Next::Control,
+            index: 0,
+            first: 0,
+            last: 0,
+        }
+    }
+    fn bounds(&self) -> (u32, u32) {
+        (self.first, self.last)
+    }
+
+    fn transfer<C: Controller>(
+        &mut self,
+        m: &Messages,
+        ring: &mut Ring,
+        io: &mut C,
+        direct: bool,
+        mut read: impl FnMut(&mut C, usize) -> Option<GpEntry>,
+    ) -> Result<(), RingError> {
+        if matches!(self.next, Next::Control) {
+            ring.append(io, GpEntry(1 << 63))?;
+            self.next = Next::Reserve;
+        }
+        if matches!(self.next, Next::Reserve) {
+            ring.reserve(io, m.target, m.count)?;
+            self.first = ring.staged();
+            self.next = Next::Work;
+        }
+        while let Some(entry) = read(io, self.index) {
+            ring.append(io, entry)?;
+            if direct {
+                ring.publish(io);
+            }
+            self.index += 1;
+        }
+        self.last = ring.staged();
+        Ok(())
     }
 }
