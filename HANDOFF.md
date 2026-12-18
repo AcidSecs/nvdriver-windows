@@ -4,6 +4,26 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 01:43 UTC • Private process RM messages after 58b81398731db668803ce5b747d31db620beb596
+
+Guest remains healthy stock 621.01, boot 20261217-173008. VFIO 550a paired D3D12 windows matched the offline replay for 50 strict descriptor groups, 33 groups with work bytes (three 84-byte commands). Distinguish this from live custom traffic. Open 545a and 2472. No hot install of 2472, VFIO reset or x-no-mmap.
+
+Fixed private Device 1812 ownership in the CPU core. Resource transport now preserves unique client rows, mutation, multi-owner synchronization and distinct unwind orders. External escapes remain separate. C09b in parity.md records synthetic before/after evidence, 828 handler and 1,896 resource-sequence cases. Windows validation passed 6/6. These operations still need real RM services before loading a new driver. Next verify 1809 Q from retained Device/90F1 backing, aperture and address translation versus live scheduler invalidations. Resolve local page-directory installation before reattempting paging. No new benchmark claims.
+
+---
+
+## 2026-12-18 01:24 UTC • Capture earlier in publication
+
+549a scored 20 owned pre-completion groups with exact counts, 8 held through method verification. Both strict and provisional streams matched. 550a uses the same stronger and same provisional rules against clean 58b81398731db668803ce5b747d31db620beb596 (6/6), same 173008 stock-only guest conditions. Prioritize the active record over historical linkage and omit an extra decode. Test G+22F0 format selector, shifts and default page through the verified driver structures, normalized counts only. No guest driver change. Recheck control and reader health.
+
+---
+
+## 2026-12-18 01:20 UTC • Pair 549a
+
+Clean 58b81398731db668803ce5b747d31db620beb596 passed 6/6 after push. Replay comparator rebuilt and passed 3 tests. Two-stream split passed all three controls, including injected differences confined to each set. Standard stock-only D3D12 readback pair and idle controls, active NVIDIA 621.01, boot 173008, audio disabled, normal VFIO and MTT 1080p. Test 549a adds separate pre-completion owner comparisons, observed high/cleanup cursors and VA backing predicates. No raw packets persisted. No install. Fail on an observer overrun or health alert.
+
+---
+
 ## 2026-12-18 01:18 UTC • Report every completed submission
 
 On d9be242 the miniport emitted only 55 for a two-record window 49 and 55. Emulated 621.01 emitted both with both private references live. The change separates high processing from DPC-level cleanup and publishes the individual packets inside synchronization. Independent channel observation, stale channel, failed entry, post-callback error and coalesced DPC cases tested. 1,920 reference windows matched. Host and guest release miniports 199/199, 6/6 Windows validation. No monitored command was sent to the custom driver on hardware. Stock 621.01, 173008 boot remains the live reference.

@@ -99,12 +99,21 @@ fn per_member_requests_and_outputs() {
                 assert_eq!(packet, &b);
                 packet.fill(0xf0);
             }
-            (2, Request::Associate { command, packet }) => {
-                assert_eq!((command, *packet), (0x0080_1812, H.to_le_bytes()));
+            (
+                2..=3,
+                Request::Associate {
+                    owner,
+                    command,
+                    packet,
+                },
+            ) => {
+                assert_eq!(owner, rows[i - 2]);
+                let expected = if i == 2 { H.to_le_bytes() } else { [0xff; 4] };
+                assert_eq!((command, *packet), (0x0080_1812, expected));
                 packet.fill(0xff);
             }
             (
-                3..=4,
+                4..=5,
                 Request::Control {
                     client,
                     object,
@@ -114,19 +123,21 @@ fn per_member_requests_and_outputs() {
             ) => {
                 assert_eq!(
                     (client, object, command),
-                    (rows[i - 3].client, H, 0x90f1_0103)
+                    (rows[i - 4].client, H, 0x90f1_0103)
                 );
                 assert_eq!(packet, range_packet());
             }
             (
-                5,
+                6,
                 Request::Auxiliary {
+                    owners,
                     handle,
                     class,
                     flags,
                     extent,
                 },
             ) => {
+                assert_eq!(owners, rows);
                 assert_eq!(
                     (handle, class, flags, *extent),
                     (AUX, 0x70, 0x10000, 0x2000)
@@ -134,23 +145,25 @@ fn per_member_requests_and_outputs() {
                 *extent = 0x5000;
             }
             (
-                6,
+                7,
                 Request::Map {
+                    owners,
                     alias,
                     flags,
                     source,
                     extent,
                 },
             ) => {
+                assert_eq!(owners, rows);
                 assert_eq!(
                     (*alias, flags, source, extent),
                     (44, 0x2000_0000, AUX, 0x5000)
                 );
                 *alias = 45;
             }
-            (7, Request::Memory(p)) => memory(p),
+            (8, Request::Memory { packet: p, .. }) => memory(p),
             (
-                8..=9,
+                9..=10,
                 Request::Control {
                     client,
                     object,
@@ -158,7 +171,7 @@ fn per_member_requests_and_outputs() {
                     packet,
                 },
             ) => {
-                let j = i - 8;
+                let j = i - 9;
                 assert_eq!(
                     (client, object, command),
                     (rows[j].client, rows[j].device, 0x0080_1809)
@@ -175,7 +188,7 @@ fn per_member_requests_and_outputs() {
         true
     })
     .unwrap();
-    assert_eq!(calls, 10);
+    assert_eq!(calls, 11);
     assert_eq!(
         r.resources(),
         Resources {
@@ -245,7 +258,7 @@ fn publication_and_unwind_at_every_boundary() {
                 }
                 Request::Auxiliary { .. } => Auxiliary,
                 Request::Map { .. } => Map,
-                Request::Memory(p) => {
+                Request::Memory { packet: p, .. } => {
                     memory(p);
                     Memory
                 }
@@ -270,12 +283,17 @@ fn publication_and_unwind_at_every_boundary() {
         let mut frees = Vec::new();
         r.withdraw(&a, |req| {
             match req {
-                Request::ReleaseMemory { owner, handle } => {
+                Request::ReleaseMemory {
+                    owners,
+                    owner,
+                    handle,
+                } => {
+                    assert_eq!(owners, &[row(0)]);
                     assert_eq!(owner, 0x4c44_444d);
                     frees.push(handle)
                 }
-                Request::Unmap(alias) => frees.push(alias),
-                Request::Free(handle) => frees.push(handle),
+                Request::Unmap { alias, .. } => frees.push(alias),
+                Request::Free { handle, .. } => frees.push(handle),
                 Request::Control {
                     client,
                     object,

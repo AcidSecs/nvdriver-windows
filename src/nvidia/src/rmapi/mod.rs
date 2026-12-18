@@ -12,6 +12,7 @@ pub mod groups;
 mod identity;
 pub use identity::ControlStorage;
 mod packet;
+pub mod process;
 pub mod recovery;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
@@ -442,7 +443,8 @@ impl RmServer {
     }
 
     fn release_object(&mut self, index: usize) {
-        if let Some(r) = self.objects[index].va.take() {
+        if let Some(r) = self.objects[index].va {
+            // Device +1A8 remains populated through release (1408491B0).
             self.spaces.release(r);
         }
         self.objects[index] = RmObjectEntry::empty();
@@ -828,15 +830,7 @@ impl RmServer {
         let result = if capabilities::gb202(identity)
             && matches!(h.class, rm_class::NV01_DEVICE_0 | rm_class::FERMI_VASPACE_A)
         {
-            self.check_class(h.h_root, h.h_parent, h.h_new, h.class)
-                .and_then(|()| self.insert_object(h.h_root, h.h_parent, h.h_new, h.class))
-                .and_then(|index| {
-                    if let Err(error) = self.bind_va(index, params) {
-                        self.release_object(index);
-                        return Err(error);
-                    }
-                    self.finish_object(index)
-                })
+            self.alloc_va_object(h.h_root, h.h_parent, h.h_new, h.class, params)
         } else {
             self.alloc_object(h.h_root, h.h_parent, h.h_new, h.class)
         };

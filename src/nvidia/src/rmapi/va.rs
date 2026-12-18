@@ -92,8 +92,8 @@ impl Space {
     }
 
     fn write(self, p: &mut [u8]) {
-        p[8..16].copy_from_slice(&(self.high - self.low + 1).to_le_bytes());
         p[40..48].copy_from_slice(&self.low.to_le_bytes());
+        p[8..16].copy_from_slice(&(self.high - self.low + 1).to_le_bytes());
     }
 }
 
@@ -179,7 +179,7 @@ impl Reference {
 
 #[derive(Clone, Copy)]
 struct Slot {
-    users: u16,
+    users: u32,
     global: bool,
     space: Space,
 }
@@ -279,9 +279,6 @@ impl RmServer {
     // 140848d80 caches only successful acquisitions. A borrowed Device
     // lookup does not itself retain. A second owner's reference does.
     fn device_va(&mut self, i: usize) -> Result<Reference, NvStatus> {
-        if self.objects[i].device.mode == 2 {
-            return Err(INVALID_STATE);
-        }
         if let Some(r) = self.objects[i].va {
             return Ok(r);
         }
@@ -327,6 +324,15 @@ impl RmServer {
         }
     }
 
+    // 1403D6DC8 and selector 3 via 140565EAD. This restriction
+    // applies to implicit lookup only, including an already bound VA.
+    fn implicit_va(&mut self, i: usize) -> Result<Reference, NvStatus> {
+        if self.objects[i].device.mode == 2 {
+            return Err(INVALID_STATE);
+        }
+        self.device_va(i)
+    }
+
     pub(super) fn resolve_va(
         &mut self,
         client: u32,
@@ -338,7 +344,7 @@ impl RmServer {
                 return Err(NvStatus::INVALID_OBJECT_HANDLE);
             }
             let i = self.device_index(client, device)?;
-            self.device_va(i)?
+            self.implicit_va(i)?
         } else {
             let o = self.objects[self.object_index(client, handle)?];
             if o.class_id != rm_class::FERMI_VASPACE_A {
@@ -353,7 +359,24 @@ impl RmServer {
         Ok(self.spaces.space(r))
     }
 
-    pub(super) fn bind_va(&mut self, i: usize, params: &mut [u8]) -> Result<(), NvStatus> {
+    pub(super) fn alloc_va_object(
+        &mut self,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, NvStatus> {
+        self.check_class(client, parent, handle, class)?;
+        let index = self.insert_object(client, parent, handle, class)?;
+        if let Err(error) = self.bind_va(index, params) {
+            self.release_object(index);
+            return Err(error);
+        }
+        self.finish_object(index)
+    }
+
+    fn bind_va(&mut self, i: usize, params: &mut [u8]) -> Result<(), NvStatus> {
         let client = self.objects[i].h_client;
         let o = self.objects[i];
         if o.class_id == rm_class::NV01_DEVICE_0 {
@@ -376,7 +399,7 @@ impl RmServer {
             0 => self.spaces.create(Space::explicit(params)?, false)?,
             2 => self.spaces.global()?,
             3 => {
-                let d = self.device_va(parent).map_err(|_| INVALID_STATE)?;
+                let d = self.implicit_va(parent).map_err(|_| INVALID_STATE)?;
                 self.spaces.retain(d)?
             }
             1 => return Err(NvStatus::NOT_SUPPORTED),

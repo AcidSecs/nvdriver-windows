@@ -48,6 +48,7 @@ pub enum Request<'a> {
         packet: &'a mut [u8; 56],
     },
     Associate {
+        owner: Handles,
         command: u32,
         packet: &'a mut [u8; 4],
     },
@@ -58,24 +59,37 @@ pub enum Request<'a> {
         packet: &'a mut [u8],
     },
     Auxiliary {
+        owners: &'a [Handles],
         handle: u32,
         class: u32,
         flags: u32,
         extent: &'a mut u64,
     },
     Map {
+        owners: &'a [Handles],
         alias: &'a mut u32,
         flags: u32,
         source: u32,
         extent: u64,
     },
-    Memory(&'a mut [u8; 0xb8]),
+    Memory {
+        owners: &'a [Handles],
+        packet: &'a mut [u8; 0xb8],
+    },
     ReleaseMemory {
+        owners: &'a [Handles],
         owner: u32,
         handle: u32,
     },
-    Unmap(u32),
-    Free(u32),
+    Unmap {
+        owners: &'a [Handles],
+        alias: u32,
+    },
+    Free {
+        owners: &'a [Handles],
+        handle: u32,
+        class: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -105,6 +119,7 @@ pub struct Resources {
 pub struct Registration {
     owner: [Handles; MEMBERS],
     count: usize,
+    clients: usize,
     ranges: ProcessRanges,
     acquired: Resources,
     roots: [Root; MEMBERS],
@@ -145,6 +160,7 @@ impl Registration {
         Ok(Self {
             owner,
             count: members,
+            clients: rows.len(),
             ranges,
             flags,
             acquired: Resources::default(),
@@ -231,11 +247,18 @@ impl Registration {
             }
         }
         self.acquired.space = handle;
-        if !submit(Request::Associate {
-            command: ASSOCIATE,
-            packet: &mut handle.to_le_bytes(),
-        }) {
-            return Err(Failure::Associate);
+        // 140E34480 visits each client row once, even if the preceding
+        // member loop selected the same row repeatedly. In/out bytes
+        // survive across rows. The stored handle is independent.
+        let mut packet = handle.to_le_bytes();
+        for &owner in &rows[..self.clients] {
+            if !submit(Request::Associate {
+                owner,
+                command: ASSOCIATE,
+                packet: &mut packet,
+            }) {
+                return Err(Failure::Associate);
+            }
         }
         if self.ranges.reserve_space {
             let mut packet = self.range(adapter.private_shift);
@@ -251,6 +274,7 @@ impl Registration {
             }
         }
         if !submit(Request::Auxiliary {
+            owners: &self.owner[..self.clients],
             handle: AUXILIARY,
             class: 0x70,
             flags: 0x10000,
@@ -260,6 +284,7 @@ impl Registration {
         }
         self.acquired.auxiliary = AUXILIARY;
         if !submit(Request::Map {
+            owners: &self.owner[..self.clients],
             alias: &mut adapter.alias,
             flags: 0x2000_0000,
             source: AUXILIARY,
@@ -294,7 +319,10 @@ impl Registration {
         put64(&mut p, 0x70, self.ranges.private.start);
         put64(&mut p, 0x78, self.end());
         put32(&mut p, 0x88, 8);
-        if !submit(Request::Memory(&mut p)) {
+        if !submit(Request::Memory {
+            owners: &self.owner[..self.clients],
+            packet: &mut p,
+        }) {
             return Err(Failure::Memory);
         }
         self.acquired.memory = get32(&p, 0x2c);
@@ -332,6 +360,7 @@ impl Registration {
         self.queried = false;
         if self.acquired.memory != 0 {
             submit(Request::ReleaseMemory {
+                owners: &self.owner[..self.clients],
                 owner: MEMORY_OWNER,
                 handle: self.acquired.memory,
             });
@@ -340,11 +369,18 @@ impl Registration {
             self.acquired.key = 0;
         }
         if self.acquired.alias != 0 {
-            submit(Request::Unmap(self.acquired.alias));
+            submit(Request::Unmap {
+                owners: &self.owner[..self.clients],
+                alias: self.acquired.alias,
+            });
             self.acquired.alias = 0;
         }
         if self.acquired.auxiliary != 0 {
-            submit(Request::Free(self.acquired.auxiliary));
+            submit(Request::Free {
+                owners: &self.owner[..self.clients],
+                handle: self.acquired.auxiliary,
+                class: 0x70,
+            });
             self.acquired.auxiliary = 0;
         }
         if self.acquired.space != 0 {
@@ -359,7 +395,11 @@ impl Registration {
                     });
                 }
             }
-            submit(Request::Free(self.acquired.space));
+            submit(Request::Free {
+                owners: &self.owner[..self.clients],
+                handle: self.acquired.space,
+                class: 0x90f1,
+            });
             self.acquired.space = 0;
         }
     }
