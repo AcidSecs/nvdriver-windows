@@ -151,8 +151,8 @@ use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::wddm::{
     is_supported_dxgk_interface_version, QueryAdapterInfoType,
     DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
-    IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_COMPACT_SIZE,
-    UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
+    IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, NVL_ESC_STATUS_SUCCESS,
+    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
@@ -5942,10 +5942,12 @@ unsafe extern "system" fn dxgk_ddi_escape(
         let esc = unsafe { &*escape };
         let n = esc.private_driver_data_size as usize;
         let mut w = [0u32; 4]; // escape id (+0x10), RM status (+0x2c), RM cmd (+0x38), word +0x34
-        if !esc.private_driver_data.is_null() && n >= 0x3c {
+        if !esc.private_driver_data.is_null() {
             let b = esc.private_driver_data.cast::<u8>();
             for (i, off) in [0x10usize, 0x2c, 0x38, 0x34].iter().enumerate() {
-                w[i] = unsafe { core::ptr::read_unaligned(b.add(*off).cast::<u32>()) };
+                if n >= *off + 4 {
+                    w[i] = unsafe { core::ptr::read_unaligned(b.add(*off).cast::<u32>()) };
+                }
             }
         }
         let fail = st != NtStatus::SUCCESS.raw() || (n >= 0x30 && w[1] != 1); // +0x2c = 1: NVL_ESC_STATUS_SUCCESS
@@ -6034,7 +6036,7 @@ unsafe fn dxgk_ddi_escape_inner(
                 };
                 unsafe { ExFreePoolWithTag(ep, NVWIN_POOL_TAG) };
                 buf[status_off..status_off + 4].copy_from_slice(&0u32.to_le_bytes());
-                buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                 return NtStatus::SUCCESS.raw();
             }
         }
@@ -6141,7 +6143,7 @@ unsafe fn dxgk_ddi_escape_inner(
                         ExFreePoolWithTag(vp, NVWIN_POOL_TAG);
                     }
                     buf[status_off..status_off + 4].copy_from_slice(&rm_st.0.to_le_bytes());
-                    buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                    buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                     return NtStatus::SUCCESS.raw();
                 }
             }
@@ -6168,7 +6170,7 @@ unsafe fn dxgk_ddi_escape_inner(
                     }
                 }
                 buf[status_off..status_off + 4].copy_from_slice(&0u32.to_le_bytes());
-                buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                 return NtStatus::SUCCESS.raw();
             }
         }
