@@ -2056,24 +2056,11 @@ impl GspRuntimeSession {
             let left = dl.saturating_sub(now_us());
             match self.recv_msg_620(bar0, left.min(25_000))? {
                 None => {}
-                Some(Msg620::Rpc(rpc, plen))
-                    if rpc.function == func::FREE && rpc.sequence == seq =>
-                {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    if rpc.rpc_result != 0 {
-                        return Ok(NvStatus(rpc.rpc_result));
-                    }
-                    if plen >= FREE_PAYLOAD_BYTES
-                        && pstart + FREE_PAYLOAD_BYTES <= self.scratch.len()
-                    {
-                        let st = u32::from_le_bytes(
-                            self.scratch[pstart + 0x0c..pstart + 0x10]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        return Ok(NvStatus(st));
-                    }
-                    return Ok(NvStatus::OK);
+                Some(Msg620::Rpc(rpc, _)) if rpc.function == func::FREE && rpc.sequence == seq => {
+                    // 1402fa1c2 and 1402fe2b4 preserve the common
+                    // synchronous result, including on a header-only
+                    // response. P+0c at 1402fe2cf is diagnostic only.
+                    return Ok(nv_win_core::gpu::gsp_rpc::rpc_status(rpc.rpc_result, false));
                 }
                 _ => {}
             }

@@ -45,11 +45,10 @@ fn with_primary(
         ch.test_client(5);
         ch.chan_handle = 7;
         ch.work_submit_token = 11;
-        ch.gpfifo_va = 0x10000000;
+        ch.gpfifo_va = 0x20000000 - 0x20000;
         ch.fence_pb_va = 0x20000000;
-        ch.gpfifo_dma = Some(dma(0x20000));
+        ch.gpfifo_dma = Some(dma(0x2b000));
         ch.userd_dma = Some(dma(0x1000));
-        ch.fence_pb_dma = Some(dma(0xb000));
         let mut table = dma(65536);
         let engine = Engine {
             role: 0x1d,
@@ -145,10 +144,10 @@ fn fill_group_and_measured_receipt() {
             100
         );
         assert_eq!(ctx.bar0_map.read32(BELL), 11);
-        let pb = ch.fence_pb_dma.as_ref().unwrap();
-        assert_eq!(sample(pb, 0x40), u32::MAX);
+        let pb = ch.gpfifo_dma.as_ref().unwrap();
+        assert_eq!(sample(pb, 0x20040), u32::MAX);
         let schedule =
-            unsafe { core::slice::from_raw_parts(pb.as_ptr().add(128).cast::<u32>(), 28) };
+            unsafe { core::slice::from_raw_parts(pb.as_ptr().add(0x20080).cast::<u32>(), 28) };
         assert_eq!(
             schedule,
             &[
@@ -200,7 +199,7 @@ fn a_partial_publication_is_pinned_and_resumes_once() {
         let mut private = [0u8; paging::PRIVATE_SIZE];
         assert_eq!(enqueue_paging_fill(ctx, c, &mut private, 49), 0);
         let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
-        inject(ch.fence_pb_dma.as_mut().unwrap(), 0x40, 5);
+        inject(ch.gpfifo_dma.as_mut().unwrap(), 0x20040, 5);
         unsafe {
             service_deferred_submissions(ctx);
         }
@@ -220,7 +219,7 @@ fn a_partial_publication_is_pinned_and_resumes_once() {
         assert!(trace.packets.is_empty());
         inject(table, 0x180, 0);
         let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
-        inject(ch.fence_pb_dma.as_mut().unwrap(), 0x40, 128);
+        inject(ch.gpfifo_dma.as_mut().unwrap(), 0x20040, 128);
         unsafe {
             service_deferred_submissions(ctx);
         }
@@ -322,12 +321,11 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
     ch.test_client(5);
     ch.chan_handle = 7;
     ch.work_submit_token = 11;
-    ch.gpfifo_va = 0x10000000;
+    ch.gpfifo_va = raw.checked_sub(0x20000)?;
     ch.fence_pb_va = raw;
-    ch.gpfifo_dma = Some(dma(0x20000));
+    ch.gpfifo_dma = Some(dma(0x2b000));
     ch.userd_dma = Some(dma(0x1000));
-    ch.fence_pb_dma = Some(dma(0xb000));
-    inject(ch.fence_pb_dma.as_mut().unwrap(), 0x40, u32::MAX);
+    inject(ch.gpfifo_dma.as_mut().unwrap(), 0x20040, u32::MAX);
     inject(
         ch.userd_dma.as_mut().unwrap(),
         USERD_GP_PUT as usize,
@@ -410,9 +408,9 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
         } else {
             a.cursor as usize
         };
-        let pb = ch.fence_pb_dma.as_ref().unwrap();
+        let pb = ch.gpfifo_dma.as_ref().unwrap();
         let words = (0..28)
-            .map(|i| sample(pb, 128 + 4 * (at + i)))
+            .map(|i| sample(pb, 0x20080 + 4 * (at + i)))
             .collect::<std::vec::Vec<_>>();
         r.groups += 1;
         r.work += a.work.len();

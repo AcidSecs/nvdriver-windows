@@ -105,7 +105,7 @@ pub struct Offsets {
     pub early: u64,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Layout {
     descriptors: [Descriptor; 13],
     shape: Topology,

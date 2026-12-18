@@ -4,6 +4,7 @@ pub mod bind;
 pub mod capabilities;
 pub mod copy;
 pub mod dpc;
+pub mod geometry;
 pub mod push;
 pub mod query;
 pub mod reset;

@@ -10,6 +10,7 @@ use core::ptr::{self, NonNull};
 use nv_win_core::{
     scheduler::{
         copy::primary::{Binding, Device, Failure, Producer, Request},
+        geometry::{Geometry, Ordinary, HEADER, ROWS},
         push::Writer,
         ring::{Controller, Event, Get},
         semaphore::Layout,
@@ -17,6 +18,34 @@ use nv_win_core::{
     },
     wddm_state::PAGING_NODE,
 };
+
+// 621.01 GB202 software profile, 583a. The ordinary paging constructor
+// selects the preferred descriptor. Do not infer geometry for graphics,
+// an external ring or a blocked engine from this branch.
+fn paging_geometry(engine: nv_win_core::scheduler::copy::Engine, slots: u32) -> Option<Geometry> {
+    if engine.role != 0x1d
+        || !engine.preferred
+        || engine.class != 0xcab5
+        || engine.flags != 0x1020e
+        || slots != 96
+    {
+        return None;
+    }
+    Ordinary {
+        active: true,
+        role: engine.role,
+        descriptor_flags: engine.flags,
+        preferred_flags: engine.flags,
+        channel_flags: 0x1826,
+        requested: 0,
+        slots,
+        buffer: 0x6000,
+        held: 0x4000,
+        cap45: engine.bits & (1 << 45) != 0,
+        extra_reserve: false, // never consulted with descriptor bit 14 clear
+    }
+    .geometry()
+}
 
 /// Both mappings must already be live. The adapter's scheduler table
 /// remains pinned independently of channel-local GP, USERD and PB.
@@ -101,7 +130,18 @@ impl HwChannel {
         {
             return Err(Failure::Unsupported);
         }
-        let header = reg.rows as usize * 32;
+        let geometry = paging_geometry(b.engine, c.reserved_count).ok_or(Failure::Unsupported)?;
+        if b.capacity != geometry.entries
+            || b.usable != geometry.usable_words
+            || reg.rows != ROWS
+            || reg.channel_flags != 0x1826
+            || self.fence_pb_dma.is_some()
+            || self.sem_dma.is_some()
+            || self.gpfifo_va.checked_add(u64::from(geometry.tracking)) != Some(self.fence_pb_va)
+        {
+            return Err(Failure::Mapping);
+        }
+        let header = HEADER as usize;
         let gp_bytes = b.capacity as usize * 8;
         let pb_bytes = header + (b.usable as usize + 64) * 4;
         // At most 28 words for a group and 120 for the wrap decision.
@@ -117,24 +157,10 @@ impl HwChannel {
             || self.fence_pb_va == 0
             || self.fence_pb_va.checked_add(pb_bytes as u64).is_none()
             || self.gpfifo_va.checked_add(gp_bytes as u64).is_none()
-            || reg.bytes > isize::MAX as usize
-            || reg.cpu.as_ptr().addr() & 3 != 0
-            || c.mapped_bytes > reg.bytes as u64
-            || reg.layout.capacity_bytes() as u64 > c.mapped_bytes
-            || c.registered_base == 0
-            || c.registered_base & 3 != 0
-            || c.registered_base.checked_add(c.mapped_bytes).is_none()
-            || c.reserved_target == 0
-            || c.reserved_target & 3 != 0
-            || reg.pad_bytes < 0x2000
-            || c.reserved_target.checked_add(0x2000).is_none()
         {
             return Err(Failure::Mapping);
         }
-        let offsets = reg
-            .layout
-            .offsets(c.node, c.member, c.member, c.mapped_bytes)
-            .ok_or(Failure::Mapping)?;
+        let offsets = check_surface(&c, &reg.layout, reg.cpu, reg.bytes, reg.pad_bytes)?;
         let (put, free, cursor) = match start {
             Start::Cold => (0, 0, 0),
             Start::Published { put, cursor, free } => (put, free, cursor),
@@ -145,7 +171,6 @@ impl HwChannel {
         let producer = Producer::new(b, put, free, cursor)?;
         let mut storage = Storage::new(
             &mut self.gpfifo_dma,
-            &mut self.fence_pb_dma,
             &mut self.userd_dma,
             gp_bytes,
             pb_bytes,
@@ -201,7 +226,6 @@ impl HwChannel {
         }
         let storage = Storage::new(
             &mut self.gpfifo_dma,
-            &mut self.fence_pb_dma,
             &mut self.userd_dma,
             q.gp_bytes,
             q.pb_bytes,
@@ -221,7 +245,8 @@ impl HwChannel {
 
 struct Storage<'a> {
     gp: &'a mut DmaAllocation,
-    pb: &'a mut DmaAllocation,
+    gp_bytes: usize,
+    pb_bytes: usize,
     userd: &'a mut DmaAllocation,
     header: usize,
 }
@@ -229,36 +254,33 @@ struct Storage<'a> {
 impl<'a> Storage<'a> {
     fn new(
         gp: &'a mut Option<DmaAllocation>,
-        pb: &'a mut Option<DmaAllocation>,
         userd: &'a mut Option<DmaAllocation>,
         gp_bytes: usize,
         pb_bytes: usize,
         header: usize,
     ) -> Result<Self, Failure> {
         let gp = gp.as_mut().ok_or(Failure::Mapping)?;
-        let pb = pb.as_mut().ok_or(Failure::Mapping)?;
         let userd = userd.as_mut().ok_or(Failure::Mapping)?;
-        if gp.size() < gp_bytes
-            || pb.size() < pb_bytes
+        if (gp_bytes + pb_bytes).next_multiple_of(4096) != gp.size()
             || userd.size() < USERD_GP_PUT as usize + 4
             || gp.as_ptr().addr() & 7 != 0
-            || pb.as_ptr().addr() & 3 != 0
             || userd.as_ptr().addr() & 3 != 0
         {
             return Err(Failure::Mapping);
         }
         Ok(Self {
             gp,
-            pb,
+            gp_bytes,
+            pb_bytes,
             userd,
             header,
         })
     }
     fn tracking_init(&mut self) {
         unsafe {
-            self.pb
+            self.gp
                 .as_mut_ptr()
-                .add(0x40)
+                .add(self.gp_bytes + 0x40)
                 .cast::<u32>()
                 .write_volatile(u32::MAX);
         }
@@ -282,7 +304,7 @@ impl Controller for Io<'_> {
         let s = &self.storage;
         unsafe {
             match g {
-                Get::Tracking => s.pb.as_ptr().add(0x40),
+                Get::Tracking => s.gp.as_ptr().add(s.gp_bytes + 0x40),
                 Get::Userd => s.userd.as_ptr().add(USERD_GP_GET as usize),
             }
             .cast::<u32>()
@@ -294,7 +316,7 @@ impl Controller for Io<'_> {
         match ev {
             Event::Slot(i, entry) => {
                 // Ring guarantees a slot below the bound GP capacity.
-                assert!((i as usize) < s.gp.size() / 8);
+                assert!((i as usize) < s.gp_bytes / 8);
                 unsafe {
                     s.gp.as_mut_ptr()
                         .cast::<u64>()
@@ -331,8 +353,8 @@ impl Writer for Io<'_> {
     fn write(&mut self, offset: u32, words: &[u32]) {
         let s = &mut self.storage;
         let at = s.header + 4 * offset as usize;
-        assert!(at <= s.pb.size() && words.len() <= (s.pb.size() - at) / 4);
-        let p = unsafe { s.pb.as_mut_ptr().add(at).cast::<u32>() };
+        assert!(at <= s.pb_bytes && words.len() <= (s.pb_bytes - at) / 4);
+        let p = unsafe { s.gp.as_mut_ptr().add(s.gp_bytes + at).cast::<u32>() };
         for (i, w) in words.iter().enumerate() {
             unsafe {
                 p.add(i).write_volatile(*w);
@@ -352,5 +374,349 @@ impl Device for Io<'_> {
 impl HwChannel {
     pub(crate) fn test_client(&mut self, client: u32) {
         self.rm_client = client;
+    }
+}
+
+fn check_surface(
+    c: &nv_win_core::scheduler::copy::Channel,
+    layout: &Layout,
+    cpu: NonNull<u8>,
+    bytes: usize,
+    pad_bytes: usize,
+) -> Result<nv_win_core::scheduler::semaphore::Offsets, Failure> {
+    if bytes > isize::MAX as usize
+        || cpu.as_ptr().addr() & 3 != 0
+        || c.mapped_bytes > bytes as u64
+        || layout.capacity_bytes() as u64 > c.mapped_bytes
+        || c.registered_base == 0
+        || c.registered_base & 3 != 0
+        || c.registered_base.checked_add(c.mapped_bytes).is_none()
+        || c.reserved_target == 0
+        || c.reserved_target & 3 != 0
+        || pad_bytes < 0x2000
+        || c.reserved_target.checked_add(0x2000).is_none()
+    {
+        return Err(Failure::Mapping);
+    }
+    layout
+        .offsets(c.node, c.member, c.member, c.mapped_bytes)
+        .ok_or(Failure::Mapping)
+}
+/// The VA owner supplies both aliases. Installation precedes channel
+/// allocation and stays tied to that VA identity through teardown.
+pub struct Surface {
+    /// The allocation owner outlives the VA. No inference from a token.
+    pub children: NonNull<dyn Children>,
+    pub engine: nv_win_core::scheduler::copy::Engine,
+    pub channel: nv_win_core::scheduler::copy::Channel,
+    pub layout: Layout,
+    pub cpu: NonNull<u8>,
+    pub bytes: usize,
+    pub pad_bytes: usize,
+}
+
+#[repr(u8)]
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Source {
+    Absent = 0,
+    Live {
+        client: u32,
+        vaspace: u32,
+        view: Surface,
+    } = 1,
+}
+
+impl super::HwExecManager {
+    /// # Safety
+    /// See bind_primary. The VA owner must hold both aliases live and
+    /// unmodified through final RM release. The system address and bytes
+    /// refer to the same storage as the GPU table. Caller holds exclusive
+    /// adapter access and has initialized the scheduler and padding.
+    /// The Children provider stays pinned and exclusively available to
+    /// this manager through the final release, including failure paths.
+    #[inline(never)]
+    pub unsafe fn install_paging_surface(
+        &mut self,
+        index: usize,
+        client: u32,
+        view: Surface,
+    ) -> Result<(), Failure> {
+        let va = self.vaspaces.get_mut(index).ok_or(Failure::Ownership)?;
+        if !va.in_use
+            || va.gsp_vaspace_handle == 0
+            || client == 0
+            || !matches!(va.paging, Source::Absent)
+            || self
+                .channels
+                .iter()
+                .any(|c| c.in_use && c.node_ordinal == PAGING_NODE)
+        {
+            return Err(Failure::Ownership);
+        }
+        let channel = view.channel;
+        let engine = view.engine;
+        let geometry =
+            paging_geometry(engine, channel.reserved_count).ok_or(Failure::Unsupported)?;
+        if channel.tracking_base.is_some()
+            || channel.member != 0
+            || channel.flags != 0xed
+            || !engine.cap66
+            || engine.bits & (1 << 61) != 0
+            || engine.bits & ((1 << 25) | (1 << 43) | (1 << 45))
+                != ((1 << 25) | (1 << 43) | (1 << 45))
+            || geometry.allocation as usize > super::GPFIFO_RING_BYTES
+            || nv_win_core::rmapi::schedule_descriptor(PAGING_NODE) != Some((engine.flags, 0))
+        {
+            return Err(Failure::Unsupported);
+        }
+        check_surface(&channel, &view.layout, view.cpu, view.bytes, view.pad_bytes)?;
+        let end = channel
+            .registered_base
+            .checked_add(channel.mapped_bytes)
+            .ok_or(Failure::Mapping)?;
+        let pad_end = channel
+            .reserved_target
+            .checked_add(view.pad_bytes as u64)
+            .ok_or(Failure::Mapping)?;
+        if channel.registered_base < pad_end && channel.reserved_target < end {
+            return Err(Failure::Mapping);
+        }
+        va.paging = Source::Live {
+            client,
+            vaspace: va.gsp_vaspace_handle,
+            view,
+        };
+        Ok(())
+    }
+}
+
+impl Source {
+    pub(super) fn get(&self, client: u32, vaspace: u32) -> Option<&Surface> {
+        match self {
+            Self::Live {
+                client: c,
+                vaspace: v,
+                view,
+            } if *c == client && *v == vaspace => Some(view),
+            _ => None,
+        }
+    }
+}
+impl Surface {
+    pub(super) fn geometry(&self) -> Option<Geometry> {
+        paging_geometry(self.engine, self.channel.reserved_count)
+    }
+    #[inline(never)]
+    pub(super) unsafe fn attach(&self, ch: &mut HwChannel) -> Result<(), Failure> {
+        let g = self.geometry().ok_or(Failure::Unsupported)?;
+        let mut channel = self.channel;
+        channel.tracking_base = Some(ch.fence_pb_va);
+        let binding = Binding {
+            engine: self.engine,
+            channel,
+            capacity: g.entries,
+            usable: g.usable_words,
+            pb_base: ch
+                .gpfifo_va
+                .checked_add(u64::from(g.payload))
+                .ok_or(Failure::Mapping)?,
+        };
+        let reg = Registration {
+            binding,
+            layout: self.layout.clone(),
+            cpu: self.cpu,
+            bytes: self.bytes,
+            pad_bytes: self.pad_bytes,
+            rows: ROWS,
+            channel_flags: 0x1826,
+        };
+        unsafe { ch.bind_primary(reg, Start::Cold) }
+    }
+}
+
+/// The service is dedicated to the VA owner. It can outlive an
+/// individual creation attempt. Keep the original allocation while its
+/// page tables are installed, including rejected RM allocations.
+#[repr(u8)]
+pub(super) enum Backing {
+    Empty = 0,
+    Held { slot: usize, dma: DmaAllocation } = 1,
+}
+impl Backing {
+    pub(super) fn slot(&self) -> Option<usize> {
+        match self {
+            Self::Held { slot, .. } => Some(*slot),
+            Self::Empty => None,
+        }
+    }
+    pub(super) fn take(&mut self) -> Option<DmaAllocation> {
+        match core::mem::replace(self, Self::Empty) {
+            Self::Held { dma, .. } => Some(dma),
+            Self::Empty => None,
+        }
+    }
+}
+
+/// The caller supplies the RM provider that actually owns the resources.
+/// A class registration or a token alone cannot assert RM admission.
+pub trait Children {
+    fn create(&mut self, client: u32, parent: u32, class: u32)
+        -> Result<u32, nv_win_abi::NvStatus>;
+    fn query(
+        &mut self,
+        client: u32,
+        parent: u32,
+        command: u32,
+        params: &mut [u8; 16],
+    ) -> nv_win_abi::NvStatus;
+    fn release(&mut self, client: u32, parent: u32, handle: u32) -> nv_win_abi::NvStatus;
+}
+
+pub(super) struct StartObjects {
+    pub software: u32,
+    pub bindings: nv_win_core::scheduler::bind::Bindings,
+}
+impl StartObjects {
+    pub const NEW: Self = Self {
+        software: 0,
+        bindings: nv_win_core::scheduler::bind::Bindings {
+            inline: 0,
+            twod: 0,
+            graphics: 0,
+            compute: 0,
+            copy: 0,
+            software: None,
+        },
+    };
+}
+
+impl Source {
+    // 14197fb51 allocates 5080 before CAB5 at 14197fc12. Both
+    // allocations perform 140e00467 immediately. 140e4c840 binds them
+    // in the opposite order, once the group is enabled.
+    #[inline(never)]
+    pub(super) fn software(&mut self, parent: u32, objects: &mut StartObjects) -> bool {
+        if parent == 0 || objects.software != 0 {
+            return false;
+        }
+        let Self::Live { client, view, .. } = self else {
+            return false;
+        };
+        let Ok(h) = unsafe { view.children.as_mut() }.create(*client, parent, 0x5080) else {
+            return false;
+        };
+        if h == 0 || h == parent || h == *client {
+            return false;
+        }
+        objects.software = h;
+        objects.bindings.software = self.word(parent, h, 0x5080);
+        objects.bindings.software.is_some()
+    }
+    pub(super) fn copy(&mut self, parent: u32, copy: u32, objects: &mut StartObjects) -> bool {
+        if copy == 0 || copy == objects.software || objects.bindings.software.is_none() {
+            return false;
+        }
+        let Some(ce) = self.word(parent, copy, 0xcab5).filter(|&w| w != 0) else {
+            return false;
+        };
+        objects.bindings.copy = ce;
+        true
+    }
+    fn word(&mut self, parent: u32, handle: u32, class: u32) -> Option<u32> {
+        let Self::Live { client, view, .. } = self else {
+            return None;
+        };
+        let provider = unsafe { view.children.as_mut() };
+        let mut packet = [0u8; 16];
+        packet[..4].copy_from_slice(&handle.to_le_bytes());
+        if provider.query(
+            *client,
+            parent,
+            nv_win_core::rmapi::channel::GET_CLASS_ENGINE_ID,
+            &mut packet,
+        ) != nv_win_abi::NvStatus::OK
+            || packet[8..12] != class.to_le_bytes()
+        {
+            return None;
+        }
+        Some(u32::from_le_bytes(packet[4..8].try_into().ok()?))
+    }
+    pub(super) fn rollback(&mut self, parent: u32, objects: &mut StartObjects) -> bool {
+        if objects.software == 0 {
+            return true;
+        }
+        let Self::Live { client, view, .. } = self else {
+            return false;
+        };
+        if unsafe { view.children.as_mut() }.release(*client, parent, objects.software)
+            != nv_win_abi::NvStatus::OK
+        {
+            return false;
+        }
+        objects.software = 0;
+        true
+    }
+    pub(super) fn free_software(&mut self, ch: &mut HwChannel) -> bool {
+        if ch.software_handle == 0 {
+            return true;
+        }
+        let Self::Live { client, view, .. } = self else {
+            return false;
+        };
+        if *client != ch.rm_client || ch.chan_handle == 0 {
+            return false;
+        }
+        let owner = unsafe { view.children.as_mut() };
+        if owner.release(*client, ch.chan_handle, ch.software_handle) != nv_win_abi::NvStatus::OK {
+            return false;
+        }
+        ch.software_handle = 0;
+        true
+    }
+}
+
+impl HwChannel {
+    #[inline(never)]
+    pub(super) fn start_service(
+        &mut self,
+        bar: &mut MappedBar0,
+        engine: u32,
+        objects: StartObjects,
+    ) -> Result<(), Failure> {
+        if self.ready
+            || !self.primary_owner()
+            || !bar.contains32(BELL)
+            || self.software_handle == 0
+            || self.software_handle != objects.software
+        {
+            return Err(Failure::Ownership);
+        }
+        let Queue::Registered(q) = &mut self.primary else {
+            return Err(Failure::Ownership);
+        };
+        let mut program = nv_win_core::scheduler::bind::Channel {
+            role: 0x1d,
+            descriptor_flags: 0x1020e,
+            engine,
+            flags: 0x1826,
+            skip_compute_bind: false,
+        }
+        .prepare(2, objects.bindings, None)
+        .map_err(|_| Failure::Unsupported)?;
+        let storage = Storage::new(
+            &mut self.gpfifo_dma,
+            &mut self.userd_dma,
+            q.gp_bytes,
+            q.pb_bytes,
+            q.header,
+        )?;
+        let mut io = Io {
+            storage,
+            bar,
+            token: &self.work_submit_token,
+        };
+        let result = q.producer.start(&mut program, &mut io);
+        self.gp_put = q.producer.position().published;
+        result
     }
 }

@@ -8,6 +8,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_bar(0x112000)
+    }
+    fn with_bar(size: u32) -> Self {
         let session = unsafe { GspRuntimeSession::alloc_uninit() };
         assert!(!session.is_null());
         let bar = unsafe {
@@ -15,7 +18,7 @@ impl Fixture {
                 bar_index: 0,
                 flags: 0,
                 physical_address: 0x1000,
-                size: 0x112000,
+                size: size.into(),
             })
         }
         .unwrap();
@@ -653,6 +656,134 @@ fn uuid_requires_a_complete_ready_reply_and_nonzero_bytes() {
 // Synthetic replies exercise the real command queue and channel constructor.
 // No successful schedule or completion is injected. At each allocation boundary
 // the final request is rejected and only its accepted ancestors may be freed.
+// Host-only allocation provider. The resource is admitted here, then
+// resolved through the same local route and cursor as the miniport.
+#[derive(Default)]
+struct ServiceChildren {
+    parent: u32,
+    calls: std::vec::Vec<u32>,
+    fail: usize,
+    child: Option<nv_win_core::rmapi::channel::Object>,
+    copy: Option<nv_win_core::rmapi::channel::Object>,
+}
+impl crate::hw_exec::primary::Children for ServiceChildren {
+    fn create(&mut self, client: u32, parent: u32, class: u32) -> Result<u32, NvStatus> {
+        assert_eq!((client, parent, class), (123, self.parent, 0x5080));
+        self.calls.push(class);
+        if self.fail == 1 {
+            return Err(NvStatus(0x56));
+        }
+        Ok(parent + 2)
+    }
+    fn query(&mut self, client: u32, parent: u32, cmd: u32, p: &mut [u8; 16]) -> NvStatus {
+        assert_eq!((client, parent, cmd), (123, self.parent, 0x906f0101));
+        let h = u32::from_le_bytes(p[..4].try_into().unwrap());
+        assert_eq!(p[4..], [0; 12]);
+        self.calls.push(h);
+        if self.fail == self.calls.len() {
+            return NvStatus(0x56);
+        }
+        nv_win_core::rmapi::channel::query(client, p, |n| {
+            if n == parent + 1 {
+                self.copy
+            } else if n == parent + 2 {
+                self.child
+            } else {
+                None
+            }
+        })
+    }
+    fn release(&mut self, client: u32, parent: u32, h: u32) -> NvStatus {
+        assert_eq!((client, parent, h), (123, self.parent, self.parent + 2));
+        self.calls.push(0xffff);
+        NvStatus::OK
+    }
+}
+
+fn install_surface(
+    hw: &mut crate::hw_exec::HwExecManager,
+    s: &GspRuntimeSession,
+    owner: &mut ServiceChildren,
+    table: &mut DmaAllocation,
+) {
+    use crate::hw_exec::primary::Surface;
+    use nv_win_core::{
+        rmapi::channel::{Cursor, Route},
+        scheduler::{
+            copy::{Channel, Engine},
+            semaphore::{Layout, Topology},
+        },
+    };
+    let engines = s.r620_engines.as_ref().unwrap();
+    let route = Route::group(13).unwrap();
+    let mut cursor = Cursor::NEW;
+    owner.copy = Some(
+        cursor
+            .assign(route.registration(0xcab5, engines).unwrap(), |_| false)
+            .unwrap(),
+    );
+    owner.child = Some(
+        cursor
+            .assign(route.registration(0x5080, engines).unwrap(), |_| false)
+            .unwrap(),
+    );
+    let engine = Engine {
+        role: 0x1d,
+        class: 0xcab5,
+        flags: 0x1020e,
+        bits: (1 << 25) | (1 << 43) | (1 << 45),
+        preferred: true,
+        cap66: true,
+    };
+    let channel = Channel {
+        node: 16,
+        member: 0,
+        flags: 0xed,
+        registered_base: 0x30000000,
+        mapped_bytes: 65536,
+        reserved_target: 0x15000000,
+        reserved_count: 96,
+        tracking_base: None,
+    };
+    let mut layout = Layout::default();
+    layout
+        .initialize(
+            Topology {
+                nodes: 21,
+                engines: 1,
+                members: 1,
+            },
+            16384,
+            engine.bits,
+            None,
+        )
+        .unwrap();
+    let view = Surface {
+        children: core::ptr::NonNull::from(owner),
+        engine,
+        channel,
+        layout,
+        cpu: core::ptr::NonNull::new(table.as_mut_ptr()).unwrap(),
+        bytes: table.size(),
+        pad_bytes: 8192,
+    };
+    unsafe { hw.install_paging_surface(0, 123, view) }.unwrap();
+}
+
+fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
+    hw.vaspaces[0]
+        .kmd_gr_pts
+        .iter()
+        .flatten()
+        .map(|pt| {
+            unsafe { pt.as_bytes() }
+                .chunks_exact(8)
+                .filter(|x| x[0] & 1 != 0)
+                .count()
+        })
+        .sum()
+}
+
 fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::gpu::gsp_rpc::{
@@ -740,7 +871,28 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
     hw.vaspaces[0].kmd_pd0_dma =
         unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
     assert!(hw.vaspaces[0].kmd_pd0_dma.is_some());
+    let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let mut children = ServiceChildren {
+        parent: first + 1,
+        ..Default::default()
+    };
+    let registered = engine.is_some() && node == nv_win_core::wddm_state::PAGING_NODE;
+    if registered {
+        install_surface(hw, s, &mut children, &mut table);
+    }
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
+    if registered {
+        assert_eq!(queue_pages(hw), 43);
+        if failed == 2 {
+            assert_eq!(children.calls, [0x5080, first + 3, 0xffff]);
+        } else {
+            assert!(children.calls.is_empty());
+        }
+        let before = hw.next_rm_handle;
+        // The failed queue still owns those translations. No slot reuse.
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+        assert_eq!(before, hw.next_rm_handle);
+    }
     assert_eq!(result, None);
     assert!(hw.channels.iter().all(|ch| !ch.in_use));
     if engine.is_none() {
@@ -760,6 +912,9 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
             assert_eq!(rpc.function, func::GSP_RM_ALLOC);
             let (h, p) = RmAllocHeader::decode(bytes).unwrap();
             let (class, field, size) = classes[i];
+            if registered && class == 0xca6f {
+                assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 16384);
+            }
             assert_eq!(
                 h,
                 RmAllocHeader {
@@ -803,20 +958,28 @@ fn missing_or_reserved_copy_engines_issue_no_requests_or_mappings() {
     }
 }
 
-// Use real RM queue codecs. Reject either token acquisition or the
-// schedule so there is never a successful kick to the synthetic BAR.
-fn copy_enable_attempt(token_status: u32, token: u32) {
+// The fixture supplies statuses but never executes or retires GPU work.
+fn copy_enable_attempt(token_status: u32, token: u32, service: bool, fail: usize, enabled: bool) {
     use crate::hw_exec::HwExecManager;
+    use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL, USERD_GP_PUT};
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
     use nv_win_core::rmapi::engines::EngineInventory;
-    let mut f = Fixture::new();
+    let mut f = Fixture::with_bar(0x1000000);
     let manager = unsafe { HwExecManager::alloc_uninit() };
     assert!(!manager.is_null());
     let hw = unsafe { &mut *manager };
     let group = hw.next_rm_handle;
     let channel = group + 1;
-    let asked = token_status == 0 && token != 0;
-    let count = if asked { 5 } else { 4 };
+    let asked = fail == 0 && token_status == 0 && token != 0;
+    let count = if asked {
+        5
+    } else if (1..=2).contains(&fail) {
+        2
+    } else if fail != 0 {
+        3
+    } else {
+        4
+    };
     for i in 0..count {
         let mut body = [0; 64];
         let (function, len) = if i < 3 {
@@ -835,7 +998,13 @@ fn copy_enable_attempt(token_status: u32, token: u32) {
             } else {
                 RmControlHeader::request(123, group, 0xa06c0101, 3, 0)
             };
-            h.status = if i == 3 { token_status } else { 0x56 };
+            h.status = if i == 3 {
+                token_status
+            } else if enabled {
+                0
+            } else {
+                0x56
+            };
             let word = token.to_le_bytes();
             let p = if i == 3 { &word[..] } else { &[1, 0, 0][..] };
             (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
@@ -862,6 +1031,15 @@ fn copy_enable_attempt(token_status: u32, token: u32) {
     hw.vaspaces[0].gsp_vaspace_handle = 345;
     hw.vaspaces[0].kmd_pd0_dma =
         unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let mut owner = ServiceChildren {
+        parent: channel,
+        fail,
+        ..Default::default()
+    };
+    if service {
+        install_surface(hw, s, &mut owner, &mut table);
+    }
     let result = unsafe {
         hw.ensure_channel_live(
             s,
@@ -872,12 +1050,51 @@ fn copy_enable_attempt(token_status: u32, token: u32) {
             0,
         )
     };
-    assert_eq!(result, None);
-    assert!(hw.find_channel(11).is_none());
-    // The unready owner keeps backing until teardown. This fixture has
-    // no poller or device and can drop all its host allocations directly.
-    assert!(hw.channels[0].in_use && !hw.channels[0].ready);
-    assert_eq!(hw.channels[0].gp_put, 0);
+    assert_eq!(result, enabled.then_some(0));
+    assert_eq!(hw.find_channel(11), enabled.then_some(0));
+    let ch = &hw.channels[0];
+    assert!(ch.in_use);
+    assert_eq!(ch.ready, enabled);
+    assert_eq!(ch.gp_put, u32::from(enabled));
+    assert_eq!(f.bar.read32(BELL), if enabled { token } else { 0 });
+    if service {
+        let expected = [0x5080, channel + 2, channel + 1];
+        assert_eq!(owner.calls, &expected[..if fail == 0 { 3 } else { fail }]);
+        let gp = ch.gpfifo_dma.as_ref().unwrap();
+        assert_eq!(
+            (
+                gp.size(),
+                ch.fence_pb_va == ch.gpfifo_va + 131072,
+                queue_pages(hw)
+            ),
+            (176128, true, 43)
+        );
+        assert!(ch.fence_pb_dma.is_none() && ch.sem_dma.is_none());
+        if enabled {
+            let bytes = unsafe { gp.as_bytes() };
+            let put = unsafe {
+                ch.userd_dma
+                    .as_ref()
+                    .unwrap()
+                    .as_ptr()
+                    .add(USERD_GP_PUT as usize)
+                    .cast::<u32>()
+                    .read_volatile()
+            };
+            assert_eq!(put, 1);
+            assert_eq!(
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                (16u64 << 40) | (ch.fence_pb_va + 128)
+            );
+            assert_eq!(&bytes[0x20040..0x20044], &u32::MAX.to_le_bytes());
+            for (i, w) in [0x20018000u32, 0xcab5, 0x2001a000, 1].iter().enumerate() {
+                let at = 0x20080 + i * 4;
+                assert_eq!(&bytes[at..at + 4], &w.to_le_bytes());
+            }
+            assert_eq!(ch.primary_receipt(), Some(0));
+        }
+    }
+    // No poller or hardware. No dependency on successful scheduling for ownership.
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
@@ -893,7 +1110,11 @@ fn copy_enable_attempt(token_status: u32, token: u32) {
             (h.object, h.cmd, b)
         })
         .collect();
-    let mut expected = std::vec![(channel, 0xc36f0108, &[0; 4][..])];
+    let mut expected = if fail == 0 {
+        std::vec![(channel, 0xc36f0108, &[0; 4][..])]
+    } else {
+        std::vec![]
+    };
     if asked {
         expected.push((group, 0xa06c0101, &[1, 0, 0][..]));
     }
@@ -903,9 +1124,19 @@ fn copy_enable_attempt(token_status: u32, token: u32) {
 
 #[test]
 fn grouped_copy_obtains_a_submit_token_before_its_single_schedule() {
-    copy_enable_attempt(0x56, 0);
-    copy_enable_attempt(0, 0);
-    copy_enable_attempt(0, 0x400d_0007);
+    for service in [false, true] {
+        copy_enable_attempt(0x56, 0, service, 0, false);
+        copy_enable_attempt(0, 0, service, 0, false);
+        copy_enable_attempt(0, 0x400d_0007, service, 0, false);
+    }
+}
+
+#[test]
+fn service_requires_both_owned_bindings_then_publishes_once() {
+    for fail in 1..=3 {
+        copy_enable_attempt(0, 0x400d0007, true, fail, false);
+    }
+    copy_enable_attempt(0, 0x400d0007, true, 0, true);
 }
 
 // Script replies through the first rejected token or group enable,
@@ -1071,5 +1302,55 @@ fn gr_token_failure(stop: usize) {
 fn gr_construction_orders_member_tokens() {
     for stop in 0..4 {
         gr_token_failure(stop);
+    }
+}
+
+// 621.01 1402fa195, 1402fe277 and 1402e3e24. Both release wrappers
+// preserve the same header result. P+0c is read for a diagnostic only.
+#[test]
+fn release_uses_the_provider_result_independent_of_the_diagnostic_word() {
+    use nv_win_core::gpu::gsp_rpc::{FreePayload, FREE_PAYLOAD_BYTES};
+    for (raw, returned) in [
+        (0, 0),
+        (0x56, 0x56),
+        (0xfeffffff, 0xfeffffff),
+        (0xff000000, 0xffff),
+        (0xff100009, 0xff100009),
+        (0xffffffff, 0xffff),
+    ] {
+        for diagnostic in [None, Some(0), Some(0x40), Some(0x56)] {
+            let mut f = Fixture::new();
+            let mut bytes = [0; FREE_PAYLOAD_BYTES];
+            let len = diagnostic.map_or(0, |status| {
+                FreePayload {
+                    client: 1,
+                    parent: 2,
+                    object: 3,
+                    status,
+                }
+                .encode(&mut bytes)
+                .unwrap()
+            });
+            let mut rpc = RpcHeader::request(func::FREE, len as u32, 0, 0);
+            rpc.rpc_result = raw;
+            pack_message_620(
+                f.page(0),
+                NVDM_TYPE_RM_RPC,
+                &rpc,
+                &bytes[..len],
+                false,
+                None,
+            )
+            .unwrap();
+            f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+            let s = unsafe { &mut *f.session };
+            s.ready = true;
+            assert_eq!(
+                s.forward_rm_free_live(&mut f.bar, 1, 2, 3),
+                Ok(NvStatus(returned)),
+                "provider {raw:x}, diagnostic {diagnostic:?}"
+            );
+            assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 1);
+        }
     }
 }

@@ -110,6 +110,20 @@ impl Producer {
             pending: None,
         })
     }
+    /// 140e4c840 precedes the first service submission. Only the
+    /// exclusive channel owner may consume the initial ring position.
+    pub fn start(
+        &mut self,
+        program: &mut super::super::bind::Program,
+        io: &mut impl Writer,
+    ) -> Result<(), Failure> {
+        if self.busy() || self.ring.published() != 0 {
+            return Err(Failure::Ownership);
+        }
+        program.issue(&mut self.pb, &mut self.ring, io)?;
+        Ok(())
+    }
+
     pub fn position(&self) -> Position {
         Position {
             published: self.ring.published(),

@@ -162,6 +162,8 @@ const NV_MEMORY_CACHED: u32 = 0;
 
 /// Per-WDDM-process hardware VASpace wrapping WDDM's 47-bit `PD2` under `PD4[0] -> PD3[0]`.
 pub struct HwVaSpace {
+    paging: primary::Source,
+    paging_backing: primary::Backing,
     pub in_use: bool,
     pub root_pd2_pa: u64,
     pub root_ap: Aperture,
@@ -238,6 +240,7 @@ pub struct SiblingChannel {
 /// Per-WDDM-context live GSP-RM Blackwell hardware channel.
 pub struct HwChannel {
     primary: primary::Queue,
+    software_handle: u32,
     pub in_use: bool,
     pub ready: bool,
     pub context_handle: u32,
@@ -1444,6 +1447,8 @@ impl HwExecManager {
         for pt in &mut va.kmd_gr_pts {
             pt.take();
         }
+        va.paging_backing = primary::Backing::Empty;
+        va.paging = primary::Source::Absent;
         va.global_gr_vas = [0; GR_GLOBAL_COUNT];
         va.next_gr_va = KMD_GR_VA_BASE;
         va.in_use = false;
@@ -1572,47 +1577,86 @@ impl HwExecManager {
                 };
             }
         }
-        let mut slot = None;
-        for i in 0..MAX_HW_CHANNELS {
-            if !self.channels[i].in_use {
-                slot = Some(i);
-                break;
-            }
-        }
-        let ch_idx = slot?;
-        let va_h = self.vaspaces[va_idx].gsp_vaspace_handle;
+        let va = &self.vaspaces[va_idx];
+        let va_h = va.gsp_vaspace_handle;
         if va_h == 0 {
             return None;
         }
+        let client = gsp.static_info.internal_client;
+        let device = gsp.static_info.internal_device;
+        let service = if node_ordinal == nv_win_core::wddm_state::PAGING_NODE
+            && !matches!(va.paging, primary::Source::Absent)
+        {
+            // Dedicated service, single physical member. Never let another
+            // producer race the same semaphore or reuse an old creation.
+            if members != 0
+                || va.paging_backing.slot().is_some()
+                || self
+                    .channels
+                    .iter()
+                    .any(|c| c.in_use && c.node_ordinal == node_ordinal)
+                || !matches!(route, nv_win_core::rmapi::ChannelEngine::Copy(_))
+            {
+                return None;
+            }
+            Some(va.paging.get(client, va_h)?.geometry()?)
+        } else {
+            None
+        };
+        let ch_idx = (0..MAX_HW_CHANNELS).find(|&i| {
+            !self.channels[i].in_use
+                && !self
+                    .vaspaces
+                    .iter()
+                    .any(|v| v.paging_backing.slot() == Some(i))
+        })?;
 
         let instance_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let userd_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let mthdbuf_dma = unsafe { DmaAllocation::alloc_coherent(0x1_0000, DEFAULT_DMA_MAX_PHYS)? };
         let err_notif_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-        let gpfifo_dma =
-            unsafe { DmaAllocation::alloc_coherent(GPFIFO_RING_BYTES, DEFAULT_DMA_MAX_PHYS)? };
-        let fence_pb_dma =
-            unsafe { DmaAllocation::alloc_coherent(0x1_F000, DEFAULT_DMA_MAX_PHYS)? };
-        let sem_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-
         let ch_va_base = KMD_VA_BASE + (ch_idx as u64) * 0x2_0000;
+        // Fixed VA slot stride. The GP capacity and the mapped extent
+        // are separate properties, determined before the allocation RPC.
         let gpfifo_va = KMD_PRIM_GP_VA_BASE + (ch_idx as u64) * (GPFIFO_RING_BYTES as u64);
-        let fence_pb_va = ch_va_base;
-        let sem_va = ch_va_base + 0x1_F000;
-
-        if unsafe {
-            self.map_gr_va_at(va_idx, gpfifo_va, gpfifo_dma.phys_addr(), GPFIFO_RING_BYTES)
-        }
-        .is_none()
+        let (gpfifo_dma, fence_pb_dma, sem_dma, fence_pb_va, sem_va, entries) = if let Some(g) =
+            service
         {
-            return None;
-        }
-        unsafe {
-            self.map_gr_va_at(va_idx, fence_pb_va, fence_pb_dma.phys_addr(), 31 * 0x1000)?;
-            self.map_gr_va_at(va_idx, sem_va, sem_dma.phys_addr(), 0x1000)?;
-        }
-        let client = gsp.static_info.internal_client;
-        let device = gsp.static_info.internal_device;
+            let size = g.allocation as usize;
+            let dma = unsafe { DmaAllocation::alloc_coherent(size, DEFAULT_DMA_MAX_PHYS)? };
+            let pa = dma.phys_addr();
+            self.vaspaces[va_idx].paging_backing = primary::Backing::Held { slot: ch_idx, dma };
+            unsafe {
+                self.map_gr_va_at(va_idx, gpfifo_va, pa, size)?;
+            }
+            (
+                None,
+                None,
+                None,
+                gpfifo_va + u64::from(g.tracking),
+                0,
+                g.entries,
+            )
+        } else {
+            let gp =
+                unsafe { DmaAllocation::alloc_coherent(GPFIFO_RING_BYTES, DEFAULT_DMA_MAX_PHYS)? };
+            let pb = unsafe { DmaAllocation::alloc_coherent(0x1_f000, DEFAULT_DMA_MAX_PHYS)? };
+            let sem = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+            let sem_va = ch_va_base + 0x1_f000;
+            unsafe {
+                self.map_gr_va_at(va_idx, gpfifo_va, gp.phys_addr(), gp.size())?;
+                self.map_gr_va_at(va_idx, ch_va_base, pb.phys_addr(), pb.size())?;
+                self.map_gr_va_at(va_idx, sem_va, sem.phys_addr(), sem.size())?;
+            }
+            (
+                Some(gp),
+                Some(pb),
+                Some(sem),
+                ch_va_base,
+                sem_va,
+                GPFIFO_ENTRIES,
+            )
+        };
         // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B).
         let tsg_h = self.alloc_rm_handle();
         zero_slice(&mut self.rpc_buf[..0x20]);
@@ -1645,7 +1689,7 @@ impl HwExecManager {
         let chan_h = self.alloc_rm_handle();
         zero_slice(&mut self.rpc_buf[..0x178]);
         self.rpc_buf[0x08..0x10].copy_from_slice(&gpfifo_va.to_le_bytes());
-        self.rpc_buf[0x10..0x14].copy_from_slice(&GPFIFO_ENTRIES.to_le_bytes());
+        self.rpc_buf[0x10..0x14].copy_from_slice(&entries.to_le_bytes());
         self.rpc_buf[0x88..0x8c].copy_from_slice(&engine_type.to_le_bytes());
         // Physical memory descriptors for GSP-RM client mode
         write_mem_desc(&mut self.rpc_buf, 0x98, instance_dma.phys_addr(), 0x1000);
@@ -1692,6 +1736,7 @@ impl HwExecManager {
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
         let primary_token;
+        let mut objects = primary::StartObjects::NEW;
         let mut num_siblings: u8 = 0;
         if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             // The parent of each graphics object is the channel, one
@@ -1745,6 +1790,11 @@ impl HwExecManager {
                     )
                 };
             }
+        } else if service.is_some() && !self.vaspaces[va_idx].paging.software(chan_h, &mut objects)
+        {
+            // Preserve the channel and any created child for reverse teardown.
+            copy_h = 0;
+            primary_token = None;
         } else {
             let h_ce = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x08]);
@@ -1771,12 +1821,25 @@ impl HwExecManager {
                     u64::from(engine_type),
                     u64::from(s_ce),
                 );
-                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
-                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
-                return None;
+                if self.vaspaces[va_idx].paging.rollback(chan_h, &mut objects) {
+                    let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
+                    let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+                    return None;
+                }
+                copy_h = 0;
+                primary_token = None;
+            } else {
+                copy_h = h_ce;
+                primary_token = if service.is_none()
+                    || self.vaspaces[va_idx]
+                        .paging
+                        .copy(chan_h, copy_h, &mut objects)
+                {
+                    Self::submit_token(gsp, bar0, chan_h)
+                } else {
+                    None
+                };
             }
-            copy_h = h_ce;
-            primary_token = Self::submit_token(gsp, bar0, chan_h);
         }
 
         // A partial construction must never schedule. Keep the owner
@@ -1801,6 +1864,7 @@ impl HwExecManager {
         ch.i2m_handle = i2m_h;
         ch.twod_handle = twod_h;
         ch.copy_handle = copy_h;
+        ch.software_handle = objects.software;
         ch.work_submit_token = work_submit_token;
         ch.cid = cid;
         ch.gp_put = 0;
@@ -1816,14 +1880,34 @@ impl HwExecManager {
         ch.userd_dma = Some(userd_dma);
         ch.mthdbuf_dma = Some(mthdbuf_dma);
         ch.err_notif_dma = Some(err_notif_dma);
-        ch.gpfifo_dma = Some(gpfifo_dma);
-        let mut fence_pb_dma = fence_pb_dma;
-        unsafe { ptr::write_volatile(fence_pb_dma.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
-        ch.fence_pb_dma = Some(fence_pb_dma);
-        ch.sem_dma = Some(sem_dma);
+        ch.gpfifo_dma = if service.is_some() {
+            self.vaspaces[va_idx].paging_backing.take()
+        } else {
+            gpfifo_dma
+        };
+        ch.fence_pb_dma = fence_pb_dma;
+        ch.sem_dma = sem_dma;
+        if let Some(ref mut pb) = ch.fence_pb_dma {
+            unsafe { ptr::write_volatile(pb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
+        }
         ch.main_ctx_dma = main_ctx_dma;
         ch.patch_ctx_dma = patch_ctx_dma;
 
+        if service.is_some() {
+            ch.ready = false;
+            let view = self.vaspaces[va_idx].paging.get(client, va_h)?;
+            if !enabled {
+                return None;
+            }
+            unsafe {
+                view.attach(ch).ok()?;
+            }
+            flush_tlb_gb202(bar0);
+            ch.start_service(bar0, engine_type, objects).ok()?;
+            ch.ready = true;
+            gsp.drain_events_to_klog(bar0);
+            return Some(ch_idx);
+        }
         if ch.ready {
             // Pre-bind standard NVIDIA WDDM subchannels via SET_OBJECT (method 0x0000) in the
             // reserved init slot of fence_pb_dma (+0xF80, 128 B), then run the 0x55aa WFI self-test.
@@ -2417,6 +2501,16 @@ impl HwExecManager {
                                 self.channels[i].copy_handle,
                             );
                         }
+                        let vi = self.channels[i].vaspace_idx;
+                        if self.channels[i].software_handle != 0 {
+                            self.channels[i].copy_handle = 0;
+                            if !self.vaspaces[vi]
+                                .paging
+                                .free_software(&mut self.channels[i])
+                            {
+                                return;
+                            }
+                        }
                         if self.channels[i].chan_handle != 0 {
                             let _ = g.forward_rm_free_live(
                                 bar0,
@@ -2470,7 +2564,19 @@ impl HwExecManager {
                 self.channels[i].userd_dma.take();
                 self.channels[i].mthdbuf_dma.take();
                 self.channels[i].err_notif_dma.take();
-                self.channels[i].gpfifo_dma.take();
+                if let Some(dma) = self.channels[i].gpfifo_dma.take() {
+                    let ch = &self.channels[i];
+                    if ch.node_ordinal == nv_win_core::wddm_state::PAGING_NODE
+                        && ch.fence_pb_dma.is_none()
+                        && !matches!(
+                            self.vaspaces[ch.vaspace_idx].paging,
+                            primary::Source::Absent
+                        )
+                    {
+                        self.vaspaces[ch.vaspace_idx].paging_backing =
+                            primary::Backing::Held { slot: i, dma };
+                    }
+                }
                 self.channels[i].fence_pb_dma.take();
                 self.channels[i].sem_dma.take();
                 self.channels[i].main_ctx_dma.take();
@@ -3074,6 +3180,8 @@ impl HwExecManager {
                     for pt in &mut mgr.vaspaces[i].kmd_gr_pts {
                         pt.take();
                     }
+                    mgr.vaspaces[i].paging_backing = primary::Backing::Empty;
+                    mgr.vaspaces[i].paging = primary::Source::Absent;
                     mgr.vaspaces[i].in_use = false;
                 }
             }

@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 08:53 UTC • 583 registered queue and reply handling
+
+From d849361. Windows p583b passed 6/6 with 234 core, 11 comparator and 213 miniport tests, PE max 952 bytes. Added combined construction with a supplied registered surface, child ownership order and startup, and corrected diagnostic handling for FREE. Real 621.01 guest remains on 20261217-224035 in diagnostic software scheduling. Active 583b on the previous worker matched all 63 admitted groups from 930 candidates. Next rerun the callback fixture on this revision, trace G.B28 → lower allocator and G.2668 / G.2670 dispatch, cover failed teardown and replace the contiguous PA assumption. Keep the registered surface disabled in production boot pending actual ownership, publication and retirement proof. No custom load or game-performance result here. Do not retry the 2472 hot switch. Restore the previous default (absent) HwSchMode after the stock diagnostic series.
+
+---
+
+## 2026-12-18 08:41:22 UTC • VFIO stock and miniport worker comparison 583b
+
+Main d8493618201b4ed7ae073742e5c314f94a15ede3, clean gate582 Windows 6/6, 211 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict samples to a host-only callback fixture 2a04da397eeb0092a1e3e2eaf3ced847122aeb32cbba10319dbcf2d0264c7800 with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and simulates only its initial CPU and DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
+## 2026-12-18 08:24:48 UTC • VFIO stock and miniport worker comparison 583a
+
+Main d8493618201b4ed7ae073742e5c314f94a15ede3, clean gate582 Windows 6/6, 211 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict samples to a host-only callback fixture 2a04da397eeb0092a1e3e2eaf3ced847122aeb32cbba10319dbcf2d0264c7800 with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and simulates only its initial CPU and DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
 ## 2026-12-18 08:16 UTC • Primary CE submission and receipt through the deferred worker
 
 Based on b4e2c9f, Windows p582a passed all six gates with 211 miniport tests, largest stack frame 952 bytes. Stock 621.01 software boot 20261217-224035 remains active. The 582a strict real NVIDIA comparison proved a first-slot difference in 57 of 57 eligible groups against the previous worker even though the independent core model matched. The new worker and receipt path have synthetic coverage through the WDDM callbacks. The registration and mock surface are supplied by the test. No custom hardware verification of this path.
