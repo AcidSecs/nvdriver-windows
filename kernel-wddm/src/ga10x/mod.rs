@@ -535,6 +535,16 @@ pub const fn tsense_centi_c(raw: u32) -> Option<i64> {
     Some(fixed * 100 / 32)
 }
 
+/// The GPU temperature in tenths of a degree C from the on-die sensor, `None` when it is not valid.
+pub fn temp_deci_c(bar0: &MappedBar0) -> Option<u32> {
+    let base = bar0.base_ptr();
+    if base.is_null() {
+        return None;
+    }
+    let raw = unsafe { core::ptr::read_volatile(base.add(THERM_TSENSE0).cast::<u32>()) };
+    tsense_centi_c(raw).map(|c| (c.max(0) / 10) as u32)
+}
+
 /// Reads and logs the GPU temperature once (`G10temp`: raw, centi-degC or -1).
 pub fn log_temp(bar0: &MappedBar0, tag: u64) {
     let base = bar0.base_ptr();

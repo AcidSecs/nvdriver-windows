@@ -3130,7 +3130,10 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
                 let mut temp_deci_c: u32 = 0;
-                if !ctx.gsp_session.is_null() {
+                if crate::hw_exec::is_ampere() {
+                    // The T.Limit query below is for GB202; GA10x has its sensor in BAR0.
+                    temp_deci_c = crate::ga10x::temp_deci_c(&ctx.bar0_map).unwrap_or(0);
+                } else if !ctx.gsp_session.is_null() {
                     const THERM_BUF_LEN: usize = 0xcfc;
                     let raw = unsafe {
                         ExAllocatePool2(POOL_FLAG_NON_PAGED, THERM_BUF_LEN, NVWIN_POOL_TAG)
