@@ -240,6 +240,7 @@ pub struct SiblingChannel {
 /// Per-WDDM-context live GSP-RM Blackwell hardware channel.
 pub struct HwChannel {
     primary: primary::Queue,
+    service: primary::Service,
     software_handle: u32,
     pub in_use: bool,
     pub ready: bool,
@@ -1851,7 +1852,12 @@ impl HwExecManager {
             && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         let ch = &mut self.channels[ch_idx];
         ch.in_use = true;
-        ch.ready = enabled;
+        ch.service = if service.is_some() {
+            primary::Service::Created { device }
+        } else {
+            primary::Service::Absent
+        };
+        ch.ready = enabled && service.is_none();
         let work_submit_token = primary_token.unwrap_or(0);
         ch.context_handle = context_handle;
         ch.node_ordinal = node_ordinal;
@@ -2390,6 +2396,9 @@ impl HwExecManager {
     ) {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
+                // The caller has already withdrawn this context's outstanding
+                // records. Close lookup before any destructive operation.
+                self.channels[i].ready = false;
                 self.channels[i].primary = primary::Queue::Empty;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
@@ -2411,7 +2420,16 @@ impl HwExecManager {
                 {
                     sleep_100us();
                 }
-                if let Some(g) = gsp.as_deref_mut() {
+                if !matches!(self.channels[i].service, primary::Service::Absent) {
+                    let vi = self.channels[i].vaspace_idx;
+                    if !self.channels[i].release_service(
+                        &mut self.vaspaces[vi],
+                        gsp.as_deref_mut(),
+                        bar0,
+                    ) {
+                        return;
+                    }
+                } else if let Some(g) = gsp.as_deref_mut() {
                     if g.ready {
                         g.drain_events_to_klog(bar0);
                         let client = g.static_info.internal_client;
@@ -2500,16 +2518,6 @@ impl HwExecManager {
                                 self.channels[i].chan_handle,
                                 self.channels[i].copy_handle,
                             );
-                        }
-                        let vi = self.channels[i].vaspace_idx;
-                        if self.channels[i].software_handle != 0 {
-                            self.channels[i].copy_handle = 0;
-                            if !self.vaspaces[vi]
-                                .paging
-                                .free_software(&mut self.channels[i])
-                            {
-                                return;
-                            }
                         }
                         if self.channels[i].chan_handle != 0 {
                             let _ = g.forward_rm_free_live(

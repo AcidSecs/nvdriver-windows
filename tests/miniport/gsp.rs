@@ -696,7 +696,11 @@ impl crate::hw_exec::primary::Children for ServiceChildren {
     fn release(&mut self, client: u32, parent: u32, h: u32) -> NvStatus {
         assert_eq!((client, parent, h), (123, self.parent, self.parent + 2));
         self.calls.push(0xffff);
-        NvStatus::OK
+        if self.fail == 4 {
+            NvStatus(0x56)
+        } else {
+            NvStatus::OK
+        }
     }
 }
 
@@ -960,6 +964,17 @@ fn missing_or_reserved_copy_engines_issue_no_requests_or_mappings() {
 
 // The fixture supplies statuses but never executes or retires GPU work.
 fn copy_enable_attempt(token_status: u32, token: u32, service: bool, fail: usize, enabled: bool) {
+    copy_attempt(token_status, token, service, fail, enabled, None)
+}
+
+fn copy_attempt(
+    token_status: u32,
+    token: u32,
+    service: bool,
+    fail: usize,
+    enabled: bool,
+    release: Option<ReleaseCase>,
+) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL, USERD_GP_PUT};
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
@@ -1094,11 +1109,6 @@ fn copy_enable_attempt(token_status: u32, token: u32, service: bool, fail: usize
             assert_eq!(ch.primary_receipt(), Some(0));
         }
     }
-    // No poller or hardware. No dependency on successful scheduling for ownership.
-    unsafe {
-        core::ptr::drop_in_place(manager);
-        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
-    }
     let sent = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
     let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
     let commands: std::vec::Vec<_> = (3..sent)
@@ -1120,6 +1130,165 @@ fn copy_enable_attempt(token_status: u32, token: u32, service: bool, fail: usize
     }
     assert_eq!(commands, expected);
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count);
+    if let Some(case) = release {
+        retire_service(hw, &mut f, &mut owner, case, count);
+    }
+    // No poller or hardware. No dependency on successful scheduling for ownership.
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+}
+
+// The service is withdrawn under the manager lock before releasing any
+// children (621.01 140e00760). These are fault injections on our delegated
+// backend. A response to FREE is not a physical completion observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseCase {
+    NoSession,
+    WrongClient,
+    Stop,
+    Copy,
+    Software,
+    Channel,
+    Group,
+    Clean,
+}
+
+fn retire_service(
+    hw: &mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    owner: &mut ServiceChildren,
+    case: ReleaseCase,
+    first: u32,
+) {
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
+    use ReleaseCase::*;
+    let channel = owner.parent;
+    let group = channel - 1;
+    let mut expected = std::vec::Vec::new();
+    for step in [Stop, Copy, Channel, Group] {
+        if matches!(case, NoSession | WrongClient) {
+            break;
+        }
+        let slot = first + expected.len() as u32;
+        let mut body = [0; 64];
+        let (function, len) = if step == Stop {
+            let h = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0);
+            (func::GSP_RM_CONTROL, h.encode(&[0], &mut body).unwrap())
+        } else {
+            let (parent, object) = match step {
+                Copy => (channel, channel + 1),
+                Channel => (group, channel),
+                Group => (234, group),
+                _ => unreachable!(),
+            };
+            (
+                func::FREE,
+                FreePayload {
+                    client: 123,
+                    parent,
+                    object,
+                    status: 0,
+                }
+                .encode(&mut body)
+                .unwrap(),
+            )
+        };
+        let mut rpc = RpcHeader::request(function, len as u32, slot, 0);
+        rpc.rpc_result = if step == case { 0x56 } else { 0 };
+        pack_message_620(
+            f.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &body[..len],
+            false,
+            None,
+        )
+        .unwrap();
+        expected.push((function, body[..len].to_vec()));
+        if step == case || step == Copy && case == Software {
+            break;
+        }
+    }
+    if case == Software {
+        owner.fail = 4;
+    }
+    let s = unsafe { &mut *f.session };
+    if case == WrongClient {
+        s.static_info.internal_client += 1;
+    }
+    let limit = first + expected.len() as u32;
+    crate::host::script_reply_tail(Some(limit));
+    unsafe {
+        hw.destroy_channel(
+            (case != NoSession).then_some(&mut *s),
+            &mut f.bar,
+            u64::MAX,
+            11,
+        );
+    }
+    crate::host::script_reply_tail(None);
+    let ch = &hw.channels[0];
+    assert!(
+        !ch.ready && hw.find_channel(11).is_none(),
+        "admission after {case:?}"
+    );
+    assert!(!ch.primary_bound(), "producer after {case:?}");
+    assert_eq!(ch.in_use, case != Clean, "missing owner after {case:?}");
+    assert_eq!(ch.userd_dma.is_some(), case != Clean);
+    assert_eq!(ch.gpfifo_dma.is_some(), case != Clean);
+    assert_eq!(queue_pages(hw), 43);
+    assert_eq!(
+        f.bar.read32(NV_PGSP_QUEUE_HEAD_0),
+        limit,
+        "unexpected release after {case:?}"
+    );
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), limit);
+    let emitted = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for (n, (func, body)) in expected.iter().enumerate() {
+        let slot = first + n as u32;
+        let at = s.queues.cmdq_entry(slot) as usize;
+        let (_, rpc, payload) =
+            unpack_message_620(&emitted[at..at + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((rpc.sequence, rpc.function), (slot, *func));
+        assert_eq!(payload, body);
+    }
+    let released = matches!(case, Software | Channel | Group | Clean);
+    assert_eq!(
+        owner.calls.iter().filter(|&&h| h == 0xffff).count(),
+        usize::from(released)
+    );
+    if matches!(case, Stop | Copy | Software | Channel | Group | Clean) {
+        // An ambiguous failure cannot be retried against a recycled handle.
+        unsafe {
+            hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11);
+        }
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
+        assert_eq!(
+            owner.calls.iter().filter(|&&h| h == 0xffff).count(),
+            usize::from(released)
+        );
+    }
+}
+
+#[test]
+fn registered_release_withdraws_before_freeing_children() {
+    use ReleaseCase::*;
+    for case in [
+        Software,
+        NoSession,
+        WrongClient,
+        Stop,
+        Copy,
+        Channel,
+        Group,
+        Clean,
+    ] {
+        let before = crate::host::pool_balance();
+        copy_attempt(0, 0x400d0007, true, 0, true, Some(case));
+        assert_eq!(crate::host::pool_balance(), before);
+    }
 }
 
 #[test]

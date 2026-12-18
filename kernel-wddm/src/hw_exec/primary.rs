@@ -720,3 +720,95 @@ impl HwChannel {
         result
     }
 }
+
+// The local physical 621.01 backend withdraws admission at 140e007d5,
+// drops 2f8 then 308 (14198059f), then 120 and 124 (140e4b61b,
+// 140e4b77f) before tearing down the mapping. Our delegated backend
+// still needs its own STOP. Failure there cannot establish quiescence.
+#[repr(u8)]
+pub(super) enum Service {
+    Absent = 0,
+    Created { device: u32 } = 1,
+    Unresolved = 2,
+}
+
+impl HwChannel {
+    // Only the creator may release a service. Record uncertain ownership
+    // before the first transfer. No caller may retry a potentially accepted
+    // FREE, drop the remaining backing or admit work on this generation.
+    #[inline(never)]
+    pub(super) fn release_service(
+        &mut self,
+        va: &mut super::HwVaSpace,
+        gsp: Option<&mut super::GspRuntimeSession>,
+        bar: &mut MappedBar0,
+    ) -> bool {
+        use nv_win_abi::NvStatus;
+        let Service::Created { device } = self.service else {
+            return false;
+        };
+        let Some(g) = gsp.filter(|s| s.ready) else {
+            return false;
+        };
+        let client = self.rm_client;
+        let parent = self.chan_handle;
+        let group = self.tsg_handle;
+        if self.ready
+            || self.primary_bound()
+            || self.num_siblings != 0
+            || self.node_ordinal != PAGING_NODE
+            || !va.in_use
+            || client == 0
+            || device == 0
+            || group == 0
+            || parent == 0
+            || g.static_info.internal_client != client
+            || g.static_info.internal_device != device
+            || va.paging.get(client, va.gsp_vaspace_handle).is_none()
+        {
+            return false;
+        }
+        self.service = Service::Unresolved;
+        g.drain_events_to_klog(bar);
+        if !matches!(
+            g.forward_rm_control_obj_live(
+                bar,
+                client,
+                parent,
+                super::CTRL_CHAN_STOP_CHANNEL,
+                &mut [0]
+            ),
+            Ok(NvStatus::OK)
+        ) {
+            return false;
+        }
+        if self.copy_handle != 0 {
+            if !matches!(
+                g.forward_rm_free_live(bar, client, parent, self.copy_handle),
+                Ok(NvStatus::OK)
+            ) {
+                return false;
+            }
+            self.copy_handle = 0;
+        }
+        if !va.paging.free_software(self) {
+            return false;
+        }
+        if !matches!(
+            g.forward_rm_free_live(bar, client, group, parent),
+            Ok(NvStatus::OK)
+        ) {
+            return false;
+        }
+        self.chan_handle = 0;
+        if !matches!(
+            g.forward_rm_free_live(bar, client, device, group),
+            Ok(NvStatus::OK)
+        ) {
+            return false;
+        }
+        self.tsg_handle = 0;
+        self.service = Service::Absent;
+        true
+    }
+}

@@ -44,6 +44,8 @@ pub fn trace_end() -> std::vec::Vec<Event> {
 }
 
 std::thread_local! {
+    static MAPPING: core::cell::Cell<(*mut u8, usize)> = const {core::cell::Cell::new((core::ptr::null_mut(),0))};
+    static REPLIES: core::cell::Cell<Option<u32>> = const {core::cell::Cell::new(None)};
     static TRACE:core::cell::RefCell<Option<std::vec::Vec<Event>>>=const {core::cell::RefCell::new(None)};
     static TEST_TICKS: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
@@ -108,6 +110,26 @@ unsafe extern "system" fn ExFreePoolWithTag(ptr: crate::nt::Pvoid, _: u32) {
 #[unsafe(no_mangle)]
 extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
     static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    // On this test thread only, publish each scripted response *after*
+    // the corresponding command. A pre-existing response would correctly
+    // be consumed by the unrelated-event drain during destruction.
+    if let Some(limit) = REPLIES.get() {
+        use nv_win_core::gpu::gsp_rpc::{
+            NV_PGSP_QUEUE_HEAD_0 as HEAD, NV_PGSP_QUEUE_TAIL_0 as TAIL,
+        };
+        let (base, len) = MAPPING.get();
+        if !base.is_null() && (HEAD.max(TAIL) as usize + 4) <= len {
+            // SAFETY: these offsets refer to aligned words in this thread's
+            // synthetic mapping. MmUnmapIoSpace disconnects it before free.
+            unsafe {
+                let head = base.add(HEAD as usize).cast::<u32>().read_volatile();
+                let tail = base.add(TAIL as usize).cast::<u32>();
+                if head <= limit && head == tail.read_volatile().wrapping_add(1) {
+                    tail.write_volatile(head);
+                }
+            }
+        }
+    }
     NOW.fetch_add(10, Ordering::Relaxed)
 }
 
@@ -137,7 +159,14 @@ unsafe extern "system" fn RtlCmDecodeMemIoResource(
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn MmMapIoSpace(_: u64, n: usize, _: u32) -> crate::nt::Pvoid {
-    unsafe { ExAllocatePool2(0, n, 0) }
+    let p = unsafe { ExAllocatePool2(0, n, 0) };
+    MAPPING.set((p.cast(), n));
+    REPLIES.set(None);
+    p
+}
+
+pub fn script_reply_tail(last: Option<u32>) {
+    REPLIES.set(last)
 }
 
 #[unsafe(no_mangle)]
@@ -147,6 +176,10 @@ unsafe extern "system" fn MmMapIoSpaceEx(_: u64, n: usize, _: u32) -> crate::nt:
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn MmUnmapIoSpace(p: crate::nt::Pvoid, _: usize) {
+    if MAPPING.get().0 == p.cast() {
+        REPLIES.set(None);
+        MAPPING.set((core::ptr::null_mut(), 0));
+    }
     unsafe { ExFreePoolWithTag(p, 0) }
 }
 

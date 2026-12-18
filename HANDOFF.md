@@ -4,6 +4,30 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 09:15 UTC • GB202 runlist publication and registered service release
+
+Based on 7cc87bfc22f5a1edc7d9d069933a61072688533a, 584 passed all six Windows gates. See parity.md 724–729. The new GB202 publisher matches 4,096 isolated stock cases through the register sink. Direct hardware dispatch remains unconnected. A failed registered release pins its owner and withdraws publication. Do not enable it before resolving adapter-wide cleanup and surface registration. Next reproduce the three-run queue page mismatch and implement the WDDM physical callback family with correct lifetimes. The last 584c comparison used real stock with host worker replay, under temporary software scheduling on guest boot 20261217-224035. Restore absent HwSchMode after the stock observations. No new custom load or performance claim.
+
+---
+
+## 2026-12-18 08:59:31 UTC • VFIO stock and miniport worker comparison 584c
+
+Main 7cc87bfc22f5a1edc7d9d069933a61072688533a, clean gate583 Windows 6/6, 213 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict samples to a host-only callback fixture 883f7e71c368d8c858244a7d1363da7d3d4c09586919b35e416cd3ef6fa0b14b with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
+## 2026-12-18 08:58:56 UTC • VFIO stock and miniport worker comparison 584b
+
+Main 7cc87bfc22f5a1edc7d9d069933a61072688533a, clean gate583 Windows 6/6, 213 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict samples to a host-only callback fixture 883f7e71c368d8c858244a7d1363da7d3d4c09586919b35e416cd3ef6fa0b14b with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
+## 2026-12-18 08:58:07 UTC • VFIO stock and miniport worker comparison 584a
+
+Main 7cc87bfc22f5a1edc7d9d069933a61072688533a, clean gate583 Windows 6/6, 213 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict samples to a host-only callback fixture 883f7e71c368d8c858244a7d1363da7d3d4c09586919b35e416cd3ef6fa0b14b with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
 ## 2026-12-18 08:53 UTC • 583 registered queue and reply handling
 
 From d849361. Windows p583b passed 6/6 with 234 core, 11 comparator and 213 miniport tests, PE max 952 bytes. Added combined construction with a supplied registered surface, child ownership order and startup, and corrected diagnostic handling for FREE. Real 621.01 guest remains on 20261217-224035 in diagnostic software scheduling. Active 583b on the previous worker matched all 63 admitted groups from 930 candidates. Next rerun the callback fixture on this revision, trace G.B28 → lower allocator and G.2668 / G.2670 dispatch, cover failed teardown and replace the contiguous PA assumption. Keep the registered surface disabled in production boot pending actual ownership, publication and retirement proof. No custom load or game-performance result here. Do not retry the 2472 hot switch. Restore the previous default (absent) HwSchMode after the stock diagnostic series.
