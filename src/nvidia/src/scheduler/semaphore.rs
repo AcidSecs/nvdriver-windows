@@ -112,6 +112,7 @@ pub struct Layout {
     words: u32,
     base_end: usize,
     addressable: bool,
+    extended: bool,
 }
 
 impl Layout {
@@ -154,6 +155,7 @@ impl Layout {
         extension: Option<Extension>,
     ) -> Result<(), LayoutError> {
         self.addressable = false;
+        self.extended = extension.is_some();
         self.shape = shape;
         self.words = words;
         let d = &mut self.descriptors;
@@ -216,6 +218,23 @@ impl Layout {
                 .iter()
                 .all(|s| s.end_words() <= u64::from(words));
         Ok(())
+    }
+
+    /// 140df6d80 and 140e4cae7. The channel supplies its own view of
+    /// the scheduler allocation. The singleton is common to GR and
+    /// compute, independent of the channel ordinal and member.
+    pub fn notify_address(&self, mode: u32, view: u64, mapped_bytes: u64) -> Option<u64> {
+        if !self.extended || !self.addressable || !matches!(mode, 1 | 4) || view == 0 {
+            return None;
+        }
+        let d = self.descriptors[8];
+        let bytes = mapped_bytes.min(u64::from(self.capacity_bytes()));
+        if d.count != 1 || d.stride_bytes != 32 || d.end_words() * 4 > bytes {
+            return None;
+        }
+        let offset = d.byte_offset(0, bytes)?;
+        view.checked_add(offset + 31)?;
+        view.checked_add(offset)
     }
 
     /// 140dfb7d0 uses the engine dimension. The other three selectors

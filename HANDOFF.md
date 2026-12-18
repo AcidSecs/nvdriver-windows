@@ -4,6 +4,26 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 04:55 UTC • S05 startup message encoder validated offline
+
+Parent 63152c004a96eb7c680dfab96371996a4884355d. Guest on the stock 621.01 software-scheduler reference boot 20261217-224035 with temporary HwSchMode 1 pending restoration to absent. No custom driver load. Do not retry the 2472 live switch. 578ba matched resident stock PB and GP for graphics and one copy channel. The active copy ring did not retain the startup packet. Old encoder red on all three isolated inputs. New core passed 10,818 stock PE comparisons and p578b Windows gates 6/6, 223 core, 11 replay, 204 miniport tests, largest frame 952. This checkpoint has no live custom parity claim.
+
+Next verify scheduler allocation mode, shared and process-specific mappings, 5080 software owner and group lifecycle before using the program in the miniport. Distinguish ordinary V20 from pending indexed notification. Preserve the paired replay gates and compare actual callback output. The 2472 timeout has no proven fix yet. See parity.md §8 for limits. Continue the mission in goal-prompt.md including matched MTT runs on Eric after stability.
+
+---
+
+## 2026-12-18 04:46:18 UTC • VFIO stock idle resident startup packet correlation 578b
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 63152c004a96eb7c680dfab96371996a4884355d clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:43:53 UTC • VFIO stock idle object programming, descriptor address and register provider offsets 578a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 63152c004a96eb7c680dfab96371996a4884355d clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
 ## 2026-12-18 04:41 UTC • Local channel binding and engine selection
 
 Base d864291ea03b47d1c3dcbc8d482c56d125d476e1. This revision implements local 906F0101 on owned channel children and the unpartitioned group and channel engine gates. Discovery preserves failure and duplicate information separately from WDDM selection. 14,856 isolated PE comparisons passed. Fresh Windows 6/6, 216 core, 11 replay, 204 release miniport, 952-byte maximum frame. Discarded the earlier stale run of 208 core tests. Rebuild from fresh Cargo outputs after any guest clock rollback. SYS SHA-256 3f25c04b15d454c3b637019c361394a37a4f855e7c0e3eed8cb2261ce1555562 was compiled only.

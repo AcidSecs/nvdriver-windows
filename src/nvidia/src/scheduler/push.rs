@@ -80,11 +80,25 @@ impl Buffer {
         words: &[u32],
         before: impl FnOnce(),
     ) -> Result<(), RingError> {
-        if words.is_empty()
-            || words.len() > reserve as usize
-            || reserve >= self.usable
-            || reserve > (self.usable + 64) / 3
-        {
+        if words.is_empty() || words.len() > reserve as usize {
+            return Err(RingError::InvalidCount);
+        }
+        self.reserve(ring, io, reserve)?;
+        before();
+        io.write(self.cursor, words);
+        self.cursor += words.len() as u32;
+        self.credit -= words.len() as u32;
+        Ok(())
+    }
+
+    /// Some producers reserve before testing their optional object slots.
+    pub(super) fn reserve(
+        &mut self,
+        ring: &mut Ring,
+        io: &mut impl Controller,
+        reserve: u32,
+    ) -> Result<(), RingError> {
+        if reserve == 0 || reserve >= self.usable || reserve > (self.usable + 64) / 3 {
             return Err(RingError::InvalidCount);
         }
         if reserve > self.credit {
@@ -95,10 +109,6 @@ impl Buffer {
             }
             self.credit = reserve;
         }
-        before();
-        io.write(self.cursor, words);
-        self.cursor += words.len() as u32;
-        self.credit -= words.len() as u32;
         Ok(())
     }
 
