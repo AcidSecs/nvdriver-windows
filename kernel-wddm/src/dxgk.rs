@@ -3156,19 +3156,20 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     let (now, max) = reported_clocks();
                     mem_hz = u64::from(now.mem_khz) * 1000;
                     mem_max_hz = u64::from(max.mem_khz) * 1000;
-                    power_permille = 0;
                     let ctx_mut =
                         unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-                    // Periodic polling: leave power and fan at 0 if the GSP is busy.
+                    // Periodic polling: repeat the last power and fan reading if the GSP is busy.
                     if let Some(_g) = GspLockGuard::acquire_timeout(&ctx_mut.gsp_lock, 20_000) {
                         if !ctx_mut.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx_mut.gsp_session };
                             let (mw, rpm) = gsp.power_and_fan(&mut ctx_mut.bar0_map);
-                            let (limit_mw, _) = board_info::published_limits();
-                            power_permille = board_info::power_permille(mw, limit_mw);
-                            fan_rpm = rpm;
+                            board_info::publish_reading(mw, rpm);
                         }
                     }
+                    let (mw, rpm) = board_info::last_reading();
+                    let (limit_mw, _) = board_info::published_limits();
+                    power_permille = board_info::power_permille(mw, limit_mw);
+                    fan_rpm = rpm;
                 } else if !ctx.gsp_session.is_null() {
                     const THERM_BUF_LEN: usize = 0xcfc;
                     let raw = unsafe {

@@ -99,6 +99,8 @@ pub fn format_vbios(v: [u8; 5]) -> [u8; 14] {
 static VBIOS: AtomicU64 = AtomicU64::new(0);
 static POWER_LIMIT: AtomicU32 = AtomicU32::new(0);
 static FAN_MAX: AtomicU32 = AtomicU32::new(0);
+static LAST_POWER: AtomicU32 = AtomicU32::new(0);
+static LAST_FAN: AtomicU32 = AtomicU32::new(0);
 
 /// Stores the board's VBIOS version (see [`published_vbios`]).
 pub fn publish_vbios(v: [u8; 5]) {
@@ -123,6 +125,20 @@ pub fn published_limits() -> (u32, u32) {
     (
         POWER_LIMIT.load(Ordering::Relaxed),
         FAN_MAX.load(Ordering::Relaxed),
+    )
+}
+
+/// Stores the latest power draw in mW and fan speed in RPM, 0 = not known.
+pub fn publish_reading(power_mw: u32, fan_rpm: u32) {
+    LAST_POWER.store(power_mw, Ordering::Relaxed);
+    LAST_FAN.store(fan_rpm, Ordering::Relaxed);
+}
+
+/// The power draw in mW and fan speed in RPM stored with [`publish_reading`].
+pub fn last_reading() -> (u32, u32) {
+    (
+        LAST_POWER.load(Ordering::Relaxed),
+        LAST_FAN.load(Ordering::Relaxed),
     )
 }
 
