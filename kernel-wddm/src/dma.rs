@@ -5,6 +5,7 @@
 //! `621.47` `nvlddmkm.sys`). Must be called at `IRQL <= APC_LEVEL` (alloc) /
 //! `IRQL <= DISPATCH_LEVEL` (free).
 
+pub(crate) mod physical;
 pub mod policy;
 
 use crate::nt::{

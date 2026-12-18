@@ -6,6 +6,7 @@ use super::{
     DmaAllocation, HwChannel, MappedBar0, MmioAccess, Ordering,
     NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL, USERD_GP_GET, USERD_GP_PUT,
 };
+use crate::dma::physical;
 use core::ptr::{self, NonNull};
 use nv_win_core::{
     scheduler::{
@@ -77,7 +78,16 @@ pub(super) enum Queue {
     Registered(Registered) = 1,
 }
 
+#[derive(Clone, Copy)]
+struct QueueView {
+    base: NonNull<u8>,
+    size: usize,
+}
+
 pub(super) struct Registered {
+    // A provisioned service borrows the VA owner's queue until disarm.
+    // An independently bound channel retains its own contiguous memory.
+    view: Option<QueueView>,
     producer: Producer,
     layout: Layout,
     receipt: NonNull<u32>,
@@ -116,6 +126,16 @@ impl HwChannel {
     /// producer can write this channel or race the initial cursor snapshot.
     #[inline(never)]
     pub unsafe fn bind_primary(&mut self, reg: Registration, start: Start) -> Result<(), Failure> {
+        unsafe { self.bind_primary_in(reg, start, None) }
+    }
+
+    #[inline(never)]
+    unsafe fn bind_primary_in(
+        &mut self,
+        reg: Registration,
+        start: Start,
+        view: Option<QueueView>,
+    ) -> Result<(), Failure> {
         let b = reg.binding;
         let c = b.channel;
         if self.primary_bound() || !self.primary_owner() {
@@ -170,6 +190,7 @@ impl HwChannel {
         }
         let producer = Producer::new(b, put, free, cursor)?;
         let mut storage = Storage::new(
+            view,
             &mut self.gpfifo_dma,
             &mut self.userd_dma,
             gp_bytes,
@@ -182,6 +203,7 @@ impl HwChannel {
         }
         let receipt = unsafe { reg.cpu.add(offsets.completion as usize).cast::<u32>() };
         self.primary = Queue::Registered(Registered {
+            view,
             producer,
             layout: reg.layout,
             receipt,
@@ -225,6 +247,7 @@ impl HwChannel {
             return Err(Failure::Ownership);
         }
         let storage = Storage::new(
+            q.view,
             &mut self.gpfifo_dma,
             &mut self.userd_dma,
             q.gp_bytes,
@@ -244,7 +267,7 @@ impl HwChannel {
 }
 
 struct Storage<'a> {
-    gp: &'a mut DmaAllocation,
+    gp: NonNull<u8>,
     gp_bytes: usize,
     pb_bytes: usize,
     userd: &'a mut DmaAllocation,
@@ -253,15 +276,23 @@ struct Storage<'a> {
 
 impl<'a> Storage<'a> {
     fn new(
+        view: Option<QueueView>,
         gp: &'a mut Option<DmaAllocation>,
         userd: &'a mut Option<DmaAllocation>,
         gp_bytes: usize,
         pb_bytes: usize,
         header: usize,
     ) -> Result<Self, Failure> {
-        let gp = gp.as_mut().ok_or(Failure::Mapping)?;
+        let QueueView { base: gp, size } = match (view, gp.as_mut()) {
+            (Some(view), None) => view,
+            (None, Some(gp)) => QueueView {
+                base: NonNull::new(gp.as_mut_ptr()).ok_or(Failure::Mapping)?,
+                size: gp.size(),
+            },
+            _ => return Err(Failure::Ownership),
+        };
         let userd = userd.as_mut().ok_or(Failure::Mapping)?;
-        if (gp_bytes + pb_bytes).next_multiple_of(4096) != gp.size()
+        if (gp_bytes + pb_bytes).next_multiple_of(4096) != size
             || userd.size() < USERD_GP_PUT as usize + 4
             || gp.as_ptr().addr() & 7 != 0
             || userd.as_ptr().addr() & 3 != 0
@@ -279,7 +310,7 @@ impl<'a> Storage<'a> {
     fn tracking_init(&mut self) {
         unsafe {
             self.gp
-                .as_mut_ptr()
+                .as_ptr()
                 .add(self.gp_bytes + 0x40)
                 .cast::<u32>()
                 .write_volatile(u32::MAX);
@@ -318,7 +349,7 @@ impl Controller for Io<'_> {
                 // Ring guarantees a slot below the bound GP capacity.
                 assert!((i as usize) < s.gp_bytes / 8);
                 unsafe {
-                    s.gp.as_mut_ptr()
+                    s.gp.as_ptr()
                         .cast::<u64>()
                         .add(i as usize)
                         .write_volatile(entry.0);
@@ -354,7 +385,7 @@ impl Writer for Io<'_> {
         let s = &mut self.storage;
         let at = s.header + 4 * offset as usize;
         assert!(at <= s.pb_bytes && words.len() <= (s.pb_bytes - at) / 4);
-        let p = unsafe { s.gp.as_mut_ptr().add(s.gp_bytes + at).cast::<u32>() };
+        let p = unsafe { s.gp.as_ptr().add(s.gp_bytes + at).cast::<u32>() };
         for (i, w) in words.iter().enumerate() {
             unsafe {
                 p.add(i).write_volatile(*w);
@@ -428,6 +459,7 @@ pub(super) enum Source {
 
 impl super::HwExecManager {
     /// # Safety
+    /// PASSIVE_LEVEL, exclusive startup, outside the adapter locks.
     /// See bind_primary. The VA owner must hold both aliases live and
     /// unmodified through final RM release. The system address and bytes
     /// refer to the same storage as the GPU table. Caller holds exclusive
@@ -446,6 +478,7 @@ impl super::HwExecManager {
             || va.gsp_vaspace_handle == 0
             || client == 0
             || !matches!(va.paging, Source::Absent)
+            || !matches!(va.paging_backing, Backing::Empty)
             || self
                 .channels
                 .iter()
@@ -481,6 +514,9 @@ impl super::HwExecManager {
         if channel.registered_base < pad_end && channel.reserved_target < end {
             return Err(Failure::Mapping);
         }
+        let dma =
+            unsafe { self.physical.queue(geometry.allocation as usize) }.ok_or(Failure::Mapping)?;
+        va.paging_backing = Backing::Owned { slot: None, dma };
         va.paging = Source::Live {
             client,
             vaspace: va.gsp_vaspace_handle,
@@ -507,7 +543,11 @@ impl Surface {
         paging_geometry(self.engine, self.channel.reserved_count)
     }
     #[inline(never)]
-    pub(super) unsafe fn attach(&self, ch: &mut HwChannel) -> Result<(), Failure> {
+    pub(super) unsafe fn attach(
+        &self,
+        ch: &mut HwChannel,
+        dma: &physical::Allocation,
+    ) -> Result<(), Failure> {
         let g = self.geometry().ok_or(Failure::Unsupported)?;
         let mut channel = self.channel;
         channel.tracking_base = Some(ch.fence_pb_va);
@@ -530,7 +570,11 @@ impl Surface {
             rows: ROWS,
             channel_flags: 0x1826,
         };
-        unsafe { ch.bind_primary(reg, Start::Cold) }
+        let view = QueueView {
+            base: NonNull::new(dma.as_ptr()).ok_or(Failure::Mapping)?,
+            size: dma.size(),
+        };
+        unsafe { ch.bind_primary_in(reg, Start::Cold, Some(view)) }
     }
 }
 
@@ -540,20 +584,54 @@ impl Surface {
 #[repr(u8)]
 pub(super) enum Backing {
     Empty = 0,
-    Held { slot: usize, dma: DmaAllocation } = 1,
+    Owned {
+        slot: Option<usize>,
+        dma: physical::Allocation,
+    } = 1,
+    Retired(physical::Allocation) = 2,
 }
 impl Backing {
     pub(super) fn slot(&self) -> Option<usize> {
         match self {
-            Self::Held { slot, .. } => Some(*slot),
-            Self::Empty => None,
+            Self::Owned { slot, .. } => *slot,
+            _ => None,
         }
     }
-    pub(super) fn take(&mut self) -> Option<DmaAllocation> {
-        match core::mem::replace(self, Self::Empty) {
-            Self::Held { dma, .. } => Some(dma),
-            Self::Empty => None,
+    pub(super) fn get(&self) -> Option<&physical::Allocation> {
+        match self {
+            Self::Owned { dma, .. } => Some(dma),
+            _ => None,
         }
+    }
+    // Directory reclamation can hold a lock used at DISPATCH_LEVEL.
+    // Move ownership without entering dxgkrnl or touching the ADL.
+    pub(super) fn retire(&mut self) {
+        if matches!(self, Self::Owned { .. })
+            && let Self::Owned { dma, .. } = core::mem::replace(self, Self::Empty)
+        {
+            *self = Self::Retired(dma);
+        }
+    }
+}
+
+impl super::HwExecManager {
+    /// Take under the manager lock. Drop only after releasing it.
+    pub(crate) fn take_retired_queue(&mut self) -> Option<physical::Allocation> {
+        if unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
+            return None;
+        }
+        let va = self
+            .vaspaces
+            .iter_mut()
+            .find(|v| matches!(v.paging_backing, Backing::Retired(_)))?;
+        match core::mem::replace(&mut va.paging_backing, Backing::Empty) {
+            Backing::Retired(dma) => Some(dma),
+            _ => None,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn queue_mapping(&self, va: usize) -> Option<&physical::Allocation> {
+        self.vaspaces.get(va)?.paging_backing.get()
     }
 }
 
@@ -704,6 +782,7 @@ impl HwChannel {
         .prepare(2, objects.bindings, None)
         .map_err(|_| Failure::Unsupported)?;
         let storage = Storage::new(
+            q.view,
             &mut self.gpfifo_dma,
             &mut self.userd_dma,
             q.gp_bytes,

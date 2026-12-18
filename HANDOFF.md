@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 09:36 UTC • Tracked backing for registered paging queues
+
+Based on be2a461455003a9d8749ac3e3e0fd99cd8f0095e. Initial Windows gate passed 6/6, 238 core, 11 comparator and 222 miniport. Repeating after the collision control and range cleanup. REA 729–735. The registered service now prepares physical pages outside submission locks using negotiated tracked MDL or ADL callbacks. The adapter vector is copied at PASSIVE_LEVEL, verified before mapping and retained until directory release. No inference of completed DMA from software teardown. No increase to the B004h registration. Actual boot still needs the correctly registered aliases, release synchronization and local RM provider. Next use the bounded stock reader to check the ADL record and 43 pages, capture mapping selectors and runlist offsets. Guest stock 621.01 boot 20261217-224035 in temporary software scheduler mode. Restore absent HwSchMode after the diagnostic samples. Do not reinstall 2472 or use the earlier hanging probe.
+
+---
+
 ## 2026-12-18 09:15 UTC • GB202 runlist publication and registered service release
 
 Based on 7cc87bfc22f5a1edc7d9d069933a61072688533a, 584 passed all six Windows gates. See parity.md 724–729. The new GB202 publisher matches 4,096 isolated stock cases through the register sink. Direct hardware dispatch remains unconnected. A failed registered release pins its owner and withdraws publication. Do not enable it before resolving adapter-wide cleanup and surface registration. Next reproduce the three-run queue page mismatch and implement the WDDM physical callback family with correct lifetimes. The last 584c comparison used real stock with host worker replay, under temporary software scheduling on guest boot 20261217-224035. Restore absent HwSchMode after the stock observations. No new custom load or performance claim.

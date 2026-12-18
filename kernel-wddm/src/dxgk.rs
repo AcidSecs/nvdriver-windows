@@ -2203,6 +2203,17 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         );
     }
 
+    if let Some(hw) = unsafe { ctx.hw_exec.as_mut() } {
+        hw.physical = unsafe {
+            crate::dma::physical::Callbacks::load(
+                dxgk_interface,
+                REGISTERED_INTERFACE,
+                ctx.platform,
+                ctx.model.provider(),
+            )
+        };
+    }
+
     let location = ctx.pci_snapshot.location();
     if ctx
         .rm_server
@@ -4449,6 +4460,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             u64::from(binding.is_some()),
         );
     }
+    let retired = hw.take_retired_queue();
+    drop(_gsp_guard);
+    drop(retired);
 }
 
 unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
@@ -4934,6 +4948,9 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
             unsafe {
                 (*ctx.hw_exec).destroy_channel(gsp_opt, &mut ctx.bar0_map, retained, w.handle)
             };
+            let retired = unsafe { (*ctx.hw_exec).take_retired_queue() };
+            drop(_gsp_guard);
+            drop(retired);
         }
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.paging_batches.discard_context(h_context as usize);

@@ -294,6 +294,7 @@ pub struct HwChannel {
 
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
 pub struct HwExecManager {
+    pub(crate) physical: crate::dma::physical::Callbacks,
     gr_partners: GrPartners,
     pub next_rm_handle: u32,
     last_producer: [u64; GP_LANES],
@@ -528,6 +529,93 @@ impl HwExecManager {
         .ok()
     }
 
+    /// Validate the entire ADL before exposing any mapping. A primary
+    /// slot is 256 KiB aligned within one 2 MiB leaf table. Keep the
+    /// delegated engine's existing PTE policy independent of CPU WC.
+    #[inline(never)]
+    unsafe fn map_paging_queue(
+        &mut self,
+        va_idx: usize,
+        channel: usize,
+        start: u64,
+        size: usize,
+    ) -> Option<()> {
+        if channel >= MAX_HW_CHANNELS
+            || start != KMD_PRIM_GP_VA_BASE + (channel * GPFIFO_RING_BYTES) as u64
+            || size == 0
+            || !size.is_multiple_of(4096)
+            || size > GPFIFO_RING_BYTES
+            || start.checked_add(size as u64)? > KMD_WINDOW_END
+        {
+            return None;
+        }
+        let va = self.vaspaces.get_mut(va_idx)?;
+        let primary::Backing::Owned { slot, dma } = &mut va.paging_backing else {
+            return None;
+        };
+        if slot.is_some() || dma.size() != size {
+            return None;
+        }
+        let pd_index = ((start >> 21) & 0xff) as usize;
+        let table = va
+            .kmd_gr_pts
+            .get_mut(pd_index.checked_sub(KMD_GR_PD0_START)?)?;
+        let first = ((start >> 12) & 0x1ff) as usize;
+        let count = size / 4096;
+        if first + count > 512 {
+            return None;
+        }
+        let mut entries = [0u64; GPFIFO_RING_BYTES / 4096];
+        for (p, entry) in entries[..count].iter_mut().enumerate() {
+            *entry = gr_page_entry(dma.page(p)?, false)?;
+        }
+        let mut fresh = None;
+        let mut publish = None;
+        if table.is_none() {
+            let page = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS)? };
+            let pd0 = va.kmd_pd0_dma.as_mut()?;
+            if pd0.size() < (pd_index + 1) * 16 {
+                return None;
+            }
+            let words = encode_dual_pde0_v3(
+                None,
+                Some((page.phys_addr(), Aperture::SystemCoherent, true)),
+            )
+            .ok()?;
+            publish = Some((
+                unsafe { pd0.as_mut_ptr().cast::<u64>().add(pd_index * 2) },
+                words,
+            ));
+            fresh = Some(page);
+        }
+        let page = table.as_mut().or(fresh.as_mut())?;
+        if page.size() < 4096 {
+            return None;
+        }
+        let dest = unsafe { page.as_mut_ptr().cast::<u64>().add(first) };
+        for p in 0..count {
+            if unsafe { dest.add(p).read_volatile() } != 0 {
+                return None;
+            }
+        }
+        // No further fallible operation. Keep the VA and backing
+        // reserved through any later channel creation failure.
+        *slot = Some(channel);
+        for (i, &pte) in entries[..count].iter().enumerate() {
+            unsafe { dest.add(i).write_volatile(pte) };
+        }
+        fence(Ordering::SeqCst);
+        if let Some((dst, [lo, hi])) = publish {
+            *table = fresh;
+            unsafe {
+                dst.write_volatile(lo);
+                dst.add(1).write_volatile(hi);
+            }
+            fence(Ordering::SeqCst);
+        }
+        Some(())
+    }
+
     /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
     /// inside `vaspaces[va_idx]`'s 254 MiB KMD GR context window (`PD0[128..254]`).
     #[inline(never)]
@@ -547,7 +635,7 @@ impl HwExecManager {
         while p < pages {
             let cur_va = va_start + (p as u64) * K4;
             let pd0_idx = ((cur_va >> 21) & 0xff) as usize;
-            if pd0_idx < KMD_GR_PD0_START || pd0_idx >= KMD_GR_PD0_START + KMD_GR_PT_SLOTS {
+            if !(KMD_GR_PD0_START..KMD_GR_PD0_START + KMD_GR_PT_SLOTS).contains(&pd0_idx) {
                 return None;
             }
             let slot = pd0_idx - KMD_GR_PD0_START;
@@ -1448,7 +1536,7 @@ impl HwExecManager {
         for pt in &mut va.kmd_gr_pts {
             pt.take();
         }
-        va.paging_backing = primary::Backing::Empty;
+        va.paging_backing.retire();
         va.paging = primary::Source::Absent;
         va.global_gr_vas = [0; GR_GLOBAL_COUNT];
         va.next_gr_va = KMD_GR_VA_BASE;
@@ -1623,13 +1711,7 @@ impl HwExecManager {
         let (gpfifo_dma, fence_pb_dma, sem_dma, fence_pb_va, sem_va, entries) = if let Some(g) =
             service
         {
-            let size = g.allocation as usize;
-            let dma = unsafe { DmaAllocation::alloc_coherent(size, DEFAULT_DMA_MAX_PHYS)? };
-            let pa = dma.phys_addr();
-            self.vaspaces[va_idx].paging_backing = primary::Backing::Held { slot: ch_idx, dma };
-            unsafe {
-                self.map_gr_va_at(va_idx, gpfifo_va, pa, size)?;
-            }
+            unsafe { self.map_paging_queue(va_idx, ch_idx, gpfifo_va, g.allocation as usize)? };
             (
                 None,
                 None,
@@ -1886,11 +1968,7 @@ impl HwExecManager {
         ch.userd_dma = Some(userd_dma);
         ch.mthdbuf_dma = Some(mthdbuf_dma);
         ch.err_notif_dma = Some(err_notif_dma);
-        ch.gpfifo_dma = if service.is_some() {
-            self.vaspaces[va_idx].paging_backing.take()
-        } else {
-            gpfifo_dma
-        };
+        ch.gpfifo_dma = gpfifo_dma;
         ch.fence_pb_dma = fence_pb_dma;
         ch.sem_dma = sem_dma;
         if let Some(ref mut pb) = ch.fence_pb_dma {
@@ -1906,7 +1984,8 @@ impl HwExecManager {
                 return None;
             }
             unsafe {
-                view.attach(ch).ok()?;
+                view.attach(ch, self.vaspaces[va_idx].paging_backing.get()?)
+                    .ok()?;
             }
             flush_tlb_gb202(bar0);
             ch.start_service(bar0, engine_type, objects).ok()?;
@@ -2572,19 +2651,7 @@ impl HwExecManager {
                 self.channels[i].userd_dma.take();
                 self.channels[i].mthdbuf_dma.take();
                 self.channels[i].err_notif_dma.take();
-                if let Some(dma) = self.channels[i].gpfifo_dma.take() {
-                    let ch = &self.channels[i];
-                    if ch.node_ordinal == nv_win_core::wddm_state::PAGING_NODE
-                        && ch.fence_pb_dma.is_none()
-                        && !matches!(
-                            self.vaspaces[ch.vaspace_idx].paging,
-                            primary::Source::Absent
-                        )
-                    {
-                        self.vaspaces[ch.vaspace_idx].paging_backing =
-                            primary::Backing::Held { slot: i, dma };
-                    }
-                }
+                self.channels[i].gpfifo_dma.take();
                 self.channels[i].fence_pb_dma.take();
                 self.channels[i].sem_dma.take();
                 self.channels[i].main_ctx_dma.take();
@@ -3150,7 +3217,11 @@ impl HwExecManager {
         Some(prim_done && !any_sib_rang)
     }
 
-    /// Tears down all live channels & VASpaces and frees the `HwExecManager` pool block.
+    /// Tears down live channels and VA spaces, then frees the manager.
+    ///
+    /// # Safety
+    /// PASSIVE_LEVEL only. The manager must be exclusive, with all
+    /// asynchronous access stopped and dxgkrnl callbacks still live.
     #[inline(never)]
     pub unsafe fn teardown_and_free(
         ptr: *mut Self,
@@ -3188,10 +3259,11 @@ impl HwExecManager {
                     for pt in &mut mgr.vaspaces[i].kmd_gr_pts {
                         pt.take();
                     }
-                    mgr.vaspaces[i].paging_backing = primary::Backing::Empty;
                     mgr.vaspaces[i].paging = primary::Source::Absent;
                     mgr.vaspaces[i].in_use = false;
                 }
+                // Includes retired owners whose VA slot was already detached.
+                mgr.vaspaces[i].paging_backing = primary::Backing::Empty;
             }
             for b in &mut mgr.gr_global.bufs {
                 b.take();

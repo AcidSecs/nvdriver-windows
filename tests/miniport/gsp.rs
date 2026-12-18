@@ -709,6 +709,7 @@ fn install_surface(
     s: &GspRuntimeSession,
     owner: &mut ServiceChildren,
     table: &mut DmaAllocation,
+    mdl: bool,
 ) {
     use crate::hw_exec::primary::Surface;
     use nv_win_core::{
@@ -771,7 +772,23 @@ fn install_surface(
         bytes: table.size(),
         pad_bytes: 8192,
     };
+    use crate::dma::physical::tests as backing;
+    hw.physical = if mdl {
+        backing::legacy::provider()
+    } else {
+        backing::provider()
+    };
     unsafe { hw.install_paging_surface(0, 123, view) }.unwrap();
+    check_provider(mdl, false);
+}
+
+fn check_provider(mdl: bool, closed: bool) {
+    use crate::dma::physical::tests as backing;
+    if mdl {
+        backing::legacy::expect(if closed { "PMUF" } else { "PM" });
+    } else {
+        backing::expect(if closed { "CMOAFLUD" } else { "CMOA" });
+    }
 }
 
 fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
@@ -786,6 +803,28 @@ fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
                 .count()
         })
         .sum()
+}
+
+// Synthetic addresses, same page count and run count as the stock
+// paging queue. Include a high adapter frame and two discontinuities.
+fn check_queue_frames(hw: &crate::hw_exec::HwExecManager) {
+    let mut frames = hw.vaspaces[0]
+        .kmd_gr_pts
+        .iter()
+        .flatten()
+        .flat_map(|pt| unsafe { pt.as_bytes() }.chunks_exact(8))
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .filter(|entry| entry & 1 != 0)
+        .map(|entry| (entry & 0x000f_ffff_ffff_f000) >> 12);
+    for i in 0..43 {
+        let run = match i {
+            0..=6 => 0,
+            7..=24 => 0x20000,
+            _ => 1 << 36,
+        };
+        assert_eq!(frames.next(), Some(0x1000 + i + run), "adapter page {i}");
+    }
+    assert_eq!(frames.next(), None);
 }
 
 fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]) {
@@ -882,7 +921,23 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
     };
     let registered = engine.is_some() && node == nv_win_core::wddm_state::PAGING_NODE;
     if registered {
-        install_surface(hw, s, &mut children, &mut table);
+        install_surface(hw, s, &mut children, &mut table, false);
+        if failed == 0 {
+            // Primary slot zero occupies the first 43 entries at
+            // FF_F800_0000h. A collision at the very last page must
+            // preserve every preceding page and consume no RM handle.
+            let mut pt =
+                unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+            let last = unsafe { pt.as_mut_ptr().cast::<u64>().add(42) };
+            unsafe { last.write_volatile(0x12345001) };
+            hw.vaspaces[0].kmd_gr_pts[192] = Some(pt);
+            assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+            assert_eq!(hw.next_rm_handle, first);
+            assert_eq!(queue_pages(hw), 1);
+            assert_eq!(unsafe { last.read_volatile() }, 0x12345001);
+            check_provider(false, false);
+            hw.vaspaces[0].kmd_gr_pts[192].take();
+        }
     }
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
     if registered {
@@ -904,6 +959,9 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
         assert_eq!(hw.next_rm_handle, first);
     }
     unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) };
+    if registered {
+        crate::dma::physical::tests::expect("CMOAFLUD");
+    }
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), count as u32);
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count as u32);
     let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
@@ -964,7 +1022,7 @@ fn missing_or_reserved_copy_engines_issue_no_requests_or_mappings() {
 
 // The fixture supplies statuses but never executes or retires GPU work.
 fn copy_enable_attempt(token_status: u32, token: u32, service: bool, fail: usize, enabled: bool) {
-    copy_attempt(token_status, token, service, fail, enabled, None)
+    copy_attempt(token_status, token, service, fail, enabled, None, false)
 }
 
 fn copy_attempt(
@@ -974,6 +1032,7 @@ fn copy_attempt(
     fail: usize,
     enabled: bool,
     release: Option<ReleaseCase>,
+    mdl: bool,
 ) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL, USERD_GP_PUT};
@@ -1053,7 +1112,7 @@ fn copy_attempt(
         ..Default::default()
     };
     if service {
-        install_surface(hw, s, &mut owner, &mut table);
+        install_surface(hw, s, &mut owner, &mut table, mdl);
     }
     let result = unsafe {
         hw.ensure_channel_live(
@@ -1075,7 +1134,9 @@ fn copy_attempt(
     if service {
         let expected = [0x5080, channel + 2, channel + 1];
         assert_eq!(owner.calls, &expected[..if fail == 0 { 3 } else { fail }]);
-        let gp = ch.gpfifo_dma.as_ref().unwrap();
+        check_queue_frames(hw);
+        assert!(ch.gpfifo_dma.is_none());
+        let gp = hw.queue_mapping(0).unwrap();
         assert_eq!(
             (
                 gp.size(),
@@ -1086,7 +1147,7 @@ fn copy_attempt(
         );
         assert!(ch.fence_pb_dma.is_none() && ch.sem_dma.is_none());
         if enabled {
-            let bytes = unsafe { gp.as_bytes() };
+            let bytes = unsafe { core::slice::from_raw_parts(gp.as_ptr(), gp.size()) };
             let put = unsafe {
                 ch.userd_dma
                     .as_ref()
@@ -1132,11 +1193,18 @@ fn copy_attempt(
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count);
     if let Some(case) = release {
         retire_service(hw, &mut f, &mut owner, case, count);
+        check_provider(mdl, false);
+        if case == ReleaseCase::Clean {
+            retire_directory(hw, &mut f, mdl);
+        }
     }
     // No poller or hardware. No dependency on successful scheduling for ownership.
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    if service {
+        check_provider(mdl, true);
     }
 }
 
@@ -1237,7 +1305,8 @@ fn retire_service(
     assert!(!ch.primary_bound(), "producer after {case:?}");
     assert_eq!(ch.in_use, case != Clean, "missing owner after {case:?}");
     assert_eq!(ch.userd_dma.is_some(), case != Clean);
-    assert_eq!(ch.gpfifo_dma.is_some(), case != Clean);
+    assert!(ch.gpfifo_dma.is_none());
+    assert!(hw.queue_mapping(0).is_some());
     assert_eq!(queue_pages(hw), 43);
     assert_eq!(
         f.bar.read32(NV_PGSP_QUEUE_HEAD_0),
@@ -1272,6 +1341,59 @@ fn retire_service(
     }
 }
 
+// The simulated RM owns the directory beyond channel release. A
+// retained directory or a failed release must keep all 43 pages pinned.
+fn retire_directory(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture, mdl: bool) {
+    use nv_win_core::gpu::gsp_rpc::FreePayload;
+    let start = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    hw.reclaim_directory(0, 1, Some(unsafe { &mut *f.session }), &mut f.bar);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), start);
+    assert!(hw.take_retired_queue().is_none());
+    check_queue_frames(hw);
+    for (slot, status) in [(start, 0x56), (start + 1, 0)] {
+        let mut body = [0; 64];
+        let n = FreePayload {
+            client: 123,
+            parent: 234,
+            object: 345,
+            status: 0,
+        }
+        .encode(&mut body)
+        .unwrap();
+        let mut header = RpcHeader::request(func::FREE, n as u32, slot, 0);
+        header.rpc_result = status;
+        pack_message_620(
+            f.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &header,
+            &body[..n],
+            false,
+            None,
+        )
+        .unwrap();
+        crate::host::script_reply_tail(Some(slot + 1));
+        hw.reclaim_directory(0, 0, Some(unsafe { &mut *f.session }), &mut f.bar);
+        crate::host::script_reply_tail(None);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), slot + 1);
+        assert_eq!(hw.vaspaces[0].in_use, status != 0);
+        check_provider(mdl, false);
+        if status != 0 {
+            check_queue_frames(hw);
+            assert!(hw.take_retired_queue().is_none());
+        }
+    }
+    assert_eq!(queue_pages(hw), 0);
+    crate::host::set_irql(2);
+    let blocked = hw.take_retired_queue();
+    crate::host::set_irql(0);
+    assert!(blocked.is_none());
+    let retired = hw.take_retired_queue().unwrap();
+    assert!(hw.take_retired_queue().is_none());
+    check_provider(mdl, false);
+    drop(retired);
+    check_provider(mdl, true);
+}
+
 #[test]
 fn registered_release_withdraws_before_freeing_children() {
     use ReleaseCase::*;
@@ -1285,9 +1407,11 @@ fn registered_release_withdraws_before_freeing_children() {
         Group,
         Clean,
     ] {
-        let before = crate::host::pool_balance();
-        copy_attempt(0, 0x400d0007, true, 0, true, Some(case));
-        assert_eq!(crate::host::pool_balance(), before);
+        for mdl in [false, true] {
+            let before = crate::host::pool_balance();
+            copy_attempt(0, 0x400d0007, true, 0, true, Some(case), mdl);
+            assert_eq!(crate::host::pool_balance(), before);
+        }
     }
 }
 

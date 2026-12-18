@@ -333,6 +333,15 @@ unsafe extern "system" {
     pub fn MmMapIoSpace(physical_address: u64, number_of_bytes: usize, cache_type: u32) -> Pvoid;
     pub fn MmMapIoSpaceEx(physical_address: u64, number_of_bytes: usize, protect: u32) -> Pvoid;
     pub fn MmUnmapIoSpace(base_address: Pvoid, number_of_bytes: usize);
+    pub fn MmMapLockedPagesSpecifyCache(
+        mdl: Pvoid,
+        mode: i8,
+        cache: u32,
+        requested: Pvoid,
+        bugcheck: u32,
+        priority: u32,
+    ) -> Pvoid;
+    pub fn MmUnmapLockedPages(address: Pvoid, mdl: Pvoid);
 
     pub fn MmAllocateContiguousMemorySpecifyCache(
         number_of_bytes: usize,

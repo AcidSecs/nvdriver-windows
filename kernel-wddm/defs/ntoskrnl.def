@@ -35,8 +35,10 @@ EXPORTS
     MmGetPhysicalAddress
     MmMapIoSpace
     MmMapIoSpaceEx
+    MmMapLockedPagesSpecifyCache
     RtlCmDecodeMemIoResource
     MmUnmapIoSpace
+    MmUnmapLockedPages
     ObfDereferenceObject
     RtlInitUnicodeString
     IoOpenDeviceRegistryKey
