@@ -1,5 +1,6 @@
 """Synthetic R620 queues, without a running driver, firmware or physical memory."""
 
+from itertools import permutations
 import struct
 import unittest
 
@@ -181,6 +182,109 @@ class Messages(unittest.TestCase):
                 gpu.Window().accept(0, data)
         with self.assertRaises(gpu.Gap):
             gpu.compare(gpu.Window(), gpu.Window())
+
+
+class Order(unittest.TestCase):
+    @staticmethod
+    def window(tx=(1, 2), rx=(1, 0, 2), offset=0, reply_first=False, identical=False):
+        w = gpu.Window(ordered=True)
+        for side in ([1, 0] if reply_first else [0, 1]):
+            for i in (tx, rx)[side]:
+                fn = 0x1003 if i == 0 else 0x4C
+                op = 0x20800100 + (1 if identical else i)
+                w.accept(side, packet(i + offset, side, fn=fn, op=op))
+        return w
+
+    def test_direction_and_event_order(self):
+        for other, stream, first in [
+            (self.window(tx=(2, 1)), "tx", 0),
+            (self.window(rx=(2, 0, 1)), "rx", 0),
+            (self.window(rx=(1, 2, 0)), "rx", 1),
+        ]:
+            baseline = self.window()
+            self.assertEqual(gpu.compare(baseline, other), [])
+            (row,) = gpu.compare_order(baseline, other)
+            self.assertEqual((row["stream"], row["first"]), (stream, first))
+            self.assertEqual(row["kind"], "reordered")
+            self.assertEqual(row["positions"], 2)
+            self.assertNotIn(str(0xDEADBEEF), repr(row))
+            self.assertNotIn(str(0x12345678), repr(row))
+            self.assertEqual(gpu.compare(baseline, other), [])
+            with self.assertRaises(gpu.Gap):
+                gpu.compare_order(baseline, other)
+
+    def test_pairing_of_indistinguishable_replies(self):
+        a = self.window(identical=True)
+        b = self.window(rx=(2, 0, 1), offset=99, reply_first=True, identical=True)
+        self.assertEqual(gpu.compare(a, b), [])
+        (row,) = gpu.compare_order(a, b)
+        self.assertEqual(row["stream"], "reply_to_request")
+        self.assertEqual((row["expected"], row["observed"]), (0, 1))
+
+    def test_sampling_and_local_numbers(self):
+        a = self.window(offset=50)
+        b = self.window(offset=1000, reply_first=True)
+        self.assertEqual(gpu.compare_order(a, b), [])
+        self.assertEqual(b.coverage["sampled_reply_first"], 2)
+        c, d = gpu.Window(ordered=True), gpu.Window(ordered=True)
+        for i in (7, 42):
+            c.accept(0, packet(0, op=i))
+            c.accept(1, packet(0, 1, op=i))
+            d.accept(1, packet(i, 1, op=i))
+            d.accept(0, packet(i, op=i))
+        self.assertEqual(gpu.compare_order(c, d), [])
+
+    def test_missing_event_is_not_a_permutation(self):
+        a = self.window(rx=(1, 2, 0))
+        b = self.window(rx=(1, 2))
+        (row,) = gpu.compare_order(a, b)
+        self.assertEqual((row["stream"], row["first"]), ("rx", 2))
+        self.assertEqual(row["kind"], "changed")
+        self.assertIsNone(row["observed"])
+        self.assertEqual(len(gpu.compare(a, b)), 1)
+
+    def test_order_rejects_incomplete_and_histogram_only(self):
+        a = self.window()
+        a.accept(0, packet(3))
+        with self.assertRaises(gpu.Gap):
+            gpu.compare_order(a, self.window())
+        b = gpu.Window()
+        b.accept(0, packet(0))
+        b.accept(1, packet(0, 1))
+        with self.assertRaises(gpu.Gap):
+            gpu.compare_order(b, self.window())
+
+    def test_all_samplings_of_three_pairs_and_one_event(self):
+        matched = 0
+        for sample in permutations((1, 2, 3, -1, -2, -3, 0)):
+            a = self.window(tx=(1, 2, 3), rx=(1, 0, 2, 3))
+            b = gpu.Window(ordered=True)
+            for value in sample:
+                rx = int(value <= 0)
+                fn = 0x1003 if value == 0 else 0x4C
+                b.accept(rx, packet(40 + abs(value), rx, fn, 0x20800100 + abs(value)))
+            self.assertEqual(gpu.compare(a, b), [])
+            expected = []
+            if [v for v in sample if v > 0] != [1, 2, 3]:
+                expected.append("tx")
+            if [v for v in sample if v <= 0] != [-1, 0, -2, -3]:
+                expected.append("rx")
+            changes = gpu.compare_order(a, b)
+            self.assertEqual([row["stream"] for row in changes], expected)
+            matched += not changes
+        # Each choice of three TX positions preserves one valid interleaving.
+        self.assertEqual(matched, 35)
+
+    def test_order_limit_and_poisoning(self):
+        with self.assertRaises(gpu.Gap):
+            gpu.Window(limit=65537, ordered=True)
+        a = gpu.Window(limit=2, ordered=True)
+        a.accept(0, packet(0))
+        a.accept(1, packet(0, 1))
+        with self.assertRaises(gpu.Gap):
+            a.accept(1, packet(0, 1, fn=0x1003))
+        with self.assertRaises(gpu.Gap):
+            gpu.compare_order(a, self.window())
 
 
 if __name__ == "__main__":

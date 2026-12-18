@@ -11,11 +11,11 @@ Confirm the driver image, adapter, queue incarnation, CPU-to-DMA address transla
 For each run, require a stable empty start and finish. Use counters in the order TX head, TX tail, RX head, RX tail. Pass the two previous consumed positions as `old`, the current four counters as `sample` and an independent reread as `resample`. Keep intermediate bytes in memory only.
 
 ```python
-from compare_gpu_messages import Window, compare, discover
+from compare_gpu_messages import Window, compare, compare_order, discover
 
 layout = discover(read, table)
 old = start[1::2]
-window = Window()
+window = Window(ordered=True)
 for sample in samples:
     for direction, data in layout.drain(read, old, sample, resample):
         window.accept(direction, data)
@@ -23,6 +23,7 @@ for sample in samples:
 window.validate()
 # After the second, independently validated run
 differences = compare(reference, window)
+order_differences = compare_order(reference, window)
 ```
 
 Discard the **whole** interval on any exception, generation change, reset, inaccessible page, ambiguous wrap, observation loss or unpaired reply. Also reject any interval whose endpoints or health cannot be verified. Polling cannot exclude an unpublished overwrite, an entire missed counter cycle or a replacement at the same addresses. Never interpret a missing queue, opaque framing, unstable sample or empty window as zero differences.
@@ -32,6 +33,16 @@ Discard the **whole** interval on any exception, generation change, reset, inacc
 The caller may keep the two coverage summaries and changed buckets. Matched bytes, IDs, addresses, private words and traces do not belong in reports. A paired RPC bucket contains the kind, function, control number or allocation class, request length and flags, response length, RPC result, inner status field and response flags. An inner field of −1 means unclassified. Pairing uses function and sequence within a single queue generation and checks the same local owner for CONTROL, ALLOC and FREE. The private result contributes only to a coverage count. A nonzero field is evidence to investigate. Caller status also depends on RM postprocessing and copyback.
 
 The module compares ordinary unfragmented 25h RPCs only. Events in the 1003h–102Dh range are counted by code and length separately. The event code does not prove the handler ran. Unsupported framing, continuations, truncated data, altered ownership and unmatched identities invalidate comparisons. Respect the 65,536-message bound. Each pending entry retains a small comparison key, never a full reply.
+
+### Compare order within each queue
+
+Use `Window(ordered=True)` on both sides. The default window keeps counts only and cannot recover order from an archived histogram. Deliver each direction in its consumed slot order. The two directions may be sampled at different times. A reply sampled before its request is valid if the pair passes all checks. A repeated sequence after a completed pair occupies a fresh position.
+
+`compare_order` compares TX and RX separately. RX includes events at their observed positions. When both shape sequences agree, it also checks which zero-based TX position each reply belongs to, even if several requests have the same shape. An event has no TX position. Only the pairing within each window uses the local function and sequence. No order is inferred between independent queues.
+
+For each changed stream, keep the first differing position and values, and the count of unequal positions including any trailing positions. A missing side at the first difference is `None`. The label `reordered` requires equal counts of every shape within that stream. `changed` includes additions, omissions and field changes. One insertion can shift many positions. Use the aggregate differences to investigate quantities. Traffic of identical shape with identical pairing can still differ in content or owner across runs.
+
+Comparison consumes the bounded order evidence on both sides, including on failure. Keep the aggregate results and differences only. Discard the entire comparison on a gap. Re-run the observation for a new comparison.
 
 ## 621.01 anchors
 

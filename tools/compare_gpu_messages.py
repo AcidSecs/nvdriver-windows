@@ -6,7 +6,7 @@ a read-only cursor sampler. See compare_gpu_messages.md for coverage limits.
 
 import struct
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 
 PAGE = 4096
 MASK = 0xFFFFFFFF
@@ -148,13 +148,20 @@ def discover(read, table):
 
 @dataclass
 class Window:
-    """One complete observation interval. Only counts survive pairing."""
+    """One complete observation interval. Optional order data survives until compare_order."""
 
     limit: int = 65536
     coverage: Counter = field(default_factory=Counter)
     buckets: Counter = field(default_factory=Counter, repr=False)
     pending: dict = field(default_factory=dict, repr=False)
     invalid: bool = False
+    ordered: InitVar[bool] = False
+    _order: dict = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self, ordered):
+        require(0 < self.limit <= 65536, "invalid window bound")
+        if ordered:
+            self._order = {"tx": [], "rx": [], "reply_to_request": []}
 
     def accept(self, direction, data):
         try:
@@ -190,7 +197,11 @@ class Window:
         require(fn != 0x47, "continued RPC is not independently comparable")
         if direction and 0x1003 <= fn <= 0x102D:
             self.coverage["event_range"] += 1
-            self.buckets[("event", fn, len(data))] += 1
+            event = ("event", fn, len(data))
+            self.buckets[event] += 1
+            if self._order:
+                self._order["rx"].append(event)
+                self._order["reply_to_request"].append(None)
             return
         require(fn < 0x1000, "unclassified high function")
         op, status, flags = 0, -1, 0
@@ -213,14 +224,28 @@ class Window:
         here = (op, len(data), result, secondary, status, flags, identity)
         key = (fn, seq)
         self.coverage["rx" if direction else "tx"] += 1
+        # Positions belong to a single queue. Sampling across rings can
+        # expose either side first, so fill in the RX link only after pairing.
+        pos = None
+        if self._order:
+            stream = self._order["rx" if direction else "tx"]
+            pos = len(stream)
+            shape = ("rpc", fn, op, len(data), flags)
+            if direction:
+                shape += (result, status)
+                self._order["reply_to_request"].append(None)
+            stream.append(shape)
         if key not in self.pending:
-            self.pending[key] = (direction, here)
+            self.pending[key] = (direction, here, pos)
             return
-        first, other = self.pending.pop(key)
+        first, other, old_pos = self.pending.pop(key)
         require(first != direction, "duplicate unpaired identity")
         tx, rx = (other, here) if direction else (here, other)
         require(tx[0] == rx[0], "control or class changed")
         require(tx[6] == rx[6], "RPC owner changed")
+        if self._order:
+            tx_pos, rx_pos = (old_pos, pos) if direction else (pos, old_pos)
+            self._order["reply_to_request"][rx_pos] = tx_pos
         self.coverage["paired"] += 1
         self.coverage["sampled_reply_first"] += first
         if rx[2] or rx[4] > 0:
@@ -245,3 +270,46 @@ def compare(reference, observed):
         for k in sorted(reference.buckets.keys() | observed.buckets.keys())
         if reference.buckets[k] != observed.buckets[k]
     ]
+
+
+def compare_order(reference, observed):
+    """Consume the two bounded order samples. Histograms remain available."""
+    changes = []
+    try:
+        for w in (reference, observed):
+            w.validate()
+            require(w._order, "no order evidence")
+            events = w.coverage["event_range"]
+            require(
+                len(w._order["tx"]) == w.coverage["paired"]
+                and len(w._order["rx"]) == w.coverage["paired"] + events
+                and w._order["reply_to_request"].count(None) == events,
+                "incomplete order evidence",
+            )
+        for name in ("tx", "rx", "reply_to_request"):
+            # Compare the positional links only when both sequences of
+            # message shapes align. Insertions otherwise renumber the links.
+            if name == "reply_to_request" and changes:
+                break
+            left, right = reference._order[name], observed._order[name]
+            if left == right:
+                continue
+            common = min(len(left), len(right))
+            first = next((i for i in range(common) if left[i] != right[i]), common)
+            positions = abs(len(left) - len(right)) + sum(
+                a != b for a, b in zip(left, right)
+            )
+            changes.append(
+                {
+                    "stream": name,
+                    "kind": "reordered" if Counter(left) == Counter(right) else "changed",
+                    "positions": positions,
+                    "first": first,
+                    "expected": left[first] if first < len(left) else None,
+                    "observed": right[first] if first < len(right) else None,
+                }
+            )
+        return changes
+    finally:
+        for w in (reference, observed):
+            w._order.clear()

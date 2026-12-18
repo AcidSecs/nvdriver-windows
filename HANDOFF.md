@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Queue order comparison
+
+Previous main 529ae4571adde3438bc7c48e497f03e957d98b0f verified by git ls-remote. The passive tool now accepts Window(ordered=True). Accumulate each side separately and use both compare and compare_order per tools/compare_gpu_messages.md. The second consumes its samples. Twenty queue tests pass on the host, including 5,040 sampling permutations. A separate host replay using the compiled Rust ring endpoints and a synthetic peer matched all 300 pairs. No new live observations. Continue clock and delay analysis on the guest. Keep the 2472 stop conditions and stock 621.01 setup unchanged.
+
+---
+
 ## 2026-12-18 · Conditional polling replay
 
 Previous main a653ed06005219cfaaa47e857408c078fb70af99. The no_std model in 599 shares the KMD progress predicate. Injected providers are for offline replay only. Both stock branches agreed on 18,432 combinations and both 35,584-input KMD comparisons pass. Windows validation passed 6/6 with 258 miniport tests. Next trace the 140119C80 clock and flag and 1400FDE30 delay with Windows Codex REA. Four requests for deadline and clock behavior (757 through 758) stalled during workspace discovery. Earlier poll756 and prune755b results are available. Keep the W.8 provider, physical VA lifetime and paging service issuer open.
