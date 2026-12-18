@@ -4,6 +4,30 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Stock tick defaults and replay
+
+Main 6def359dc83b8525cc8370e0f18d0508fdb03378 verified through GitHub. The three 602 observations on 621.01 kept the same driver and boot, hardware scheduling on, 17 nodes, no new alerts. The +140 caller uses a shared default deadline. The measured 1,800,000 microseconds and mode 8 give flags 0Ah, with local fallback after a provider error. Both initial global gates are open. An active context remains unproved. Verified 14,400 synthetic tick-boundary decisions against 621.01. No custom hardware load or change to the 50,000 iteration limit. Continue through 1401317E0 and 140130AD0. The first context761 guest request timed out in workspace discovery. Retain the 2472 stop conditions.
+
+---
+
+## 2026-12-18 23:25:57 UTC · 602c stock deadline defaults
+
+Verified main 6def359dc83b8525cc8370e0f18d0508fdb03378. Windows clean601 6/6, 258 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. One read-only observation using the existing queue ownership checks for the loaded stock adapter. Require matching timer owner, two matching readings and both selector bindings. Check 140131260 global enables, F80 and the verified selected base as booleans. Only scalar configuration, device predicates and coverage may be retained. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-18 23:25:10 UTC · 602b stock deadline defaults
+
+Verified main 6def359dc83b8525cc8370e0f18d0508fdb03378. Windows clean601 6/6, 258 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. One read-only observation using the existing queue ownership checks for the loaded stock adapter. Require matching timer owner, two matching readings and both selector bindings. Only scalar configuration, device predicates and coverage may be retained. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-18 23:24:24 UTC · 602a stock deadline defaults
+
+Verified main 6def359dc83b8525cc8370e0f18d0508fdb03378. Windows clean601 6/6, 258 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. One read-only observation using the existing queue ownership checks for the loaded stock adapter. Require matching timer owner, two matching readings and both selector bindings. Only scalar configuration, device predicates and coverage may be retained. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
 ## 2026-12-18 · R620 deadline dispatch
 
 Previous main 23953b778d25aa44bd4ec08a4b00ef9723b9982b. Guest read-only REA returned 758 and 759. The new no_std deadline checker agreed with 12,288 bounded 140119C80 cases including source flags, report suppression and independent device-state stops. Windows validation passed 6/6 with 243 core and 258 miniport tests. See parity.md 601 for the provider boundaries. The deployed wait is unchanged. Continue the 1409F6ED0 shared-descriptor trace and verify runtime G+2168 defaults and selection before integration. No new load or game run. Stock 621.01 remains the control with the existing stop conditions.

@@ -84,10 +84,141 @@ impl Deadline {
     }
 }
 
+/// 1400FB770 and 14026BDC0, in nanoseconds. The time comes from ticks,
+/// so its granularity can be much coarser than the returned unit.
+pub trait TickClock {
+    fn increment_ns(&mut self) -> u64;
+    fn now_ns(&mut self) -> u64;
+}
+
+/// Inputs for 14011A3B0 when duration and flags are both supplied as
+/// zero. The owner must confirm the associated device before sampling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TickDefaults {
+    /// Timer context +4.
+    pub duration_us: u32,
+    /// Timer context +14h.
+    pub flags: u32,
+    /// Associated device bytes at F81h and 5470h.
+    pub f81: bool,
+    pub flag_5470: bool,
+}
+
+impl TickDefaults {
+    /// Start once per outer operation. Retain both values across all
+    /// selector calls. Non-tick modes require a different initializer.
+    pub fn start(self, clock: &mut impl TickClock) -> Option<(Deadline, TickLimit)> {
+        if self.flags & 8 == 0 {
+            return None;
+        }
+        let mut flags = self.flags;
+        if flags & SKIP_EXTERNAL == 0 {
+            flags |= SKIP_LOCAL;
+        }
+        let factor = if self.f81 && self.flag_5470 { 10 } else { 1 };
+        let duration_ns = u64::from(self.duration_us) * 1000 * factor;
+        let increment_ns = clock.increment_ns();
+        let expires_ns = clock
+            .now_ns()
+            .wrapping_add(increment_ns)
+            .wrapping_add(duration_ns);
+        Some((Deadline::new(flags), TickLimit { expires_ns }))
+    }
+}
+
+/// Local clock branch used by [Providers::local] when mode 08h is set.
+#[derive(Debug, Eq, PartialEq)]
+pub struct TickLimit {
+    expires_ns: u64,
+}
+
+impl TickLimit {
+    pub const fn expires_ns(&self) -> u64 {
+        self.expires_ns
+    }
+
+    /// 140119A52. Unsigned comparison even if initialization wrapped.
+    #[must_use]
+    pub const fn check(&self, now_ns: u64) -> NvStatus {
+        if now_ns >= self.expires_ns {
+            NvStatus::TIMEOUT
+        } else {
+            NvStatus::OK
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mmu::progress::{Decision, Progress};
+
+    struct Clock {
+        now: u64,
+        phase: u8,
+    }
+
+    impl TickClock for Clock {
+        fn increment_ns(&mut self) -> u64 {
+            assert_eq!(self.phase, 0);
+            self.phase = 1;
+            15_625_000
+        }
+        fn now_ns(&mut self) -> u64 {
+            assert_eq!(self.phase, 1);
+            self.phase = 2;
+            self.now
+        }
+    }
+
+    #[test]
+    fn sampled_defaults_and_tick_boundaries() {
+        let mut defaults = TickDefaults {
+            duration_us: 1_800_000,
+            flags: 8,
+            f81: false,
+            flag_5470: false,
+        };
+        for pair in 0..4 {
+            defaults.f81 = pair & 1 != 0;
+            defaults.flag_5470 = pair & 2 != 0;
+            let mut clock = Clock { now: 23, phase: 0 };
+            let (deadline, limit) = defaults.start(&mut clock).unwrap();
+            assert_eq!(deadline.flags(), 0xa);
+            let duration = if pair == 3 {
+                18_000_000_000
+            } else {
+                1_800_000_000
+            };
+            let end = duration + 15_625_023;
+            assert_eq!(limit.expires_ns(), end);
+            assert_eq!(limit.check(end - 1), NvStatus::OK);
+            assert_eq!(limit.check(end), NvStatus::TIMEOUT);
+            assert_eq!(limit.check(end + 1), NvStatus::TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn tick_precedence_and_other_modes() {
+        let mut clock = Clock {
+            now: u64::MAX,
+            phase: 0,
+        };
+        let mut defaults = TickDefaults {
+            duration_us: 1,
+            flags: 0xb0,
+            f81: false,
+            flag_5470: false,
+        };
+        assert!(defaults.start(&mut clock).is_none());
+        assert_eq!(clock.phase, 0);
+        defaults.flags |= 8 | SKIP_EXTERNAL;
+        let (deadline, limit) = defaults.start(&mut clock).unwrap();
+        assert_eq!(deadline.flags(), 0xbc);
+        assert_eq!(limit.expires_ns(), 15_625_999);
+        assert_eq!(limit.check(u64::MAX), NvStatus::TIMEOUT);
+        assert_eq!(limit.check(0), NvStatus::OK);
+    }
 
     struct Script {
         stopped: bool,
@@ -118,6 +249,51 @@ mod tests {
             assert_eq!(site, 0xce);
             self.calls = self.calls * 10 + 6;
         }
+    }
+
+    #[test]
+    fn shared_descriptor_and_fresh_selector_progress() {
+        let defaults = TickDefaults {
+            duration_us: 1_800_000,
+            flags: 8,
+            f81: false,
+            flag_5470: false,
+        };
+        let mut clock = Clock { now: 700, phase: 0 };
+        let (mut deadline, limit) = defaults.start(&mut clock).unwrap();
+        let mut script = Script {
+            stopped: false,
+            local: limit.check(limit.expires_ns()),
+            external: NvStatus(0x40),
+            calls: 0,
+        };
+        let mut first = Progress::new(1);
+        assert_eq!(
+            first.observe(0x8000_0001, || true, || deadline.check(0xce, &mut script)),
+            Decision::Poll
+        );
+        assert_eq!(script.calls, 14356);
+        assert_eq!(
+            first.observe(0x8000_0001, || unreachable!(), || unreachable!()),
+            Decision::Timeout
+        );
+        assert_eq!(deadline.flags(), 0x4000_000a);
+
+        // 1409F702F starts a new poll even when 1409F6FF8 timed out.
+        // The external success skips the already expired local clock.
+        let mut second = Progress::new(2);
+        script.calls = 0;
+        script.external = NvStatus::OK;
+        assert_eq!(
+            second.observe(0x8000_0002, || true, || deadline.check(0xce, &mut script)),
+            Decision::Poll
+        );
+        assert_eq!(script.calls, 145);
+        assert_eq!(
+            second.observe(2, || unreachable!(), || unreachable!()),
+            Decision::Exit
+        );
+        assert_eq!(deadline.flags(), 0x4000_000a);
     }
 
     #[test]
