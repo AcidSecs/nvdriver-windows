@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 00:14 UTC • scheduler ordering and physical root ownership
+
+Parent 6ca03c0592f2c16274aac8a481e691bad0e222b1. 532b active pair verified 1,068/1,068 invalidate tuples against the registered process list, only 188 matching the channel owner. 531b both 8 KiB target boundary and all tail samples matched the live CPU mapping. No ownership changes to the guest, no health alerts. All six Windows gates and 194 miniport tests passed after the preemption and processing-order fixes. Ticket bounds, replacement and reset have independent tests.
+
+Keep the current stock 621.01 boot 20261217-173008. Establish the per-process RM Device and 90F1 creation and release sequence for 801812h, 801809h and compare it with existing 801813h. Verify PB admission, registration, lifetime and completion jointly on the mock before the next hardware attempt. The live generic path still uses per-context fences and has no registered shared paging queue. Do not switch to an incomplete build.
+
+---
+
+## 2026-12-18 00:03 UTC • physical scheduler ownership control
+
+At 6ca03c0592f2c16274aac8a481e691bad0e222b1, clean 6/6. Unchanged healthy stock 621.01, 20261217-173008. Same bounded active readbacks and idle controls as 530a. Verify the owner mapping for the 96 reserved references and inspect expected boundary and device-index patterns at the independently registered BAR1 mapping, under pre/post identity checks. Count the retained poll field, private tags, observed completion and any exclusions. Only aggregate results may survive. No change to the running driver or VM configuration.
+
+---
+
 ## 2026-12-18 00:02 UTC • ordinary table packets and counted work replay
 
 Parent 3719f2331e7c7b06745487cee964d71ddaac2709, stock 621.01 boot 20261217-173008 still healthy. Windows 6/6, 194 miniport and three explicit comparator tests passed. Two matched live D3D12 windows on 530a yielded 1,049 complete scheduler comparisons, 1,039 method groups with 2,806 commands. No conditional differences. 31 scheduler groups excluded. See parity.md for inferred operands, coverage, and the separate provider and association work.
