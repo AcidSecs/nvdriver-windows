@@ -6,6 +6,7 @@
 pub mod activation;
 pub mod directory;
 pub mod process;
+pub mod progress;
 pub mod root;
 pub mod update;
 pub mod wddm;

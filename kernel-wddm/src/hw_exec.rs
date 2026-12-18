@@ -142,14 +142,11 @@ pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
         }
         attempt += 1;
     }
-    // 621.01 1409F72B1, 1409F733E and 140A1EED5. Sample the
-    // request once. While busy, a 31-bit distance of 0..=0x8c
-    // (including equal counters) requires another completion read.
-    let request = bar0.read32(BAR0_L2_SYSMEM_INVALIDATE);
+    // This path still has a local spin bound. It has no RM deadline
+    // or device-state provider. Share only the verified read predicate.
+    let wait = nv_win_core::mmu::progress::Progress::new(bar0.read32(BAR0_L2_SYSMEM_INVALIDATE));
     for _ in 0..50_000 {
-        let progress = bar0.read32(BAR0_L2_SYSMEM_INVALIDATE_COMPLETED);
-        let distance = request.wrapping_sub(progress) & 0x7fff_ffff;
-        if progress & 0x8000_0000 == 0 || distance > 0x8c {
+        if !wait.pending(bar0.read32(BAR0_L2_SYSMEM_INVALIDATE_COMPLETED)) {
             break;
         }
         core::hint::spin_loop();

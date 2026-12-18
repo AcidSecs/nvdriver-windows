@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Conditional polling replay
+
+Previous main a653ed06005219cfaaa47e857408c078fb70af99. The no_std model in 599 shares the KMD progress predicate. Injected providers are for offline replay only. Both stock branches agreed on 18,432 combinations and both 35,584-input KMD comparisons pass. Windows validation passed 6/6 with 258 miniport tests. Next trace the 140119C80 clock and flag and 1400FDE30 delay with Windows Codex REA. Four requests for deadline and clock behavior (757 through 758) stalled during workspace discovery. Earlier poll756 and prune755b results are available. Keep the W.8 provider, physical VA lifetime and paging service issuer open.
+
+Stock 621.01 boot 20261218-131628 remains active. Settings restored as described below. No new custom boot or Eric Steam desktop. Preserve the 2472 stop conditions. The three fresh controls and archived Wobbly measurements leave the matched comparison open.
+
+---
+
 ## 2026-12-18 · Goose diagnostic and VA removal
 
 Main dbfa94a0b4c81c2d170f5e22cd20f71fc8c71bbb verified through GitHub, Windows clean gate 6/6 with 258 miniport tests. Guest remains on 621.01, boot 20261218-131628. Goose closed with no GPU alerts. The DRS VSync override is absent again, checked twice after restore. The three 15 s windows measured a median average 109.747 FPS. All 4,931 requested interval one. No comparable uncapped custom result yet. See perf/optimization_status.md. The existing signed-in stock Wobbly capture remains the fourth panel in README.
