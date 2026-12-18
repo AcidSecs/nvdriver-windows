@@ -609,17 +609,8 @@ pub const fn gp_sync_offset(id: u32) -> usize {
 /// 621.01 0x140e30097..0x140e30120, 0x140e303bf. Reserve an
 /// entire range only if a slot will remain empty after publication.
 pub fn gp_fits(cap: u32, put: u32, get: u32, required: u32) -> bool {
-    if put >= cap || (get >= cap && get != u32::MAX) {
-        return false;
-    }
-    let free = if get == u32::MAX || get == put {
-        cap
-    } else if get > put {
-        get - put
-    } else {
-        cap - put + get
-    };
-    required < free
+    let get = if get == u32::MAX { put } else { get };
+    crate::scheduler::ring::credits(cap, put, get).is_some_and(|free| required < free)
 }
 pub const fn gp_slot_retired(assigned: u32, completed: u32) -> bool {
     assigned == 0 || completed.wrapping_sub(assigned) < 0x8000_0000

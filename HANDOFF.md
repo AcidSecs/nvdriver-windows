@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 23:37 UTC • scheduler replay and staged range selection
+
+Main baseline 6c23494a862e06850572ba5c070a79bf5a5afa9d. This milestone adds the core encoder and a read-only comparator. Windows six gates, 194 miniport tests and explicit comparator mutation test passed. Stock 621.01 only remains installed on boot 20261217-173008. Same image and workload digests as below. No PnP change or guest alerts.
+
+First fully covered run used the record boundaries and private table to predict the PB and GP messages. 541/541 groups, 54,997 slots, 15,148 scheduling DWORDs, no differences. Repeated 536/539, 54,496 slots and 15,008 DWORDs. Three private tables had already been recycled. See parity.md C11/Y13 for the separate cohorts, excluded fields and prior failures. The ordinary CAB5 manager on this boot has vtable 140E9FB48. The scheduler's actual production issue path remains open. The 2472 timeout has not been cleared.
+
+Next, keep the healthy stock installation. Verify mode-2 stage/copy/fill, ordered sync and process-specific invalidation against the pinned 621.01 routines, then compare live measured methods independently. Verify 00801809h root ownership, record +40h, channel registration, preemption, credit refresh, actual semaphore retirement and teardown before driver activation. Use the same bounded passive observation and two readback controls as below, retaining counts and differences alone. No host or PCI reset, no x-no-mmap and no repeat hot switch. No games until safe.
+
+---
+
 ## 2026-12-17 22:50 UTC • actual stock paging channel bound on the RTX 5090
 
 Validated and pushed 2e7c55378c169176f4e05d8c1fbde6493bc81f13. Boot 20261217-173008, original mappings, stock image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Two correct readbacks, identical scheduler histograms, measured change in stock CE commands. All 161 complete groups matched addresses, tickets and endings after translating the GP and PB mappings. Confirmed D+168, the preferred CAB5 role at node 12 of 17, actual GP count 16384, 96 reserved entries, and the alternate credit sentinel. See S03/Y13 in parity.md for the active profile and limits. The four CPU targets are within BAR1. No observation of completion yet.

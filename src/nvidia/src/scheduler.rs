@@ -1,9 +1,12 @@
 //! Legacy WDDM scheduler state. Each adapter owns one instance per
 //! (node, physical engine). The ISR never waits for a DISPATCH_LEVEL lock.
 pub mod capabilities;
+pub mod copy;
 pub mod dpc;
 pub mod query;
 pub mod reset;
+pub mod ring;
+pub mod semaphore;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

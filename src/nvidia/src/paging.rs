@@ -203,6 +203,17 @@ pub fn resolve(
     Ok(count)
 }
 
+/// Executable subrange of an ordered type-zero table on the absolute
+/// path (140e3802b..075). The producer validates nonempty descriptors
+/// and their ownership. Compare starting addresses only, without clipping
+/// a command whose end lies beyond the requested end. Submission applies
+/// an independent check against the owned build boundaries.
+pub fn absolute_range(entries: &[u64], start: u64, end: u64) -> core::ops::Range<usize> {
+    let first = entries.partition_point(|v| v & MASK < start);
+    let count = entries[first..].partition_point(|v| v & MASK < end);
+    first..first + count
+}
+
 /// VidMm reuses a fixed private block and reports a cursor delta at submit.
 /// Keep only an opaque allocation identity. In particular, never dereference
 /// the submit pointer with an inferred extent when the reported size is zero.
@@ -367,23 +378,23 @@ impl<const N: usize> Batches<N> {
         if size == 0 || start < b.id.base || end > b.id.base + u64::from(b.size) {
             return Err(Error::Invalid);
         }
-        // Absolute descriptors at 140e3802b..075. A submission starts
-        // and ends at build boundaries. Padding belongs to the preceding
-        // command's byte span but is never fetched by a GP descriptor.
+        // The mapping contains both data and instructions. 14199a330
+        // places table data BEFORE a physical copy. The end of the
+        // previous operation (including any page pad) sets the next
+        // build boundary, even if its descriptor starts much later.
         let entries = &b.gp[..b.count];
-        let first = entries
-            .iter()
-            .position(|v| v & MASK == start)
-            .ok_or(Error::Invalid)?;
-        let last = if end == b.id.base + u64::from(b.size) {
-            b.count
-        } else {
-            entries
-                .iter()
-                .position(|v| v & MASK == end)
-                .ok_or(Error::Invalid)?
+        let core::ops::Range {
+            start: first,
+            end: last,
+        } = absolute_range(entries, start, end);
+        let boundary = |i: usize| -> Option<u64> {
+            if i == 0 {
+                return Some(b.id.base);
+            }
+            let bytes = builder::span_end(entries[i - 1], b.id.base)?;
+            b.id.base.checked_add(bytes)
         };
-        if last <= first {
+        if first == last || boundary(first) != Some(start) || boundary(last) != Some(end) {
             return Err(Error::Invalid);
         }
         let n = last - first;
@@ -932,6 +943,100 @@ mod tests {
                     }
                 ))
             );
+        }
+    }
+
+    #[test]
+    fn staged_paging_data_is_not_a_descriptor() {
+        // 621.01 physical table copy, flush, fill. One recorded 364B
+        // request started 128 bytes before the first executable method.
+        let mut batches = empty::<1>();
+        let id = Identity {
+            context: 1,
+            private: 2,
+            base: 0x400000,
+        };
+        let batch = &mut batches.batches[0];
+        batch.id = id;
+        batch.size = 364;
+        batch.count = 3;
+        let entries = [
+            (64u64 << 40) | (id.base + 128),
+            (88u64 << 40) | (id.base + 192),
+            (84u64 << 40) | (id.base + 280),
+        ];
+        batch.gp[..3].copy_from_slice(&entries);
+        let mut slots = [0; DESCRIPTORS];
+        assert_eq!(batches.take(id, 364, 0, &mut slots), Ok(3));
+        assert_eq!(slots[..3], entries);
+    }
+
+    #[test]
+    fn retained_boundaries_include_interleaved_sources_and_page_padding() {
+        let id = Identity {
+            context: 1,
+            private: 2,
+            base: 0x400000,
+        };
+        let mut batches = empty::<1>();
+        let b = &mut batches.batches[0];
+        b.id = id;
+        // 128 bytes data, 64 copy, 3840 data, 64 copy ending at page
+        // boundary, 8 pad, 8 data, 64 copy and 88 flush.
+        b.size = 4264;
+        b.count = 4;
+        let records = [
+            (64u64 << 40) | (id.base + 128),
+            (64u64 << 40) | (id.base + 4032),
+            (64u64 << 40) | (id.base + 4112),
+            (88u64 << 40) | (id.base + 4176),
+        ];
+        b.gp[..4].copy_from_slice(&records);
+        let mut slots = [0; DESCRIPTORS];
+        assert_eq!(
+            absolute_range(&records, id.base + 192, id.base + 4040),
+            1..2
+        );
+        assert_eq!(
+            absolute_range(&records, id.base + 192, id.base + 4032),
+            1..1
+        );
+        // Owned submissions must include complete operations. Neither
+        // a payload-only nor a partial copy can consume a record.
+        for (offset, size) in [
+            (0, 128),
+            (128, 64),
+            (0, 188),
+            (192, 3904),
+            (4096, 168),
+            (4104, 4),
+        ] {
+            assert_eq!(
+                batches.take(
+                    Identity {
+                        base: id.base + offset,
+                        ..id
+                    },
+                    size,
+                    0,
+                    &mut slots
+                ),
+                Err(Error::Invalid)
+            );
+        }
+        assert_eq!(slots, [0; DESCRIPTORS]);
+        for (offset, size, expected) in [
+            (0, 192, &records[..1]),
+            (192, 3912, &records[1..2]),
+            (4104, 160, &records[2..]),
+        ] {
+            let sub = Identity {
+                base: id.base + offset,
+                ..id
+            };
+            assert_eq!(batches.take(sub, size, 0, &mut slots), Ok(expected.len()));
+            assert_eq!(&slots[..expected.len()], expected);
+            assert_eq!(batches.take(sub, size, 0, &mut slots), Err(Error::Invalid));
         }
     }
 }

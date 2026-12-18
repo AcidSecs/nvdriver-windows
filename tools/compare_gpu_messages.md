@@ -39,3 +39,24 @@ The module compares ordinary unfragmented 25h RPCs only. Events in the 1003h–1
 - 140647F90 and 140647C60 publish and consume transport pages. Each consumed position counts, including repeated bytes. The receive marker changes before release.
 - 1401B3550 and 1401B2670 assign and correlate RPCs. 1401B1480 separates the event table and restricted filter.
 - 1402FD4C0, 1402FA050, 1402FE1D0 and 1402FD810 establish the typed layouts. 1402E3ED0 also handles fragmentation, outside this comparison.
+
+## Compare a paging submission in memory
+
+The [Rust example](../src/nvidia/examples/compare_paging.rs) runs the core scheduler against a mock ring. It accepts a pipe from a verified observer on the ordinary type-zero 621.01 copy path. Run the independent 364-byte fixture and its corruption tests with `cargo test -p nv-win-core --example compare_paging --locked`. Build the reader with `cargo build -p nv-win-core --release --example compare_paging --locked`. Connect the observer directly to the reader's standard input. Disable transcript logging and core dumps. It needs no device access.
+
+Each line is a sequence of space-separated unsigned decimal integers. Supply the following blocks in order. Counts of words are in DWORDs. GP entries are QWORDs.
+
+| Block | Fields in wire order |
+|---|---|
+| Format | Version 1 |
+| Layout | Node count, engine count, member count, mapped semaphore capacity in DWORDs |
+| Engine | Role, class, descriptor flags, preferred (0/1), capability bits 0 through 63, capability 66 (0/1) |
+| Channel | Node, member, controller flags, registered semaphore GPU base, reserved target, reserved count, tracking GPU base |
+| Ring | GP capacity, first slot, PB GPU base, pre-reservation cursor in DWORDs from PB start, usable PB DWORDs |
+| Request | Scheduler ticket, low 40 bits of submitted VA, byte length, private descriptor count at submission, then that many ordered entries |
+| Observed PB | Word count, then the scheduling prefix and suffix words in execution order |
+| Observed GP | Entry count, then the entire published group in logical order, including any wrap |
+
+Derive the request from the scheduler record and the private table under the same submission identity. Require the absolute-address mode, a positive type-zero descriptor count, the tracking sentinel, no preamble, no secondary counter signal and a stable mapping. Exclude a recycled table unless a stable copy was taken while the record owned it. Check the table against its mapping, record endpoints, GP boundary continuity and final ticket independently. Never reconstruct the input table from the published GP list. Do not send CPU pointers, staged data, application command bytes or register dumps.
+
+The example selects executable entries by address, builds the semaphore layout and scheduling methods, and compares every GP entry and scheduling word. Output is aggregate coverage, difference counts and the first relative indices only. An empty run, rejected row or difference returns nonzero. Count rejected observations separately upstream. Sampling may miss intermediate PUTs. This comparison does not validate the work command contents, real register writes, GPU execution, interrupts or fence retirement. See [the investigation log](../parity.md) for the measured scope.
