@@ -910,7 +910,7 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
         s.r620_engines = Some(inventory);
     }
     hw.vaspaces[0].in_use = true;
-    hw.vaspaces[0].gsp_vaspace_handle = 345;
+    hw.vaspaces[0].record_directory(123, 234, 345);
     hw.vaspaces[0].kmd_pd0_dma =
         unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
     assert!(hw.vaspaces[0].kmd_pd0_dma.is_some());
@@ -958,7 +958,13 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
         assert!(hw.vaspaces[0].kmd_gr_pts.iter().all(Option::is_none));
         assert_eq!(hw.next_rm_handle, first);
     }
-    unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) };
+    // No live session to release the synthetic directory. Verify
+    // retention, then drop the fixture's own mock tree explicitly.
+    assert!(!unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) });
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
     if registered {
         crate::dma::physical::tests::expect("CMOAFLUD");
     }
@@ -1102,7 +1108,7 @@ fn copy_attempt(
     });
     s.r620_engines = Some(inventory);
     hw.vaspaces[0].in_use = true;
-    hw.vaspaces[0].gsp_vaspace_handle = 345;
+    hw.vaspaces[0].record_directory(123, 234, 345);
     hw.vaspaces[0].kmd_pd0_dma =
         unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
     let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
@@ -1192,10 +1198,34 @@ fn copy_attempt(
     assert_eq!(commands, expected);
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count);
     if let Some(case) = release {
-        retire_service(hw, &mut f, &mut owner, case, count);
-        check_provider(mdl, false);
-        if case == ReleaseCase::Clean {
+        if case == ReleaseCase::Adapter {
+            stop_adapter(manager, &mut f, count, group, mdl);
+            return;
+        }
+        retire_copy(hw, &mut f, &mut owner, case, count, service);
+        if service {
+            check_provider(mdl, false);
+        }
+        if service && case == ReleaseCase::Clean {
             retire_directory(hw, &mut f, mdl);
+        } else if case != ReleaseCase::Clean {
+            let pinned = crate::host::pool_balance();
+            let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+            // Previously a failed service release kept the channel in
+            // use but the adapter-wide path then destroyed its page table.
+            assert!(!unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) });
+            assert_eq!(
+                crate::host::pool_balance(),
+                pinned,
+                "lost owner for {case:?}"
+            );
+            let held = unsafe { &*manager };
+            assert!(held.channels[0].in_use && held.vaspaces[0].in_use);
+            if service {
+                assert_eq!(queue_pages(held), 43);
+                check_provider(mdl, false);
+            }
+            assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
         }
     }
     // No poller or hardware. No dependency on successful scheduling for ownership.
@@ -1213,6 +1243,7 @@ fn copy_attempt(
 // backend. A response to FREE is not a physical completion observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReleaseCase {
+    Adapter,
     NoSession,
     WrongClient,
     Stop,
@@ -1223,12 +1254,13 @@ enum ReleaseCase {
     Clean,
 }
 
-fn retire_service(
+fn retire_copy(
     hw: &mut crate::hw_exec::HwExecManager,
     f: &mut Fixture,
     owner: &mut ServiceChildren,
     case: ReleaseCase,
     first: u32,
+    service: bool,
 ) {
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
     use ReleaseCase::*;
@@ -1305,9 +1337,14 @@ fn retire_service(
     assert!(!ch.primary_bound(), "producer after {case:?}");
     assert_eq!(ch.in_use, case != Clean, "missing owner after {case:?}");
     assert_eq!(ch.userd_dma.is_some(), case != Clean);
-    assert!(ch.gpfifo_dma.is_none());
-    assert!(hw.queue_mapping(0).is_some());
-    assert_eq!(queue_pages(hw), 43);
+    if service {
+        assert!(ch.gpfifo_dma.is_none());
+        assert!(hw.queue_mapping(0).is_some());
+        assert_eq!(queue_pages(hw), 43);
+    } else {
+        assert_eq!(ch.gpfifo_dma.is_some(), case != Clean);
+        assert!(hw.queue_mapping(0).is_none());
+    }
     assert_eq!(
         f.bar.read32(NV_PGSP_QUEUE_HEAD_0),
         limit,
@@ -1323,7 +1360,7 @@ fn retire_service(
         assert_eq!((rpc.sequence, rpc.function), (slot, *func));
         assert_eq!(payload, body);
     }
-    let released = matches!(case, Software | Channel | Group | Clean);
+    let released = service && matches!(case, Software | Channel | Group | Clean);
     assert_eq!(
         owner.calls.iter().filter(|&&h| h == 0xffff).count(),
         usize::from(released)
@@ -1346,6 +1383,17 @@ fn retire_service(
 fn retire_directory(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture, mdl: bool) {
     use nv_win_core::gpu::gsp_rpc::FreePayload;
     let start = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    // A recycled session must never free another client's VA.
+    let session = unsafe { &mut *f.session };
+    for (client, device) in [(987, 234), (123, 987)] {
+        session.static_info.internal_client = client;
+        session.static_info.internal_device = device;
+        hw.reclaim_directory(0, 0, Some(session), &mut f.bar);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), start, "foreign release");
+        check_queue_frames(hw);
+    }
+    session.static_info.internal_client = 123;
+    session.static_info.internal_device = 234;
     hw.reclaim_directory(0, 1, Some(unsafe { &mut *f.session }), &mut f.bar);
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), start);
     assert!(hw.take_retired_queue().is_none());
@@ -1435,7 +1483,7 @@ fn service_requires_both_owned_bindings_then_publishes_once() {
 // Script replies through the first rejected token or group enable,
 // so no kick is possible. These are the existing port's physical
 // channels. Logical GP descriptors do not identify group owners.
-fn gr_token_failure(stop: usize) {
+fn gr_token_failure(stop: usize, release: Option<usize>) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
     use nv_win_core::rmapi::engines::EngineInventory;
@@ -1534,7 +1582,7 @@ fn gr_token_failure(stop: usize) {
     });
     s.r620_engines = Some(inventory);
     hw.vaspaces[0].in_use = true;
-    hw.vaspaces[0].gsp_vaspace_handle = 345;
+    hw.vaspaces[0].record_directory(123, 234, 345);
     hw.vaspaces[0].kmd_pd0_dma =
         unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
     hw.gr_global.queried = true;
@@ -1585,6 +1633,9 @@ fn gr_token_failure(stop: usize) {
     );
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), sent);
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count);
+    if let Some(fail) = release {
+        gr_release(hw, &mut f, g, count, fail);
+    }
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
@@ -1594,7 +1645,7 @@ fn gr_token_failure(stop: usize) {
 #[test]
 fn gr_construction_orders_member_tokens() {
     for stop in 0..4 {
-        gr_token_failure(stop);
+        gr_token_failure(stop, None);
     }
 }
 
@@ -1645,5 +1696,278 @@ fn release_uses_the_provider_result_independent_of_the_diagnostic_word() {
             );
             assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 1);
         }
+    }
+}
+
+#[test]
+fn delegated_channel_with_no_session_keeps_siblings_and_dma() {
+    use crate::hw_exec::HwExecManager;
+    let initial = crate::host::pool_balance();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    let hw = unsafe { &mut *manager };
+    let mut bar = MappedBar0::unmapped();
+    hw.vaspaces[0].in_use = true;
+    let ch = &mut hw.channels[0];
+    ch.in_use = true;
+    ch.ready = true;
+    ch.context_handle = 12;
+    ch.chan_handle = 73;
+    ch.tsg_handle = 72;
+    ch.num_siblings = 1;
+    ch.siblings[0].chan_handle = 74;
+    ch.siblings[0].sem_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    ch.userd_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    assert_eq!(crate::host::pool_balance(), initial + 3);
+    unsafe { hw.destroy_channel(None, &mut bar, 0, 12) };
+    let ch = &hw.channels[0];
+    assert!(ch.in_use && !ch.ready);
+    assert_eq!(ch.siblings[0].chan_handle, 74);
+    assert!(ch.siblings[0].sem_dma.is_some() && ch.userd_dma.is_some());
+    assert!(hw.vaspaces[0].in_use);
+    assert_eq!(crate::host::pool_balance(), initial + 3);
+    // Discard this artificial tree only at fixture shutdown.
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    assert_eq!(crate::host::pool_balance(), initial);
+}
+
+#[test]
+fn delegated_release_rejects_ambiguous_replies_and_preserves_parents() {
+    use ReleaseCase::*;
+    for case in [Stop, Copy, Channel, Group, NoSession, WrongClient, Clean] {
+        let before = crate::host::pool_balance();
+        copy_attempt(0, 0x400d0007, false, 0, true, Some(case), false);
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+// Start from the real allocation path with two member channels. No
+// successful scheduling or simulated hardware retirement is required.
+// This is the port's delegated transport, distinct from local RM.
+fn gr_release(
+    hw: &mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    group: u32,
+    first: u32,
+    fail: usize,
+) {
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
+    let a = group + 1;
+    let b = group + 7;
+    let c = group + 9;
+    // Siblings are stored by engine slot, 2 before 31. The STOPs
+    // precede eviction, channel children, channel and group release.
+    let mut script = std::vec::Vec::new();
+    for channel in [c, b, a] {
+        let mut buf = [0; 64];
+        let n = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0)
+            .encode(&[0], &mut buf)
+            .unwrap();
+        script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    }
+    let eviction = [1u32, 123, 0, 123, a].map(u32::to_le_bytes);
+    let mut buf = [0; 64];
+    let n = RmControlHeader::request(123, 999, 0x2080012c, 20, 0)
+        .encode(eviction.as_flattened(), &mut buf)
+        .unwrap();
+    script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    for (parent, object) in [
+        (a, a + 5),
+        (a, a + 4),
+        (a, a + 2),
+        (a, a + 3),
+        (a, a + 1),
+        (group, a),
+        (c, c + 1),
+        (group, c),
+        (b, b + 1),
+        (group, b),
+        (234, group),
+    ] {
+        let n = FreePayload {
+            client: 123,
+            parent,
+            object,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        script.push((func::FREE, buf[..n].to_vec()));
+    }
+    assert_eq!(script.len(), 15);
+    let expected = (fail + 1).min(script.len());
+    let limit = first + expected as u32;
+    for (i, (func, payload)) in script.iter().take(expected).enumerate() {
+        let seq = first + i as u32;
+        let mut rpc = RpcHeader::request(*func, payload.len() as u32, seq, 0);
+        rpc.rpc_result = if i == fail { 0x56 } else { 0 };
+        pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, payload, false, None).unwrap();
+    }
+    let before = crate::host::pool_balance();
+    let s = unsafe { &mut *f.session };
+    crate::host::script_reply_tail(Some(limit));
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    crate::host::script_reply_tail(None);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit, "release {fail}");
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), limit);
+    let bytes = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for (i, (func, body)) in script.iter().take(expected).enumerate() {
+        let seq = first + i as u32;
+        let off = s.queues.cmdq_entry(seq) as usize;
+        let (_, rpc, payload) =
+            unpack_message_620(&bytes[off..off + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((rpc.sequence, rpc.function), (seq, *func), "index {i}");
+        assert_eq!(payload, body, "index {i}");
+    }
+    let held = fail < script.len();
+    assert_eq!(hw.channels[0].in_use, held);
+    assert_eq!(hw.channels[0].userd_dma.is_some(), held);
+    assert!(hw.find_channel(11).is_none());
+    assert!(hw.vaspaces[0].in_use);
+    if held {
+        assert_eq!(crate::host::pool_balance(), before);
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+#[test]
+fn grouped_release_checks_every_member_control_and_free_reply() {
+    let before = crate::host::pool_balance();
+    for fail in 0..=15 {
+        gr_token_failure(3, Some(fail));
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+#[test]
+fn directory_refuses_foreign_rm_owner() {
+    copy_attempt(
+        0,
+        0x400d0007,
+        true,
+        0,
+        true,
+        Some(ReleaseCase::Clean),
+        false,
+    );
+}
+
+#[test]
+fn lost_directory_reply_does_not_allow_a_duplicate_free() {
+    use crate::hw_exec::HwExecManager;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    let before = crate::host::pool_balance();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    let hw = unsafe { &mut *manager };
+    hw.vaspaces[0].in_use = true;
+    hw.vaspaces[0].record_directory(123, 234, 345);
+    hw.vaspaces[0].kmd_pd0_dma =
+        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    // The command is published, but there is no reply.
+    for _ in 0..2 {
+        hw.reclaim_directory(0, 0, Some(s), &mut f.bar);
+        assert!(hw.vaspaces[0].in_use);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 1);
+        assert_eq!(crate::host::pool_balance(), before + 2);
+    }
+    assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 1);
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+// Use the adapter-wide path without a prior DestroyContext. Reject
+// directory release once. Only its owner may be retried after rejection.
+fn stop_adapter(
+    manager: *mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    first: u32,
+    group: u32,
+    mdl: bool,
+) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
+    let channel = group + 1;
+    let mut script = std::vec::Vec::new();
+    let mut buf = [0; 64];
+    let n = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0)
+        .encode(&[0], &mut buf)
+        .unwrap();
+    script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    for (parent, object) in [
+        (channel, channel + 1),
+        (group, channel),
+        (234, group),
+        (234, 345),
+        (234, 345),
+    ] {
+        let n = FreePayload {
+            client: 123,
+            parent,
+            object,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        script.push((func::FREE, buf[..n].to_vec()));
+    }
+    for (i, (function, body)) in script.iter().enumerate() {
+        let slot = first + i as u32;
+        let mut rpc = RpcHeader::request(*function, body.len() as u32, slot, 0);
+        rpc.rpc_result = if i == 4 { 0x56 } else { 0 };
+        pack_message_620(f.page(slot), NVDM_TYPE_RM_RPC, &rpc, body, false, None).unwrap();
+    }
+    let s = unsafe { &mut *f.session };
+    for (count, freed) in [(5, false), (6, true)] {
+        crate::host::script_reply_tail(Some(first + count));
+        let result = unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) };
+        crate::host::script_reply_tail(None);
+        assert_eq!(result, freed);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + count);
+        assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), first + count);
+        check_provider(mdl, freed);
+        if !freed {
+            let held = unsafe { &*manager };
+            assert!(!held.channels[0].in_use);
+            assert!(held.vaspaces[0].in_use);
+            check_queue_frames(held);
+        }
+    }
+    let bytes = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for (i, (func, body)) in script.iter().enumerate() {
+        let seq = first + i as u32;
+        let off = s.queues.cmdq_entry(seq) as usize;
+        let (_, rpc, payload) =
+            unpack_message_620(&bytes[off..off + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((rpc.sequence, rpc.function), (seq, *func));
+        assert_eq!(payload, body);
+    }
+}
+
+#[test]
+fn adapter_stop_retries_only_rejected_directory_after_service_release() {
+    let before = crate::host::pool_balance();
+    for mdl in [false, true] {
+        copy_attempt(
+            0,
+            0x400d0007,
+            true,
+            0,
+            true,
+            Some(ReleaseCase::Adapter),
+            mdl,
+        );
+        assert_eq!(crate::host::pool_balance(), before);
     }
 }

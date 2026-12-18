@@ -5753,3 +5753,11 @@ mod primary;
 
 #[path = "startup.rs"]
 mod startup;
+
+// 14187E97C..E9AC diagnoses an absent context without dispatching it.
+#[test]
+fn destroy_context_without_a_handle_is_a_noop() {
+    let before = crate::host::pool_balance();
+    assert_eq!(unsafe { dxgk_ddi_destroy_context(null_mut()) }, 0);
+    assert_eq!(crate::host::pool_balance(), before);
+}

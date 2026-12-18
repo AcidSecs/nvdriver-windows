@@ -345,3 +345,60 @@ fn startup_transaction_distinguishes_setup_failure_from_worker_readiness() {
         assert_eq!(pool_balance(), initial);
     });
 }
+
+#[test]
+fn stop_preserves_the_adapter_when_a_directory_cannot_be_released() {
+    with_adapter(|ctx| {
+        let initial = pool_balance();
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        ctx.hw_exec = manager;
+        unsafe {
+            (*manager).vaspaces[0].in_use = true;
+            (*manager).vaspaces[0].gsp_vaspace_handle = 345;
+            (*manager).vaspaces[0].kmd_pd0_dma =
+                crate::dma::DmaAllocation::alloc_coherent(4096, u64::MAX);
+        }
+        assert_eq!(pool_balance(), initial + 2);
+        let result = unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) };
+        assert_eq!(pool_balance(), initial + 2, "Stop released a live VA");
+        assert_eq!(ctx.hw_exec, manager);
+        assert!(result < 0 && !ctx.access.bound());
+        assert_eq!(begin(ctx), Err(NtStatus::INSUFFICIENT_RESOURCES.raw()));
+        // Remove the mock RM reference. No GPU uses these host allocations.
+        unsafe {
+            (*manager).vaspaces[0].gsp_vaspace_handle = 0;
+        }
+        assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+        assert!(ctx.hw_exec.is_null());
+        assert_eq!(pool_balance(), initial);
+    });
+}
+
+#[test]
+fn completion_scan_requires_the_same_guard_as_withdrawal() {
+    with_adapter(|ctx| {
+        let initial = pool_balance();
+        let ptr = from_mut(ctx);
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        ctx.hw_exec = manager;
+        let value = 7u64;
+        let ch = unsafe { &(*manager).channels[0] };
+        ch.sem_cpu_va
+            .store((&raw const value) as u64, Ordering::Release);
+        ch.submitted_fence.store(7, Ordering::Release);
+        let guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        assert!(!unsafe { scan_channel_fences(ptr) });
+        assert_eq!(ch.notified_fence.load(Ordering::Acquire), 0);
+        drop(guard);
+        assert!(unsafe { scan_channel_fences(ptr) });
+        assert_eq!(ch.notified_fence.load(Ordering::Acquire), 7);
+        let guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        ch.sem_cpu_va.store(0, Ordering::Release);
+        drop(guard);
+        assert!(!unsafe { scan_channel_fences(ptr) });
+        assert_eq!(unsafe { dxgk_ddi_stop_device(ptr.cast()) }, 0);
+        assert_eq!(pool_balance(), initial);
+    });
+}

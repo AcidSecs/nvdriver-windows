@@ -804,13 +804,6 @@ impl HwChannel {
 // drops 2f8 then 308 (14198059f), then 120 and 124 (140e4b61b,
 // 140e4b77f) before tearing down the mapping. Our delegated backend
 // still needs its own STOP. Failure there cannot establish quiescence.
-#[repr(u8)]
-pub(super) enum Service {
-    Absent = 0,
-    Created { device: u32 } = 1,
-    Unresolved = 2,
-}
-
 impl HwChannel {
     // Only the creator may release a service. Record uncertain ownership
     // before the first transfer. No caller may retry a potentially accepted
@@ -823,7 +816,7 @@ impl HwChannel {
         bar: &mut MappedBar0,
     ) -> bool {
         use nv_win_abi::NvStatus;
-        let Service::Created { device } = self.service else {
+        let super::release::Owner::Registered { device } = self.owner else {
             return false;
         };
         let Some(g) = gsp.filter(|s| s.ready) else {
@@ -847,7 +840,7 @@ impl HwChannel {
         {
             return false;
         }
-        self.service = Service::Unresolved;
+        self.owner = super::release::Owner::Unresolved;
         g.drain_events_to_klog(bar);
         if !matches!(
             g.forward_rm_control_obj_live(
@@ -887,7 +880,7 @@ impl HwChannel {
             return false;
         }
         self.tsg_handle = 0;
-        self.service = Service::Absent;
+        self.owner = super::release::Owner::Empty;
         true
     }
 }

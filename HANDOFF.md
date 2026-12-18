@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 10:11 UTC • Channel and directory lifetime
+
+Parent b91f91aec297a9f2c189083320ba154310a1af4e. REA 734, 739 and 741–744. The worker now scans channel memory under the existing manager guard. Individual destruction withdraws admission, checks the allocating domain and guards each delegated STOP, eviction and child/parent release. An ambiguous channel keeps its backing. Adapter teardown reuses directory reclamation, retains the manager on failure and propagates failure on Stop. Null DestroyContext matches the observed stock no-op. No change to unproved physical control payloads. After seven red checks, 243 miniport tests passed on host and Windows, with all 6 validation gates, 238 core, 11 comparator and 952-byte largest frame.
+
+No custom activation. The last live stock capture is 586c on boot 20261217-224035, diagnostic software scheduling override still active. Next audit creation unwind across all owners, resolve lower physical STOP and GR eviction, observe format-3 flags and extend actual-worker comparison. Never treat a successful software release as a hardware confirmation. Restore the absent override and verify hardware scheduling before matched performance work.
+
+---
+
 ## 2026-12-18 09:58 UTC • Per-start execution and poller ownership
 
 Parent 1e2b61f9fe7fe119449d4fb1e2e2c9a83ca88ecf. REA 734–738 and the Windows x64 WDK. Start requires all five inputs, leaves a published adapter alone on a duplicate, restores a per-start execution manager and waits for the worker's own event. Stop and Remove preserve the waitable handle through join. Missing BAR0 cannot turn retained FSP DMA into device removal. Six red regressions, then 12/12 startup tests, 234 miniport, 238 core, 11 comparator, Windows validate_all 6/6, max stack 952. The host tests execute the Rust thread entry against a synthetic dispatcher. They do not establish hardware quiescence or a stock equivalent to the busy poller.

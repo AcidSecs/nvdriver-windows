@@ -9,6 +9,7 @@
 //! Allocated exclusively in NonPagedPool to maintain `largest_stack <= 1024` and `simd_instructions == 0`.
 
 pub mod primary;
+mod release;
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
 use crate::gsp_session::GspRuntimeSession;
 use crate::klog;
@@ -168,6 +169,9 @@ pub struct HwVaSpace {
     pub root_pd2_pa: u64,
     pub root_ap: Aperture,
     pub gsp_vaspace_handle: u32,
+    rm_client: u32,
+    rm_device: u32,
+    uncertain_release: bool,
     pub pd_bound: bool,
     pub pd4_dma: Option<DmaAllocation>,
     pub pd3_dma: Option<DmaAllocation>,
@@ -240,7 +244,7 @@ pub struct SiblingChannel {
 /// Per-WDDM-context live GSP-RM Blackwell hardware channel.
 pub struct HwChannel {
     primary: primary::Queue,
-    service: primary::Service,
+    owner: release::Owner,
     software_handle: u32,
     pub in_use: bool,
     pub ready: bool,
@@ -298,7 +302,6 @@ pub struct HwExecManager {
     gr_partners: GrPartners,
     pub next_rm_handle: u32,
     last_producer: [u64; GP_LANES],
-    pub poller_epoch: AtomicU64,
     pub gr_global: GrGlobalCtx,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
     pub channels: [HwChannel; MAX_HW_CHANNELS],
@@ -502,7 +505,7 @@ impl HwExecManager {
         let va = &mut self.vaspaces[idx];
         va.root_pd2_pa = root_pd2_pa;
         va.root_ap = Aperture::SystemCoherent;
-        va.gsp_vaspace_handle = 0;
+        va.record_directory(0, 0, 0);
         va.pd_bound = false;
         va.pd4_dma = Some(pd4);
         va.pd3_dma = Some(pd3);
@@ -1512,20 +1515,8 @@ impl HwExecManager {
         if retained & (1u64 << slot) != 0 {
             return;
         }
-        if va.gsp_vaspace_handle != 0 {
-            let Some(g) = gsp.filter(|s| s.ready) else {
-                return;
-            };
-            let result = g.forward_rm_free_live(
-                bar0,
-                g.static_info.internal_client,
-                g.static_info.internal_device,
-                va.gsp_vaspace_handle,
-            );
-            if !matches!(result, Ok(NvStatus::OK)) {
-                return;
-            }
-            va.gsp_vaspace_handle = 0;
+        if !va.release_directory(gsp, bar0) {
+            return;
         }
         va.pd_bound = false;
         va.pd4_dma.take();
@@ -1560,6 +1551,15 @@ impl HwExecManager {
             self.reclaim_directory(v, retained, Some(gsp), bar0);
         }
         let idx = unsafe { self.get_or_create_vaspace(root_pd2_pa)? };
+        let va = &self.vaspaces[idx];
+        if va.gsp_vaspace_handle != 0
+            && !va.owned_by(
+                gsp.static_info.internal_client,
+                gsp.static_info.internal_device,
+            )
+        {
+            return None;
+        }
         let pde3 = encode_pde_v3(root_pd2_pa, root_ap, true).ok()?;
         let pd3 = self.vaspaces[idx].pd3_dma.as_mut()?;
         unsafe { ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3) };
@@ -1596,7 +1596,7 @@ impl HwExecManager {
                 root_pd2_pa >> 32,
             );
             if matches!(res, Ok(NvStatus::OK)) {
-                self.vaspaces[idx].gsp_vaspace_handle = va_h;
+                self.vaspaces[idx].record_directory(client, device, va_h);
             } else {
                 return None;
             }
@@ -1668,7 +1668,10 @@ impl HwExecManager {
         }
         let va = &self.vaspaces[va_idx];
         let va_h = va.gsp_vaspace_handle;
-        if va_h == 0 {
+        if !va.owned_by(
+            gsp.static_info.internal_client,
+            gsp.static_info.internal_device,
+        ) {
             return None;
         }
         let client = gsp.static_info.internal_client;
@@ -1934,10 +1937,13 @@ impl HwExecManager {
             && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         let ch = &mut self.channels[ch_idx];
         ch.in_use = true;
-        ch.service = if service.is_some() {
-            primary::Service::Created { device }
+        ch.owner = if service.is_some() {
+            release::Owner::Registered { device }
         } else {
-            primary::Service::Absent
+            release::Owner::Ordinary {
+                device,
+                subdevice: gsp.static_info.internal_subdevice,
+            }
         };
         ch.ready = enabled && service.is_none();
         let work_submit_token = primary_token.unwrap_or(0);
@@ -2464,7 +2470,11 @@ impl HwExecManager {
         }
     }
 
-    /// Destroys a single channel (frees GSP objects and DMA) when a WDDM context is destroyed.
+    /// Withdraw a channel, then release children before their dependent DMA.
+    ///
+    /// # Safety
+    /// Hold the same owner guard as the completion scan, or have exclusive
+    /// access after joining the worker. No CPU reader may retain an address.
     #[inline(never)]
     pub unsafe fn destroy_channel(
         &mut self,
@@ -2492,160 +2502,15 @@ impl HwExecManager {
                     sib.sem_cpu_va.store(0, Ordering::Release);
                     sib.submitted_fence.store(0, Ordering::Release);
                 }
-                let ep = self.poller_epoch.load(Ordering::Acquire);
-                let wait_dl = now_us().saturating_add(100_000);
-                while self.poller_epoch.load(Ordering::Acquire).wrapping_sub(ep) < 2
-                    && now_us() < wait_dl
-                {
-                    sleep_100us();
-                }
-                if !matches!(self.channels[i].service, primary::Service::Absent) {
-                    let vi = self.channels[i].vaspace_idx;
-                    if !self.channels[i].release_service(
-                        &mut self.vaspaces[vi],
-                        gsp.as_deref_mut(),
-                        bar0,
-                    ) {
-                        return;
-                    }
-                } else if let Some(g) = gsp.as_deref_mut() {
-                    if g.ready {
-                        g.drain_events_to_klog(bar0);
-                        let client = g.static_info.internal_client;
-                        let device = g.static_info.internal_device;
-                        let subdev = g.static_info.internal_subdevice;
-                        // 1. Preempt/idle/unbind sibling channels + primary channel cleanly!
-                        for s in 0..GR0_SIBLING_COUNT {
-                            let sh = self.channels[i].siblings[s].chan_handle;
-                            if sh != 0 {
-                                self.rpc_buf[0] = 0;
-                                let _ = g.forward_rm_control_obj_live(
-                                    bar0,
-                                    client,
-                                    sh,
-                                    CTRL_CHAN_STOP_CHANNEL,
-                                    &mut self.rpc_buf[..1],
-                                );
-                            }
-                        }
-                        if self.channels[i].chan_handle != 0 {
-                            self.rpc_buf[0] = 0; // bImmediate = 0
-                            let _ = g.forward_rm_control_obj_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                CTRL_CHAN_STOP_CHANNEL,
-                                &mut self.rpc_buf[..1],
-                            );
-                        }
-                        // 2. Evict GR0 context buffers from FECS before freeing main_ctx_dma!
-                        if (self.channels[i].node_ordinal == 0
-                            || self.channels[i].node_ordinal == 3
-                            || self.channels[i].node_ordinal == 4)
-                            && self.channels[i].chan_handle != 0
-                        {
-                            zero_slice(&mut self.rpc_buf[..0x14]);
-                            self.rpc_buf[0x00..0x04].copy_from_slice(&ENGINE_GR0.to_le_bytes());
-                            self.rpc_buf[0x04..0x08].copy_from_slice(&client.to_le_bytes());
-                            self.rpc_buf[0x0c..0x10].copy_from_slice(&client.to_le_bytes());
-                            self.rpc_buf[0x10..0x14]
-                                .copy_from_slice(&self.channels[i].chan_handle.to_le_bytes());
-                            let _ = g.forward_rm_control_obj_live(
-                                bar0,
-                                client,
-                                subdev,
-                                CTRL_GPU_EVICT_CTX,
-                                &mut self.rpc_buf[..0x14],
-                            );
-                        }
-                        if self.channels[i].compute_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].compute_handle,
-                            );
-                        }
-                        if self.channels[i].gr3d_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].gr3d_handle,
-                            );
-                        }
-                        if self.channels[i].i2m_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].i2m_handle,
-                            );
-                        }
-                        if self.channels[i].twod_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].twod_handle,
-                            );
-                        }
-                        if self.channels[i].copy_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].copy_handle,
-                            );
-                        }
-                        if self.channels[i].chan_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].tsg_handle,
-                                self.channels[i].chan_handle,
-                            );
-                        }
-                        for s in 0..GR0_SIBLING_COUNT {
-                            let sh = self.channels[i].siblings[s].chan_handle;
-                            if sh != 0 {
-                                let c = self.channels[i].siblings[s].compute_handle;
-                                let g3 = self.channels[i].siblings[s].gr3d_handle;
-                                let g2 = self.channels[i].siblings[s].twod_handle;
-                                let i2m = self.channels[i].siblings[s].i2m_handle;
-                                let grce = self.channels[i].siblings[s].grce_handle;
-                                if c != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, c);
-                                }
-                                if g3 != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, g3);
-                                }
-                                if g2 != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, g2);
-                                }
-                                if i2m != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, i2m);
-                                }
-                                if grce != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, grce);
-                                }
-                                let _ = g.forward_rm_free_live(
-                                    bar0,
-                                    client,
-                                    self.channels[i].tsg_handle,
-                                    sh,
-                                );
-                            }
-                        }
-                        if self.channels[i].tsg_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                device,
-                                self.channels[i].tsg_handle,
-                            );
-                        }
-                    }
+                // 140E007D5 withdraws the owner under synchronization.
+                // The poller cannot outlive the guard. A failed RM release
+                // retains all dependent DMA and the directory association.
+                let vi = self.channels[i].vaspace_idx;
+                let Some(va) = self.vaspaces.get_mut(vi) else {
+                    return;
+                };
+                if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0) {
+                    return;
                 }
                 self.channels[i].instance_dma.take();
                 self.channels[i].userd_dma.take();
@@ -3223,54 +3088,39 @@ impl HwExecManager {
     /// PASSIVE_LEVEL only. The manager must be exclusive, with all
     /// asynchronous access stopped and dxgkrnl callbacks still live.
     #[inline(never)]
+    #[must_use]
     pub unsafe fn teardown_and_free(
         ptr: *mut Self,
         mut gsp: Option<&mut GspRuntimeSession>,
         bar0: &mut MappedBar0,
-    ) {
+    ) -> bool {
         if ptr.is_null() {
-            return;
+            return true;
         }
-        {
-            let mgr = unsafe { &mut *ptr };
-            for i in 0..MAX_HW_CHANNELS {
-                if mgr.channels[i].in_use {
-                    let h = mgr.channels[i].context_handle;
-                    unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, u64::MAX, h) };
-                }
+        let mgr = unsafe { &mut *ptr };
+        for i in 0..MAX_HW_CHANNELS {
+            if mgr.channels[i].in_use {
+                let h = mgr.channels[i].context_handle;
+                unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, u64::MAX, h) };
             }
-            for i in 0..MAX_HW_VASPACES {
-                if mgr.vaspaces[i].in_use {
-                    if let Some(g) = gsp.as_deref_mut() {
-                        if g.ready && mgr.vaspaces[i].gsp_vaspace_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                g.static_info.internal_client,
-                                g.static_info.internal_device,
-                                mgr.vaspaces[i].gsp_vaspace_handle,
-                            );
-                        }
-                    }
-                    mgr.vaspaces[i].pd4_dma.take();
-                    mgr.vaspaces[i].pd3_dma.take();
-                    mgr.vaspaces[i].kmd_pd1_dma.take();
-                    mgr.vaspaces[i].kmd_pd0_dma.take();
-                    mgr.vaspaces[i].kmd_pt_dma.take();
-                    for pt in &mut mgr.vaspaces[i].kmd_gr_pts {
-                        pt.take();
-                    }
-                    mgr.vaspaces[i].paging = primary::Source::Absent;
-                    mgr.vaspaces[i].in_use = false;
-                }
-                // Includes retired owners whose VA slot was already detached.
-                mgr.vaspaces[i].paging_backing = primary::Backing::Empty;
-            }
-            for b in &mut mgr.gr_global.bufs {
-                b.take();
-            }
-            mgr.gr_global.queried = false;
-            mgr.gr_global.initialized = 0;
         }
-        unsafe { ExFreePoolWithTag(ptr.cast(), NVWIN_POOL_TAG) };
+        // Forced software retirement (1418B23D6) does not establish
+        // that the last hardware user has gone. Preserve the tree.
+        if mgr.channels.iter().any(|ch| ch.in_use) {
+            return false;
+        }
+        for i in 0..MAX_HW_VASPACES {
+            mgr.reclaim_directory(i, 0, gsp.as_deref_mut(), bar0);
+        }
+        if mgr.vaspaces.iter().any(|va| va.in_use) {
+            return false;
+        }
+        // Includes detached ADL/MDL owners and adapter-wide GR storage.
+        // Their destructors run at PASSIVE_LEVEL, outside the GSP lock.
+        unsafe {
+            ptr::drop_in_place(ptr);
+            ExFreePoolWithTag(ptr.cast(), NVWIN_POOL_TAG);
+        }
+        true
     }
 }

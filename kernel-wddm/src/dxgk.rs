@@ -2506,7 +2506,10 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
         } else {
             Some(unsafe { &mut *ctx.gsp_session })
         };
-        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+        if !unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) } {
+            klog::record(b"StopHeld", 0, 0, 0, 0);
+            return NtStatus::UNSUCCESSFUL.raw();
+        }
         ctx.hw_exec = core::ptr::null_mut();
     }
     if !ctx.gsp_session.is_null() {
@@ -4215,170 +4218,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
             continue;
         }
+        let mut any_pending = unsafe { scan_channel_fences(ptr) };
         let ctx = unsafe { &mut *ptr };
-        let mut any_pending = false;
-        if !ctx.hw_exec.is_null() {
-            let hw = unsafe { &*ctx.hw_exec };
-            hw.poller_epoch.fetch_add(1, Ordering::AcqRel);
-            let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-            for ch in hw.channels.iter() {
-                let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
-                if sem_va == 0 {
-                    continue;
-                }
-                let sub = ch.submitted_fence.load(Ordering::Acquire);
-                let not = ch.notified_fence.load(Ordering::Acquire);
-                if sub != not && sub.wrapping_sub(not) < 0x8000_0000 {
-                    any_pending = true;
-                    let cur = unsafe { core::ptr::read_volatile(sem_va as *const u64) } as u32;
-                    let mut done = if cur.wrapping_sub(sub) < 0x8000_0000 {
-                        sub
-                    } else {
-                        cur
-                    };
-                    // Compute the true TSG-wide completed fence: if any sibling is still behind its
-                    // own latest `target_s`, cap `done` at `min(done, cs)` instead of blocking ALL
-                    // completion notifications until the entire pipeline drains (which otherwise
-                    // starves VidSch under continuous D3D12 pipelining and causes false TDRs!).
-                    let mut s = 0usize;
-                    while s < ch.siblings.len() {
-                        let target_s = ch.siblings[s].submitted_fence.load(Ordering::Acquire);
-                        if target_s != 0 {
-                            let sv = ch.siblings[s].sem_cpu_va.load(Ordering::Acquire);
-                            if sv == 0 {
-                                // No observation is available for this live
-                                // sibling. Keep the last confirmed value.
-                                done = not;
-                                break;
-                            } else {
-                                let cs =
-                                    unsafe { core::ptr::read_volatile(sv as *const u64) } as u32;
-                                if cs.wrapping_sub(target_s) >= 0x8000_0000 {
-                                    // Sibling is still behind target_s: cap done at cs if cs < done.
-                                    if done.wrapping_sub(cs) < 0x8000_0000 {
-                                        done = cs;
-                                    }
-                                }
-                            }
-                        }
-                        s += 1;
-                    }
-                    if done != not && done.wrapping_sub(not) < 0x8000_0000 {
-                        if ch
-                            .notified_fence
-                            .compare_exchange(not, done, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            ch.pending_since_us.store(now_us, Ordering::Release);
-                            ch.hung_logged.store(0, Ordering::Release);
-                            if done == sub {
-                                ch.stall_fence.store(0, Ordering::Release);
-                            }
-                        }
-                    } else {
-                        let since = ch.pending_since_us.load(Ordering::Acquire);
-                        if now_us.saturating_sub(since) > 500_000
-                            && ch.hung_logged.swap(1, Ordering::AcqRel) == 0
-                        {
-                            klog::record(
-                                b"HwHung",
-                                u64::from(ch.node_ordinal),
-                                u64::from(sub),
-                                u64::from(cur),
-                                u64::from(ch.stall_fence.load(Ordering::Acquire)),
-                            );
-                            klog::record_u64x2(
-                                b"HwSgp",
-                                ch.stall_gp0.load(Ordering::Acquire),
-                                ch.stall_gp1.load(Ordering::Acquire),
-                            );
-                            klog::record_u64x2(
-                                b"HwHgp0",
-                                ch.last_gp0.load(Ordering::Acquire),
-                                ch.last_gp1.load(Ordering::Acquire),
-                            );
-                            klog::record_u64x2(
-                                b"HwHgp1",
-                                ch.last_gp2.load(Ordering::Acquire),
-                                ch.pb0_ring_base
-                                    | (u64::from(ch.stall_gp_count.load(Ordering::Acquire)) << 48),
-                            );
-                            let s0_sub = ch.siblings[0].submitted_fence.load(Ordering::Acquire);
-                            let s0_va = ch.siblings[0].sem_cpu_va.load(Ordering::Acquire);
-                            let s0_cur = if s0_va != 0 {
-                                (unsafe { core::ptr::read_volatile(s0_va as *const u64) }) as u32
-                            } else {
-                                0
-                            };
-                            let s1_sub = ch.siblings[1].submitted_fence.load(Ordering::Acquire);
-                            let s1_va = ch.siblings[1].sem_cpu_va.load(Ordering::Acquire);
-                            let s1_cur = if s1_va != 0 {
-                                (unsafe { core::ptr::read_volatile(s1_va as *const u64) }) as u32
-                            } else {
-                                0
-                            };
-                            klog::record(
-                                b"HwHsib",
-                                u64::from(s0_sub),
-                                u64::from(s0_cur),
-                                u64::from(s1_sub),
-                                u64::from(s1_cur),
-                            );
-                            if let Some(ref ud) = ch.userd_dma {
-                                let up = ud.as_ptr().cast::<u32>();
-                                let gget = unsafe { core::ptr::read_volatile(up.add(0x88 / 4)) };
-                                let gput = unsafe { core::ptr::read_volatile(up.add(0x8c / 4)) };
-                                let pget = unsafe { core::ptr::read_volatile(up.add(0x44 / 4)) };
-                                let pput = unsafe { core::ptr::read_volatile(up.add(0x40 / 4)) };
-                                klog::record(
-                                    b"HwUd",
-                                    u64::from(gget),
-                                    u64::from(gput),
-                                    u64::from(pget),
-                                    u64::from(pput),
-                                );
-                            }
-                            klog::record(
-                                b"HwGr",
-                                u64::from(ctx.bar0_map.read32(0x0040_0700)),
-                                u64::from(ctx.bar0_map.read32(0x0040_0108)),
-                                u64::from(ctx.bar0_map.read32(0x0040_0704)),
-                                u64::from(ctx.bar0_map.read32(0x0040_0708)),
-                            );
-                            for (oci, och) in hw.channels.iter().enumerate() {
-                                if och.in_use {
-                                    let osub = och.submitted_fence.load(Ordering::Acquire);
-                                    let onot = och.notified_fence.load(Ordering::Acquire);
-                                    if osub != onot {
-                                        klog::record(
-                                            b"HwCh",
-                                            (oci as u64) | (u64::from(och.node_ordinal) << 16),
-                                            u64::from(osub),
-                                            u64::from(onot),
-                                            u64::from(och.context_handle),
-                                        );
-                                    }
-                                }
-                            }
-                            klog::record(
-                                b"HwMmu",
-                                u64::from(ctx.bar0_map.read32(0x0010_0e04)),
-                                u64::from(ctx.bar0_map.read32(0x0010_0e24)),
-                                u64::from(ctx.bar0_map.read32(0x0010_0e28)),
-                                u64::from(ctx.bar0_map.read32(0x0010_0e2c)),
-                            );
-                            if !ctx.gsp_session.is_null() {
-                                if let Some(_gsp_guard) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
-                                    unsafe {
-                                        (*ctx.gsp_session).drain_async_events(&mut ctx.bar0_map)
-                                    };
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         any_pending |= unsafe { service_deferred_submissions(ctx) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
@@ -4405,6 +4246,179 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         }
     }
     unsafe { PsTerminateSystemThread(0) };
+}
+
+/// One read-side interval per pass. 140E00760 and 1418B2390
+/// serialize software withdrawal separately from a device release.
+/// Obtain the manager guard before loading any primary or sibling
+/// address. Never wait for the dispatcher or notify Windows under it.
+#[inline(never)]
+unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
+    let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) else {
+        return false;
+    };
+    let manager = unsafe { (*ptr).hw_exec };
+    let session = unsafe { (*ptr).gsp_session };
+    let bar = unsafe { &mut (*ptr).bar0_map };
+    let mut any_pending = false;
+    if !manager.is_null() {
+        let hw = unsafe { &*manager };
+        let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+        for ch in hw.channels.iter() {
+            let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
+            if sem_va == 0 {
+                continue;
+            }
+            let sub = ch.submitted_fence.load(Ordering::Acquire);
+            let not = ch.notified_fence.load(Ordering::Acquire);
+            if sub != not && sub.wrapping_sub(not) < 0x8000_0000 {
+                any_pending = true;
+                let cur = unsafe { core::ptr::read_volatile(sem_va as *const u64) } as u32;
+                let mut done = if cur.wrapping_sub(sub) < 0x8000_0000 {
+                    sub
+                } else {
+                    cur
+                };
+                // Compute the true TSG-wide completed fence: if any sibling is still behind its
+                // own latest `target_s`, cap `done` at `min(done, cs)` instead of blocking ALL
+                // completion notifications until the entire pipeline drains (which otherwise
+                // starves VidSch under continuous D3D12 pipelining and causes false TDRs!).
+                let mut s = 0usize;
+                while s < ch.siblings.len() {
+                    let target_s = ch.siblings[s].submitted_fence.load(Ordering::Acquire);
+                    if target_s != 0 {
+                        let sv = ch.siblings[s].sem_cpu_va.load(Ordering::Acquire);
+                        if sv == 0 {
+                            // No observation is available for this live
+                            // sibling. Keep the last confirmed value.
+                            done = not;
+                            break;
+                        } else {
+                            let cs = unsafe { core::ptr::read_volatile(sv as *const u64) } as u32;
+                            if cs.wrapping_sub(target_s) >= 0x8000_0000 {
+                                // Sibling is still behind target_s: cap done at cs if cs < done.
+                                if done.wrapping_sub(cs) < 0x8000_0000 {
+                                    done = cs;
+                                }
+                            }
+                        }
+                    }
+                    s += 1;
+                }
+                if done != not && done.wrapping_sub(not) < 0x8000_0000 {
+                    if ch
+                        .notified_fence
+                        .compare_exchange(not, done, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        ch.pending_since_us.store(now_us, Ordering::Release);
+                        ch.hung_logged.store(0, Ordering::Release);
+                        if done == sub {
+                            ch.stall_fence.store(0, Ordering::Release);
+                        }
+                    }
+                } else {
+                    let since = ch.pending_since_us.load(Ordering::Acquire);
+                    if now_us.saturating_sub(since) > 500_000
+                        && ch.hung_logged.swap(1, Ordering::AcqRel) == 0
+                    {
+                        klog::record(
+                            b"HwHung",
+                            u64::from(ch.node_ordinal),
+                            u64::from(sub),
+                            u64::from(cur),
+                            u64::from(ch.stall_fence.load(Ordering::Acquire)),
+                        );
+                        klog::record_u64x2(
+                            b"HwSgp",
+                            ch.stall_gp0.load(Ordering::Acquire),
+                            ch.stall_gp1.load(Ordering::Acquire),
+                        );
+                        klog::record_u64x2(
+                            b"HwHgp0",
+                            ch.last_gp0.load(Ordering::Acquire),
+                            ch.last_gp1.load(Ordering::Acquire),
+                        );
+                        klog::record_u64x2(
+                            b"HwHgp1",
+                            ch.last_gp2.load(Ordering::Acquire),
+                            ch.pb0_ring_base
+                                | (u64::from(ch.stall_gp_count.load(Ordering::Acquire)) << 48),
+                        );
+                        let s0_sub = ch.siblings[0].submitted_fence.load(Ordering::Acquire);
+                        let s0_va = ch.siblings[0].sem_cpu_va.load(Ordering::Acquire);
+                        let s0_cur = if s0_va != 0 {
+                            (unsafe { core::ptr::read_volatile(s0_va as *const u64) }) as u32
+                        } else {
+                            0
+                        };
+                        let s1_sub = ch.siblings[1].submitted_fence.load(Ordering::Acquire);
+                        let s1_va = ch.siblings[1].sem_cpu_va.load(Ordering::Acquire);
+                        let s1_cur = if s1_va != 0 {
+                            (unsafe { core::ptr::read_volatile(s1_va as *const u64) }) as u32
+                        } else {
+                            0
+                        };
+                        klog::record(
+                            b"HwHsib",
+                            u64::from(s0_sub),
+                            u64::from(s0_cur),
+                            u64::from(s1_sub),
+                            u64::from(s1_cur),
+                        );
+                        if let Some(ref ud) = ch.userd_dma {
+                            let up = ud.as_ptr().cast::<u32>();
+                            let gget = unsafe { core::ptr::read_volatile(up.add(0x88 / 4)) };
+                            let gput = unsafe { core::ptr::read_volatile(up.add(0x8c / 4)) };
+                            let pget = unsafe { core::ptr::read_volatile(up.add(0x44 / 4)) };
+                            let pput = unsafe { core::ptr::read_volatile(up.add(0x40 / 4)) };
+                            klog::record(
+                                b"HwUd",
+                                u64::from(gget),
+                                u64::from(gput),
+                                u64::from(pget),
+                                u64::from(pput),
+                            );
+                        }
+                        klog::record(
+                            b"HwGr",
+                            u64::from(bar.read32(0x0040_0700)),
+                            u64::from(bar.read32(0x0040_0108)),
+                            u64::from(bar.read32(0x0040_0704)),
+                            u64::from(bar.read32(0x0040_0708)),
+                        );
+                        for (oci, och) in hw.channels.iter().enumerate() {
+                            if och.in_use {
+                                let osub = och.submitted_fence.load(Ordering::Acquire);
+                                let onot = och.notified_fence.load(Ordering::Acquire);
+                                if osub != onot {
+                                    klog::record(
+                                        b"HwCh",
+                                        (oci as u64) | (u64::from(och.node_ordinal) << 16),
+                                        u64::from(osub),
+                                        u64::from(onot),
+                                        u64::from(och.context_handle),
+                                    );
+                                }
+                            }
+                        }
+                        klog::record(
+                            b"HwMmu",
+                            u64::from(bar.read32(0x0010_0e04)),
+                            u64::from(bar.read32(0x0010_0e24)),
+                            u64::from(bar.read32(0x0010_0e28)),
+                            u64::from(bar.read32(0x0010_0e2c)),
+                        );
+                        if !session.is_null() {
+                            unsafe { (*session).drain_async_events(bar) };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    any_pending
 }
 
 unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
@@ -4976,7 +4990,15 @@ unsafe extern "system" fn dxgk_ddi_create_context(
 
 unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatusRaw {
     if h_context.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        // 14187E97C..E9AC diagnoses the absent owner and skips dispatch.
+        klog::record(
+            b"NullCtx",
+            NtStatus::INVALID_PARAMETER.raw() as u32 as u64,
+            0,
+            0,
+            0,
+        );
+        return NtStatus::SUCCESS.raw();
     }
     let w = unsafe { &*h_context.cast::<WddmContextWrapper>() };
     paging_summary();
