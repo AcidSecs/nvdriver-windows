@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:28 UTC • stock recovery and scope of the next message comparison
+
+Validated main d3bc2952cdd417fbfae77b0838c66e7f41bfdb07. STOP all experiments with full BAR trapping. The 2472 to 621.01 transition succeeded at PnP level but adapter enumeration timed out (193/815, WinDbg dxgkrnl!DxgkEnumAdapters2Impl). The later guest emulation stop was at 621.01 RVA 89A3AF on BAR3+525C18. Guest REA confirms an aligned eight-byte structured output field in the 89A280 family followed by larger copies. It is unsuitable for register trapping. See W02 in parity.md. Stock workload was never started. Do not attribute this to the port's original 141/116 incidents.
+
+Failed VM could not resume. After managed termination and startup with the original definition, QMP confirmed x-no-mmap false. Guest boot 20261217-172405 has expected events 41/6008, stock nvlddmkm.sys SHA256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, no later dump and no compositor failure. MTT 1920×1080, audio off. Next, verify the six gates, image, inactive XML hash and idle desktop. Restart only Windows normally with stock unchanged. Require a clean boot and fresh health checks before read-only queue discovery and the bounded D3D12 readback comparison. Reject absent or ambiguous queues. Compare independently observed message groups only. No Steam workload on nvrdptest. No 2472 hot reload.
+
+---
+
 ## 2026-12-17 22:20 UTC • verified return to 621.01 for paired register comparison
 
 - Parent 824313f1a21049e8b9463a6d1ec788a477d27f3b. The recovered boot and two subsequent independent boots on 2472 completed CPU, firmware and real-channel checks. No new incident on boot 20261217-171407 with the temporary GPU-only VFIO override. Windows still runs 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. Historical 141/116 postmortem preserved. The hot installation *of 2472* must not be retried.
