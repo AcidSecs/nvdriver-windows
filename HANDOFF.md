@@ -4,6 +4,68 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Stock controls and delegated retirement
+
+Main b3cfe5131829f979e7efb4c6948462e45790ffac pushed and verified. The stock guest is healthy on 621.01 boot 20261218-131628 with the original scheduler default restored. Cyberpunk and Togges closed and settings were checked. Audiosrv remains stopped and disabled. Windows reports nvrdptest on the console and no active Steam user in Eric's session. Wobbly Life requires an interactive Steam session during the custom test. Never use a loading frame for the in-world test.
+
+The [scoreboard](perf/scoreboard.md) records new stock results. The four-panel README has three historical custom frames and one labeled stock Wobbly reference. There is no custom Wobbly result yet. Goose and Togges custom pacing remain unresolved. The 595 churn fixture verifies retention for 64 private slots, including failed and delayed directory release. The implementation still lacks proof of safe early reuse. See [S05/Y13](parity.md) for 754 and follow the root-pruning callbacks and physical release providers before changing that boundary. Continue to investigate 2472 before any custom transition. No new custom binary has been loaded.
+
+---
+
+## 2026-12-18 21:38:25 UTC • toggesStock594 close
+
+Togges D3D12 stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 MTT 1920×1080, boot 20261218-131628. Main b3cfe5131829f979e7efb4c6948462e45790ffac validation goal594 6/6. Audiosrv stopped/disabled. Use existing lab slot B, High and 100% scale, temporary Engine.ini disables frame limits. Restore and verify both hashes with lab_mtconfig -Tag toggesStock594 -Action restore after closing the game. Use guarded game input only, relative pointer restored to tablet 3. Verify the Walk scene on both sides of each set of three PresentMon windows. Limit game task to 540 seconds, each UI action to 90 seconds, measurement guard to 110 seconds. Stop if health checks fail.
+
+---
+
+## 2026-12-18 · Togges stock telemetry
+
+After timing on stock 621.01 boot 20261218-131628 at b3cfe5131829f979e7efb4c6948462e45790ffac (6/6), check the same game's process identity and loaded graphics runtime. Observe 9 NVIDIA telemetry and 4 Windows process GPU-counter samples outside timing, maximum 20 seconds per call. Confirm foreground Walk prompt and close the lab game. Verify the matching backup on restoring settings. MTT 1920×1080 and Audiosrv stopped and disabled throughout. Stop on any new alert.
+
+---
+
+## 2026-12-18 21:35:58 UTC • toggesStock594 aligned
+
+Togges D3D12 stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 MTT 1920×1080, boot 20261218-131628. Main b3cfe5131829f979e7efb4c6948462e45790ffac validation goal594 6/6. Audiosrv stopped/disabled. Use existing lab slot B, High and 100% scale, temporary Engine.ini disables frame limits. Restore and verify both hashes with lab_mtconfig -Tag toggesStock594 -Action restore after closing the game. Use guarded game input only, relative pointer restored to tablet 3. Verify the Walk scene on both sides of each set of three PresentMon windows. Limit game task to 540 seconds, each UI action to 90 seconds, measurement guard to 110 seconds. Stop if health checks fail.
+
+---
+
+## 2026-12-18 21:31:06 UTC • toggesStock594 open
+
+Togges D3D12 stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 MTT 1920×1080, boot 20261218-131628. Main b3cfe5131829f979e7efb4c6948462e45790ffac validation goal594 6/6. Audiosrv stopped/disabled. Use existing lab slot B, High and 100% scale, temporary Engine.ini disables frame limits. Restore and verify both hashes with lab_mtconfig -Tag toggesStock594 -Action restore after closing the game. Use guarded game input only, relative pointer restored to tablet 3. Verify the Walk scene on both sides of each set of three PresentMon windows. Limit game task to 540 seconds, each UI action to 90 seconds, measurement guard to 110 seconds. Stop if health checks fail.
+
+---
+
+## 2026-12-18 21:26:09 UTC • cpStock594r3
+
+Cyberpunk 2077 2.51 built-in benchmark on the stock VM, native report only. Main b3cfe5131829f979e7efb4c6948462e45790ffac, validation 6/6. Stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261218-131628 after restoring the original absent scheduler override. Dxdiag reports hardware scheduling enabled. MTT 1920×1080, unlocked, Audiosrv stopped/disabled. Verify High input 80C95F0D… before and after and compare report fields. Process limit 240 s. Stop on any failure, timeout or incident. Scored triplet excludes visual capture, telemetry and debugger.
+
+---
+
+## 2026-12-18 21:24:23 UTC • cpStock594r2
+
+Cyberpunk 2077 2.51 built-in benchmark on the stock VM, native report only. Main b3cfe5131829f979e7efb4c6948462e45790ffac, validation 6/6. Stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261218-131628 after restoring the original absent scheduler override. Dxdiag reports hardware scheduling enabled. MTT 1920×1080, unlocked, Audiosrv stopped/disabled. Verify High input 80C95F0D… before and after and compare report fields. Process limit 240 s. Stop on any failure, timeout or incident. Scored triplet excludes visual capture, telemetry and debugger.
+
+---
+
+## 2026-12-18 21:22:38 UTC • cpStock594r1
+
+Cyberpunk 2077 2.51 built-in benchmark on the stock VM, native report only. Main b3cfe5131829f979e7efb4c6948462e45790ffac, validation 6/6. Stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261218-131628 after restoring the original absent scheduler override. Dxdiag reports hardware scheduling enabled. MTT 1920×1080, unlocked, Audiosrv stopped/disabled. Verify High input 80C95F0D… before and after and compare report fields. Process limit 240 s. Stop on any failure, timeout or incident. Scored triplet excludes visual capture, telemetry and debugger.
+
+---
+
+## 2026-12-18 21:19:41 UTC • cpStock594world
+
+Cyberpunk 2077 2.51 built-in benchmark on the stock VM, separate visual check, unscored, PresentMon + NVIDIA telemetry. Main b3cfe5131829f979e7efb4c6948462e45790ffac, validation 6/6. Stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261218-131628 after restoring the original absent scheduler override. Dxdiag reports hardware scheduling enabled. MTT 1920×1080, unlocked, Audiosrv stopped/disabled. Verify High input 80C95F0D… before and after and compare report fields. Process limit 240 s. Stop on any failure, timeout or incident. Scored triplet excludes visual capture, telemetry and debugger.
+
+---
+
+## 2026-12-18 21:16:12 UTC • 594 RESTORE guest scheduling comparison
+
+Verified main b3cfe5131829f979e7efb4c6948462e45790ffac, Windows clean 6/6, 253 miniport tests. Stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 on boot 20261217-194038, no alerts. Temporary Windows VM HwSchMode setting 1 for a separate software scheduler reference, originally absent. RESTORE. Registration marker C:\Temp\lab_pair_sched_restore.json, restore by removing only this override with lab_schedpair -Restore and normal guest reboot. Test timeouts 120 seconds boot and 65 seconds dxdiag. Verify identity, MTT 1080p, audio stopped and disabled, no new alerts and effective scheduling. No custom install or performance comparison.
+
+---
+
 ## 2026-12-18 12:19 UTC • private DMA lifetime in shared directories
 
 Parent 0735504f1d44e835b69ef9c374e458a85881b34d. Windows resume593c passed 6/6 with 253 miniport tests, 239 core tests, 11 comparator tests, maximum stack frame 952 bytes and zero SIMD. Host tests passed. Only offline work. No device load or scheduler change.

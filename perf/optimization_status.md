@@ -150,3 +150,29 @@ On 621.01, build 26808143 reached a new local world in the signed-in Steam sessi
 | Sidewalk C | 167.794, 172.749, 160.808 | 167.794 | 116.970 | 7.117% | 2565 / 7001 | 17% | 108.34 |
 
 Each telemetry column reports the median of nine samples after the last timed window. No sampling during scoring. Exclude B by the 10% rule. The longest interval in A was 30.78 ms, with 0.13 ms in the Present API and 30.55 ms reported CPU busy. In C the longest interval was 13.73 ms. VSync and the original display settings were restored. No candidate ratio or optimization claim. A third Cyberpunk stock repeat was interrupted by a desktop session change and discarded.
+
+## 2026-12-18 · MTT stock controls after scheduler restoration
+
+Guest boot `20261218-131628`, 621.01 SYS SHA-256 `3f8d33495cabeb2fa11ebdcf0b12705e9ccfb4e53005324bcd86e9dea8ba2ab4`, hardware scheduling enabled, audio stopped and disabled, MTT 1920×1080. The [scoreboard](scoreboard.md) lists each repeat. Neither series included screen captures, sensor queries or a debugger in the timed windows. No fresh GPU alerts appeared.
+
+| Diagnostic sample | GPU utilization | Graphics MHz | Memory MHz | Board power |
+|---|---:|---:|---:|---:|
+| Cyberpunk, 21 samples in a separate 30 s PresentMon interval | 18% | 2167 | 7001 | 99.03 W |
+| Togges, nine samples after the timed windows | 63% | 2865 | 14001 | 335.18 W |
+
+Values are medians from NVIDIA telemetry. Cyberpunk's separate diagnostic saw 2,067 interval-zero presents on one chain. The three scored runs used native reports only. High preset and FSR 2 settings matched the saved settings hash before each run. The stock session renumbered a menu option on some exits. The input file was restored only on a known exact hash match.
+
+Togges ran with `-dx12`, High, 100% scale, VSync off, frame smoothing and fixed rate disabled, frame limit zero. The process loaded D3D12Core and the 621.01 graphics driver. Its 3D engine utilization ranged from 58.00% to 63.19% in four subsequent Windows samples. Median FPS from the slowest 1% of each window was 526.70. Original Engine.ini and GameUserSettings.ini hashes matched after closing.
+
+### Trace identifiers
+
+Each SHA-256 identifies the original frames CSV, in run order. These files remain in the lab.
+
+| Series | Run | SHA-256 |
+|---|---:|---|
+| cpStock594r | 1 | `859ed76a253f6d9e7cf295a486a02839441f4afd437344380533590200f143d1` |
+| cpStock594r | 2 | `1465803fb86043966149c66229b366ea82874b983c40b0813287cb582432f17a` |
+| cpStock594r | 3 | `4a31fe9ef00029c06ae538758c7bac6628801d1b81af308f75909901bf7d076c` |
+| toggesStock594-aligned- | 1 | `e3221e4694cddb7157bad5982a5ca78459043b6bc3df1e5275416ef7366ad254` |
+| toggesStock594-aligned- | 2 | `905f679bb65b48116f5aed99bb1224cb63fffb57c601781886d8c58363f49bdf` |
+| toggesStock594-aligned- | 3 | `9bb3cdfca1d37a122f0afd9d13f47953a628081686ca0006718252dab54ef032` |

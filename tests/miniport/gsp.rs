@@ -2475,7 +2475,6 @@ fn shared_directory_keeps_private_queue_backing_through_release() {
 #[test]
 fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
     use crate::hw_exec::HwExecManager;
-    use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RM_ALLOC_HEADER_BYTES};
 
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
@@ -2494,26 +2493,8 @@ fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
             va.record_directory(123, 234, 345 + vi as u32);
             va.kmd_pd0_dma = Some(private_pd0());
         }
-        let seq = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
-        let mut body = [0; RM_ALLOC_HEADER_BYTES];
-        RmAllocHeader {
-            client: 123,
-            parent: 234,
-            object: hw.next_rm_handle,
-            class: 0xa06c,
-            status: 0x56,
-            params_size: 0,
-        }
-        .encode(&[], &mut body)
-        .unwrap();
-        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
-        rpc.rpc_result = 0;
-        pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
-        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, seq + 1);
-        let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, vi, 0) };
-        assert!(result.is_none());
+        refuse_private_group(hw, &mut f, vi);
         assert!(hw.channels.iter().all(|ch| !ch.in_use));
-        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), seq + 1);
         let va = &hw.vaspaces[vi];
         for (table, width) in [(192, 64), (252, 32)] {
             let pt = va.kmd_gr_pts[table].as_ref().unwrap();
@@ -2544,6 +2525,97 @@ fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
             assert_eq!(crate::host::pool_balance(), empty + 7);
         }
     }
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+fn refuse_private_group(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture, vi: usize) {
+    use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RM_ALLOC_HEADER_BYTES};
+    let seq = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    // The mocked firmware has consumed every earlier command.
+    f.bar.write32(NV_PGSP_CMDQ_TAIL_0, seq);
+    let mut body = [0; RM_ALLOC_HEADER_BYTES];
+    RmAllocHeader {
+        client: 123,
+        parent: 234,
+        object: hw.next_rm_handle,
+        class: 0xa06c,
+        status: 0x56,
+        params_size: 0,
+    }
+    .encode(&[], &mut body)
+    .unwrap();
+    let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+    rpc.rpc_result = 0;
+    pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, seq + 1);
+    let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, vi, 0) };
+    assert!(result.is_none());
+
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), seq + 1);
+}
+
+// A published mapping outlives even an explicitly rejected group.
+// Exercise the last slot of the last leaf, a wrapped command queue,
+// and the no-space path while another context still owns the directory.
+#[test]
+fn private_directory_churn_with_a_peer_and_delayed_retirement() {
+    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS};
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    let before = crate::host::pool_balance();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let empty = crate::host::pool_balance();
+    let va = &mut hw.vaspaces[0];
+    va.in_use = true;
+    va.record_directory(123, 234, 345);
+    va.kmd_pd0_dma = Some(private_pd0());
+    let peer = MAX_HW_CHANNELS - 1;
+    hw.channels[peer].in_use = true;
+    hw.channels[peer].vaspace_idx = 0;
+    hw.channels[peer].context_handle = 12;
+    for count in 1..=peer {
+        refuse_private_group(hw, &mut f, 0);
+        assert_eq!(queue_pages(hw), count * 96);
+        assert!(hw.channels[peer].in_use);
+        assert!(hw.channels[..peer].iter().all(|c| !c.in_use));
+    }
+    for count in [peer, MAX_HW_CHANNELS] {
+        let held = crate::host::pool_balance();
+        let handle = hw.next_rm_handle;
+        let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+        f.bar.write32(NV_PGSP_CMDQ_TAIL_0, head);
+        let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, 0, 0) };
+        assert!(result.is_none());
+        if count == peer {
+            hw.reclaim_directory(0, 0, Some(unsafe { &mut *f.session }), &mut f.bar);
+            assert!(hw.channels[peer].in_use);
+        }
+        assert_eq!(queue_pages(hw), count * 96);
+        assert_eq!(crate::host::pool_balance(), held);
+        assert_eq!(hw.next_rm_handle, handle);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+        if count == peer {
+            hw.channels[peer].in_use = false;
+            refuse_private_group(hw, &mut f, 0);
+        }
+    }
+    // PD0, eight GP leaves, four fence leaves, three DMA allocations
+    // plus a reservation for each published slot.
+    assert_eq!(
+        crate::host::pool_balance(),
+        empty + 13 + 4 * MAX_HW_CHANNELS as isize
+    );
+    retire_private_directory(hw, &mut f, MAX_HW_CHANNELS * 96);
+    assert_eq!(crate::host::pool_balance(), empty);
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);

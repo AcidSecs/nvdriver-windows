@@ -83,24 +83,26 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 
 ### RTX 5090 gaming verification on MTT at 1920×1080
 
-Build 2471 completed three uncapped Cyberpunk 2077 2.51 High runs in the RTX 5090 Windows guest. All 58 comparable fields agreed with the December 16 stock series. See the [run averages and 1% lows](perf/scoreboard.md).
+The December 18 stock controls used the same RTX 5090, MTT desktop and game settings as the earlier custom builds. Each FPS figure is the median of three run averages. [Frame times, 1% lows and exclusions](perf/scoreboard.md) are recorded separately. A four-game score and a comparison against current main are still pending.
 
-| Workload | NVIDIA 621.01 median | nvdriver median (build) | Relative FPS |
-|---|---:|---:|---:|
-| Cyberpunk 2077 built-in benchmark | 70.50 | 20.45 (2471) | 0.290× |
-| Togges D3D12 tutorial | 791.11 | 60.12 (2471) | 0.076× |
-
-Build 2457 restored GPU memory clearing across partial paging submissions. Two separate visual checks showed normal lighting in the sampled scenes. This is a timing baseline. Pixel equivalence and a four-game score remain open. See the [WDDM audit](analysis/closed-driver-621/wddm-submission-audit.md) for the readback test, validation and remaining coverage.
-
-Togges measures application presents during three 15-second windows in one stationary tutorial scene. A repeat on build 2471 reached 59.93 FPS. Both series requested interval zero. The near-60 FPS behavior is under investigation. [Settings and 1% lows](perf/scoreboard.md) are recorded separately. Untitled Goose Game and Wobbly Life still need matched uncapped results on MTT. The older captures below include Heaven and use a different presentation path.
+| Workload | NVIDIA 621.01 FPS | nvdriver FPS (build) | Comparison |
+|---|---:|---:|---|
+| Cyberpunk 2077 2.51 High, built-in benchmark | 69.75 | 20.45 (2471) | 0.293× stock, 58 matched report fields |
+| Togges D3D12, Walk tutorial | 744.71 | 60.12 (2471) | Diagnostic. Both requested interval zero. The custom run clustered near 60 Hz. |
+| Untitled Goose Game, garden path | 59.99 default, 109.24 with VSync forced off | 20.00 (2458) | Both requested interval one. The overrides differ. |
+| Wobbly Life, sidewalk A | 161.42 | Pending | Stock only. The earlier custom capture stopped at loading. |
 
 #### In-world captures on MTT
 
-| Cyberpunk 2077 built-in scene · 2471 | Togges tutorial · 2471 | Untitled Goose Game · 2458 |
-|---|---|---|
-| [![Palm trees and towers in the Cyberpunk benchmark](assets/cyberpunk-2471.png)](assets/cyberpunk-2471.png) | [![Walk prompt over the first platform](assets/togges-2471.png)](assets/togges-2471.png) | [![Goose on the garden path](assets/goose-2458.png)](assets/goose-2458.png) |
+Open any image for the original 1920×1080 frame. The first three panels show nvdriver. **Wobbly Life is the stock reference.** These frames document rendered scenes. Identical visual quality across drivers remains unverified.
 
-Each image opens the original 1920×1080 frame. The Goose captures requested VSync and are excluded from the uncapped table. Wobbly Life has no verified in-world frame from the current MTT run.
+| Cyberpunk 2077 · nvdriver 2471 | Togges · nvdriver 2471 |
+|---|---|
+| [![Palm trees and towers in the built-in benchmark](assets/cyberpunk-2471.png)](assets/cyberpunk-2471.png) | [![Walk prompt on the first platform](assets/togges-2471.png)](assets/togges-2471.png) |
+| **Untitled Goose Game · nvdriver 2458** | **Wobbly Life · NVIDIA 621.01** |
+| [![Goose on the garden path](assets/goose-2458.png)](assets/goose-2458.png) | [![Sidewalk beside the white fence on stock NVIDIA](assets/wobbly-62101.png)](assets/wobbly-62101.png) |
+
+Build 2457 restored GPU memory clearing across partial paging submissions. Two visual checks showed normal lighting in the sampled scenes. See the [WDDM audit](analysis/closed-driver-621/wddm-submission-audit.md).
 
 #### Driver comparison
 
@@ -121,10 +123,7 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough, cross-adapter VirtIO GP
 | **3DMark Solar Bay** (Vulkan RT) | Vulkan 1.4 | **155–160 FPS** in GDDR7 VRAM (`3.21 FPS` pre-VRAM fix, `statusCode: SUCCESS`, 5,766–63,799 GPU submits) | 8.18–9.0 FPS (cross-adapter capped) | `NVGL` VRAM Segment 1 routing yields 50x speedup; cross-adapter Vulkan swapchain present WIP |
 | **Cyberpunk 2077** (REDengine 4) | D3D12 | Launch observed, no completed benchmark | No matched result | Later 2430 control recorded GPU stalls and engine reset |
 
-<p align="center">
-  <img src="assets/gaming_montage.png" width="100%" alt="4-panel live 3D montage on RTX 5090 running pure-Rust nvdriver_wddm.sys: Unigine Heaven 4.0, Togges, Wobbly Life, and Untitled Goose Game" />
-</p>
-<p align="center"><em>4-panel live screenshot montage captured directly on GeForce RTX 5090 running pure-Rust <code>nvdriver_wddm.sys</code>: Unigine Heaven 4.0 (Unigine D3D11), Togges (Unreal Engine 4 D3D11), Wobbly Life (Unity D3D11), and Untitled Goose Game (Unity D3D11).</em></p>
+The [historical VirtIO montage](assets/gaming_montage.png) includes menu and loading screens. It is excluded from the MTT gameplay evidence.
 
 ---
 

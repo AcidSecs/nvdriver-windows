@@ -2,6 +2,23 @@
 
 ## MTT Virtual Display Driver at 1920×1080
 
+### Stock refresh and four-game status, 2026-12-18
+
+The fresh controls used 621.01 on the same 5090 with Windows hardware scheduling enabled. Both passed the 10% spread test. Each row summarizes three measurements. The 1% low is derived from p99 frame time. The two 2471 rows reuse the December 17 reports below. Neither is a run on current main.
+
+| Workload and driver | Averages (FPS) | Median average | Median frame FPS | 1% low | Spread |
+|---|---|---:|---:|---:|---:|
+| Cyberpunk 621.01 | 69.611, 70.037, 69.750 | 69.750 | 70.274 | 57.438 | 0.61% |
+| Cyberpunk 2471 | 20.454, 20.598, 20.200 | 20.454 | 21.978 | 9.471 | 1.95% |
+| Togges 621.01 | 743.162, 752.192, 744.710 | 744.710 | 763.242 | 557.880 | 1.21% |
+| Togges 2471 | 59.86, 60.12, 60.13 | 60.123 | 60.457 | 54.566 | 0.45% |
+
+**Cyberpunk** reached 0.293× stock on 2471. All 58 comparable fields agreed. The game wrote 4,473, 4,499 and 4,481 stock frame intervals. We excluded a separate visual and telemetry run.
+
+**Togges** produced 33,615 interval-zero presents on a single DXGI swap chain. The longest interval was 3.09 ms. Matching Walk prompts bracketed the three windows. The near-refresh behavior on 2471 precludes a claim about uncapped throughput. Application presents can exceed the MTT display refresh rate.
+
+**Untitled Goose Game** requested interval one. Replaying the earlier traces gave 59.994 FPS stock by default, 109.235 after forcing VSync off, and 19.999 on 2458. The effective profiles differ. **Wobbly Life** has stock-only sidewalk medians of 161.416 and 167.794 FPS. The intervening 157.930 series exceeded 10% spread. See the [measurement log](optimization_status.md). There is no eligible four-game score.
+
 ### Cyberpunk 2077 2.51, 2026-12-17
 
 **Build 2471 reached 20.454 FPS** against the previous day's 70.499 FPS stock control. That is 0.290× stock on the same RTX 5090. The stock reference below is the 621.01 series from the next section. Each row summarizes three complete runs. We recovered the original frame logs for both earlier series by matching their saved summary hashes.
