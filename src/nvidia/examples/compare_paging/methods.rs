@@ -7,9 +7,11 @@ use nv_win_core::{
     paging::{
         builder::{Engine, Packet},
         fill::Format,
+        paired::{Bank, Mapping, Pair},
         table::{Flush, Physical, Root, Source, Tracking},
         Batches, Command, Identity, DMA_SIZE, PRIVATE_SIZE,
     },
+    scheduler::semaphore::Descriptor,
 };
 
 // The copy operation reads its source via the GPU address. Only the
@@ -38,16 +40,17 @@ const COPY: usize = 0;
 const CLEAR: usize = 1;
 const FLUSH: usize = 2;
 const FILL: usize = 3;
+const PAIRED: usize = 4;
 
 #[derive(Default, Debug)]
 pub struct Report {
-    // Table copy, table clear, invalidate, virtual fill. Width arrays
+    // Table copy, table clear, invalidate, virtual fill, paired sync. Width arrays
     // separately use the order 1, 2, 4, 8 bytes per element.
-    packets: [usize; 4],
+    packets: [usize; 5],
     words: usize,
     reconstructed_words: usize,
-    differing_words: [usize; 4],
-    position_masks: [u32; 4],
+    differing_words: [usize; 5],
+    position_masks: [u32; 5],
     unique_widths: [usize; 4],
     all_width_differences: [usize; 4],
     pub rejected: usize,
@@ -75,7 +78,7 @@ impl Report {
         self.inputs.failed()
             || self.rejected != 0
             || self.unresolved_fills != 0
-            || self.differing_words != [0; 4]
+            || self.differing_words != [0; 5]
     }
 
     fn compare(&mut self, kind: usize, inputs: usize, expected: &[u32], observed: &[u32]) {
@@ -139,7 +142,70 @@ impl Report {
         Some(())
     }
 
+    // Independently sampled channel, scheduler descriptor and private
+    // sequence. Never select the bank by the observed target address.
+    fn paired(&mut self, line: &str) -> Option<()> {
+        let mut fields = line.split_ascii_whitespace();
+        let mut next = || fields.next()?.parse::<u64>().ok();
+        macro_rules! value {
+            () => {
+                u32::try_from(next()?).ok()?
+            };
+        }
+        if value!() != 4 {
+            return None;
+        }
+        let mut channel = Tracking {
+            base: next()?,
+            rows: value!(),
+            next: value!(),
+        };
+        let generation = value!();
+        let extended = match value!() {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let mapping = Mapping {
+            base: next()?,
+            mapped_bytes: u64::from(value!()) * 4,
+            descriptor: Descriptor {
+                base_words: value!(),
+                count: value!(),
+                stride_bytes: value!(),
+            },
+            engines: value!(),
+            engine: value!(),
+        };
+        let bank = match value!() {
+            0 => Bank::Register,
+            1 => Bank::Release,
+            _ => return None,
+        };
+        let pair = Pair {
+            mapping,
+            bank,
+            sequence: value!(),
+            generation,
+            extended,
+        };
+        let mut expected = [0u32; 28];
+        let n = pair.encode(&mut channel, &mut expected).ok()?;
+        let mut observed = [0u32; 24];
+        for w in &mut observed[..n] {
+            *w = value!();
+        }
+        if fields.next().is_some() {
+            return None;
+        }
+        self.compare(PAIRED, 0, &expected[..n], &observed[..n]);
+        Some(())
+    }
+
     pub fn row(&mut self, line: &str) -> Option<()> {
+        if line.split_ascii_whitespace().next() == Some("4") {
+            return self.paired(line);
+        }
         if line.split_ascii_whitespace().next() == Some("3") {
             return self.request(line);
         }
@@ -295,6 +361,79 @@ mod tests {
             .join(" ");
         report.row(&row)?;
         Some(report)
+    }
+
+    #[test]
+    fn paired_methods_require_all_independent_fields_and_compare_every_word() {
+        let mut line: Vec<u64> = vec![
+            4,
+            0x8755_400000,
+            4,
+            35,
+            432,
+            1,
+            0x1234_567000,
+            16384,
+            592,
+            4,
+            32,
+            1,
+            0,
+            1,
+            9,
+            0x20038090,
+            0x87,
+            0x55400060,
+            35,
+            0x200180c0,
+            12,
+            0x20058017,
+            0x55400060,
+            0x87,
+            35,
+            0,
+            0,
+            0x20050017,
+            0x34567980,
+            0x12,
+            9,
+            0,
+            0x100001,
+            0x20050017,
+            0x345679a0,
+            0x12,
+            10,
+            0,
+            0x1000,
+        ];
+        let run = |a: &[u64]| {
+            let mut r = Report::default();
+            r.row(&a.iter().map(u64::to_string).collect::<Vec<_>>().join(" "))?;
+            Some(r)
+        };
+        let r = run(&line).unwrap();
+        assert_eq!(
+            (r.packets[PAIRED], r.words, r.reconstructed_words),
+            (1, 24, 0)
+        );
+        assert!(!r.failed());
+        for n in 0..line.len() {
+            assert!(run(&line[..n]).is_none());
+        }
+        for i in 0..24 {
+            line[i + 15] ^= 1;
+            let r = run(&line).unwrap();
+            assert!(r.failed());
+            assert_eq!(r.position_masks[PAIRED], 1 << i);
+            line[i + 15] ^= 1;
+        }
+        line[13] = 0;
+        assert_eq!(
+            run(&line).unwrap().position_masks[PAIRED],
+            (1 << 13) | (1 << 19)
+        );
+        line[13] = 2;
+        assert!(run(&line).is_none());
     }
 
     #[test]

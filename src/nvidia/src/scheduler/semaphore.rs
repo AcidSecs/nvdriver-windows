@@ -56,6 +56,31 @@ impl Descriptor {
             .wrapping_add(rank.wrapping_mul(self.stride_bytes >> 2))
     }
 
+    /// 140df9050 and 140dfba30, extended descriptor +5a8h. Reject
+    /// malformed dimensions before flattening. A stride of 32 bytes
+    /// and four rows per engine come from the extended layout.
+    pub(crate) fn paging_offsets(
+        self,
+        engines: u32,
+        engine: u32,
+        second: bool,
+        mapped_bytes: u64,
+    ) -> Option<[u64; 2]> {
+        if engine >= engines
+            || engines.checked_mul(4)? != self.count
+            || self.stride_bytes != 32
+            || self.end_words() > u64::from(u32::MAX / 4)
+            || self.end_words() * 4 > mapped_bytes
+        {
+            return None;
+        }
+        let first = 2 * (u32::from(second) * engines + engine);
+        Some([
+            self.byte_offset(first, mapped_bytes)?,
+            self.byte_offset(first + 1, mapped_bytes)?,
+        ])
+    }
+
     fn byte_offset(self, rank: u32, mapped_bytes: u64) -> Option<u64> {
         if rank >= self.count {
             return None;

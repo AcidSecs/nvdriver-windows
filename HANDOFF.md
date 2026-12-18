@@ -4,6 +4,36 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 03:58 UTC • Software stock reference, primary paired synchronization
+
+479213c predecessor. 573 primary message generator and consumed-marker projection. First Windows validation 6/6, 204 release miniport and ten replay tests, largest frame 952. Differential for release-allocation state 4 matched 3,200 PE cases with synthetic inputs. See parity.md 570..573 and REA 665..667. Software scheduler 621.01 boot 20261217-224035, HwSchMode temporarily set to 1. Restore original absent override after the software diagnostics and verify dxdiag Enabled True before any benchmark. No custom installation. The 2472 timeout remains open. Keep Audiosrv disabled. Next run direct/copy active and idle controls with both primary and secondary observations. Verify counter changes independently, private state, service tokens, engine, membership and ring ownership before integrating KMD. No isolated waits without the cooperating queue.
+
+---
+
+## 2026-12-18 03:49:39 UTC • VFIO stock metadata, semaphore and token diagnostic 572a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 479213c0375939a3cd23c36b562785dd588fbc30 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:44:33 UTC • VFIO stock 96-byte and admission diagnostic 571a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 479213c0375939a3cd23c36b562785dd588fbc30 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:41:50 UTC • VFIO stock software scheduler comparison 570a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 479213c0375939a3cd23c36b562785dd588fbc30 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:40:18 UTC • 570 SET guest scheduling comparison
+
+Verified main 479213c0375939a3cd23c36b562785dd588fbc30, Windows clean 6/6, 204 miniport tests. Stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 on boot 20261217-173008, no alerts. Temporary Windows VM HwSchMode setting 1 for a separate software scheduler reference, originally absent. SET. Registration marker C:\Temp\lab_pair_sched_restore.json, restore by removing only this override with lab_schedpair -Restore and normal guest reboot. Test timeouts 120 seconds boot and 65 seconds dxdiag. Verify identity, MTT 1080p, audio stopped and disabled, no new alerts and effective scheduling. No custom install or performance comparison.
+
+---
+
 ## 2026-12-18 03:38 UTC • C09b queued process invalidate, offline
 
 Base b83e45daeceae21b506a8f7526a3235f564838b9. The GB202 miniport now uses the installed external PD4 and its own CE aperture after verifying RAMIN, separately selecting the registered target and system channel. The 88-byte method stays in order through submission. Two independently varied factory comparisons of 1,920 synthetic sequences each matched 621.01, including all short returns and DMA bytes. Separate zero destination negative controls are logged in parity.md. Host and Windows release callbacks 204 each, validation 6/6, largest frame 952 bytes.

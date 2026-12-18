@@ -5,7 +5,7 @@
 mod methods;
 use nv_win_core::{
     channels::GpEntry,
-    paging::{absolute_range, DESCRIPTORS},
+    paging::{absolute_range, paired, DESCRIPTORS},
     scheduler::{
         copy::{Channel, Dispatch, Engine, Work},
         ring::{Controller, Event, Get, Ring},
@@ -39,6 +39,7 @@ struct Summary {
     compared: usize,
     skipped: usize,
     descriptors: usize,
+    consumed_markers: usize,
     methods: usize,
     groups_differ: usize,
     gp_differences: usize,
@@ -117,14 +118,25 @@ fn compare(line: &str, total: &mut Summary) -> Option<()> {
     {
         return None;
     }
-    let raw: Vec<_> = (0..count).map(|_| next()).collect::<Option<_>>()?;
+    // Only already-consumed service entries are safe to project
+    // out of a primary queue replay. Validate them before comparing
+    // addresses. A marker may precede the submitted slice.
     const MASK: u64 = (1 << 40) - 1;
-    if raw.iter().any(|v| v & (3 << 40 | 3) != 0 || v >> 42 == 0)
-        || raw
-            .windows(2)
-            .any(|pair| (pair[0] & MASK) >= (pair[1] & MASK))
-    {
-        return None;
+    let mut raw = Vec::with_capacity(count);
+    let mut markers = 0;
+    for _ in 0..count {
+        let v = next()?;
+        if paired::consumed(v, markers) {
+            markers += 1;
+            continue;
+        }
+        if v & (3 << 40 | 3) != 0
+            || v >> 42 == 0
+            || raw.last().is_some_and(|last: &u64| last & MASK >= v & MASK)
+        {
+            return None;
+        }
+        raw.push(v);
     }
     let range = absolute_range(&raw, start, end);
     let mut work = Vec::new();
@@ -187,6 +199,7 @@ fn compare(line: &str, total: &mut Summary) -> Option<()> {
     let gp = differences(&device.gp, &slots, &mut total.first_gp);
     let methods = differences(expected, &observed, &mut total.first_word);
     total.compared += 1;
+    total.consumed_markers += markers as usize;
     total.groups_differ += usize::from(gp + methods > 0);
     total.gp_differences += gp;
     total.word_differences += methods;
@@ -200,7 +213,7 @@ fn main() -> io::Result<()> {
     let mut work = methods::Report::default();
     for row in io::stdin().lock().lines() {
         let line = row?;
-        if matches!(line.split_ascii_whitespace().next(), Some("2" | "3")) {
+        if matches!(line.split_ascii_whitespace().next(), Some("2" | "3" | "4")) {
             if work.row(&line).is_none() {
                 work.rejected += 1;
             }
@@ -307,6 +320,30 @@ mod tests {
         )?;
         Some(s)
     }
+    #[test]
+    fn consumed_markers_do_not_change_gp_order_or_authorize_other_tags() {
+        let mut data = sample();
+        data[26] += 2;
+        data.insert(28, 0x2308_0000_0000);
+        data.insert(30, 0x2308_0000_0001);
+        let summary = run(&data).unwrap();
+        assert_eq!((summary.consumed_markers, summary.groups_differ), (2, 0));
+        for bad in [
+            0x1308_0000_0000,
+            0x2308_0000_0001,
+            0x2307_0000_0000,
+            0x2308_0000_0007,
+            0x2308_8000_0000,
+            0x2388_0000_0000,
+        ] {
+            data[28] = bad;
+            assert!(run(&data).is_none());
+        }
+        data[28] = 0x2308_0000_0000;
+        data.swap(27, 29);
+        assert!(run(&data).is_none());
+    }
+
     #[test]
     fn detects_each_changed_opcode_target_and_descriptor() {
         let mut line = sample();

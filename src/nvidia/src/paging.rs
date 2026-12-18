@@ -6,6 +6,7 @@ pub mod builder;
 pub mod completion;
 pub mod fill;
 pub mod manager;
+pub mod paired;
 pub mod residency;
 pub mod table;
 use builder::Packet;

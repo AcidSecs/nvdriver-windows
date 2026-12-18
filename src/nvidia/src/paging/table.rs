@@ -58,19 +58,23 @@ impl Operation for ChannelFlush<'_> {
     }
 }
 
-impl Operation for Flush<'_> {
-    fn emit(self, _: Room, out: &mut [u32]) -> Result<Span, Error> {
-        if out.len() <= 40 {
-            return Err(Error::Full);
-        }
+impl Tracking {
+    /// Shared by invalidation and allocation synchronization. The
+    /// caller reserves room for the entire command before entering.
+    pub(super) fn prefix(
+        &mut self,
+        generation: u32,
+        extended: bool,
+        out: &mut [u32],
+    ) -> Result<usize, Error> {
         // 140e1ea30 sets bit three at 190h. Bit two starts at 1a0h,
         // so the legacy helper cannot see bit two without bit three.
-        let prefix = if self.generation < 0x190 {
+        let prefix = if generation < 0x190 {
             out[..2].copy_from_slice(&[0x2001_8014, 0]);
             2
         } else {
             // 140e1f120. Increment before writing the release/acquire.
-            let h = self.channel;
+            let h = self;
             let address = if h.base != 0 && h.rows > 3 {
                 h.base.checked_add(0x60).ok_or(Error::Invalid)?
             } else {
@@ -80,7 +84,7 @@ impl Operation for Flush<'_> {
             h.next = t.wrapping_add(1);
             let (hi, lo) = ((address >> 32) as u32, address as u32);
             out[..6].copy_from_slice(&[0x2003_8090, hi, lo, t, 0x2001_80c0, 0x0c]);
-            if self.extended {
+            if extended {
                 out[6..12].copy_from_slice(&[0x2005_8017, lo, hi, t, 0, 0]);
                 12
             } else {
@@ -88,6 +92,16 @@ impl Operation for Flush<'_> {
                 11
             }
         };
+        Ok(prefix)
+    }
+}
+
+impl Operation for Flush<'_> {
+    fn emit(self, _: Room, out: &mut [u32]) -> Result<Span, Error> {
+        if out.len() <= 40 {
+            return Err(Error::Full);
+        }
+        let prefix = self.channel.prefix(self.generation, self.extended, out)?;
         // 141996e70. The order uses the truncated DWORD of the page
         // count. There is no inclusive +1 or power-of-two round-up.
         let mut req = [0, 0, 0x281, 0x4800_0000];

@@ -96,3 +96,22 @@ Finish with the observed method GPU address, number of staged bytes, consumed by
 The ordinary, single-member copy profile uses levels 0–2 and no auxiliary pass. Exclude repeated leaves with a valid first entry, ambiguous addressing modes, unverified segment bases and unknown adapter displacement. The staging model only predicts the method, length and progress. It never imports source PTEs. For flushes, the channel and target process have distinct owners. Read the tracking header and initial counter independently, account for all producers, and obtain the root from the process descriptor through the observed translation. A root recovered from a method is ineligible. For fills the generation must remain valid through metadata sampling. Report conditional samples in a separate stream when this lifetime cannot be proved.
 
 The nested inputs report counts separately supplied operations, predicted partial returns, method-word masks and response differences. Each response row counts mismatches in method address, staged length, consumed length, status and final progress. The order of operations follows the method report. An operand substitution can therefore fail even when the entire instruction is structurally valid.
+
+### Primary queue projection and paired synchronization
+
+A type 1 table can contain consumed service entries interspersed with GP descriptors. Verify their full operation 8 encoding, state 8 and consecutive allocation indices 0 through at most 6 before selecting GP addresses. Count these entries in `consumed_markers`. A private prefix may recur in multiple submissions, so this count measures observations, including repeats. Reject pending markers, unresolved service operations and malformed indices. The consumed state alone cannot identify the original action or establish completion on another queue.
+
+For a primary paired method use a type 4 row. Supply the following fields as whitespace-separated unsigned decimal integers.
+
+| Source | Fields in order |
+|---|---|
+| Format | 4 |
+| Channel | Tracking GPU base, tracking rows, counter before the command |
+| Adapter | Generation, capability 66 as 0 or 1 |
+| Scheduler | Channel-visible semaphore base, mapped capacity in DWORDs, extended descriptor base in DWORDs, row count, stride in bytes, engine count, engine index |
+| Private record | Bank (0 for registration, 1 for release), sequence |
+| Observed DMA | All method DWORDs in order |
+
+Use an independent operation or retained resource record for the bank and a stable private record for the sequence. Reject ambiguous ownership. Never infer either from a target address or value inside the method under test. Include every producer of the tracking counter in order, including methods in prior submitted slices. Bound the interval with two independent counter samples. A mapping or generation change invalidates the affected sample.
+
+The fifth packet, differing-word and position-mask columns cover these methods. The four input replay columns are unchanged. This checks encoding against supplied metadata and cannot prove allocation selection, service token creation, publication on the other queue or GPU completion.
