@@ -32,6 +32,8 @@ try {
     Invoke-Step "4/6 cargo test (workspace and offline miniport callbacks)" {
         cargo test --workspace
         if ($LASTEXITCODE -ne 0) { return }
+        cargo test --locked -p nv-win-core --example compare_paging
+        if ($LASTEXITCODE -ne 0) { return }
         cargo test --release --locked --manifest-path (Join-Path $RepoRoot "tests\miniport\Cargo.toml")
         if ($LASTEXITCODE -ne 0) { return }
         python (Join-Path $RepoRoot "tools\test_compare_dxgkrnl.py")

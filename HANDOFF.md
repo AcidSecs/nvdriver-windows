@@ -4,6 +4,11 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 02:44 UTC • Validate the paging comparator
+Base 350029344e08363c87d196f20a5abf65aa296f16. Explicit example testing exposed the replay source rejecting the newly tracked table extent. Replaced the unreachable callback and checked actual tracking. Gate 4 now includes this target. Passed host and Windows 4/4 comparator tests, 201 miniport tests and Windows 6/6. No hardware switch. Next use independent input operands for ordered flush, table and fill replay. Resolve per-process directory provenance and tracking storage before activating CE flush in the supported hardware profile.
+
+---
+
 ## 2026-12-18 02:42 UTC • Local physical UpdatePageTable dispatch
 Base 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545. Windows guest remains on stock 621.01. 564a linked stock diagnostics to GP work by CPU and GPU interval, owner and QPC. See parity.md for exact coverage and limits. Reproduced the 0/0/84 miniport construction in CPU mode with an explicitly registered process, and a rejected physical update. Stock PE offline returned 0/88/84 CPU and 192/88/84 physical with retained roots and tracking storage. Physical branch now produces 192/0/84 in the miniport fixture. No evidence that the missing 2472 bytes represented that sequence.
 Windows validation 6/6 and 201 release miniport tests on each OS. Compared 1,540 synthetic stock calls to the callback including partial progress, 179,504 DMA bytes matched. No new driver installed. Next establish retained process and tracking storage before CE flush publication, implement allocated and auxiliary table paths, compare submission and completion. Avoid the 2472 hot switch. Keep real Windows measurements separate from offline comparisons.

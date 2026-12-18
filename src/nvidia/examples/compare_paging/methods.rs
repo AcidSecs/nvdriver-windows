@@ -1,11 +1,11 @@
 //! Structural checks on ordinary paging commands. Reconstructed operands
 //! are counted separately. No source bytes from the allocation are needed.
 use nv_win_core::{
-    mmu::update::{Entry, Level, Policy, Segment, Tables, Update},
+    mmu::update::{Entry, Level, Policy, Segment, Update},
     paging::{
         builder::{Engine, Packet},
         fill::Format,
-        table::{Flush, Physical, Root, Tracking},
+        table::{Flush, Physical, Root, Source, Tracking},
         Batches, Command, Identity, DMA_SIZE, PRIVATE_SIZE,
     },
 };
@@ -13,22 +13,21 @@ use nv_win_core::{
 // The copy operation reads its source via the GPU address. Only the
 // payload length affects the method packet. Unmapped entries exercise
 // the ordinary staging path without importing a single captured PTE.
-struct NoMappings;
-impl Tables for NoMappings {
-    fn source(&self, _: bool, _: u32) -> Entry {
+#[derive(Default)]
+struct NoMappings {
+    runs: usize,
+    extent: Option<(u64, u64)>,
+}
+impl Source for NoMappings {
+    fn entry(&self, _: bool, _: u32) -> Entry {
         Entry::default()
     }
-    fn segment(&self, _: u32) -> Segment {
-        unreachable!()
+    fn resolve(&self, _: u32) -> Segment {
+        unreachable!("unmapped source")
     }
-    fn load(&self, _: usize) -> u64 {
-        unreachable!()
-    }
-    fn store(&mut self, _: usize, _: u64) {
-        unreachable!()
-    }
-    fn track(&mut self, _: u64, _: u64) {
-        unreachable!()
+    fn record(&mut self, address: u64, bytes: u64) {
+        self.runs += 1;
+        self.extent = Some((address, bytes));
     }
 }
 
@@ -185,11 +184,13 @@ impl Report {
                     return None;
                 }
                 let d = if clear { 8 } else { 4 };
+                let table = u64::from(r[d]) << 32 | u64::from(r[d + 1]);
+                let mut input = NoMappings::default();
                 let args = Physical {
-                    table: u64::from(r[d]) << 32 | u64::from(r[d + 1]),
+                    table,
                     policy: Policy::default(),
                     allocation: None,
-                    source: &mut NoMappings,
+                    source: &mut input,
                     request: Update {
                         level: Level::Leaf,
                         start: 0,
@@ -202,7 +203,10 @@ impl Report {
                     },
                 };
                 let made = b.stage(id, &mut fresh(), args, &mut w, &mut p).ok()?;
-                if made.more {
+                if made.more
+                    || input.runs != 1
+                    || input.extent != Some((table, u64::from(count) * 8))
+                {
                     return None;
                 }
                 if clear {
@@ -334,5 +338,21 @@ mod tests {
         assert!(replay(0x4000c0, 8, 0, &INVALIDATE).is_none());
         assert!(replay(0x400080, 128, 0, &TABLE[..15]).is_none());
         assert!(replay(0x4000c0, 0, 0, &[0; 23]).is_none());
+    }
+    #[test]
+    fn constant_table_clear_reports_one_tracked_destination() {
+        let clear = [
+            0x20028098, 0, 0, 0x200381c0, 0, 0, 0x01130054, 0x20068102, 1, 0x57660000, 0xfffff000,
+            0xfffff000, 16, 1, 0x200180c0, 0x2586,
+        ];
+        let r = replay(0x400000, 0, 0, &clear).unwrap();
+        assert_eq!(r.packets[CLEAR], 1);
+        assert!(!r.failed());
+        let mut bad = clear;
+        bad[4] = 8;
+        assert_eq!(
+            replay(0x400000, 0, 0, &bad).unwrap().position_masks[CLEAR],
+            1 << 4
+        );
     }
 }
