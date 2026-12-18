@@ -687,6 +687,11 @@ impl GspRuntimeSession {
             self.release_dma();
             return;
         }
+        // A failed start or earlier Stop may already have unmapped
+        // BAR0. The fallback all-ones read is not a removal observation.
+        if !bar0.contains32(0) {
+            return;
+        }
         if bar0.read32(0) == u32::MAX {
             self.ready = false;
             self.fsp_sent = false;

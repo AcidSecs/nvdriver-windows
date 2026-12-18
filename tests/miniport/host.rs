@@ -226,9 +226,7 @@ extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
     std::process::id() as usize as crate::nt::Handle
 }
 
-// The offline model checks the call convention and mutual exclusion
-// on the dedicated queue guard. No other dispatcher objects use this
-// wait in the host fixtures.
+// The fixture distinguishes the worker object from dispatcher mutexes.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn KeInitializeMutex(m: crate::nt::Pvoid, level: u32) {
     debug_assert_eq!(level, 0);
@@ -244,6 +242,9 @@ unsafe extern "system" fn KeWaitForSingleObject(
 ) -> i32 {
     debug_assert_eq!((reason, mode, alert), (0, 0, 0));
     debug_assert!(timeout.is_null());
+    if let Some(status) = worker::try_join(m) {
+        return status;
+    }
     trace_event(1, m as usize);
     let word = unsafe { AtomicUsize::from_ptr(m.cast()) };
     while word.swap(1, Ordering::Acquire) != 0 {
@@ -322,3 +323,6 @@ unsafe extern "system" fn KeReleaseSpinLockFromDpcLevel(lock: *mut KSpinLock) {
     assert_eq!(TEST_IRQL.get(), 2);
     unsafe { KeReleaseSpinLock(lock, 2) };
 }
+
+#[path = "worker.rs"]
+pub mod worker;

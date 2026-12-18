@@ -430,6 +430,9 @@ mod tests {
     }
     #[unsafe(no_mangle)]
     unsafe extern "system" fn ZwClose(key: Handle) -> i32 {
+        if let Some(status) = crate::host::worker::try_close(key) {
+            return status;
+        }
         if crate::firmware::tests::close_file(key) {
             return 0;
         }

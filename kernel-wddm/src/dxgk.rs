@@ -9,6 +9,8 @@ mod allocation;
 mod page_table;
 #[path = "dxgk/paging_sync.rs"]
 mod paging_sync;
+#[path = "dxgk/poller.rs"]
+mod poller;
 
 #[path = "cpu_sample.rs"]
 mod cpu_sample;
@@ -64,10 +66,9 @@ use crate::nt::{
     CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
     IofCallDriver, KEvent, KeDelayExecutionThread, KeInitializeEvent, KeQueryUnbiasedInterruptTime,
-    KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw, ObReferenceObjectByHandle,
-    ObfDereferenceObject, PsCreateSystemThread, PsTerminateSystemThread, Pvoid,
-    RtlInitUnicodeString, UnicodeString, ZwClose, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
-    NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw, ObfDereferenceObject,
+    PsTerminateSystemThread, Pvoid, RtlInitUnicodeString, UnicodeString, DPFLTR_ERROR_LEVEL,
+    DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::pci::{resources::DeviceResources, MappedBar0};
 use crate::sync::SpinLock;
@@ -332,8 +333,7 @@ pub struct WddmAdapterContext {
     pub d3d_q_tail: AtomicU32,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
-    pub poller_thread: Pvoid,
-    pub poller_stop: AtomicU32,
+    poller: poller::Worker,
     pub gsp_lock: AtomicU32,
     // Owned by this adapter. gp_lane uses 8 * NodeOrdinal + EngineOrdinal.
     lanes: [SchedulerLane; GP_LANES],
@@ -1927,8 +1927,8 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
         c.marked_objects = AtomicU32::new(0);
-        c.gsp_session = GspRuntimeSession::alloc_uninit();
-        c.hw_exec = HwExecManager::alloc_uninit();
+        // Allocate runtime owners on StartDevice, including a restart
+        // without another AddDevice. Cleared pool means no pending owner.
         c.adapter = GpuAdapter::new_added();
         rm_pool::initialize(&mut c.rm_server);
         c.wddm_state.init_zeroed();
@@ -2086,34 +2086,69 @@ unsafe fn start_gsp(
     Ok(())
 }
 
-unsafe extern "system" fn dxgk_ddi_start_device(
+/// 14197D246, 14197D33C and 1418B4948. Only a new start owns the
+/// following initialization. A duplicate leaves the caller's outputs intact.
+/// PASSIVE_LEVEL, serialized with StopDevice and RemoveDevice.
+#[inline(never)]
+unsafe fn admit_start(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
     dxgk_interface: *const DxgkInterface,
     number_of_video_present_sources: *mut u32,
     number_of_children: *mut u32,
-) -> NtStatusRaw {
-    if miniport_device_context.is_null() || dxgk_interface.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+) -> Result<bool, NtStatusRaw> {
+    if miniport_device_context.is_null()
+        || dxgk_start_info.is_null()
+        || dxgk_interface.is_null()
+        || number_of_video_present_sources.is_null()
+        || number_of_children.is_null()
+    {
+        return Err(NtStatus::INVALID_PARAMETER.raw());
     }
-
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    if unsafe { (*ptr).access.bound() } {
+        return Ok(false);
+    }
     if unsafe { (*dxgk_interface).size } < size_of::<DxgkInterface>() as u32 {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return Err(NtStatus::INVALID_PARAMETER.raw());
     }
-    if ctx.resources.active() {
-        return NtStatus::INVALID_PARAMETER.raw();
+    // A failed join leaves the adapter allocated but unavailable.
+    if unsafe { (*ptr).poller.owned() } {
+        return Err(NtStatus::INSUFFICIENT_RESOURCES.raw());
     }
+    let ctx = unsafe { &mut *ptr };
+    if ctx.resources.active()
+        || !ctx.hw_exec.is_null()
+        || unsafe { ctx.gsp_session.as_ref() }.is_some_and(|s| s.fsp_sent || s.ready)
+    {
+        return Err(NtStatus::INSUFFICIENT_RESOURCES.raw());
+    }
+    let new_session = ctx.gsp_session.is_null();
+    let session = if new_session {
+        unsafe { GspRuntimeSession::alloc_uninit() }
+    } else {
+        ctx.gsp_session
+    };
+    if session.is_null() {
+        return Err(NtStatus::NO_MEMORY.raw());
+    }
+    let hw = unsafe { HwExecManager::alloc_uninit() };
+    if hw.is_null() {
+        if new_session {
+            unsafe { GspRuntimeSession::destroy(session) };
+        }
+        return Err(NtStatus::NO_MEMORY.raw());
+    }
+    ctx.gsp_session = session;
+    ctx.hw_exec = hw;
     ctx.dxgk_interface = unsafe { *dxgk_interface };
     ctx.reserve_range = unsafe { DxgkInterface::reserve_callback(dxgk_interface) };
     ctx.handles = unsafe { allocation::Callbacks::load(dxgk_interface) };
     ctx.reservation_extra = 0;
     ctx.access = Access::default();
-    if !dxgk_start_info.is_null() {
-        let si = unsafe { &*dxgk_start_info };
-        ctx.adapter_luid =
-            (u64::from(si.adapter_luid_high as u32) << 32) | u64::from(si.adapter_luid_low);
-    }
+    let si = unsafe { &*dxgk_start_info };
+    ctx.adapter_luid =
+        (u64::from(si.adapter_luid_high as u32) << 32) | u64::from(si.adapter_luid_low);
     for lane in &mut ctx.lanes {
         *lane = SchedulerLane::new();
     }
@@ -2125,6 +2160,90 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
+    Ok(true)
+}
+
+unsafe extern "system" fn dxgk_ddi_start_device(
+    miniport_device_context: Pvoid,
+    dxgk_start_info: *const DxgkStartInfo,
+    dxgk_interface: *const DxgkInterface,
+    number_of_video_present_sources: *mut u32,
+    number_of_children: *mut u32,
+) -> NtStatusRaw {
+    match unsafe {
+        admit_start(
+            miniport_device_context,
+            dxgk_start_info,
+            dxgk_interface,
+            number_of_video_present_sources,
+            number_of_children,
+        )
+    } {
+        Ok(true) => {}
+        Ok(false) => return NtStatus::SUCCESS.raw(),
+        Err(status) => return status,
+    }
+    let ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
+    unsafe {
+        finish_start(
+            ptr,
+            initialized,
+            number_of_video_present_sources,
+            number_of_children,
+        )
+    }
+}
+
+/// 1418B4D96 and 1418B51E1. The worker belongs to this activation.
+/// The global adapter pointer and outputs are the final publication.
+#[inline(never)]
+unsafe fn finish_start(
+    ptr: *mut WddmAdapterContext,
+    initialized: NtStatusRaw,
+    number_of_video_present_sources: *mut u32,
+    number_of_children: *mut u32,
+) -> NtStatusRaw {
+    let status = if initialized < 0 {
+        initialized
+    } else {
+        let worker = unsafe { start_hw_completion_poller(&mut *ptr) };
+        if worker < 0 && unsafe { (*ptr).marked_objects.load(Ordering::Acquire) } != 0 {
+            NtStatus::UNSUCCESSFUL.raw()
+        } else {
+            worker
+        }
+    };
+    if status < 0 {
+        // No output or global publication until all dependencies succeed.
+        // Never release adapter storage when a worker might still use it.
+        let cleanup = unsafe { stop_runtime(ptr) };
+        if cleanup < 0 {
+            klog::record(
+                b"StartUnw",
+                status as u32 as u64,
+                cleanup as u32 as u64,
+                0,
+                0,
+            );
+        }
+        return status;
+    }
+    unsafe {
+        *number_of_video_present_sources = 1;
+        *number_of_children = 1;
+        (*ptr).access.bind();
+    }
+    set_active_adapter_ctx(ptr);
+    unsafe { klog::flush_to_file() };
+    status
+}
+
+#[inline(never)]
+unsafe fn start_runtime(
+    ctx: &mut WddmAdapterContext,
+    dxgk_interface: *const DxgkInterface,
+) -> NtStatusRaw {
     // Snapshot once at PASSIVE_LEVEL, outside the RM and hardware locks.
     // 621.01 0x1401cbf20 and 0x1400fac60. The WDK all-groups query
     // supplies the sum of active masks without restricting it to group 0.
@@ -2147,11 +2266,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // and before decoding the translated ranges. Never use a partial read.
     let st = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
     if st < 0 {
-        unsafe { release_device_info(ctx) };
         return st;
     }
     if let Err(err) = unsafe { ctx.resources.decode() } {
-        unsafe { release_device_info(ctx) };
         return err.raw();
     }
     let bar0 = ctx.resources.memory(0);
@@ -2187,7 +2304,6 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // 1419365A9 starts with a zero limit on the optional second
     // mapping. There is no proven nonzero override on this path.
     if !unsafe { ctx.bar0_map.map_ranges(bar0, bar1, 0) } {
-        unsafe { release_device_info(ctx) };
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
     // 1418B4965 initializes the provider. 14193A623 then preserves
@@ -2220,14 +2336,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         .register_gpu(location, bar0.physical_address)
         .is_err()
     {
-        unsafe { release_device_info(ctx) };
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
     let instance = match ctx.device_group.begin(&mut ctx.rm_server) {
         Ok(instance) => instance,
         Err(cause) => {
             klog::record(b"GroupFail", u64::from(cause.0), 0, 0, 0);
-            unsafe { release_device_info(ctx) };
+
             return NtStatus::INSUFFICIENT_RESOURCES.raw();
         }
     };
@@ -2250,7 +2365,6 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                         .cast(),
                     nv_err.0,
                 );
-                release_device_info(ctx);
             }
             return NtStatus::from_nv_status(nv_err).raw();
         }
@@ -2260,7 +2374,6 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // As at 1400f6b69, this is independent of subsequent GSP startup.
     let platform = cpu_sample::platform();
     let Some(boot) = ctx.adapter.boot_probe else {
-        unsafe { release_device_info(ctx) };
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let device = match nv_win_core::rmapi::virtualization::Device::probe(
@@ -2271,7 +2384,6 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ) {
         Ok(device) => device,
         Err(status) => {
-            unsafe { release_device_info(ctx) };
             return NtStatus::from_nv_status(status).raw();
         }
     };
@@ -2354,22 +2466,11 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // Earlier stage results are independent of instance attachment.
     ctx.rm_server
         .complete_gpu_init(nv_win_abi::NvStatus::OK, uuid.unwrap_or_default());
-    ctx.access.bind();
     ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
         identity,
         ctx.preemption_settings,
         ctx.model.adapter(),
     );
-    set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
-    unsafe { start_hw_completion_poller(ctx) };
-
-    if !number_of_video_present_sources.is_null() {
-        unsafe { *number_of_video_present_sources = 1 };
-    }
-    if !number_of_children.is_null() {
-        unsafe { *number_of_children = 1 };
-    }
-    unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
 }
 
@@ -2378,11 +2479,20 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    unsafe { stop_runtime(miniport_device_context.cast()) }
+}
+
+/// Includes the common failed-start unwind (1418B58B0). The handle is
+/// the lifetime gate for every adapter field accessed by the worker.
+#[inline(never)]
+unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
+    let status = unsafe { (*ctx_ptr).poller.stop() };
+    if status != 0 {
+        return status;
+    }
     let ctx = unsafe { &mut *ctx_ptr };
-    unsafe { stop_hw_completion_poller(ctx) };
     // Preserve the queried progress until StartDevice resets this adapter.
     for records in &mut ctx.tracking {
         records.clear();
@@ -2418,22 +2528,17 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
-    unsafe { (*ctx_ptr).access.unbind() };
-    clear_active_adapter_ctx(ctx_ptr);
-    let ctx = unsafe { &mut *ctx_ptr };
-    unsafe { stop_hw_completion_poller(ctx) };
-    if !ctx.hw_exec.is_null() {
-        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, None, &mut ctx.bar0_map) };
-        ctx.hw_exec = core::ptr::null_mut();
+    let status = unsafe { stop_runtime(ctx_ptr) };
+    if status != 0 {
+        return status;
     }
+    let ctx = unsafe { &mut *ctx_ptr };
     if !ctx.gsp_session.is_null() {
         unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
         ctx.gsp_session = core::ptr::null_mut();
     }
     unsafe { allocation::drain(ctx) };
     ctx.adapter.remove();
-    unsafe { release_device_info(ctx) };
-    ctx.rm_server.unregister_gpu();
     drop(ctx.pci_bus.take());
     unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
     if LIVE_ADAPTER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -4096,8 +4201,21 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         unsafe { PsTerminateSystemThread(0) };
         return;
     }
-    let ctx = unsafe { &mut *(start_ctx.cast::<WddmAdapterContext>()) };
-    while ctx.poller_stop.load(Ordering::Acquire) == 0 {
+    let ptr = start_ctx.cast::<WddmAdapterContext>();
+    let initialized = unsafe { !(*ptr).hw_exec.is_null() && !(*ptr).gsp_session.is_null() };
+    unsafe { (*ptr).poller.arrive(initialized) };
+    if !initialized {
+        unsafe { PsTerminateSystemThread(NtStatus::INSUFFICIENT_RESOURCES.raw()) };
+        return;
+    }
+    while !unsafe { (*ptr).poller.stopping() } {
+        // The creator finishes output initialization before publication.
+        if !unsafe { (*ptr).access.bound() } {
+            let interval = -10_000i64;
+            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            continue;
+        }
+        let ctx = unsafe { &mut *ptr };
         let mut any_pending = false;
         if !ctx.hw_exec.is_null() {
             let hw = unsafe { &*ctx.hw_exec };
@@ -4276,7 +4394,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         if recently_active {
             let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(100);
             while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
-                && ctx.poller_stop.load(Ordering::Acquire) == 0
+                && !ctx.poller.stopping()
                 && ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire)
             {
                 core::hint::spin_loop();
@@ -4289,50 +4407,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     unsafe { PsTerminateSystemThread(0) };
 }
 
-unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) {
-    if !ctx.poller_thread.is_null() {
-        return;
-    }
-    ctx.poller_stop.store(0, Ordering::Release);
-    let mut th: Handle = core::ptr::null_mut();
-    let st = unsafe {
-        PsCreateSystemThread(
-            &mut th,
-            0x001F_03FF, // THREAD_ALL_ACCESS
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            hw_completion_poller,
-            (ctx as *mut WddmAdapterContext).cast(),
-        )
-    };
-    if st >= 0 && !th.is_null() {
-        let mut obj: Pvoid = core::ptr::null_mut();
-        let rst = unsafe {
-            ObReferenceObjectByHandle(
-                th,
-                0x0010_0000, // SYNCHRONIZE
-                core::ptr::null_mut(),
-                0, // KernelMode
-                &mut obj,
-                core::ptr::null_mut(),
-            )
-        };
-        let _ = unsafe { ZwClose(th) };
-        if rst >= 0 && !obj.is_null() {
-            ctx.poller_thread = obj;
-        }
-    }
-}
-
-unsafe fn stop_hw_completion_poller(ctx: &mut WddmAdapterContext) {
-    if ctx.poller_thread.is_null() {
-        return;
-    }
-    ctx.poller_stop.store(1, Ordering::Release);
-    let _ = unsafe { KeWaitForSingleObject(ctx.poller_thread, 0, 0, 0, core::ptr::null()) };
-    unsafe { ObfDereferenceObject(ctx.poller_thread) };
-    ctx.poller_thread = core::ptr::null_mut();
+unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
+    let ptr = core::ptr::from_mut(ctx);
+    unsafe { (*ptr).poller.start(ptr.cast(), hw_completion_poller) }
 }
 
 /// Publish and install under the same short lock used by CPU paging.

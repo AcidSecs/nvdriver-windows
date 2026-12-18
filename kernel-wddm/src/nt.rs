@@ -586,13 +586,17 @@ unsafe extern "system" {
 
     pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
 
-    pub fn ObReferenceObjectByHandle(
-        handle: Handle,
-        desired_access: u32,
-        object_type: Pvoid,
-        access_mode: i8,
-        object: *mut Pvoid,
-        handle_information: Pvoid,
+    pub fn PsGetCurrentThread() -> Pvoid;
+    pub fn KeReadStateEvent(event: *mut KEvent) -> i32;
+    pub fn KeWaitForMultipleObjects(
+        count: u32,
+        objects: *mut Pvoid,
+        wait_type: u32,
+        reason: u32,
+        mode: i8,
+        alertable: u8,
+        timeout: *const i64,
+        wait_blocks: Pvoid,
     ) -> NtStatusRaw;
 }
 

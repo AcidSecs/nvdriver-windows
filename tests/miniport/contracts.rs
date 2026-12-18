@@ -5750,3 +5750,6 @@ fn installed_directory_requires_coherent_readback_and_successful_release() {
 
 #[path = "primary.rs"]
 mod primary;
+
+#[path = "startup.rs"]
+mod startup;

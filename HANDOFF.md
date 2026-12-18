@@ -4,6 +4,32 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 09:58 UTC • Per-start execution and poller ownership
+
+Parent 1e2b61f9fe7fe119449d4fb1e2e2c9a83ca88ecf. REA 734–738 and the Windows x64 WDK. Start requires all five inputs, leaves a published adapter alone on a duplicate, restores a per-start execution manager and waits for the worker's own event. Stop and Remove preserve the waitable handle through join. Missing BAR0 cannot turn retained FSP DMA into device removal. Six red regressions, then 12/12 startup tests, 234 miniport, 238 core, 11 comparator, Windows validate_all 6/6, max stack 952. The host tests execute the Rust thread entry against a synthetic dispatcher. They do not establish hardware quiescence or a stock equivalent to the busy poller.
+
+Stock 621.01 on software boot 20261217-224035 only. Comparison 586c had 89 strict groups with 9,045 slots and 2,492 words matching the host worker. The 586ab count exclusion and 586ba framing overflow are still exclusions. See parity section 8. Next guard adapter-wide teardown after unresolved channel and VA releases, resolve format-3 PTE fields and finish acquisition of the registered queue. Do not load a custom image yet. Restore absent scheduler override and verify the RTX setting before matched benchmark work.
+
+---
+
+## 2026-12-18 09:47:33 UTC • VFIO stock and miniport worker comparison 586c
+
+Main 1e2b61f9fe7fe119449d4fb1e2e2c9a83ca88ecf, clean gate585 Windows 6/6, 222 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection, ADL record invariants, runlist offsets and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict and separately labeled provisional samples to a host-only callback fixture 4a8db7215871958a3e3704d2bc575810a0f04fad5b08e8323cd79060b98463dc with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses contiguous mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
+## 2026-12-18 09:46:27 UTC • VFIO stock and miniport worker comparison 586b
+
+Main 1e2b61f9fe7fe119449d4fb1e2e2c9a83ca88ecf, clean gate585 Windows 6/6, 222 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection, ADL record invariants, runlist offsets and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict and separately labeled provisional samples to a host-only callback fixture 4a8db7215871958a3e3704d2bc575810a0f04fad5b08e8323cd79060b98463dc with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses contiguous mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
+## 2026-12-18 09:41:56 UTC • VFIO stock and miniport worker comparison 586a
+
+Main 1e2b61f9fe7fe119449d4fb1e2e2c9a83ca88ecf, clean gate585 Windows 6/6, 222 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection, ADL record invariants, runlist offsets and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict and separately labeled provisional samples to a host-only callback fixture 4a8db7215871958a3e3704d2bc575810a0f04fad5b08e8323cd79060b98463dc with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses contiguous mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
 ## 2026-12-18 09:36 UTC • Tracked backing for registered paging queues
 
 Based on be2a461455003a9d8749ac3e3e0fd99cd8f0095e. Initial Windows gate passed 6/6, 238 core, 11 comparator and 222 miniport. Repeating after the collision control and range cleanup. REA 729–735. The registered service now prepares physical pages outside submission locks using negotiated tracked MDL or ADL callbacks. The adapter vector is copied at PASSIVE_LEVEL, verified before mapping and retained until directory release. No inference of completed DMA from software teardown. No increase to the B004h registration. Actual boot still needs the correctly registered aliases, release synchronization and local RM provider. Next use the bounded stock reader to check the ADL record and 43 pages, capture mapping selectors and runlist offsets. Guest stock 621.01 boot 20261217-224035 in temporary software scheduler mode. Restore absent HwSchMode after the diagnostic samples. Do not reinstall 2472 or use the earlier hanging probe.

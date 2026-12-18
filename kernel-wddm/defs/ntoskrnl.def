@@ -28,6 +28,11 @@ EXPORTS
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
     KeWaitForSingleObject
+    KeWaitForMultipleObjects
+    KeReadStateEvent
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    PsGetCurrentThread
     MmAllocateContiguousMemorySpecifyCache
     MmCopyVirtualMemory
     MmFreeContiguousMemory
