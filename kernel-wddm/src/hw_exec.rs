@@ -10,6 +10,9 @@
 
 pub mod primary;
 mod private;
+#[cfg(test)]
+#[path = "../../tests/miniport/progress.rs"]
+mod progress_tests;
 mod release;
 
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
@@ -105,11 +108,10 @@ const BAR0_MMU_INVALIDATE: u32 = 0x00b8_30b0;
 const BAR0_L2_SYSMEM_INVALIDATE: u32 = 0x00b8_0f10;
 const BAR0_L2_SYSMEM_INVALIDATE_COMPLETED: u32 = 0x00b8_0f14;
 
-/// Exact R620.85.02 Blackwell `GB202` synchronous BAR1 FB flush (`NV_UFLUSH_FB_FLUSH`),
-/// MMU TLB flush (`ACK_GLOBALLY | SYS_MEMBAR | ALL_PDB | ALL_VA`), and GPU L2 sysmem
-/// cache invalidation so newly updated PTEs/PDEs and user-mode pushbuffers are immediately coherent.
+/// Delegated GB202 flush sequence. The poll bounds limit CPU work.
+/// Returning from this function does not certify hardware retirement.
 #[inline(never)]
-pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
+pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
     fence(Ordering::SeqCst);
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
     bar0.write32(BAR0_UFLUSH_FB_FLUSH, 1);
@@ -140,20 +142,17 @@ pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
         }
         attempt += 1;
     }
-    // Also flush GPU L2 cached sysmem lines (GB202 NV_VIRTUAL_FUNCTION_PRIV_FUNC_L2_SYSMEM_INVALIDATE).
-    let tok = bar0.read32(BAR0_L2_SYSMEM_INVALIDATE) & 0x7fff_ffff;
-    let mut spins = 0u32;
-    while spins < 50_000 {
-        let comp = bar0.read32(BAR0_L2_SYSMEM_INVALIDATE_COMPLETED);
-        if (comp & 0x8000_0000) == 0 {
-            break;
-        }
-        let diff = tok.wrapping_sub(comp & 0x7fff_ffff) & 0x7fff_ffff;
-        if diff == 0 || diff >= 0x4000_0000 {
+    // 621.01 1409F72B1, 1409F733E and 140A1EED5. Sample the
+    // request once. While busy, a 31-bit distance of 0..=0x8c
+    // (including equal counters) requires another completion read.
+    let request = bar0.read32(BAR0_L2_SYSMEM_INVALIDATE);
+    for _ in 0..50_000 {
+        let progress = bar0.read32(BAR0_L2_SYSMEM_INVALIDATE_COMPLETED);
+        let distance = request.wrapping_sub(progress) & 0x7fff_ffff;
+        if progress & 0x8000_0000 == 0 || distance > 0x8c {
             break;
         }
         core::hint::spin_loop();
-        spins += 1;
     }
     fence(Ordering::SeqCst);
 }

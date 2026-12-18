@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Y13 cache progress on e01b61a
+
+The previous milestone e01b61a5e13a763edc9a66c2deac366bf8bd2be8 passed 6/6 and was verified on main. The next change fixes the common GB202 F10/F14 polling comparison. Each isolated 621.01 branch went from 4,800 differences to none on 35,584 input pairs. The three new tests failed on the old loop and passed on the new. Host and Windows miniport tests 257/257, Windows validation 6/6. This is offline evidence only. No custom load or new hardware run. Keep the previous stock configuration.
+
+Investigate the clock and recheck through 140119C80 and the delay thunk 1400FDE30. Resolve 14093F080 and the descriptor variants 140F709D8 and 140F70A00 for extent removal. Do not use the poll exit as proof of quiescence. Physical service ownership, ordinary VA retirement, runlist completion and the 2472 watchdog remain open.
+
+---
+
 ## 2026-12-18 · Stock controls and delegated retirement
 
 Main b3cfe5131829f979e7efb4c6948462e45790ffac pushed and verified. The stock guest is healthy on 621.01 boot 20261218-131628 with the original scheduler default restored. Cyberpunk and Togges closed and settings were checked. Audiosrv remains stopped and disabled. Windows reports nvrdptest on the console and no active Steam user in Eric's session. Wobbly Life requires an interactive Steam session during the custom test. Never use a loading frame for the in-world test.
