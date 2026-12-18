@@ -59,6 +59,14 @@ impl Operation for ChannelFlush<'_> {
 }
 
 impl Tracking {
+    pub(crate) fn target(&self) -> Result<u64, Error> {
+        if self.base != 0 && self.rows > 3 {
+            self.base.checked_add(0x60).ok_or(Error::Invalid)
+        } else {
+            Ok(0)
+        }
+    }
+
     /// Shared by invalidation and allocation synchronization. The
     /// caller reserves room for the entire command before entering.
     pub(super) fn prefix(
@@ -74,14 +82,9 @@ impl Tracking {
             2
         } else {
             // 140e1f120. Increment before writing the release/acquire.
-            let h = self;
-            let address = if h.base != 0 && h.rows > 3 {
-                h.base.checked_add(0x60).ok_or(Error::Invalid)?
-            } else {
-                0
-            };
-            let t = h.next;
-            h.next = t.wrapping_add(1);
+            let address = self.target()?;
+            let t = self.next;
+            self.next = t.wrapping_add(1);
             let (hi, lo) = ((address >> 32) as u32, address as u32);
             out[..6].copy_from_slice(&[0x2003_8090, hi, lo, t, 0x2001_80c0, 0x0c]);
             if extended {

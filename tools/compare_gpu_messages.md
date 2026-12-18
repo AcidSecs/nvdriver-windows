@@ -115,3 +115,17 @@ For a primary paired method use a type 4 row. Supply the following fields as whi
 Use an independent operation or retained resource record for the bank and a stable private record for the sequence. Reject ambiguous ownership. Never infer either from a target address or value inside the method under test. Include every producer of the tracking counter in order, including methods in prior submitted slices. Bound the interval with two independent counter samples. A mapping or generation change invalidates the affected sample.
 
 The fifth packet, differing-word and position-mask columns cover these methods. The four input replay columns are unchanged. This checks encoding against supplied metadata and cannot prove allocation selection, service token creation, publication on the other queue or GPU completion.
+
+### Compare the service queue
+
+Use type 5 for one paired response on a separately owned service queue. Independently associate it with the request by queue order, bank counters, stable private record, and submission identity. Keep the object binding, tokens and queue aliases in the pipe only. Require a bracketed, enabled, initially idle channel with sufficient ring credits and no pending payload. Observe the complete response, including every split around the end of the buffer.
+
+| Source | Fields in wire order |
+|---|---|
+| Format | 5 |
+| Semaphore mapping | Service GPU alias, mapped DWORD capacity, descriptor base in DWORDs, row count, byte stride, engine count, engine index |
+| Request | Bank (0 or 1), sequence, capability 66 (0 or 1), adapter +3B6C bit 5 (0 or 1), selected object handle, first token, second token |
+| Service controller | Flags, tracking GPU base, row count, initial tracking counter, payload GPU base, usable DWORDs, initial cursor and cached reservation in DWORDs, GP capacity, next GP slot |
+| Receipt | GP count, all GP entries in order, payload word count, exact DWORDs in execution order |
+
+Use zero for absent tokens. Require stable linkage, addresses, payload, final PUT and token advance before admitting a receipt. The submitter and service channel may use different aliases for the same allocation. A match covers the supplied command words and GP boundaries. The report cannot establish RM token creation, binding validity, actual doorbell activity, or device execution. Check those separately and report coverage gaps. As for the other method rows, include the corresponding type 1 scheduling observations. Bound observations to the available producer history and reject ambiguous wraps.

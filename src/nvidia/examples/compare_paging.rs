@@ -3,6 +3,8 @@
 //! relative differences only. See tools/compare_gpu_messages.md.
 #[path = "compare_paging/methods.rs"]
 mod methods;
+#[path = "compare_paging/secondary.rs"]
+mod secondary;
 use nv_win_core::{
     channels::GpEntry,
     paging::{absolute_range, paired, DESCRIPTORS},
@@ -17,6 +19,7 @@ use std::io::{self, BufRead};
 #[derive(Default)]
 struct Mock {
     gp: Vec<u64>,
+    payload: Vec<u32>,
     publications: Vec<u32>,
 }
 impl Controller for Mock {
@@ -211,9 +214,14 @@ fn compare(line: &str, total: &mut Summary) -> Option<()> {
 fn main() -> io::Result<()> {
     let mut totals = Summary::default();
     let mut work = methods::Report::default();
+    let mut service = secondary::Secondary::default();
     for row in io::stdin().lock().lines() {
         let line = row?;
-        if matches!(line.split_ascii_whitespace().next(), Some("2" | "3" | "4")) {
+        if line.split_ascii_whitespace().next() == Some("5") {
+            if service.compare(&line).is_none() {
+                service.rejected += 1;
+            }
+        } else if matches!(line.split_ascii_whitespace().next(), Some("2" | "3" | "4")) {
             if work.row(&line).is_none() {
                 work.rejected += 1;
             }
@@ -221,8 +229,13 @@ fn main() -> io::Result<()> {
             totals.skipped += 1;
         }
     }
-    println!("{totals:?} {work:?}");
-    if work.failed() || totals.compared == 0 || totals.skipped > 0 || totals.groups_differ > 0 {
+    println!("{totals:?} {work:?} {service:?}");
+    if service.failed()
+        || work.failed()
+        || totals.compared == 0
+        || totals.skipped > 0
+        || totals.groups_differ > 0
+    {
         std::process::exit(1);
     }
     Ok(())

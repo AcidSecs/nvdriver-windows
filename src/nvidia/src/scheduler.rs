@@ -3,10 +3,12 @@
 pub mod capabilities;
 pub mod copy;
 pub mod dpc;
+pub mod push;
 pub mod query;
 pub mod reset;
 pub mod ring;
 pub mod semaphore;
+pub mod service;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

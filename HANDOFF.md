@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 04:11 UTC • Paired secondary replay
+
+0e312f1 predecessor. Primary 573a 18 paired packets and 1,387 flushes agree, one provisional fill mismatch retained. 574a software runs on 0e312f1 included 260 separately predicted service DWORDs with zero differences and both bind aliases checked. See parity.md. 575 core isolated service writer and replay match 4,608 offline PE cases, Windows 6/6. No live custom loading. Boot 20261217-224035 621.01 software scheduler guest only, original HwSchMode absent pending restoration. Next run both Rust replays with independent queue aliases, inspect 906F0101 object bindings, take separate earlier and delayed allocation observations. 2472 remains open. Implement the owners and service protocol before issuing coupled waits.
+
+---
+
+## 2026-12-18 04:02:49 UTC • VFIO stock secondary wire and delayed allocation check 574a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 0e312f1b012402585e6941a37b0ad553d70c0532 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:59:49 UTC • VFIO stock paired primary replay and secondary discovery 573a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 0e312f1b012402585e6941a37b0ad553d70c0532 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
 ## 2026-12-18 03:58 UTC • Software stock reference, primary paired synchronization
 
 479213c predecessor. 573 primary message generator and consumed-marker projection. First Windows validation 6/6, 204 release miniport and ten replay tests, largest frame 952. Differential for release-allocation state 4 matched 3,200 PE cases with synthetic inputs. See parity.md 570..573 and REA 665..667. Software scheduler 621.01 boot 20261217-224035, HwSchMode temporarily set to 1. Restore original absent override after the software diagnostics and verify dxdiag Enabled True before any benchmark. No custom installation. The 2472 timeout remains open. Keep Audiosrv disabled. Next run direct/copy active and idle controls with both primary and secondary observations. Verify counter changes independently, private state, service tokens, engine, membership and ring ownership before integrating KMD. No isolated waits without the cooperating queue.

@@ -1,0 +1,126 @@
+//! CPU producer for an R620 channel push buffer. The owner must keep the
+//! CPU and GPU mappings live and serialize reservations and publication.
+//! A reservation may publish older bytes before the next method is written.
+
+use super::ring::{pack, Controller, Event, Interval, Ring, RingError};
+
+/// The caller validates the mapped extent before constructing Buffer.
+/// The word offset is relative to the payload, excluding tracking rows.
+pub trait Writer: Controller {
+    fn write(&mut self, offset: u32, words: &[u32]);
+}
+
+pub struct Buffer {
+    gpu: u64,
+    usable: u32,
+    cursor: u32,
+    pending: u32,
+    credit: u32,
+    flushing: bool,
+}
+
+impl Buffer {
+    /// A controller with a 64-DWORD tail reservation. The usable limit
+    /// is exclusive. Pending is the first unsubmitted DWORD.
+    pub fn new(
+        gpu: u64,
+        usable: u32,
+        cursor: u32,
+        pending: u32,
+        credit: u32,
+    ) -> Result<Self, RingError> {
+        if gpu == 0
+            || gpu & 3 != 0
+            || !(9..=u32::MAX / 4 - 64).contains(&usable)
+            || gpu.checked_add(4 * u64::from(usable)).is_none()
+            || pending > cursor
+            || cursor > usable
+            || credit > usable - cursor
+        {
+            return Err(RingError::InvalidCursor);
+        }
+        Ok(Self {
+            gpu,
+            usable,
+            cursor,
+            pending,
+            credit,
+            flushing: false,
+        })
+    }
+
+    pub fn cursor(&self) -> u32 {
+        self.cursor
+    }
+    pub fn pending(&self) -> u32 {
+        self.pending
+    }
+    pub fn credit(&self) -> u32 {
+        self.credit
+    }
+
+    /// 140e306c0, 140e30b90. Some commands reserve more words than
+    /// they consume. A cached reservation bypasses the wrap test.
+    /// On Pending, retry the same write after the scheduler resamples.
+    pub fn append(
+        &mut self,
+        ring: &mut Ring,
+        io: &mut impl Writer,
+        reserve: u32,
+        words: &[u32],
+    ) -> Result<(), RingError> {
+        self.append_with(ring, io, reserve, words, || {})
+    }
+
+    pub(super) fn append_with(
+        &mut self,
+        ring: &mut Ring,
+        io: &mut impl Writer,
+        reserve: u32,
+        words: &[u32],
+        before: impl FnOnce(),
+    ) -> Result<(), RingError> {
+        if words.is_empty()
+            || words.len() > reserve as usize
+            || reserve >= self.usable
+            || reserve > (self.usable + 64) / 3
+        {
+            return Err(RingError::InvalidCount);
+        }
+        if reserve > self.credit {
+            if reserve >= self.usable - self.cursor {
+                self.flush(ring, io)?;
+                self.cursor = 0;
+                self.pending = 0;
+            }
+            self.credit = reserve;
+        }
+        before();
+        io.write(self.cursor, words);
+        self.cursor += words.len() as u32;
+        self.credit -= words.len() as u32;
+        Ok(())
+    }
+
+    /// 140e30a90. Fence once before reading out the interval and once
+    /// per GP slot before a changed PUT. Keep progress if credits run
+    /// out between chunks. An empty interval has no side effects.
+    pub fn flush(&mut self, ring: &mut Ring, io: &mut impl Controller) -> Result<(), RingError> {
+        if self.pending == self.cursor {
+            return Ok(());
+        }
+        if !self.flushing {
+            io.issue(Event::Fence);
+            self.flushing = true;
+        }
+        while self.pending != self.cursor {
+            let bytes = (4 * (self.cursor - self.pending)).min(Interval::CHUNK);
+            let addr = self.gpu + 4 * u64::from(self.pending);
+            ring.append(io, pack(addr, bytes))?;
+            ring.publish(io);
+            self.pending += bytes / 4;
+        }
+        self.flushing = false;
+        Ok(())
+    }
+}
