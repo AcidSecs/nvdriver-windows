@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 00:02 UTC • ordinary table packets and counted work replay
+
+Parent 3719f2331e7c7b06745487cee964d71ddaac2709, stock 621.01 boot 20261217-173008 still healthy. Windows 6/6, 194 miniport and three explicit comparator tests passed. Two matched live D3D12 windows on 530a yielded 1,049 complete scheduler comparisons, 1,039 method groups with 2,806 commands. No conditional differences. 31 scheduler groups excluded. See parity.md for inferred operands, coverage, and the separate provider and association work.
+
+Next keep stock healthy. Establish address-space registration and lifetime of the reserved 8 KiB allocation, tracking PB, pending record, and semaphore CPU/BAR1 mapping. 140E259AB resolves the previously unexplained R+40 transitions. Verify producer to retirement against scheduled and device-facing message traces. The new table/flush types have no live caller yet. The port still requires proper hardware submission before the next cold install. Do not repeat the 2472 hot bind or alternate QEMU BAR mapping. No new games or speed claims.
+
+---
+
+## 2026-12-18 00:00 UTC • compare stock work commands
+
+Reference 3719f2331e7c7b06745487cee964d71ddaac2709 validated 6/6. Same stock boot 20261217-173008, SHA-256 3f8d33495cabeb2fa11ebdcf0b12705e9ccfb4e53005324bcd86e9dea8ba2ab4, passive matched D3D12 controls as below. Compare non-content work fields through in-memory mock using observed private table, zero-pattern fill alternatives and independent synchronization counters. Check the reserved target and provider flags. Retain aggregate coverage and differences only. No driver install or configuration change. Investigate instability before continuing.
+
+---
+
 ## 2026-12-17 23:37 UTC • scheduler replay and staged range selection
 
 Main baseline 6c23494a862e06850572ba5c070a79bf5a5afa9d. This milestone adds the core encoder and a read-only comparator. Windows six gates, 194 miniport tests and explicit comparator mutation test passed. Stock 621.01 only remains installed on boot 20261217-173008. Same image and workload digests as below. No PnP change or guest alerts.

@@ -60,3 +60,21 @@ Each line is a sequence of space-separated unsigned decimal integers. Supply the
 Derive the request from the scheduler record and the private table under the same submission identity. Require the absolute-address mode, a positive type-zero descriptor count, the tracking sentinel, no preamble, no secondary counter signal and a stable mapping. Exclude a recycled table unless a stable copy was taken while the record owned it. Check the table against its mapping, record endpoints, GP boundary continuity and final ticket independently. Never reconstruct the input table from the published GP list. Do not send CPU pointers, staged data, application command bytes or register dumps.
 
 The example selects executable entries by address, builds the semaphore layout and scheduling methods, and compares every GP entry and scheduling word. Output is aggregate coverage, difference counts and the first relative indices only. An empty run, rejected row or difference returns nonzero. Count rejected observations separately upstream. Sampling may miss intermediate PUTs. This comparison does not validate the work command contents, real register writes, GPU execution, interrupts or fence retirement. See [the investigation log](../parity.md) for the measured scope.
+
+### Optional method checks
+
+For each stable work command from the **same** submission, the observer may also pipe a type 2 line. Do not forward application commands, a staged page table, arbitrary buffers or the output of an anonymous ring scan. Check the owning channel, allocation lifetime, private descriptor and DMA extent independently before reading. Recheck both the mapping and the table after reading. Skip recycled observations and count those exclusions separately.
+
+| Position | Field |
+|---|---|
+| 0 | 2 |
+| 1 | Low 40 bits of the command address in the private descriptor |
+| 2 | Staged bytes before this command, excluding any verified 8-byte page pad on the preceding operation |
+| 3 | Tracking header GPU base from the channel owner |
+| 4 | Expected channel counter **before** this command |
+| 5 | Independently declared allocation element width in bytes, or zero if unknown. Use zero for table and flush commands |
+| 6 onward | Exact command DWORDs from the owned DMA window |
+
+Supported commands are the 16-DWORD ordinary table copy or clear, 22-DWORD extended local-root invalidation with four tracking rows, and 21-DWORD single-pass zero-pattern virtual fill. The packet and position arrays are ordered copy, clear, invalidate, fill. Position masks use bit zero for the first word. Width arrays are ordered 1, 2, 4, 8 bytes per element. The reader returns failure for unsupported rows, unresolved fills, a declared-width mismatch or any compared difference. Type 1 rows are still required. Upstream must account for excluded commands, missed groups, and incomplete intervals.
+
+The method check is conditional. It reconstructs table destinations, clear counts, flush ranges and roots, and fill destinations and lengths from the supplied command. The report counts words used as inputs. It tests the other fields and relationships against the driver encoders. Unknown fill widths require a unique exact match among the four supported alternatives. These matches are counted in `unique_widths`. Inferring a width from the command cannot verify allocation selection. A nonzero declared width always selects the comparison, even if another width fits better. The reader never sees page-table contents and cannot validate the memory translation or show that commands completed on the GPU.

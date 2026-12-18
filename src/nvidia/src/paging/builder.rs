@@ -43,6 +43,38 @@ pub(super) fn span_end(descriptor: u64, base: u64) -> Option<u64> {
     Some(end + if end & 4095 == 0 { 8 } else { 0 })
 }
 
+/// Only trusted builders in this module can describe non-executable
+/// leading data. The external contiguous-table decoder stays strict.
+pub(super) trait Operation {
+    fn signal(&self) -> bool {
+        false
+    }
+    fn emit(self, room: Room, out: &mut [u32]) -> Result<Span, Error>;
+}
+
+pub(super) struct Room {
+    pub address: u64,
+    pub descriptors: usize,
+    pub wide_signal: bool,
+}
+
+pub(super) struct Span {
+    pub data_words: usize,
+    pub method_words: usize,
+}
+
+impl Operation for Command {
+    fn signal(&self) -> bool {
+        matches!(self, Command::Signal { .. })
+    }
+    fn emit(self, room: Room, out: &mut [u32]) -> Result<Span, Error> {
+        Ok(Span {
+            data_words: 0,
+            method_words: encode(self, room.wide_signal, out)?,
+        })
+    }
+}
+
 impl Packet {
     pub(super) fn origin(self) -> Result<usize, Error> {
         self.cursor
@@ -119,37 +151,57 @@ impl Packet {
         p: &mut [u8],
     ) -> Result<usize, Error> {
         self.write_with(command, base, sequence, out, p, || {})
+            .map(|(bytes, _)| bytes)
     }
 
     #[inline(never)]
     pub(super) fn write_with(
         &mut self,
-        command: Command,
+        command: impl Operation,
         base: u64,
         sequence: &mut u32,
         out: &mut [u32],
         p: &mut [u8],
         enter: impl FnOnce(),
-    ) -> Result<usize, Error> {
-        let signal = matches!(command, Command::Signal { .. });
+    ) -> Result<(usize, u64), Error> {
+        let signal = command.signal();
         let count = self.begin(signal, base, *sequence, p)?;
         enter();
-        if self.available(count, signal) == 0 {
+        let descriptors = self.available(count, signal);
+        if descriptors == 0 {
             return Err(Error::Full);
         }
         let room = out
             .len()
             .min(self.capacity.min(DMA_SIZE - self.offset) as usize / 4);
-        let n = encode(command, self.engine.wide_signal, &mut out[..room])?;
-        // 14194ab60, one entry for the entire command, before padding.
-        let entry = (base + u64::from(self.offset)) | ((n as u64) << 42);
+        let address = base + u64::from(self.offset);
+        let span = command.emit(
+            Room {
+                address,
+                descriptors,
+                wide_signal: self.engine.wide_signal,
+            },
+            &mut out[..room],
+        )?;
+        let n = span
+            .data_words
+            .checked_add(span.method_words)
+            .ok_or(Error::Invalid)?;
+        if n > room || span.method_words == 0 {
+            return Err(Error::Invalid);
+        }
+        let padded = (self.offset as usize + 4 * n) & 4095 == 0;
+        if padded && room - n < 2 {
+            return Err(Error::Full);
+        }
+        // 14194ab60. GP covers only the methods. Both any staged data
+        // and the final page pad contribute to the consumed DMA length.
+        let entry = (address + 4 * span.data_words as u64) | ((span.method_words as u64) << 42);
         let slot = TABLE + 8 * count;
         p[slot..slot + 8].copy_from_slice(&entry.to_le_bytes());
         set(p, 0xf0, count as u32 + 1);
         let mut bytes = n * 4;
-        // Admission above requires more than 256, 36 or 10 DWORDs,
-        // respectively. All three encodings leave room for both zeros.
-        if (self.offset as usize + bytes) & 4095 == 0 {
+        if padded {
             out[n..n + 2].fill(0);
             bytes += 8;
         }
@@ -161,6 +213,6 @@ impl Packet {
         if self.engine.virtual_context {
             self.capacity -= bytes as u32;
         }
-        Ok(bytes)
+        Ok((bytes, entry))
     }
 }

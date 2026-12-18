@@ -1,0 +1,338 @@
+//! Structural checks on ordinary paging commands. Reconstructed operands
+//! are counted separately. No source bytes from the allocation are needed.
+use nv_win_core::{
+    mmu::update::{Entry, Level, Policy, Segment, Tables, Update},
+    paging::{
+        builder::{Engine, Packet},
+        fill::Format,
+        table::{Flush, Physical, Root, Tracking},
+        Batches, Command, Identity, DMA_SIZE, PRIVATE_SIZE,
+    },
+};
+
+// The copy operation reads its source via the GPU address. Only the
+// payload length affects the method packet. Unmapped entries exercise
+// the ordinary staging path without importing a single captured PTE.
+struct NoMappings;
+impl Tables for NoMappings {
+    fn source(&self, _: bool, _: u32) -> Entry {
+        Entry::default()
+    }
+    fn segment(&self, _: u32) -> Segment {
+        unreachable!()
+    }
+    fn load(&self, _: usize) -> u64 {
+        unreachable!()
+    }
+    fn store(&mut self, _: usize, _: u64) {
+        unreachable!()
+    }
+    fn track(&mut self, _: u64, _: u64) {
+        unreachable!()
+    }
+}
+
+const WIDTHS: [u8; 4] = [1, 2, 4, 8];
+const COPY: usize = 0;
+const CLEAR: usize = 1;
+const FLUSH: usize = 2;
+const FILL: usize = 3;
+
+#[derive(Default, Debug)]
+pub struct Report {
+    // Table copy, table clear, invalidate, virtual fill. Width arrays
+    // separately use the order 1, 2, 4, 8 bytes per element.
+    packets: [usize; 4],
+    words: usize,
+    reconstructed_words: usize,
+    differing_words: [usize; 4],
+    position_masks: [u32; 4],
+    unique_widths: [usize; 4],
+    all_width_differences: [usize; 4],
+    pub rejected: usize,
+    pub unresolved_fills: usize,
+}
+
+fn fresh() -> Packet {
+    Packet {
+        device: 1,
+        cursor: 4096,
+        offset: 0,
+        capacity: DMA_SIZE,
+        engine: Engine {
+            member: 0,
+            virtual_context: true,
+            paging_flags: 0x1020e,
+            wide_signal: true,
+        },
+    }
+}
+
+impl Report {
+    pub fn failed(&self) -> bool {
+        self.rejected != 0 || self.unresolved_fills != 0 || self.differing_words != [0; 4]
+    }
+
+    fn compare(&mut self, kind: usize, inputs: usize, expected: &[u32], observed: &[u32]) {
+        self.packets[kind] += 1;
+        self.words += observed.len();
+        self.reconstructed_words += inputs;
+        for (i, (a, b)) in expected.iter().zip(observed).enumerate() {
+            if a != b {
+                self.differing_words[kind] += 1;
+                self.position_masks[kind] |= 1 << i;
+            }
+        }
+    }
+
+    /// Single-pass, zero-pattern fills. Never fit a format silently.
+    /// Even when the allocation width is known, retain aggregate
+    /// differences against all four alternatives.
+    fn fill(&mut self, r: &[u32], declared: u64) -> Option<()> {
+        if declared != 0 && !WIDTHS.iter().any(|&w| u64::from(w) == declared) {
+            return None;
+        }
+        let dst = u64::from(r[1]) << 32 | u64::from(r[2]);
+        let mut candidates = [[0u32; 257]; 4];
+        let mut support = [0; 4];
+        for (i, &width) in WIDTHS.iter().enumerate() {
+            let command = Command::Fill {
+                dst,
+                bytes: u64::from(r[15]),
+                pattern: 0,
+                format: Format { width, selector: 0 },
+            };
+            let n = fresh()
+                .write(
+                    command,
+                    0x10000,
+                    &mut 0,
+                    &mut candidates[i],
+                    &mut [0; PRIVATE_SIZE],
+                )
+                .ok()?;
+            if n != 84 {
+                return None;
+            }
+            support[i] = candidates[i].iter().zip(r).filter(|(a, b)| a != b).count();
+        }
+        for (total, d) in self.all_width_differences.iter_mut().zip(support) {
+            *total += d
+        }
+        let selected = if declared != 0 {
+            WIDTHS.iter().position(|&w| u64::from(w) == declared)?
+        } else {
+            let mut possible = (0..4).filter(|&i| support[i] == 0);
+            let Some(first) = possible.next().filter(|_| possible.next().is_none()) else {
+                self.unresolved_fills += 1;
+                return Some(());
+            };
+            self.unique_widths[first] += 1;
+            first
+        };
+        self.compare(FILL, 3, &candidates[selected][..21], r);
+        Some(())
+    }
+
+    pub fn row(&mut self, line: &str) -> Option<()> {
+        let mut fields = line.split_ascii_whitespace();
+        let mut next = || fields.next()?.parse::<u64>().ok();
+        if next()? != 2 {
+            return None;
+        }
+        let begin = next()?;
+        let gap = next()?;
+        let tracking = next()?;
+        let token = u32::try_from(next()?).ok()?;
+        let width = next()?;
+        let r = fields
+            .take(23)
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let source = begin.checked_sub(gap)?;
+        if begin >= 1 << 40
+            || begin & 3 != 0
+            || gap % 8 != 0
+            || gap > u64::from(DMA_SIZE)
+            || source < 4096
+        {
+            return None;
+        }
+        if r.len() == 21 && gap == 0 {
+            return self.fill(&r, width);
+        }
+        if width != 0 {
+            return None;
+        }
+        let mut b = Batches::<1>::default();
+        let mut p = [0; PRIVATE_SIZE];
+        let mut w = vec![0u32; DMA_SIZE as usize / 4];
+        // The adapter can start its next command partway into a page.
+        // Rebase only the scratch producer, then undo the displacement
+        // using the independently observed DMA cursor.
+        let id = Identity {
+            context: 1,
+            private: 1,
+            base: source & !4095,
+        };
+        let at = gap as usize / 4;
+        let (kind, inputs) = match (r.len(), gap) {
+            (16, n) => {
+                let clear = n == 0;
+                let count = if clear { r[12] } else { (n / 8) as u32 };
+                if count == 0 || count >= 0x80000 {
+                    return None;
+                }
+                let d = if clear { 8 } else { 4 };
+                let args = Physical {
+                    table: u64::from(r[d]) << 32 | u64::from(r[d + 1]),
+                    policy: Policy::default(),
+                    allocation: None,
+                    source: &mut NoMappings,
+                    request: Update {
+                        level: Level::Leaf,
+                        start: 0,
+                        count,
+                        progress: 0,
+                        flags: u32::from(clear),
+                        protection: 0,
+                        allocation_offset: 0,
+                        first_va: 0,
+                    },
+                };
+                let made = b.stage(id, &mut fresh(), args, &mut w, &mut p).ok()?;
+                if made.more {
+                    return None;
+                }
+                if clear {
+                    (CLEAR, 3)
+                } else {
+                    let encoded = (u64::from(w[at + 13]) << 32) | u64::from(w[at + 11]);
+                    let translated = encoded.checked_add(source & 4095)?;
+                    w[at + 11] = translated as u32;
+                    w[at + 13] = (translated >> 32) as u32;
+                    (COPY, 2)
+                }
+            }
+            (22, 0) => {
+                let start = (u64::from(r[14]) << 32) | u64::from(r[13] & 0xfffff000);
+                let log = r[13] & 63;
+                if log >= 32 || tracking == 0 {
+                    return None;
+                }
+                let root = Root {
+                    address: (u64::from(r[16] & 0x07ff_ffff) << 32)
+                        | u64::from(r[15] & 0xffff_f000),
+                    aperture: 0,
+                };
+                let mut channel = Tracking {
+                    base: tracking,
+                    rows: 4,
+                    next: token,
+                };
+                let f = Flush {
+                    generation: 0x1b0,
+                    extended: true,
+                    invalidate_flag: true,
+                    root: Some(root),
+                    start,
+                    end: start.wrapping_add(4096u64 << log),
+                    channel: &mut channel,
+                };
+                b.flush(id, &mut fresh(), f, &mut w, &mut p).ok()?;
+                (FLUSH, 4)
+            }
+            _ => return None,
+        };
+        let desc = u64::from_le_bytes(p[0x590..0x598].try_into().ok()?);
+        if desc != ((id.base + gap) | ((r.len() as u64) << 42)) {
+            return None;
+        }
+        self.compare(kind, inputs, w.get(at..at + r.len())?, &r);
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILL_1: [u32; 21] = [
+        0x20048100, 1, 0x400000, 1, 0x400000, 0x200381c0, 0, 0, 4, 0x20048100, 1, 0x400000, 1,
+        0x400000, 0x20048104, 4096, 4096, 4096, 1, 0x200180c0, 0x04000586,
+    ];
+    const TABLE: [u32; 16] = [
+        0x20028098, 0, 0, 0x20068102, 1, 0x57660000, 0xfffff000, 0xfffff000, 128, 1, 0x20018101,
+        0x400000, 0x20018100, 0, 0x200180c0, 0x2186,
+    ];
+    const INVALIDATE: [u32; 22] = [
+        0x20038090, 0x75, 0x43219060, 0x12345678, 0x200180c0, 0xc, 0x20058017, 0x43219060, 0x75,
+        0x12345678, 0, 0, 0x2004800a, 0x34567002, 0, 0x345672a0, 0x48000012, 0x2004800a, 0, 0, 0,
+        0x80000000,
+    ];
+
+    fn replay(begin: u64, gap: u64, width: u64, words: &[u32]) -> Option<Report> {
+        let mut report = Report::default();
+        let row = [2, begin, gap, 0x75_4321_9000, 0x12345678, width]
+            .into_iter()
+            .chain(words.iter().copied().map(u64::from))
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        report.row(&row)?;
+        Some(report)
+    }
+
+    #[test]
+    fn an_inferred_width_cannot_hide_a_declared_format_mismatch() {
+        let r = replay(0x400118, 0, 0, &FILL_1).unwrap();
+        assert!(!r.failed());
+        assert_eq!(r.unique_widths, [1, 0, 0, 0]);
+        assert_eq!(r.all_width_differences, [0, 2, 2, 2]);
+        let r = replay(0x400118, 0, 4, &FILL_1).unwrap();
+        assert!(r.failed());
+        assert_eq!(r.differing_words[FILL], 2);
+        assert_eq!(r.position_masks[FILL], (1 << 8) | (1 << 17));
+        assert_eq!(r.unique_widths, [0; 4]);
+        assert!(!replay(0x400118, 0, 1, &FILL_1).unwrap().failed());
+        let mut broken = FILL_1;
+        broken[17] = 1024;
+        let r = replay(0x400118, 0, 0, &broken).unwrap();
+        assert_eq!(r.unresolved_fills, 1);
+        assert!(r.failed());
+        broken[8] = 0x30004;
+        assert_eq!(
+            replay(0x400118, 0, 0, &broken).unwrap().unique_widths,
+            [0, 0, 1, 0]
+        );
+    }
+
+    #[test]
+    fn checks_sources_synchronization_and_method_boundaries() {
+        let r = replay(0x400080, 128, 0, &TABLE).unwrap();
+        assert!(!r.failed());
+        assert_eq!((r.words, r.reconstructed_words), (16, 2));
+        let r = replay(0x4000c0, 0, 0, &INVALIDATE).unwrap();
+        assert!(!r.failed());
+        assert_eq!((r.words, r.reconstructed_words), (22, 4));
+        for i in [0, 2, 3, 7, 9, 21] {
+            let mut bad = INVALIDATE;
+            bad[i] ^= 1;
+            let r = replay(0x4000c0, 0, 0, &bad).unwrap();
+            assert_eq!(r.position_masks[FLUSH], 1 << i);
+            assert!(r.failed());
+        }
+        let r = replay(0x400088, 128, 0, &TABLE).unwrap();
+        assert_eq!(r.position_masks[COPY], 1 << 11);
+        let mut moved = TABLE;
+        moved[11] += 8;
+        assert!(!replay(0x400088, 128, 0, &moved).unwrap().failed());
+        assert!(replay(0x400080, 120, 0, &TABLE).unwrap().failed());
+        assert!(replay(0x400080, 124, 0, &TABLE).is_none());
+        assert!(replay(0x400080, 128, 1, &TABLE).is_none());
+        assert!(replay(0x4000c0, 8, 0, &INVALIDATE).is_none());
+        assert!(replay(0x400080, 128, 0, &TABLE[..15]).is_none());
+        assert!(replay(0x4000c0, 0, 0, &[0; 23]).is_none());
+    }
+}

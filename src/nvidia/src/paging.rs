@@ -7,6 +7,7 @@ pub mod completion;
 pub mod fill;
 pub mod manager;
 pub mod residency;
+pub mod table;
 use builder::Packet;
 
 use crate::channels::{GpEntry, HostFormat};
@@ -249,6 +250,32 @@ pub struct Batches<const N: usize> {
     pub progress: completion::Progress,
 }
 
+// Small fixture instances can be built by value. The miniport keeps
+// the complete adapter array in a zero-initialized nonpaged allocation.
+impl<const N: usize> Default for Batches<N> {
+    fn default() -> Self {
+        Batches {
+            progress: completion::Progress::default(),
+            batches: [Batch {
+                cpu_origin: 0,
+                last_bytes: 0,
+                sequence: 0,
+                member: 0,
+                device: 0,
+                id: Identity {
+                    context: 0,
+                    private: 0,
+                    base: 0,
+                },
+                size: 0,
+                count: 0,
+                submitted: [0; DESCRIPTORS / 64],
+                gp: [0; DESCRIPTORS],
+            }; N],
+        }
+    }
+}
+
 impl<const N: usize> Batches<N> {
     /// Resolve while the WDK guarantees both extents. The two-segment
     /// profile maps the entire paging buffer at build time. On operations
@@ -273,6 +300,19 @@ impl<const N: usize> Batches<N> {
         id: Identity,
         packet: &mut Packet,
         command: Option<Command>,
+        out: &mut [u32],
+        private: &mut [u8],
+        enter: impl FnOnce(),
+    ) -> Result<usize, Error> {
+        self.build(id, packet, command, out, private, enter)
+    }
+
+    #[inline(never)]
+    fn build(
+        &mut self,
+        id: Identity,
+        packet: &mut Packet,
+        command: Option<impl builder::Operation>,
         out: &mut [u32],
         private: &mut [u8],
         enter: impl FnOnce(),
@@ -340,10 +380,23 @@ impl<const N: usize> Batches<N> {
         if result.is_ok() || (offset != 0 && result == Err(Error::Full)) {
             batch.sequence = get32(private, 0x39c);
         }
-        let n = result?;
+        // Keep the entry produced by this invocation. Do not infer
+        // executable bytes from untrusted gaps in the private table.
+        // All previous entries were checked against our retained copy.
+        let (n, entry) = result?;
         let end = offset + n as u32;
+        let index = batch.count;
         batch.count = 0;
-        let count = resolve(private, id.base, end, &mut batch.gp)?;
+        if index >= DESCRIPTORS
+            || get32(private, 0xf0) as usize != index + 1
+            || get64(private, TABLE + 8 * index) != entry
+            || (entry & MASK) < id.base + u64::from(offset)
+            || builder::span_end(entry, id.base) != Some(u64::from(end))
+        {
+            return Err(Error::Invalid);
+        }
+        batch.gp[index] = entry;
+        let count = index + 1;
         batch.id = id;
         batch.cpu_origin = origin;
         batch.last_bytes = n as u32;
@@ -649,25 +702,7 @@ mod tests {
         assert_eq!(w[27], 0x04000586);
     }
     fn empty<const N: usize>() -> Batches<N> {
-        Batches {
-            progress: completion::Progress::default(),
-            batches: [Batch {
-                cpu_origin: 0,
-                last_bytes: 0,
-                sequence: 0,
-                member: 0,
-                device: 0,
-                id: Identity {
-                    context: 0,
-                    private: 0,
-                    base: 0,
-                },
-                size: 0,
-                count: 0,
-                submitted: [0; DESCRIPTORS / 64],
-                gp: [0; DESCRIPTORS],
-            }; N],
-        }
+        Batches::default()
     }
     #[test]
     fn paging_private_cursor_is_not_a_capacity() {
