@@ -176,3 +176,21 @@ Each SHA-256 identifies the original frames CSV, in run order. These files remai
 | toggesStock594-aligned- | 1 | `e3221e4694cddb7157bad5982a5ca78459043b6bc3df1e5275416ef7366ad254` |
 | toggesStock594-aligned- | 2 | `905f679bb65b48116f5aed99bb1224cb63fffb57c601781886d8c58363f49bdf` |
 | toggesStock594-aligned- | 3 | `9bb3cdfca1d37a122f0afd9d13f47953a628081686ca0006718252dab54ef032` |
+
+## 2026-12-18 · Goose stock diagnostic with driver VSync override
+
+The December 18 guest and stock driver remained active. D3D11 and DXGI loaded with the 621.01 graphics library. We verified the temporary VSync change in memory and checked the saved override separately. The foreground garden path and movement prompt matched the earlier reference before and after the three windows. The game ran at 1920×1080. Each present requested sync interval 1, flags 0. The measured rate exceeded display refresh. The override was removed on close and two independent reads confirmed the original setting was absent. No new GPU alerts.
+
+| Window | Frames | Average FPS | Median frame FPS | p99-derived FPS | Slowest 1% FPS | Longest ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 1644 | 109.763 | 110.567 | 64.591 | 62.730 | 19.815 |
+| 2 | 1646 | 109.747 | 109.397 | 66.633 | 64.315 | 16.128 |
+| 3 | 1641 | 109.646 | 108.979 | 65.198 | 63.769 | 16.497 |
+
+Median average 109.747 FPS and 0.107% spread. After timing, nine NVIDIA samples gave medians of 8% GPU utilization, 1,432 MHz graphics, 810 MHz memory and 51.78 W board power. Four per-process 3D samples ranged from 8.09% to 9.27%. The original 2458 run used a different VSync condition. No paired ratio.
+
+| Trace | SHA-256 |
+|---|---|
+| gooseStock598-aligned-1.csv | `d8c0db590786c839697b94f0420b51208cadd3a0f881ce24efcb7aad0c38646e` |
+| gooseStock598-aligned-2.csv | `36e7880876dea4283f813a0e79103ffcad877abb2be73d389eb9af280a7ee7eb` |
+| gooseStock598-aligned-3.csv | `3171b88f81eae0304675780a7bdf5a95d1a106d86c3f85b6badab66300bd0f39` |

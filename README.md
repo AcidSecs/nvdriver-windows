@@ -89,7 +89,7 @@ The December 18 stock controls used the same RTX 5090, MTT desktop and game sett
 |---|---:|---:|---|
 | Cyberpunk 2077 2.51 High, built-in benchmark | 69.75 | 20.45 (2471) | 0.293× stock, 58 matched report fields |
 | Togges D3D12, Walk tutorial | 744.71 | 60.12 (2471) | Diagnostic. Both requested interval zero. The custom run clustered near 60 Hz. |
-| Untitled Goose Game, garden path | 59.99 default, 109.24 with VSync forced off | 20.00 (2458) | Both requested interval one. The overrides differ. |
+| Untitled Goose Game, garden path | 59.99 default, 109.75 with VSync forced off | 20.00 (2458) | Both requested interval one. A matched uncapped run is pending. |
 | Wobbly Life, sidewalk A | 161.42 | Pending | Stock only. The earlier custom capture stopped at loading. |
 
 #### In-world captures on MTT

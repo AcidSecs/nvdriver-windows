@@ -4,6 +4,38 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Goose diagnostic and VA removal
+
+Main dbfa94a0b4c81c2d170f5e22cd20f71fc8c71bbb verified through GitHub, Windows clean gate 6/6 with 258 miniport tests. Guest remains on 621.01, boot 20261218-131628. Goose closed with no GPU alerts. The DRS VSync override is absent again, checked twice after restore. The three 15 s windows measured a median average 109.747 FPS. All 4,931 requested interval one. No comparable uncapped custom result yet. See perf/optimization_status.md. The existing signed-in stock Wobbly capture remains the fourth panel in README.
+
+Static 755 identifies the distinct sparse and unmapped terminals, see parity.md. Next trace the W.8 provider allocation and removal callbacks. On the progress path follow 140119C80 through 140119A20 and the timing providers. The first two guest CLI attempts failed workspace routing before analysis. Do not substitute a guessed clock or mark a successful flush based on the frame count. No custom hardware work since the preceding checkpoint.
+
+---
+
+## 2026-12-18 22:09:07 UTC • gooseStock598 close
+
+Untitled Goose Game D3D11 stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 MTT 1920×1080 boot 20261218-131628. Main dbfa94a0b4c81c2d170f5e22cd20f71fc8c71bbb, Windows clean 6/6. Audio stopped and disabled. Confirm VSync override absent and reversible before temporarily disabling it on this isolated test VM. Restore after close using mission/mdrs restore DRSgooseStock598 32.0.16.2101 and recheck absent. DRS calls 20 s maximum. Guard the game foreground, use only the empty second lab slot and stand at the first garden path prompt. Use three 15 s windows, verify the actual scene, collect counters outside scored time and exclude an unverified cap. Game 540 s maximum, UI actions 90 seconds maximum, timing guard 106 s. Stop on failure or new incident.
+
+---
+
+## 2026-12-18 22:08:22 UTC • gooseStock598 sample
+
+Untitled Goose Game D3D11 stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 MTT 1920×1080 boot 20261218-131628. Main dbfa94a0b4c81c2d170f5e22cd20f71fc8c71bbb, Windows clean 6/6. Audio stopped and disabled. Confirm VSync override absent and reversible before temporarily disabling it on this isolated test VM. Restore after close using mission/mdrs restore DRSgooseStock598 32.0.16.2101 and recheck absent. DRS calls 20 s maximum. Guard the game foreground, use only the empty second lab slot and stand at the first garden path prompt. Use three 15 s windows, verify the actual scene, collect counters outside scored time and exclude an unverified cap. Game 540 s maximum, UI actions 90 seconds maximum, timing guard 106 s. Stop on failure or new incident.
+
+---
+
+## 2026-12-18 22:05:57 UTC • gooseStock598 aligned
+
+Untitled Goose Game D3D11 stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 MTT 1920×1080 boot 20261218-131628. Main dbfa94a0b4c81c2d170f5e22cd20f71fc8c71bbb, Windows clean 6/6. Audio stopped and disabled. Confirm VSync override absent and reversible before temporarily disabling it on this isolated test VM. Restore after close using mission/mdrs restore DRSgooseStock598 32.0.16.2101 and recheck absent. DRS calls 20 s maximum. Guard the game foreground, use only the empty second lab slot and stand at the first garden path prompt. Use three 15 s windows, verify the actual scene, collect counters outside scored time and exclude an unverified cap. Game 540 s maximum, UI actions 90 seconds maximum, timing guard 106 s. Stop on failure or new incident.
+
+---
+
+## 2026-12-18 22:03:33 UTC • gooseStock598 open
+
+Untitled Goose Game D3D11 stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 MTT 1920×1080 boot 20261218-131628. Main dbfa94a0b4c81c2d170f5e22cd20f71fc8c71bbb, Windows clean 6/6. Audio stopped and disabled. Confirm VSync override absent and reversible before temporarily disabling it on this isolated test VM. Restore after close using mission/mdrs restore DRSgooseStock598 32.0.16.2101 and recheck absent. DRS calls 20 s maximum. Guard the game foreground, use only the empty second lab slot and stand at the first garden path prompt. Use three 15 s windows, verify the actual scene, collect counters outside scored time and exclude an unverified cap. Game 540 s maximum, UI actions 90 seconds maximum, timing guard 106 s. Stop on failure or new incident.
+
+---
+
 ## 2026-12-18 · Admission and teardown
 
 Previous main 2ffd577a24ce3a9ed86c58d4e76e3e2aea40dbf0 verified. See §8 of parity.md for 597. The surface and cache checks failed on that revision, then passed with the common owner predicate. Both host and guest ran 258 miniport tests. Windows 6/6. The supplied-owner path is still offline. Do not infer that normal startup installs a paging surface. No package switch. Current guest remains 621.01 stock 20261218-131628 on the restored default scheduler. Continue the lifetime and F10 timeout investigations. Preserve the stock game controls, verify uncapped presentation separately from DXGI's requested interval, and collect a signed-in custom Wobbly run only after the custom transition is safe.
