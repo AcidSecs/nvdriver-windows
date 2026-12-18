@@ -341,6 +341,13 @@ pub enum Retirement {
     Report,
 }
 
+/// Low phase callback and ticket store straddle the cleanup fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    Callback,
+    Published,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TicketError {
     /// The value is behind the cursor or exceeds the applicable window.
@@ -357,6 +364,9 @@ pub struct Tracking {
     state: reset::State,
     completion_ticks: u64,
     start: u32,
+    // Queue cursor one past the high pass. Unlike the hardware sequence
+    // this also includes dispatch failures with no issued DMA.
+    processed: u32,
     end: u32,
     records: [SubmissionRecord; TRACKING_LIMIT as usize],
 }
@@ -367,6 +377,7 @@ impl Tracking {
             state: reset::State::EMPTY,
             completion_ticks: 0,
             start: 0,
+            processed: 0,
             end: 0,
             records: [SubmissionRecord::new(0, 0, 0, false); TRACKING_LIMIT as usize],
         }
@@ -376,6 +387,7 @@ impl Tracking {
         self.state = reset::State::EMPTY;
         self.completion_ticks = 0;
         self.start = 0;
+        self.processed = 0;
         self.end = 0;
     }
 
@@ -459,6 +471,7 @@ impl Tracking {
             record.channel = 0;
         }
         self.start = self.end;
+        self.processed = self.end;
         self.state.processed = self.state.submitted;
         self.state.cleaned = self.state.submitted;
         self.state.outstanding = 0;
@@ -495,6 +508,10 @@ impl Tracking {
             return None;
         }
         Some(&mut self.records[Self::slot(ticket)])
+    }
+
+    fn unprocessed_front(&self) -> Option<&SubmissionRecord> {
+        (self.processed != self.end).then(|| &self.records[Self::slot(self.processed)])
     }
 
     pub fn front(&self) -> Option<&SubmissionRecord> {
@@ -567,20 +584,20 @@ impl Tracking {
             return Err(TicketError::Window);
         }
         if self
-            .front()
+            .unprocessed_front()
             .is_none_or(|rec| rec.sequence != cursor.wrapping_add(1))
         {
             return Err(TicketError::Ownership);
         }
         if matches!(source, Observation::Polled) {
-            let r = &mut self.records[Self::slot(self.start)];
+            let r = &mut self.records[Self::slot(self.processed)];
             r.poll_count = r.poll_count.wrapping_add(1);
         }
-        if delta > self.outstanding() {
+        if delta > self.end.wrapping_sub(self.processed) {
             return Err(TicketError::Ownership);
         }
         for offset in 0..delta {
-            let r = &self.records[Self::slot(self.start.wrapping_add(offset))];
+            let r = &self.records[Self::slot(self.processed.wrapping_add(offset))];
             if r.sequence != cursor.wrapping_add(offset + 1) || !r.issued || r.withdrawn {
                 return Err(TicketError::Ownership);
             }
@@ -593,62 +610,136 @@ impl Tracking {
         ))
     }
 
-    fn advance(
+    /// Mark only records whose *own* channel observation has arrived.
+    /// This runs under the channel lifetime guard, before interrupt
+    /// synchronization. Retain the observation on failed entry, even if
+    /// DestroyContext subsequently drops the channel.
+    pub fn observe(&mut self, mut completed: impl FnMut(&SubmissionRecord) -> bool) {
+        for offset in 0..self.end.wrapping_sub(self.processed) {
+            let r = &mut self.records[Self::slot(self.processed.wrapping_add(offset))];
+            if r.eligible() && !r.finished && !r.withdrawn && completed(r) {
+                r.finished = true;
+            }
+        }
+    }
+
+    /// The next record must be both owned and ready. In particular an
+    /// aborted descriptor may still have outstanding DMA on its channel.
+    pub fn ready(&self) -> bool {
+        self.processed != self.end && Self::can_process(&self.records[Self::slot(self.processed)])
+    }
+
+    fn can_process(r: &SubmissionRecord) -> bool {
+        if r.flags & HOLD != 0 {
+            return false;
+        }
+        if r.flags & REJECTED != 0 {
+            return true;
+        }
+        if r.flags & ABORTED != 0 {
+            return !r.issued || r.finished || r.channel == 0;
+        }
+        r.issued && r.finished
+    }
+
+    /// 140e40f10 and 140e405c0. Synchronized high pass. The caller
+    /// already owns this queue. Never consult a channel, acquire a lock
+    /// or signal a dispatcher event from the high callback.
+    pub fn process_ready(
         &mut self,
         limit: u32,
-        mut observed: impl FnMut(&SubmissionRecord) -> bool,
         mut sample: impl FnMut() -> Option<u64>,
         mut publish: impl FnMut(Retirement, &SubmissionRecord, &reset::State),
     ) -> Option<u32> {
         use crate::paging::completion::Phase;
-        let first = self.start;
         let mut fence = None;
-        for _ in 0..limit {
-            let record = self.records[Self::slot(self.start)];
-            // A failed intervention can leave software abort flags
-            // on a record whose DMA lifetime is still outstanding.
-            if record.flags & HOLD != 0
-                || (record.flags & (ABORTED | REJECTED) == ABORTED
-                    && record.issued
-                    && !record.finished
-                    && record.channel != 0)
-            {
+        for _ in 0..limit.min(self.end.wrapping_sub(self.processed)) {
+            if !self.ready() {
                 break;
             }
-            if record.flags & (ABORTED | REJECTED) == 0 {
-                if !record.eligible()
-                    || !(record.finished || (!record.withdrawn && observed(&record)))
-                {
-                    break;
-                }
-            }
+            let record = &self.records[Self::slot(self.processed)];
+            self.processed = self.processed.wrapping_add(1);
             if record.issued {
-                self.state.outstanding = self.state.outstanding.saturating_sub(1);
                 self.state.processed = record.sequence;
+                self.state.outstanding = self.state.outstanding.saturating_sub(1);
                 if let Some(ticks) = sample() {
                     self.completion_ticks = ticks;
                 }
             }
             if record.eligible() {
-                // 140e41000, 140e406d9, 140e40856, 140e4086e..87.
-                publish(Retirement::Callback(Phase::Processed), &record, &self.state);
+                publish(Retirement::Callback(Phase::Processed), record, &self.state);
                 self.state.fence = record.fence;
                 self.state.last_sequence = record.sequence;
                 fence = Some(record.fence);
-                publish(Retirement::Report, &record, &self.state);
+                publish(Retirement::Report, record, &self.state);
             }
-            self.start = self.start.wrapping_add(1);
         }
-        for offset in 0..self.start.wrapping_sub(first) {
-            let record = &self.records[Self::slot(first.wrapping_add(offset))];
+        fence
+    }
+
+    pub fn pending_cleanup(&self) -> u32 {
+        self.processed.wrapping_sub(self.start)
+    }
+
+    /// 140e40b20 and 140e400c0. Independent DISPATCH_LEVEL pass.
+    /// Exclusive lane ownership serializes cleanup. Release the private
+    /// reference only after publishing both callback and cleanup fence.
+    pub fn cleanup(
+        &mut self,
+        limit: u32,
+        mut publish: impl FnMut(&SubmissionRecord, &reset::State),
+    ) {
+        self.cleanup_with(limit, |step, r, s| {
+            if step == Cleanup::Callback {
+                publish(r, s)
+            }
+        });
+    }
+
+    pub fn cleanup_with(
+        &mut self,
+        limit: u32,
+        mut publish: impl FnMut(Cleanup, &SubmissionRecord, &reset::State),
+    ) {
+        for _ in 0..limit.min(self.pending_cleanup()) {
+            let record = &mut self.records[Self::slot(self.start)];
             if record.issued {
                 self.state.cleaned = record.sequence;
             }
             if record.eligible() {
-                publish(Retirement::Callback(Phase::Cleaned), record, &self.state);
+                publish(Cleanup::Callback, record, &self.state);
                 self.state.cleanup_fence = record.fence;
+                publish(Cleanup::Published, record, &self.state);
+            }
+            record.private_present = false;
+            self.start = self.start.wrapping_add(1);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        limit: u32,
+        mut observed: impl FnMut(&SubmissionRecord) -> bool,
+        sample: impl FnMut() -> Option<u64>,
+        mut publish: impl FnMut(Retirement, &SubmissionRecord, &reset::State),
+    ) -> Option<u32> {
+        for offset in 0..limit.min(self.end.wrapping_sub(self.processed)) {
+            let r = &mut self.records[Self::slot(self.processed.wrapping_add(offset))];
+            if r.eligible() && !r.finished && !r.withdrawn && observed(r) {
+                r.finished = true;
+            }
+            if !Self::can_process(r) {
+                break;
             }
         }
+        let fence = self.process_ready(limit, sample, &mut publish);
+        self.cleanup(self.pending_cleanup(), |r, s| {
+            publish(
+                Retirement::Callback(crate::paging::completion::Phase::Cleaned),
+                r,
+                s,
+            )
+        });
         fence
     }
 }
@@ -813,6 +904,7 @@ mod tests {
     fn failed_records_do_not_fill_fence_gaps() {
         let mut queue = Tracking::new();
         queue.start = u32::MAX;
+        queue.processed = u32::MAX;
         queue.end = u32::MAX;
         let mut first = SubmissionRecord::new(1, 48, 1, true);
         first.issued = true;

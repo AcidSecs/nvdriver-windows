@@ -1523,11 +1523,9 @@ fn failed_synchronization_preserves_request_and_resamples_completion() {
         ctx.lanes[i].submitted.store(49, Ordering::Release);
         assert!(!unsafe { service_preemption(ctx, i) });
         assert!(trace.packets.is_empty());
-        ctx.lanes[i]
-            .observed
-            .store((1u64 << 32) | 49, Ordering::Release);
-        unsafe { notify_dma_completed_sync(ctx, 49, 2, 0) };
-        assert!(unsafe { service_preemption(ctx, i) });
+        // The synchronized high pass can now also confirm the pending
+        // preemption after reporting the final DMA, before cleanup.
+        emit_fence(ctx, 2, 49);
         assert!(!unsafe { service_preemption(ctx, i) });
         assert_eq!(ctx.lanes[i].preemption.pending(), None);
         assert_eq!(ctx.lanes[i].preemption.acknowledged(), 6);
@@ -1553,10 +1551,7 @@ fn queued_preemption_does_not_cross_lane_or_adapter_boundaries() {
         assert!(unsafe { service_preemption(ctx, i) });
         assert_eq!(trace.packets[1], [2, 6, 0, 1, 0, 0]);
         ctx.lanes[i].submitted.store(19, Ordering::Release);
-        ctx.lanes[i]
-            .observed
-            .store((1u64 << 32) | 19, Ordering::Release);
-        unsafe { notify_dma_completed_sync(ctx, 19, 1, 0) };
+        emit_fence(ctx, 1, 19);
         let mut query = QueryCurrentFence {
             node_ordinal: 1,
             engine_ordinal: 0,
@@ -1831,7 +1826,10 @@ fn tracking_requires_a_real_observed_record_after_a_fence_gap() {
         unsafe {
             service_deferred_submissions(ctx);
         }
-        assert_eq!(ctx.tracking[lane].outstanding(), 0);
+        // Failed entry must leave the observed record available. The
+        // former last-fence path freed this slot before synchronization.
+        assert_eq!(ctx.tracking[lane].outstanding(), 1);
+        assert!(ctx.tracking[lane].record(ticket).unwrap().finished);
         assert!(trace.packets.is_empty());
         trace.fail_sync = false;
         unsafe {
@@ -1842,6 +1840,7 @@ fn tracking_requires_a_real_observed_record_after_a_fence_gap() {
         }
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
+        assert_eq!(ctx.tracking[lane].outstanding(), 0);
         assert_eq!(trace.packets, [[1, 57, 0, 0, 0, 0]]);
         assert_eq!(trace.dpcs, 1);
     });
@@ -1881,27 +1880,30 @@ fn tracking_withdrawn_context_cannot_reach_a_replacement_channel() {
 }
 
 #[test]
-fn synchronized_notification_rechecks_the_latest_observed_record() {
+fn synchronized_notification_requires_the_observed_record() {
     with_adapter(|ctx| {
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
-        let lane = &ctx.lanes[0];
-        lane.submitted.store(57, Ordering::Release);
-        lane.completed.store(48, Ordering::Release);
-        unsafe {
-            notify_dma_completed_sync(ctx, 49, 0, 0);
-        }
-        lane.observed.store((1u64 << 32) | 57, Ordering::Release);
-        unsafe {
-            notify_dma_completed_sync(ctx, 56, 0, 0);
-        }
+        ctx.lanes[0].completed.store(48, Ordering::Release);
+        let t = stage_completion(ctx, 0, 49, false);
+        stage_completion(ctx, 0, 57, true);
+        run_completion(ctx, 0);
         assert!(trace.packets.is_empty());
-        assert_eq!(lane.completed.load(Ordering::Acquire), 48);
-        unsafe {
-            report_observed(ctx, 0);
-        }
-        assert_eq!(trace.packets, [[1, 57, 0, 0, 0, 0]]);
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 48);
+        trace.fail_sync = true;
+        ctx.tracking[0].record(t).unwrap().finished = true;
+        run_completion(ctx, 0);
+        let high = ctx.tracking[0].cursors();
+        assert_eq!((high.processed, high.cleaned, high.outstanding), (0, 0, 2));
+        assert!(!ctx.dpc.pending());
+        assert!(ctx.tracking[0].record(t).unwrap().private_present);
+        assert!(trace.packets.is_empty());
+        trace.fail_sync = false;
+        run_completion(ctx, 0);
+        run_completion(ctx, 0);
+        assert_eq!(trace.packets, [[1, 49, 0, 0, 0, 0], [1, 57, 0, 0, 0, 0]]);
         assert_eq!(trace.dpcs, 1);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
     });
 }
 
@@ -4661,8 +4663,10 @@ fn paging_failed_first_signal_initializes_private_state_without_advancing_sequen
 // Controlled channel observations, never a real hardware submission. The
 // same private block is reused and then overwritten before retirement.
 #[test]
-fn paging_retirement_uses_both_private_snapshots_before_coalescing_fences() {
+fn paging_retirement_uses_both_private_snapshots_before_coalescing_dpc_requests() {
     with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
         ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
         assert!(!ctx.hw_exec.is_null());
         let mut c = context(ctx);
@@ -4678,6 +4682,8 @@ fn paging_retirement_uses_both_private_snapshots_before_coalescing_fences() {
         let mut semaphore = 48u64;
         let hw = unsafe { &mut *ctx.hw_exec };
         let ch = &mut hw.channels[0];
+        ch.node_ordinal = 2;
+        ch.chan_handle = 1;
         ch.context_handle = c.handle;
         ch.in_use = true;
         ch.ready = true;
@@ -4692,11 +4698,15 @@ fn paging_retirement_uses_both_private_snapshots_before_coalescing_fences() {
         }
         crate::host::trace_begin();
         retire_submissions(
-            &ctx.lanes[lane],
+            CompletionTarget {
+                interface: &ctx.dxgk_interface,
+                dpc: &ctx.dpc,
+                lane: &ctx.lanes[lane],
+                index: lane,
+                emulator: ctx.emulator,
+            },
             records,
-            0,
             Some(hw),
-            false,
             &mut ctx.paging_batches.progress,
             &ctx.paging_events,
         );
@@ -4704,14 +4714,20 @@ fn paging_retirement_uses_both_private_snapshots_before_coalescing_fences() {
         assert_eq!(ctx.paging_batches.progress.completed, [0; 8]);
         hw.channels[0].notified_fence.store(55, Ordering::Release);
         retire_submissions(
-            &ctx.lanes[lane],
+            CompletionTarget {
+                interface: &ctx.dxgk_interface,
+                dpc: &ctx.dpc,
+                lane: &ctx.lanes[lane],
+                index: lane,
+                emulator: ctx.emulator,
+            },
             records,
-            0,
             Some(hw),
-            false,
             &mut ctx.paging_batches.progress,
             &ctx.paging_events,
         );
+        assert_eq!(trace.packets, [[1, 49, 2, 0, 0, 0], [1, 55, 2, 0, 0, 0]]);
+        assert_eq!(trace.dpcs, 1);
         let calls = crate::host::trace_end();
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
@@ -4742,13 +4758,35 @@ fn invoke_dpc(ctx: &mut WddmAdapterContext) {
     unsafe { dxgk_ddi_dpc_routine(from_mut(ctx).cast()) };
     crate::host::set_irql(0);
 }
-fn emit_fence(ctx: &WddmAdapterContext, node: u32, fence: u32) {
+fn stage_completion(ctx: &mut WddmAdapterContext, index: usize, fence: u32, finished: bool) -> u32 {
+    let lane = &ctx.lanes[index];
+    let records = &mut ctx.tracking[index];
+    let seq = records.cursors().submitted.wrapping_add(1);
+    let ticket = accept_submission(lane, records, seq, fence, 7, true);
+    assert!(records.begin_issue(ticket, 1, 10));
+    assert!(records.end_issue(ticket, finished));
+    ticket
+}
+fn run_completion(ctx: &mut WddmAdapterContext, index: usize) {
+    let _lock = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    retire_submissions(
+        CompletionTarget {
+            interface: &ctx.dxgk_interface,
+            dpc: &ctx.dpc,
+            lane: &ctx.lanes[index],
+            index,
+            emulator: ctx.emulator,
+        },
+        &mut ctx.tracking[index],
+        unsafe { ctx.hw_exec.as_ref() },
+        &mut ctx.paging_batches.progress,
+        &ctx.paging_events,
+    );
+}
+fn emit_fence(ctx: &mut WddmAdapterContext, node: u32, fence: u32) {
     let i = gp_lane(node, 0).unwrap();
-    ctx.lanes[i].submitted.store(fence, Ordering::Release);
-    ctx.lanes[i]
-        .observed
-        .store((1u64 << 32) | u64::from(fence), Ordering::Release);
-    unsafe { notify_dma_completed_sync(ctx, fence, node, 0) };
+    stage_completion(ctx, i, fence, true);
+    run_completion(ctx, i);
 }
 
 #[test]
@@ -4764,7 +4802,7 @@ fn dpc_requires_a_delivered_interrupt_and_only_consumes_it_once() {
         invoke_dpc(ctx);
         let failed = trace.delivered;
         trace.fail_sync = false;
-        emit_fence(ctx, 0, 1);
+        run_completion(ctx, 0);
         emit_fence(ctx, 2, 49);
         invoke_dpc(ctx);
         let first = trace.delivered;
@@ -5120,5 +5158,142 @@ fn manager_dispatch_counts_post_handler_space_and_skips_rearm_during_a_stop() {
             (ctx.paging_counts.calls, ctx.paging_counts.with_space),
             (2, 1)
         );
+    });
+}
+
+// One observed completion window contains two independently reportable
+// records, including a skipped WDDM fence value. The channel is synthetic.
+#[test]
+fn completed_window_reports_each_record_before_cleanup() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let lane = &ctx.lanes[16];
+        lane.completed.store(48, Ordering::Release);
+        let records = &mut ctx.tracking[16];
+        for (sequence, fence) in [(1, 49), (2, 55)] {
+            let t = accept_submission(lane, records, sequence, fence, 7, true);
+            assert!(records.begin_issue(t, 1, 10));
+            assert!(records.end_issue(t, true));
+        }
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(trace.packets, [[1, 49, 2, 0, 0, 0], [1, 55, 2, 0, 0, 0]]);
+        assert_eq!(ctx.tracking[16].outstanding(), 0);
+        assert_eq!(ctx.lanes[16].completed.load(Ordering::Acquire), 55);
+    });
+}
+
+unsafe extern "system" fn sync_post_error(
+    handle: Handle,
+    callback: unsafe extern "system" fn(Pvoid) -> u8,
+    data: Pvoid,
+    message: u32,
+    returned: *mut u8,
+) -> NtStatusRaw {
+    let old = SpinLock::current_irql();
+    crate::host::set_irql(3);
+    unsafe { run_at_interrupt(handle, callback, data, message, returned) };
+    crate::host::set_irql(old);
+    NtStatus::UNSUCCESSFUL.raw()
+}
+
+#[test]
+fn completed_records_do_not_replay_after_an_error_returned_after_the_callback() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = Some(sync_post_error);
+        ctx.dxgk_interface.dxgk_cb_queue_dpc = Some(already_queued);
+        ctx.dxgk_interface.dxgk_cb_notify_dpc = Some(dpc_notify);
+        for id in [49, 55] {
+            stage_completion(ctx, 16, id, true);
+        }
+        ctx.lanes[16].preemption.request(6);
+        run_completion(ctx, 16);
+        assert_eq!(
+            trace.packets,
+            [
+                [1, 49, 2, 0, 0, 0],
+                [1, 55, 2, 0, 0, 0],
+                [2, 6, 55, 2, 0, 0]
+            ]
+        );
+        assert_eq!(trace.dpcs, 2);
+        assert_eq!(ctx.tracking[16].outstanding(), 0);
+        assert_eq!(ctx.lanes[16].preemption.acknowledged(), 6);
+        assert!(ctx.dpc.pending());
+        run_completion(ctx, 16);
+        invoke_dpc(ctx);
+        assert_eq!(
+            (trace.packets.len(), trace.dpcs, trace.delivered),
+            (3, 2, 1)
+        );
+        assert!(!ctx.dpc.pending());
+    });
+}
+
+#[test]
+fn observed_command_cannot_borrow_another_channels_completion() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut word = 55u64;
+        let t = stage_completion(ctx, 16, 49, false);
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let ch = &mut hw.channels[0];
+        ch.in_use = true;
+        ch.ready = true;
+        ch.context_handle = 7;
+        ch.sem_cpu_va
+            .store(from_mut(&mut word) as u64, Ordering::Release);
+        ch.submitted_fence.store(55, Ordering::Release);
+        ch.notified_fence.store(55, Ordering::Release);
+        for (handle, node, engine) in [(2, 2, 0), (1, 1, 0), (1, 2, 1)] {
+            let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+            ch.chan_handle = handle;
+            ch.node_ordinal = node;
+            ch.engine_ordinal.store(engine, Ordering::Release);
+            run_completion(ctx, 16);
+            assert!(!ctx.tracking[16].record(t).unwrap().finished);
+            assert!(trace.packets.is_empty());
+        }
+        unsafe {
+            (*ctx.hw_exec).channels[0]
+                .engine_ordinal
+                .store(0, Ordering::Release)
+        };
+        trace.fail_sync = true;
+        run_completion(ctx, 16);
+        assert!(ctx.tracking[16].record(t).unwrap().finished);
+        ctx.tracking[16].withdraw(7);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+        trace.fail_sync = false;
+        run_completion(ctx, 16);
+        assert_eq!(trace.packets, [[1, 49, 2, 0, 0, 0]]);
+        assert_eq!(ctx.tracking[16].outstanding(), 0);
+    });
+}
+
+#[test]
+fn completion_window_bounds_sync_work_and_does_not_skip_records() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        for id in 1..=65 {
+            stage_completion(ctx, 1, id * 3, true);
+        }
+        for (total, remaining) in [(32, 33), (64, 1), (65, 0)] {
+            run_completion(ctx, 1);
+            assert_eq!(trace.packets.len(), total);
+            assert_eq!(ctx.tracking[1].outstanding(), remaining);
+            assert_eq!(ctx.lanes[1].tracked.load(Ordering::Acquire), remaining != 0);
+        }
+        assert_eq!(trace.dpcs, 3);
+        for (i, v) in trace.packets.iter().enumerate() {
+            assert_eq!(*v, [1, (i as u32 + 1) * 3, 0, 1, 0, 0]);
+        }
     });
 }

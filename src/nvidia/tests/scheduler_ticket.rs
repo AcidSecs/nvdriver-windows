@@ -158,3 +158,96 @@ fn holds_gaps_lost_owners_and_unissued_tickets_do_not_signal() {
         Err(TicketError::Ownership)
     );
 }
+
+#[test]
+fn processing_can_outpace_cleanup_without_reusing_a_record() {
+    use nv_win_core::scheduler::{Cleanup, TRACKING_LIMIT};
+    let mut t = Tracking::new();
+    for id in 1..=TRACKING_LIMIT {
+        issue(&mut t, id, 48 + id);
+    }
+    t.observe(|_| true);
+    assert!(t.full());
+    let mut reports = Vec::new();
+    for _ in 0..4 {
+        t.process_ready(
+            32,
+            || Some(77),
+            |event, r, state| {
+                if event == Report {
+                    assert_eq!(state.processed, r.sequence);
+                    assert_eq!(state.cleaned, 0);
+                    assert!(r.private_present);
+                    reports.push(r.fence);
+                }
+            },
+        );
+    }
+    assert_eq!(reports, (49..49 + TRACKING_LIMIT).collect::<Vec<_>>());
+    assert_eq!(t.pending_cleanup(), TRACKING_LIMIT);
+    assert_eq!(t.cursors().outstanding, 0);
+    assert!(!t.ready());
+    assert!(t.full());
+    assert!(t.accept(SubmissionRecord::new(129, 177, 5, true)).is_none());
+    let mut phases = Vec::new();
+    t.cleanup_with(1, |step, r, state| {
+        assert!(r.private_present);
+        phases.push((step, r.sequence, state.cleaned, state.cleanup_fence));
+    });
+    assert_eq!(
+        phases,
+        [(Cleanup::Callback, 1, 1, 0), (Cleanup::Published, 1, 1, 49)]
+    );
+    assert!(t.record(0).is_none());
+    let next = issue(&mut t, 129, 177);
+    t.cleanup(u32::MAX, |_, _| {});
+    assert_eq!(t.cursors().cleanup_fence, 176);
+    assert_eq!(t.outstanding(), 1);
+    assert_eq!(t.pending_cleanup(), 0);
+    assert!(t.record(next).unwrap().private_present);
+    assert!(!t.ready());
+}
+
+#[test]
+fn hold_blocks_an_observed_suffix_and_cancellation_suppresses_only_its_record() {
+    use nv_win_core::scheduler::ABORTED;
+    let mut t = Tracking::new();
+    let mut tickets = Vec::new();
+    for (i, fence) in [49, 55, 56, 56, 71].into_iter().enumerate() {
+        tickets.push(issue(&mut t, i as u32 + 1, fence));
+    }
+    t.observe(|_| true);
+    t.record(tickets[1]).unwrap().flags |= HOLD;
+    t.record(tickets[4]).unwrap().flags |= ABORTED;
+    let mut reports = Vec::new();
+    t.process_ready(
+        32,
+        || None,
+        |ev, r, _| {
+            if ev == Report {
+                reports.push(r.fence)
+            }
+        },
+    );
+    assert_eq!(reports, [49]);
+    assert!(!t.ready());
+    assert_eq!(t.pending_cleanup(), 1);
+    t.record(tickets[1]).unwrap().flags &= !HOLD;
+    t.process_ready(
+        32,
+        || None,
+        |ev, r, _| {
+            if ev == Report {
+                reports.push(r.fence)
+            }
+        },
+    );
+    assert_eq!(reports, [49, 55, 56, 56]);
+    assert_eq!((t.cursors().processed, t.cursors().last_sequence), (5, 4));
+    let mut released = Vec::new();
+    t.cleanup(5, |r, _| released.push(r.fence));
+    assert_eq!(released, reports);
+    assert_eq!(t.cursors().cleaned, 5);
+    assert_eq!(t.cursors().cleanup_fence, 56);
+    assert_eq!(t.outstanding(), 0);
+}

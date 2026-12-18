@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 01:18 UTC • Report every completed submission
+
+On d9be242 the miniport emitted only 55 for a two-record window 49 and 55. Emulated 621.01 emitted both with both private references live. The change separates high processing from DPC-level cleanup and publishes the individual packets inside synchronization. Independent channel observation, stale channel, failed entry, post-callback error and coalesced DPC cases tested. 1,920 reference windows matched. Host and guest release miniports 199/199, 6/6 Windows validation. No monitored command was sent to the custom driver on hardware. Stock 621.01, 173008 boot remains the live reference.
+
+Continue the differential at the physical lane, with strict active lifetime cohorts. Investigate the 545a provisional descriptor mismatch and the separate missing activation chain. Current virtual submission still uses the generic suffix and per-channel completion sample for actual hardware. Keep the registered stock lane out of the live path until its backing and completion source are proven. A fix to reporting finished records cannot move a stuck GPU. No 2472 hot rebind.
+
+---
+
 ## 2026-12-18 01:03 UTC • Process activation and capture ownership
 
 Typed RM activation, discovery and separate withdrawal are covered by 960 emulated transactions, packet and failure-boundary regressions, host and Windows 195/195 release miniport tests and 6/6 validation. These functions require the RM namespace, so they have not replaced Windows-only registration in the live miniport. No new driver installed. Stock 621.01 MTT 1080p boot 173008 remains healthy.

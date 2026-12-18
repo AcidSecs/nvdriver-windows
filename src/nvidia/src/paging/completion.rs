@@ -30,32 +30,42 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// The caller owns the records and has established completion. A
-    /// callback is independent of the private kind. It samples member
-    /// zero before the deferred assignment, even on a different lane.
-    pub fn apply(
-        &mut self,
-        phase: Phase,
-        member: u32,
-        record: &SubmissionRecord,
-        mut signal: impl FnMut(Event),
-    ) {
-        let Some(snapshot) = record.paging else {
-            return;
-        };
-        if !record.eligible() || member as usize >= self.completed.len() {
-            return;
-        }
-        if phase == Phase::Cleaned && snapshot.callback {
+    /// The low callback samples member zero before publishing the cleanup
+    /// fence and before rewriting the ticket of this record.
+    pub fn signal_cleanup(&self, record: &SubmissionRecord, mut signal: impl FnMut(Event)) {
+        if record.eligible() && record.paging.is_some_and(|s| s.callback) {
             signal(Event::Adapter);
             if self.completed[0] >= self.issued[0] {
                 signal(Event::Ready);
             }
         }
-        // 140e408b5, 140e40364. The second pass may revisit an older
-        // sequence. Both stores are assignments, including on wrap.
-        if record.private_kind == 0 {
-            self.completed[member as usize] = snapshot.sequence;
+    }
+    /// 140e408b5 and 140e40364. Both assignments follow the fence store.
+    /// Cleanup can temporarily revisit an older sequence, including on wrap.
+    pub fn publish_ticket(&mut self, member: u32, record: &SubmissionRecord) {
+        if record.eligible()
+            && record.private_kind == 0
+            && let Some(snapshot) = record.paging
+            && let Some(value) = self.completed.get_mut(member as usize)
+        {
+            *value = snapshot.sequence;
         }
+    }
+
+    /// Combined convenience for consumers without a separate fence store.
+    pub fn apply(
+        &mut self,
+        phase: Phase,
+        member: u32,
+        record: &SubmissionRecord,
+        signal: impl FnMut(Event),
+    ) {
+        if member as usize >= self.completed.len() {
+            return;
+        }
+        if phase == Phase::Cleaned {
+            self.signal_cleanup(record, signal);
+        }
+        self.publish_ticket(member, record);
     }
 }

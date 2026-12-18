@@ -73,7 +73,7 @@ use crate::pci::{resources::DeviceResources, MappedBar0};
 use crate::sync::SpinLock;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicBool, AtomicU64};
+use core::sync::atomic::AtomicBool;
 use nv_win_abi::wddm::{
     is_supported_dxgk_interface_version, QueryAdapterInfoType,
     DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
@@ -2909,9 +2909,6 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     if payload.intervention || out.channel != 0 {
         return NtStatus::UNSUCCESSFUL.raw();
     }
-    if out.count != 0 {
-        payload.lane.aborted.store(out.aborted, Ordering::Release);
-    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -3970,11 +3967,9 @@ unsafe extern "system" fn dxgk_ddi_get_root_page_table_size(
 
 // All-zero storage is valid in the adapter's nonpaged allocation.
 struct SchedulerLane {
-    observed: AtomicU64,
     tracked: AtomicBool,
     submitted: AtomicU32,
     completed: AtomicU32,
-    aborted: AtomicU32,
     queued: AtomicU32,
     preemption: Preemption,
 }
@@ -3982,11 +3977,9 @@ struct SchedulerLane {
 impl SchedulerLane {
     const fn new() -> Self {
         Self {
-            observed: AtomicU64::new(0),
             tracked: AtomicBool::new(false),
             submitted: AtomicU32::new(0),
             completed: AtomicU32::new(0),
-            aborted: AtomicU32::new(0),
             queued: AtomicU32::new(0),
             preemption: Preemption::new(0),
         }
@@ -4008,7 +4001,7 @@ struct SyncNotifyCtx<'a> {
     data: DxgkArgCbNotifyInterruptData,
 }
 
-unsafe extern "system" fn sync_notify_dma(context: Pvoid) -> u8 {
+unsafe extern "system" fn sync_notify_preemption(context: Pvoid) -> u8 {
     if context.is_null() {
         return 0;
     }
@@ -4023,36 +4016,20 @@ unsafe extern "system" fn sync_notify_dma(context: Pvoid) -> u8 {
     let lane = s.lane;
     let fence = s.data.submission_fence_id;
     let completed = lane.completed.load(Ordering::Acquire);
-    match s.data.interrupt_type {
-        1 => {
-            let aborted = lane.aborted.load(Ordering::Acquire);
-            let submitted = lane.submitted.load(Ordering::Acquire);
-            if lane.observed.load(Ordering::Acquire) != ((1u64 << 32) | u64::from(fence))
-                || fence.wrapping_sub(completed) as i32 <= 0
-                || (aborted != 0 && fence.wrapping_sub(aborted) as i32 <= 0)
-                || (submitted.wrapping_sub(fence) as i32) < 0
-            {
-                return 0;
-            }
-            lane.completed.store(fence, Ordering::Release);
-        }
-        2 => {
-            // 140e2e932..985 rechecks the lane and request within the
-            // synchronized operation. Failed entry cannot consume work.
-            let Some(ack) = lane.preemption.confirm(
-                Observation::Synchronized,
-                fence,
-                lane.drained(completed),
-                completed,
-                None,
-            ) else {
-                return 0;
-            };
-            // The DMA_PREEMPTED union uses +0c for LastCompletedFenceId.
-            s.data.node_ordinal = ack.completed;
-        }
-        _ => return 0,
+    if s.data.interrupt_type != 2 {
+        return 0;
     }
+    // 140e2e932..985 rechecks the lane after synchronization.
+    let Some(ack) = lane.preemption.confirm(
+        Observation::Synchronized,
+        fence,
+        lane.drained(completed),
+        completed,
+        None,
+    ) else {
+        return 0;
+    };
+    s.data.node_ordinal = ack.completed;
     // 140e260e0 then 140e25130. QueueDpc can find an existing DPC.
     unsafe {
         notify(iface.device_handle, &mut s.data);
@@ -4063,7 +4040,7 @@ unsafe extern "system" fn sync_notify_dma(context: Pvoid) -> u8 {
 }
 
 #[inline(never)]
-unsafe fn synchronize_dma(
+unsafe fn synchronize_preemption(
     ctx: &WddmAdapterContext,
     lane: &SchedulerLane,
     data: DxgkArgCbNotifyInterruptData,
@@ -4081,39 +4058,13 @@ unsafe fn synchronize_dma(
     let status = unsafe {
         sync(
             ctx.dxgk_interface.device_handle,
-            sync_notify_dma,
+            sync_notify_preemption,
             core::ptr::from_mut(&mut payload).cast(),
             0,
             &mut ret,
         )
     };
     status >= 0 && ret != 0
-}
-
-#[inline(never)]
-unsafe fn notify_dma_completed_sync(
-    ctx: &WddmAdapterContext,
-    fence_id: u32,
-    node_ordinal: u32,
-    engine_ordinal: u32,
-) {
-    let Some(i) = gp_lane(node_ordinal, engine_ordinal) else {
-        return;
-    };
-    let packet = DxgkArgCbNotifyInterruptData {
-        interrupt_type: 1,
-        _pad0: 0,
-        submission_fence_id: fence_id,
-        node_ordinal,
-        engine_ordinal,
-        _pad1: 0,
-        payload_tail: [0; 6],
-        flags: 0,
-        _pad2: 0,
-    };
-    unsafe {
-        synchronize_dma(ctx, &ctx.lanes[i], packet);
-    }
 }
 
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
@@ -4978,18 +4929,19 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 for (i, records) in ctx.tracking.iter_mut().enumerate() {
                     if records.outstanding() != 0 {
                         retire_submissions(
-                            &ctx.lanes[i],
+                            CompletionTarget {
+                                interface: &ctx.dxgk_interface,
+                                dpc: &ctx.dpc,
+                                lane: &ctx.lanes[i],
+                                index: i,
+                                emulator: ctx.emulator,
+                            },
                             records,
-                            (i % 8) as u32,
                             Some(hw),
-                            ctx.emulator,
                             &mut ctx.paging_batches.progress,
                             &ctx.paging_events,
                         );
                         records.withdraw(w.handle);
-                        ctx.lanes[i]
-                            .tracked
-                            .store(records.outstanding() != 0, Ordering::Release);
                     }
                 }
             }
@@ -5486,17 +5438,18 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             r.check_channel(false, true);
         }
         retire_submissions(
-            &ctx.lanes[i],
+            CompletionTarget {
+                interface: &ctx.dxgk_interface,
+                dpc: &ctx.dpc,
+                lane: &ctx.lanes[i],
+                index: i,
+                emulator: ctx.emulator,
+            },
             records,
-            eng_ord,
             Some(hw),
-            ctx.emulator,
             &mut ctx.paging_batches.progress,
             &ctx.paging_events,
         );
-        ctx.lanes[i]
-            .tracked
-            .store(records.outstanding() != 0, Ordering::Release);
     }
     drop(owner);
     klog::record(
@@ -5506,7 +5459,6 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         u64::from(sub_len),
         arg.dma_buffer_virtual_address,
     );
-    unsafe { report_observed(ctx, i) };
     NtStatus::SUCCESS.raw()
 }
 
@@ -5868,19 +5820,19 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         records.end_issue(ticket, true);
         let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
         retire_submissions(
-            &ctx.lanes[queue_index],
+            CompletionTarget {
+                interface: &ctx.dxgk_interface,
+                dpc: &ctx.dpc,
+                lane: &ctx.lanes[queue_index],
+                index: queue_index,
+                emulator: ctx.emulator,
+            },
             records,
-            eng_ord,
             None,
-            ctx.emulator,
             &mut ctx.paging_batches.progress,
             &ctx.paging_events,
         );
-        ctx.lanes[queue_index]
-            .tracked
-            .store(false, Ordering::Release);
     }
-    unsafe { report_observed(ctx, queue_index) };
     NtStatus::SUCCESS.raw()
 }
 
@@ -5985,53 +5937,159 @@ fn queue_record(
     ticket
 }
 
-/// Retain reportable progress across failed synchronization. The caller
-/// serializes the tracking ring with state_lock. Channel observations
-/// additionally require the GSP lifetime guard. Only nonwaiting NT event
-/// sets are allowed here. OS fence reporting occurs outside these locks.
-fn retire_submissions(
-    lane: &SchedulerLane,
-    records: &mut scheduler::Tracking,
-    engine: u32,
-    hw: Option<&HwExecManager>,
+/// One retained submission lane. The caller owns state_lock at DISPATCH
+/// and pins the channel inventory until the samples have been copied.
+struct CompletionTarget<'a> {
+    interface: &'a DxgkInterface,
+    dpc: &'a scheduler::dpc::Delivery,
+    lane: &'a SchedulerLane,
+    index: usize,
     emulator: bool,
-    progress: &mut paging::completion::Progress,
-    events: &paging_sync::Events,
-) {
-    let fence = records.retire_with(
-        |r| {
-            let Some(hw) = hw else {
-                return false;
+}
+
+struct CompletionWindow<'a> {
+    target: CompletionTarget<'a>,
+    records: &'a mut scheduler::Tracking,
+    progress: &'a mut paging::completion::Progress,
+}
+
+/// DIRQL, synchronous and nonpageable. The initiating thread already
+/// excludes submission/reset. No lock acquisition, channel access, waits,
+/// allocation, deferred event signaling or private pointers in this pass.
+unsafe extern "system" fn sync_completion_window(data: Pvoid) -> u8 {
+    let Some(window) = (unsafe { data.cast::<CompletionWindow<'_>>().as_mut() }) else {
+        return 0;
+    };
+    let target = &window.target;
+    let iface = target.interface;
+    let (Some(notify), Some(queue)) = (iface.dxgk_cb_notify_interrupt, iface.dxgk_cb_queue_dpc)
+    else {
+        return 0;
+    };
+    let engine = (target.index % 8) as u32;
+    let node = (target.index / 8) as u32;
+    let lane = target.lane;
+    let last = window.records.process_ready(
+        scheduler::DEFAULT_IN_FLIGHT,
+        || (!target.emulator).then(scheduler_ticks),
+        |event, record, _| {
+            // 140e4086e..140e40938. The fence belongs to this record,
+            // even when the same sample completes several records.
+            if event != scheduler::Retirement::Report {
+                return;
+            }
+            window.progress.publish_ticket(engine, record);
+            lane.completed.store(record.fence, Ordering::Release);
+            let mut packet = DxgkArgCbNotifyInterruptData {
+                interrupt_type: 1,
+                _pad0: 0,
+                submission_fence_id: record.fence,
+                node_ordinal: node,
+                engine_ordinal: engine,
+                _pad1: 0,
+                payload_tail: [0; 6],
+                flags: 0,
+                _pad2: 0,
             };
-            let Some(index) = hw.find_channel(r.context) else {
-                return false;
-            };
-            let ch = &hw.channels[index];
-            ch.engine_ordinal.load(Ordering::Acquire) == engine
-                && ch.sem_cpu_va.load(Ordering::Acquire) != 0
-                && (ch
-                    .notified_fence
-                    .load(Ordering::Acquire)
-                    .wrapping_sub(r.fence) as i32)
-                    >= 0
+            unsafe { notify(iface.device_handle, &mut packet) };
+            target.dpc.published();
         },
-        || (!emulator).then(scheduler_ticks),
-        |phase, record| progress.apply(phase, engine, record, |event| events.signal(event)),
     );
-    if let Some(fence) = fence {
-        lane.observed
-            .store((1u64 << 32) | u64::from(fence), Ordering::Release);
+    // 140e2e4c0 tests the processing cursor, independently of cleanup.
+    // A deferred or replaced request still has to pass confirm().
+    let state = window.records.cursors();
+    if last.is_some()
+        && state.processed == state.submitted
+        && window.records.pending_cleanup() == window.records.outstanding()
+        && lane.queued.load(Ordering::Acquire) == 0
+        && lane.submitted.load(Ordering::Acquire) == state.fence
+        && let Some(id) = lane.preemption.ready(Observation::Synchronized)
+        && let Some(ack) =
+            lane.preemption
+                .confirm(Observation::Synchronized, id, true, state.fence, None)
+    {
+        let mut packet = DxgkArgCbNotifyInterruptData {
+            interrupt_type: 2,
+            _pad0: 0,
+            submission_fence_id: id,
+            node_ordinal: ack.completed,
+            engine_ordinal: node,
+            _pad1: engine,
+            payload_tail: [0; 6],
+            flags: 0,
+            _pad2: 0,
+        };
+        unsafe { notify(iface.device_handle, &mut packet) };
+        target.dpc.published();
+        unsafe { queue(iface.device_handle) };
     }
+    if last.is_some() {
+        // 140e264c7. Aggregate the DPC request, not the DMA messages.
+        // QueueDpc can report a previously queued DPC.
+        unsafe { queue(iface.device_handle) };
+    }
+    1
 }
 
 #[inline(never)]
-unsafe fn report_observed(ctx: &WddmAdapterContext, index: usize) {
-    let lane = &ctx.lanes[index];
-    let observed = lane.observed.load(Ordering::Acquire);
-    let fence = observed as u32;
-    if observed != 0 && (fence.wrapping_sub(lane.completed.load(Ordering::Acquire)) as i32) > 0 {
-        unsafe { notify_dma_completed_sync(ctx, fence, (index / 8) as u32, (index % 8) as u32) };
+fn retire_submissions(
+    target: CompletionTarget<'_>,
+    records: &mut scheduler::Tracking,
+    hw: Option<&HwExecManager>,
+    progress: &mut paging::completion::Progress,
+    events: &paging_sync::Events,
+) {
+    let engine = (target.index % 8) as u32;
+    let node = (target.index / 8) as u32;
+    records.observe(|r| {
+        let Some(hw) = hw else {
+            return false;
+        };
+        let Some(index) = hw.find_channel(r.context) else {
+            return false;
+        };
+        let ch = &hw.channels[index];
+        ch.node_ordinal == node
+            && ch.chan_handle == r.channel
+            && ch.engine_ordinal.load(Ordering::Acquire) == engine
+            && ch.sem_cpu_va.load(Ordering::Acquire) != 0
+            && (ch
+                .notified_fence
+                .load(Ordering::Acquire)
+                .wrapping_sub(r.fence) as i32)
+                >= 0
+    });
+    let iface = target.interface;
+    let lane = target.lane;
+    if records.ready()
+        && let Some(sync) = iface.dxgk_cb_synchronize_execution
+    {
+        let mut window = CompletionWindow {
+            target,
+            records,
+            progress,
+        };
+        let mut returned = 0;
+        // No entry leaves every record intact. If Windows ran the callback
+        // despite a later error, only the processed prefix may be cleaned.
+        unsafe {
+            sync(
+                iface.device_handle,
+                sync_completion_window,
+                core::ptr::from_mut(&mut window).cast(),
+                0,
+                &mut returned,
+            );
+        }
     }
+    // 140e255a0 checks the two cursors even after failed synchronization.
+    // Exclusive ownership gives a stable target throughout this pass.
+    records.cleanup_with(records.pending_cleanup(), |event, record, _| match event {
+        scheduler::Cleanup::Callback => progress.signal_cleanup(record, |e| events.signal(e)),
+        scheduler::Cleanup::Published => progress.publish_ticket(engine, record),
+    });
+    lane.tracked
+        .store(records.outstanding() != 0, Ordering::Release);
 }
 
 // Only the poller consumes the adapter FIFO. An unresolved GSP lifetime
@@ -6193,20 +6251,20 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                 let hw = unsafe { ctx.hw_exec.as_ref() };
                 let records = &mut ctx.tracking[index];
                 retire_submissions(
-                    lane,
+                    CompletionTarget {
+                        interface: &ctx.dxgk_interface,
+                        dpc: &ctx.dpc,
+                        lane: lane,
+                        index: index,
+                        emulator: ctx.emulator,
+                    },
                     records,
-                    (index % 8) as u32,
                     hw,
-                    ctx.emulator,
                     &mut ctx.paging_batches.progress,
                     &ctx.paging_events,
                 );
                 let live = records.outstanding() != 0;
-                lane.tracked.store(live, Ordering::Release);
                 any_pending |= live;
-            }
-            unsafe {
-                report_observed(ctx, index);
             }
         }
         if lane.preemption.ready(Observation::Synchronized).is_some() {
@@ -6242,7 +6300,7 @@ unsafe fn service_preemption(ctx: &WddmAdapterContext, index: usize) -> bool {
         flags: 0,
         _pad2: 0,
     };
-    unsafe { synchronize_dma(ctx, lane, data) }
+    unsafe { synchronize_preemption(ctx, lane, data) }
 }
 
 unsafe extern "system" fn dxgk_ddi_preempt_command(
@@ -6676,12 +6734,9 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
     _miniport_device_context: Pvoid,
     _message_number: u32,
 ) -> u8 {
-    // All DMA_COMPLETED notifications are serialized at DIRQL through
-    // `notify_dma_completed_sync` (`DxgkCbSynchronizeExecution`) with monotonic
-    // per-adapter, per-engine tracking. Do not pop `wddm_state`'s synthetic
-    // queue here -- doing so at DIRQL races with `state_lock` (DISPATCH_LEVEL)
-    // and can report a fence already notified via `notify_dma_completed_sync`,
-    // triggering BUGCHECK 0x119 (Arg1=1, Arg2==Arg3).
+    // The synchronous high pass owns record publication. A second
+    // consumer here could notify the same record twice or deadlock a
+    // DPC-level submitter. The interrupt routine never acquires state_lock.
     0
 }
 
@@ -6758,7 +6813,6 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         records.discard();
         lane.queued.store(0, Ordering::Release);
         lane.tracked.store(false, Ordering::Release);
-        lane.observed.store(0, Ordering::Release);
         lane.submitted
             .store(records.cursors().issued_fence, Ordering::Release);
         lane.preemption.reset_engine();
