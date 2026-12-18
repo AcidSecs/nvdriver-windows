@@ -4,6 +4,26 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Thread timers and page-table backing
+
+Previous main d19008ac862e18cb1b5e2dc63f5d76592c782b22 verified. 603a and b retained the prior stock driver and boot. Each independently confirmed tick mode, two 1,800 ms defaults, second budget selected and rearm disabled. No health alerts. Bounded offline 140130DB0 and 140130AD0 comparisons agreed in 21,060 cases. Windows passed 6/6 with 249 core and 258 miniport tests, stack maximum 952 and zero SIMD. Thread resolution and ownership still require integration. No change to live wait duration or new custom load.
+
+762 resolved the class 90F1 walker construction and the 140F70AD8 callback table. Next verify 1401C00F0, 1401C8680, 1406AE270 and the 14064EF80 / 14064FDA0 access pair. Separate recycling from completed hardware retirement. Preserve the 2472 stop conditions. See perf/scoreboard.md for the evidence and limitations of the game results.
+
+---
+
+## 2026-12-18 23:46:19 UTC · 603b stock deadline defaults
+
+Verified main d19008ac862e18cb1b5e2dc63f5d76592c782b22. Windows gate603 6/6, 258 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. One read-only observation using the existing queue ownership checks for the loaded stock adapter. Require matching timer owner, two matching readings and both selector bindings. Check 140131260 global enables, F80 and the verified selected base as booleans. Read only global timer modes and duration defaults for 140130DB0 and 140130AD0. No thread data or identities. Only scalar configuration, device predicates and coverage may be retained. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-18 23:45:24 UTC · 603a stock deadline defaults
+
+Verified main d19008ac862e18cb1b5e2dc63f5d76592c782b22. Windows gate603 6/6, 258 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. One read-only observation using the existing queue ownership checks for the loaded stock adapter. Require matching timer owner, two matching readings and both selector bindings. Check 140131260 global enables, F80 and the verified selected base as booleans. Read only global timer modes and duration defaults for 140130DB0 and 140130AD0. No thread data or identities. Only scalar configuration, device predicates and coverage may be retained. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
 ## 2026-12-18 · Stock tick defaults and replay
 
 Main 6def359dc83b8525cc8370e0f18d0508fdb03378 verified through GitHub. The three 602 observations on 621.01 kept the same driver and boot, hardware scheduling on, 17 nodes, no new alerts. The +140 caller uses a shared default deadline. The measured 1,800,000 microseconds and mode 8 give flags 0Ah, with local fallback after a provider error. Both initial global gates are open. An active context remains unproved. Verified 14,400 synthetic tick-boundary decisions against 621.01. No custom hardware load or change to the 50,000 iteration limit. Continue through 1401317E0 and 140130AD0. The first context761 guest request timed out in workspace discovery. Retain the 2472 stop conditions.

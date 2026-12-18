@@ -4,6 +4,9 @@
 
 use nv_win_abi::NvStatus;
 
+mod thread;
+pub use thread::{Budget, Evaluation, ThreadTimer, TimerPolicy};
+
 const SKIP_LOCAL: u32 = 2;
 const SKIP_EXTERNAL: u32 = 4;
 const QUIET: u32 = 0x40;
