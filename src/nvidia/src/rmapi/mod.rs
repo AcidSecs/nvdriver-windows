@@ -1253,6 +1253,15 @@ pub fn fill_umdriver_private(
     fill_umdriver_private_with_vram(identity, adapter_id, gpu_id, 0, out)
 }
 
+/// Highest VRAM and PCIe bandwidth of a GDDR6 board in bytes per second: `mem_khz` is the memory clock as nvidia-smi
+/// shows it, with two transfers a clock; PCIe counts 2 GB/s a lane for gen 4, half for each generation below.
+pub fn board_bandwidths(identity: Option<ProbedIdentity>, mem_khz: u32) -> (u64, u64) {
+    let c = controls::chip_specs(identity);
+    let vram = u64::from(mem_khz) * 1000 * 2 * (c.bus_width_bits as u64) / 8;
+    let pcie = ((c.pcie_lanes as u64) * 125_000_000) << (c.pcie_gen as u64).min(6);
+    (vram, pcie)
+}
+
 /// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) buffer with an optional probed VRAM
 /// override (bytes; `0` selects architecture defaults).
 pub fn fill_umdriver_private_with_vram(

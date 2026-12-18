@@ -2293,24 +2293,82 @@ impl GspRuntimeSession {
         out
     }
 
-    /// GA10x: the board's highest graphics, memory and video clocks from GSP-RM's P-state table (see
-    /// [`clk_pmumon::pstates_max_clocks`]).
+    /// One RM control with a `size` byte parameter block from non-paged pool (zeroed, then filled by `request`):
+    /// what `decode` makes of the reply, `None` when the control fails.
     #[inline(never)]
-    pub fn max_clocks(&mut self, bar0: &mut MappedBar0) -> Option<clk_pmumon::ReportedClocks> {
-        const SIZE: usize = clk_pmumon::PSTATES_INFO_SIZE;
-        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, SIZE, NVWIN_POOL_TAG) };
+    fn pool_control<T>(
+        &mut self,
+        bar0: &mut MappedBar0,
+        cmd: u32,
+        size: usize,
+        request: fn(&mut [u8]),
+        decode: fn(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size, NVWIN_POOL_TAG) };
         if raw.is_null() {
             return None;
         }
-        // ExAllocatePool2 zeroes the buffer: an all-zero request asks for every P-state.
-        let p = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), SIZE) };
-        let st = self.forward_rm_control_live(bar0, clk_pmumon::CMD_PSTATES_GET_INFO, p);
-        let out = match st {
-            Ok(NvStatus::OK) => clk_pmumon::pstates_max_clocks(p),
+        // ExAllocatePool2 zeroes the buffer.
+        let p = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), size) };
+        request(p);
+        let out = match self.forward_rm_control_live(bar0, cmd, p) {
+            Ok(NvStatus::OK) => decode(p),
             _ => None,
         };
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         out
+    }
+
+    /// GA10x: the board's highest graphics, memory and video clocks from GSP-RM's P-state table (see
+    /// [`clk_pmumon::pstates_max_clocks`]).
+    pub fn max_clocks(&mut self, bar0: &mut MappedBar0) -> Option<clk_pmumon::ReportedClocks> {
+        self.pool_control(
+            bar0,
+            clk_pmumon::CMD_PSTATES_GET_INFO,
+            clk_pmumon::PSTATES_INFO_SIZE,
+            |_| {},
+            clk_pmumon::pstates_max_clocks,
+        )
+    }
+
+    /// GA10x: the board's power limit in mW and its highest fan speed in RPM, 0 = not known.
+    pub fn power_and_fan_limits(&mut self, bar0: &mut MappedBar0) -> (u32, u32) {
+        use nv_win_core::gpu::board_info as b;
+        let power = self.pool_control(
+            bar0,
+            b::CMD_POWER_LIMIT,
+            b::POWER_LIMIT_SIZE,
+            |p| p[0] = 1,
+            b::power_limit_mw,
+        );
+        let fan = self.pool_control(
+            bar0,
+            b::CMD_FAN_INFO,
+            b::FAN_INFO_SIZE,
+            |_| {},
+            b::fan_max_rpm,
+        );
+        (power.unwrap_or(0), fan.unwrap_or(0))
+    }
+
+    /// GA10x: the board's power draw in mW and the speed of its first fan in RPM, 0 = not known.
+    pub fn power_and_fan(&mut self, bar0: &mut MappedBar0) -> (u32, u32) {
+        use nv_win_core::gpu::board_info as b;
+        let power = self.pool_control(
+            bar0,
+            b::CMD_POWER_STATUS,
+            b::POWER_STATUS_SIZE,
+            b::power_status_request,
+            b::power_mw,
+        );
+        let fan = self.pool_control(
+            bar0,
+            b::CMD_FAN_STATUS,
+            b::FAN_STATUS_SIZE,
+            b::fan_status_request,
+            b::fan_rpm,
+        );
+        (power.unwrap_or(0), fan.unwrap_or(0))
     }
 
     /// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (`0x2080_2068`): the current P-state as a bit

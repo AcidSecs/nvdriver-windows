@@ -155,6 +155,7 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::NtStatus;
+use nv_win_core::gpu::board_info;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::chip_arch::NV_PMC_BOOT_0;
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
@@ -2819,6 +2820,18 @@ unsafe extern "system" fn dxgk_ddi_unload() {
     unsafe { destroy_admin_device() };
 }
 
+/// The current and highest clocks last published, 0 = not known.
+fn reported_clocks() -> (
+    nv_win_core::gpu::clk_pmumon::ReportedClocks,
+    nv_win_core::gpu::clk_pmumon::ReportedClocks,
+) {
+    use nv_win_core::gpu::clk_pmumon;
+    (
+        clk_pmumon::reported(clk_pmumon::ReportedClocks::default()),
+        clk_pmumon::reported_max(),
+    )
+}
+
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
     query: *mut DxgkArgQueryAdapterInfo,
@@ -3117,10 +3130,15 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_NODE_PERFDATA: Frequency / MaxFrequency / MaxFrequencyOC (Hz)
-                let hz: u64 = 2_407_000_000;
+                let (hz, max_hz) = if crate::hw_exec::is_ampere() {
+                    let (now, max) = reported_clocks();
+                    (u64::from(now.gr_khz) * 1000, u64::from(max.gr_khz) * 1000)
+                } else {
+                    (2_407_000_000, 2_407_000_000)
+                };
                 out[0x00..0x08].copy_from_slice(&hz.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&hz.to_le_bytes());
-                out[0x10..0x18].copy_from_slice(&hz.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&max_hz.to_le_bytes());
+                out[0x10..0x18].copy_from_slice(&max_hz.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3130,9 +3148,27 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
                 let mut temp_deci_c: u32 = 0;
+                let (mut fan_rpm, mut power_permille) = (0u32, 73u32);
+                let (mut mem_hz, mut mem_max_hz) = (14_000_000_000u64, 14_000_000_000u64);
                 if crate::hw_exec::is_ampere() {
                     // The T.Limit query below is for GB202; GA10x has its sensor in BAR0.
                     temp_deci_c = crate::ga10x::temp_deci_c(&ctx.bar0_map).unwrap_or(0);
+                    let (now, max) = reported_clocks();
+                    mem_hz = u64::from(now.mem_khz) * 1000;
+                    mem_max_hz = u64::from(max.mem_khz) * 1000;
+                    power_permille = 0;
+                    let ctx_mut =
+                        unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+                    // Periodic polling: leave power and fan at 0 if the GSP is busy.
+                    if let Some(_g) = GspLockGuard::acquire_timeout(&ctx_mut.gsp_lock, 20_000) {
+                        if !ctx_mut.gsp_session.is_null() {
+                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
+                            let (mw, rpm) = gsp.power_and_fan(&mut ctx_mut.bar0_map);
+                            let (limit_mw, _) = board_info::published_limits();
+                            power_permille = board_info::power_permille(mw, limit_mw);
+                            fan_rpm = rpm;
+                        }
+                    }
                 } else if !ctx.gsp_session.is_null() {
                     const THERM_BUF_LEN: usize = 0xcfc;
                     let raw = unsafe {
@@ -3171,12 +3207,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 // DXGK_ADAPTER_PERFDATA (d3dkmdt.h, 0x38 B):
                 // +0x00 MemoryFrequency, +0x08 MaxMemoryFrequency, +0x10 MaxMemoryFrequencyOC,
                 // +0x28 FanRPM, +0x2c Power (0.1%), +0x30 Temperature (0.1 C)
-                let mem_hz: u64 = 14_000_000_000;
                 out[0x00..0x08].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x10..0x18].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-                out[0x2c..0x30].copy_from_slice(&73u32.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&mem_max_hz.to_le_bytes());
+                out[0x10..0x18].copy_from_slice(&mem_max_hz.to_le_bytes());
+                out[0x28..0x2c].copy_from_slice(&fan_rpm.to_le_bytes());
+                out[0x2c..0x30].copy_from_slice(&power_permille.to_le_bytes());
                 out[0x30..0x34].copy_from_slice(&temp_deci_c.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
@@ -3193,11 +3228,21 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B)
-                out[0x00..0x08].copy_from_slice(&1_792_000_000_000u64.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&64_000_000_000u64.to_le_bytes());
-                out[0x10..0x14].copy_from_slice(&3200u32.to_le_bytes());
-                out[0x14..0x18].copy_from_slice(&900u32.to_le_bytes());
-                out[0x18..0x1c].copy_from_slice(&880u32.to_le_bytes());
+                let (vram_bps, pcie_bps, fan_rpm, temp_max, temp_warn) =
+                    if crate::hw_exec::is_ampere() {
+                        let (_, max) = reported_clocks();
+                        let (vram, pcie) =
+                            nv_win_core::rmapi::board_bandwidths(ctx.adapter.identity, max.mem_khz);
+                        // Slowdown and highest operating temperature as nvidia-smi shows them (RTX 3060).
+                        (vram, pcie, board_info::published_limits().1, 950u32, 930u32)
+                    } else {
+                        (1_792_000_000_000, 64_000_000_000, 3200, 900, 880)
+                    };
+                out[0x00..0x08].copy_from_slice(&vram_bps.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&pcie_bps.to_le_bytes());
+                out[0x10..0x14].copy_from_slice(&fan_rpm.to_le_bytes());
+                out[0x14..0x18].copy_from_slice(&temp_max.to_le_bytes());
+                out[0x18..0x1c].copy_from_slice(&temp_warn.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3213,7 +3258,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
-                for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
+                let bios = board_info::published_vbios()
+                    .map_or(*b"98.02.2E.00.01", board_info::format_vbios);
+                for (i, &b) in bios.iter().enumerate() {
                     out[i * 2] = b;
                 }
                 let arch_str: &[u8] = match ctx.adapter.identity.map(|id| id.arch_family) {
@@ -5401,6 +5448,9 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
             u64::from(m.video_khz),
             0,
         );
+        let (limit_mw, fan_max_rpm) = gsp.power_and_fan_limits(&mut ctx.bar0_map);
+        board_info::publish_limits(limit_mw, fan_max_rpm);
+        klog::record(b"PwrMax", u64::from(limit_mw), u64::from(fan_max_rpm), 0, 0);
     }
     true
 }
