@@ -2045,42 +2045,97 @@ pub fn fill_wddm_ext_caps(out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
-/// Compact software-scheduled subset. Keep the public metadata and
-/// private table keyed by the same internal ID. 621.01 0x1419440e0,
-/// 0x1419442a0 and 0x1419444d0. Public type 7 is Overlay.
+/// Current GB202 software profile. Ordinals are local to this subset.
+/// Keep role, physical source and descriptor flags together for public
+/// metadata, private attachments and RM channel creation.
+#[derive(Clone, Copy)]
 struct EngineNode {
     id: u32,
     kind: u32,
     name: &'static [u8],
+    flags: u32,
+    attachment: u32,
+    source: u8,
 }
 
-const NODES: [EngineNode; crate::wddm_state::SCHEDULER_NODES as usize] = [
-    EngineNode {
-        id: 1,
-        kind: 1,
-        name: b"",
-    },
-    EngineNode {
-        id: 11,
-        kind: 6,
-        name: b"",
-    },
-    EngineNode {
-        id: 12,
-        kind: 6,
-        name: b"",
-    },
-    EngineNode {
-        id: 23,
-        kind: 0,
-        name: b"Graphics_1",
-    },
-    EngineNode {
-        id: 24,
-        kind: 0,
-        name: b"Compute_1",
-    },
+impl EngineNode {
+    const fn base(id: u32, kind: u32, name: &'static [u8], flags: u32, attachment: u32) -> Self {
+        Self {
+            id,
+            kind,
+            name,
+            flags,
+            attachment,
+            source: 0,
+        }
+    }
+
+    fn physical_role(self) -> u32 {
+        if matches!(self.id, 0xe..=0x10 | 0x1d) {
+            NODES[self.source as usize].id
+        } else {
+            self.id
+        }
+    }
+}
+
+// Descriptor +04 and +30 before the paging selector. The two ordinary
+// copy roles are assigned engines by the live inventory separately.
+const BASE_NODES: [EngineNode; 5] = [
+    EngineNode::base(1, 1, b"", 0x1418a, 0x1b4),
+    EngineNode::base(0xb, 6, b"", 0x1420a, 0x1b0),
+    EngineNode::base(0xc, 6, b"", 0x1420a, 0x1b0),
+    EngineNode::base(0x17, 0, b"Graphics_1", 0x1018a, 0x1b4),
+    EngineNode::base(0x18, 0, b"Compute_1", 0x1018a, 0x1a4),
 ];
+
+const COPY_ALIASES: crate::scheduler::topology::CopyAliases = {
+    use crate::scheduler::topology::{CopyAliases, CopySource};
+    let mut sources = [CopySource {
+        ordinal: u32::MAX,
+        flags: 0,
+        attachment: 0,
+    }; 3];
+    let mut i = 0;
+    while i < BASE_NODES.len() {
+        let node = BASE_NODES[i];
+        if matches!(node.id, 0xb..=0xd) {
+            sources[(node.id - 0xb) as usize] = CopySource {
+                ordinal: i as u32,
+                flags: node.flags,
+                attachment: node.attachment,
+            };
+        }
+        i += 1;
+    }
+    // 621.01 single GB202 software schedule: cap50, A+C2C.bit7
+    // clear, A+4AC8.bit0 set. No linked-adapter pruning.
+    match CopyAliases::select(BASE_NODES.len() as u32, sources, true, false, true) {
+        Some(plan) => plan,
+        None => panic!("GB202 descriptor table exceeds WDDM capacity"),
+    }
+};
+
+pub(crate) const NODE_COUNT: usize = BASE_NODES.len() + COPY_ALIASES.count();
+const NODES: [EngineNode; NODE_COUNT] = {
+    let mut nodes = [BASE_NODES[0]; NODE_COUNT];
+    let mut i = 0;
+    while i < BASE_NODES.len() {
+        nodes[i] = BASE_NODES[i];
+        i += 1;
+    }
+    while let Some(alias) = COPY_ALIASES.get(i - BASE_NODES.len()) {
+        nodes[i] = EngineNode {
+            id: alias.role,
+            flags: alias.flags,
+            attachment: alias.attachment,
+            source: alias.source as u8,
+            ..BASE_NODES[alias.source as usize]
+        };
+        i += 1;
+    }
+    nodes
+};
 
 /// The compact GB202 software profile has capabilities 25 and 50.
 /// Derive paging from the same order as the UMD and public metadata.
@@ -2119,8 +2174,10 @@ pub fn context_descriptor(
     ordinal: u32,
     caps: crate::scheduler::capabilities::Capabilities,
 ) -> Option<(u32, u32)> {
-    let role = NODES.get(ordinal as usize)?.id;
-    Some((role, caps.context_flags(role)?))
+    let node = NODES.get(ordinal as usize)?;
+    // 141945350 inherits bit 6 from the source. Requests still match
+    // the distinct logical role.
+    Some((node.id, caps.context_flags(node.physical_role())?))
 }
 
 /// Resolved engine used by all three channel allocation messages.
@@ -2145,7 +2202,7 @@ pub fn channel_engine(
     ordinal: u32,
     inventory: Option<&engines::EngineInventory>,
 ) -> Option<ChannelEngine> {
-    let role = NODES.get(ordinal as usize)?.id;
+    let role = NODES.get(ordinal as usize)?.physical_role();
     match role {
         1 | 0x16..=0x18 | 0x24 => Some(ChannelEngine::Graphics),
         0x0b..=0x0d => Some(ChannelEngine::Copy(inventory?.copy_map()?.ordinary(role)?)),
@@ -2166,7 +2223,7 @@ fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory)
         let Some(route) = channel_engine(ordinal as u32, Some(engines)) else {
             continue;
         };
-        let (flags, engine): (u32, u32) = match route {
+        let engine = match route {
             ChannelEngine::Graphics => {
                 let Some(partner) = engines.gr_partners().map(|g| g.primary) else {
                     continue;
@@ -2174,10 +2231,12 @@ fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory)
                 if !engines.registered(engines::internal_id(partner)) {
                     continue;
                 }
-                (if node.id == 0x18 { 0x1a4 } else { 0x1b4 }, partner)
+                partner
             }
-            ChannelEngine::Copy(id) => (0x1b0, id),
+            ChannelEngine::Copy(id) => id,
         };
+        area[8 + ordinal] = node.source;
+        let flags = node.attachment;
         if flags & 0x20 != 0 {
             mask |= 1 << ordinal;
         }
@@ -2191,7 +2250,7 @@ fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory)
 }
 
 /// GB202 R620 with hardware queues off. QueryAdapterInfo(0) on 621.01
-/// returned these flags on rows 0, 4, 5, 12 and 14. Use engine IDs for
+/// uses role-based records including the cloned copy roles. Use engine IDs for
 /// lookup, as nvwgf2umx does at 0x18021b4a7. Clear unused rows as well.
 fn write_node_table(table: &mut [u8]) {
     table.fill(0);
@@ -2203,16 +2262,11 @@ fn write_node_table(table: &mut [u8]) {
         row[..4].copy_from_slice(&node.id.to_le_bytes());
         row[4] = 1;
         // 0x1419443b7..c0, bit 7 in the source node flags.
-        row[0x0c] = u8::from(matches!(node.id, 1 | 23 | 24));
+        row[0x0c] = u8::from(node.flags & 0x80 != 0);
         // The software branch uses four levels on this adapter.
         row[0x14] = 4;
         // 0x1419443cd..f5, per-node bit 14 under adapter bit 45.
-        let before_paging = if matches!(node.id, 1 | 11 | 12) {
-            0x4000
-        } else {
-            0
-        };
-        row[0x18] = u8::from(PAGING.flags(index as u32, before_paging) & 0x4000 != 0);
+        row[0x18] = u8::from(PAGING.flags(index as u32, node.flags) & 0x4000 != 0);
     }
     table[0x4d8..0x4dc].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
 }
@@ -2310,7 +2364,7 @@ pub fn fill_driver_caps_for_model(
     out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
     // 141951275 reads the same selection as physical adapter query 15.
     out[0x048..0x04C].copy_from_slice(&crate::wddm_state::PAGING_NODE.to_le_bytes());
-    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 5
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes
     out[0x04C..0x050].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
     // +0x150: WDDMVersion
     out[0x150..0x154].copy_from_slice(&model.to_le_bytes());
@@ -2982,7 +3036,7 @@ mod tests {
         let inv = copy_inventory(&[1, 9, 10, 14, 52, 58], [10, 14]);
         let mut area = [0xab; 0x2117];
         write_engine_attachments(&mut area, &inv);
-        for (ordinal, engine) in [(1, 9), (2, 52)] {
+        for (ordinal, engine) in [(1, 9), (2, 52), (5, 9), (6, 52), (7, 52), (8, 52)] {
             let route = channel_engine(ordinal, Some(&inv)).unwrap();
             assert_eq!(route, ChannelEngine::Copy(engine));
             let off = 39 + ordinal as usize * 0x110 + 12;
@@ -3012,10 +3066,21 @@ mod tests {
         let mut area = vec![0xa5; 0x2118];
         let inv = copy_inventory(&[1, 9, 13, 14], [9, 0]);
         write_engine_attachments(&mut area[..0x2117], &inv);
-        assert_eq!(&area[..4], &0x1fu32.to_le_bytes());
-        assert_eq!(&area[4..39], &[0; 35]);
-        let expected: [(u32, u32); 5] =
-            [(0x1b4, 9), (0x1b0, 13), (0x1b0, 14), (0x1b4, 9), (0x1a4, 9)];
+        assert_eq!(&area[..4], &0x1ffu32.to_le_bytes());
+        assert_eq!(&area[4..13], &[0; 9]);
+        assert_eq!(&area[13..17], &[1, 2, 2, 2]);
+        assert_eq!(&area[17..39], &[0; 22]);
+        let expected: [(u32, u32); 9] = [
+            (0x1b4, 9),
+            (0x1b0, 13),
+            (0x1b0, 14),
+            (0x1b4, 9),
+            (0x1a4, 9),
+            (0x1a2, 13),
+            (0x1b0, 14),
+            (0x1b0, 14),
+            (0x1b0, 14),
+        ];
         for (i, entry) in area[39..0x2117].as_chunks::<0x110>().0.iter().enumerate() {
             let mut reference = [0; 0x110];
             if let Some(&(flags, engine)) = expected.get(i) {
@@ -3951,7 +4016,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
-            5
+            9
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),
@@ -4058,16 +4123,20 @@ mod tests {
     #[test]
     fn gb202_software_node_pairs_match_stock_by_engine_id() {
         let mut private = vec![0xa5; 0x4dc];
-        assert_eq!((PAGING.ordinal, PAGING.mirror), (1, Some(1)));
+        assert_eq!((PAGING.ordinal, PAGING.mirror), (5, Some(5)));
         write_node_table(&mut private);
-        assert_eq!(&private[0x4d8..], &5u32.to_le_bytes());
-        assert!(private[5 * 40..0x4d8].iter().all(|&b| b == 0));
-        let rows: [([u32; 10], u32, &str); 5] = [
+        assert_eq!(&private[0x4d8..], &9u32.to_le_bytes());
+        assert!(private[9 * 40..0x4d8].iter().all(|&b| b == 0));
+        let rows: [([u32; 10], u32, &str); 9] = [
             ([1, 1, 0, 1, 0, 4, 1, 0, 0, 0], 1, ""),
-            ([11, 1, 0, 0, 0, 4, 0, 0, 0, 0], 6, ""),
+            ([11, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
             ([12, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
             ([23, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Graphics_1"),
             ([24, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Compute_1"),
+            ([29, 1, 0, 0, 0, 4, 0, 0, 0, 0], 6, ""),
+            ([14, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([15, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([16, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
         ];
         for (i, (row, kind, name)) in rows.into_iter().enumerate() {
             let start = 40 * i;
@@ -4088,7 +4157,7 @@ mod tests {
         }
         let mut guard = [0x55; 0x4a];
         assert_eq!(
-            fill_node_metadata(5, &mut guard),
+            fill_node_metadata(9, &mut guard),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(

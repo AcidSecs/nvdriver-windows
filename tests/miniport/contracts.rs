@@ -1989,8 +1989,8 @@ fn physical_caps_preserve_storage_and_report_the_actual_paging_mode() {
             let mut out = [fill; 32];
             assert_eq!(segment_query(ctx, 15, &mut out), 0);
             let mut expected = [fill; 32];
-            expected[..2].copy_from_slice(&5u16.to_le_bytes());
-            expected[2..4].copy_from_slice(&1u16.to_le_bytes());
+            expected[..2].copy_from_slice(&9u16.to_le_bytes());
+            expected[2..4].copy_from_slice(&5u16.to_le_bytes());
             expected[8..16].copy_from_slice(&handle.to_le_bytes());
             expected[16] = (fill & !1) | 6;
             assert_eq!(out, expected);
@@ -2009,7 +2009,7 @@ fn physical_caps_only_write_the_conditional_vpr_dword_on_success() {
         );
         assert_eq!(out, [0x51; 32]);
         assert_eq!(segment_query(ctx, 15, &mut out), 0);
-        assert_eq!(&out[16..24], &[0x5e, 0x51, 0x51, 0x51, 1, 0, 0, 0]);
+        assert_eq!(&out[16..24], &[0x5e, 0x51, 0x51, 0x51, 5, 0, 0, 0]);
         assert_eq!(&out[24..], [0x51; 8]);
         ctx.vpr_setting = 2;
         out.fill(0x51);
@@ -2232,7 +2232,7 @@ fn context_dispatch_rejection_keeps_the_callers_handle() {
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
-        for (node, flags) in [(0, 0x10), (5, 4), (u32::MAX, 4)] {
+        for (node, flags) in [(0, 0x10), (9, 4), (u32::MAX, 4)] {
             let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
             arg.node_ordinal = node;
             arg.flags = flags;

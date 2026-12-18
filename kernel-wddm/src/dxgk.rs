@@ -4092,39 +4092,6 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             let hw = unsafe { &*ctx.hw_exec };
             hw.poller_epoch.fetch_add(1, Ordering::AcqRel);
             let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-            static LAST_NDST_US: core::sync::atomic::AtomicU64 =
-                core::sync::atomic::AtomicU64::new(0);
-            let prev_nd = LAST_NDST_US.load(Ordering::Relaxed);
-            if now_us.saturating_sub(prev_nd) > 2_000_000 {
-                let mut any_diff = false;
-                let mut ni = 0usize;
-                while ni < 5 {
-                    if ctx.lanes[8 * ni].submitted.load(Ordering::Acquire)
-                        != ctx.lanes[8 * ni].completed.load(Ordering::Acquire)
-                    {
-                        any_diff = true;
-                        break;
-                    }
-                    ni += 1;
-                }
-                if any_diff
-                    && LAST_NDST_US
-                        .compare_exchange(prev_nd, now_us, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    klog::record(
-                        b"NdSt",
-                        (u64::from(ctx.lanes[0].submitted.load(Ordering::Acquire)) << 16)
-                            | u64::from(ctx.lanes[0].completed.load(Ordering::Acquire)),
-                        (u64::from(ctx.lanes[8].submitted.load(Ordering::Acquire)) << 16)
-                            | u64::from(ctx.lanes[8].completed.load(Ordering::Acquire)),
-                        (u64::from(ctx.lanes[16].submitted.load(Ordering::Acquire)) << 16)
-                            | u64::from(ctx.lanes[16].completed.load(Ordering::Acquire)),
-                        (u64::from(ctx.lanes[24].submitted.load(Ordering::Acquire)) << 16)
-                            | u64::from(ctx.lanes[24].completed.load(Ordering::Acquire)),
-                    );
-                }
-            }
             for ch in hw.channels.iter() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                 if sem_va == 0 {
@@ -4428,7 +4395,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         || ctx.gsp_session.is_null()
         || arg.segment_offset == 0
         || ctx_h == 0
-        || node_ord >= 5
+        || node_ord >= nv_win_core::wddm_state::SCHEDULER_NODES
     {
         return;
     }
@@ -4924,24 +4891,13 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     paging_summary();
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
-        klog::record(
-            b"DestrCtx",
-            u64::from(w.handle),
-            u64::from(w.node_ordinal),
-            u64::from(ctx.lanes[16].submitted.load(Ordering::Acquire)),
-            u64::from(ctx.lanes[16].completed.load(Ordering::Acquire)),
-        );
-        if w.node_ordinal == 4 {
+        if let Some(lane) = gp_lane(w.node_ordinal, w.physical_adapter) {
             klog::record(
-                b"NodeSt",
-                (u64::from(ctx.lanes[0].submitted.load(Ordering::Acquire)) << 16)
-                    | u64::from(ctx.lanes[0].completed.load(Ordering::Acquire)),
-                (u64::from(ctx.lanes[8].submitted.load(Ordering::Acquire)) << 16)
-                    | u64::from(ctx.lanes[8].completed.load(Ordering::Acquire)),
-                (u64::from(ctx.lanes[24].submitted.load(Ordering::Acquire)) << 16)
-                    | u64::from(ctx.lanes[24].completed.load(Ordering::Acquire)),
-                (u64::from(ctx.lanes[32].submitted.load(Ordering::Acquire)) << 16)
-                    | u64::from(ctx.lanes[32].completed.load(Ordering::Acquire)),
+                b"DestrCtx",
+                u64::from(w.handle),
+                u64::from(w.node_ordinal),
+                u64::from(ctx.lanes[lane].submitted.load(Ordering::Acquire)),
+                u64::from(ctx.lanes[lane].completed.load(Ordering::Acquire)),
             );
         }
         if !ctx.hw_exec.is_null() {

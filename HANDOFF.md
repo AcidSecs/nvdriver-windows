@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 06:04 UTC • Logical copy and paging queues
+
+580 on f3787c7. Idle 580aa, stock software 621.01 boot 20261217-224035, confirms cap50 and 140E4FCA0 enabled. Dedicated role 1D inherits B. E/F/10 share C here. The compact projection now uses nine roles and paging 5 rather than the full 21 and paging 16. p580a Windows passed 6/6 with 229 core, 11 comparator and 206 miniport tests, largest stack 952. Matched 7,802 synthetic stock alias plans. No custom load or timed benchmark. 2472 remains unresolved. Continue the DMA lifetime investigation at 1406613C0/140663920, then ownership and physical queue integration. The guest and stock GPU are healthy despite external network timeouts. Confirm push independently. Temporary HwSchMode override still pending restoration.
+
+---
+
+## 2026-12-18 05:18:10 UTC • VFIO stock idle alias gates and memory provider bindings 580a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main f3787c79311e610e179722ce4d54d2bc1b6974e8 clean validation 6/6, 206 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
 ## 2026-12-18 05:16 UTC • S05 / Y13 — copy selection and paging
 
 579 on 4320c11. The two live stock D3D12 windows matched all 923 admitted paired groups, 93,895 GP entries and four independently admitted secondary responses. Also matched resident first GP and startup PB for graphics and one copy role. Stock 621.01 software scheduler boot 20261217-224035 is temporary, restore the absent HwSchMode override and confirm enabled after observations. No custom load, no performance comparison.

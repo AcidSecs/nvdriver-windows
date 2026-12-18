@@ -572,9 +572,9 @@ impl GpContext {
 /// The per-lane submission serial and the OS completion fence are
 /// independent DWORDs. See 0x140e3a18e..0x140e3a1ed, 0x140e3a3a8..af.
 /// One lane per set affinity bit (0x141904659..67e).
-pub const GP_LANES: usize = 8 * 5;
+pub const GP_LANES: usize = 8 * SCHEDULER_NODES as usize;
 pub fn gp_lane(node: u32, adapter: u32) -> Option<usize> {
-    if node >= 5 || adapter >= 8 {
+    if node >= SCHEDULER_NODES || adapter >= 8 {
         return None;
     }
     Some((8 * node + adapter) as usize)
@@ -860,7 +860,7 @@ pub fn decode_inline_gp(
 }
 
 /// GpuEngineTopology for the current single-adapter miniport.
-pub const SCHEDULER_NODES: u32 = 5;
+pub const SCHEDULER_NODES: u32 = crate::rmapi::NODE_COUNT as u32;
 
 /// Current single-adapter topology. DriverCaps and PhysicalAdapterCaps
 /// both expose the same selected paging ordinal (141951275, 1419525da).
@@ -2617,7 +2617,7 @@ mod tests {
             assert_eq!(completed[scheduler_node(node as u32, 0).unwrap()], *value);
         }
         assert_eq!(scheduler_node(0, 1), None);
-        assert_eq!(scheduler_node(5, 0), None);
+        assert_eq!(scheduler_node(SCHEDULER_NODES, 0), None);
         assert_eq!(scheduler_node(u32::MAX, 0), None);
     }
 
@@ -2801,7 +2801,7 @@ mod tests {
         seq[lane] = u32::MAX;
         assert_eq!(reserve_gp_sequence(&mut seq, lane), Some(0));
         assert_eq!(gp_lane(0, 8), None);
-        assert_eq!(gp_lane(5, 0), None);
+        assert_eq!(gp_lane(SCHEDULER_NODES, 0), None);
         assert_eq!(reserve_gp_sequence(&mut seq, GP_LANES), None);
         assert_ne!(gp_identity(3, 4), gp_identity(4, 4));
         assert_ne!(gp_identity(3, 4), gp_identity(3, 5));
@@ -2989,10 +2989,12 @@ mod tests {
     #[test]
     fn history_precision_requires_all_nodes_and_preserves_the_tail() {
         let mut out = [7; SCHEDULER_NODES as usize + 1];
-        assert_eq!(history_precision(&mut out[..4]), None);
-        assert_eq!(out, [7; 6]);
+        let count = SCHEDULER_NODES as usize;
+        assert_eq!(history_precision(&mut out[..count - 1]), None);
+        assert_eq!(out, [7; SCHEDULER_NODES as usize + 1]);
         assert_eq!(history_precision(&mut out), Some(()));
-        assert_eq!(out, [64, 64, 64, 64, 64, 7]);
+        assert_eq!(&out[..count], &[64; SCHEDULER_NODES as usize]);
+        assert_eq!(out[count], 7);
     }
 
     #[test]

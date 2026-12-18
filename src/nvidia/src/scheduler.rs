@@ -10,6 +10,7 @@ pub mod reset;
 pub mod ring;
 pub mod semaphore;
 pub mod service;
+pub mod topology;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

@@ -785,7 +785,7 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
 #[test]
 fn copy_channel_allocations_use_the_descriptor_engine_at_every_level() {
     let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
-    for (node, engine) in [(1, 13), (2, 14)] {
+    for (node, engine) in [(1, 13), (2, 14), (5, 13), (6, 14), (7, 14), (8, 14)] {
         for failed in 0..3 {
             check_copy_channel(node, Some(engine), failed, &ids);
         }
@@ -797,4 +797,8 @@ fn missing_or_reserved_copy_engines_issue_no_requests_or_mappings() {
     check_copy_channel(1, None, 0, &[]);
     check_copy_channel(1, None, 0, &[1, 9]);
     check_copy_channel(2, None, 0, &[1, 9, 13]);
+    check_copy_channel(5, None, 0, &[1, 9]);
+    for node in 6..=8 {
+        check_copy_channel(node, None, 0, &[1, 9, 13]);
+    }
 }
