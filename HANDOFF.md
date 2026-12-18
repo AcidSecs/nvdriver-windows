@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:18 UTC • bound reused tokens and establish idle activity
+
+- Parent 2df68d50b7be0c7b70d361edb24fe93306f9033a. Guest-only diagnostic 20261217-171407. Verified signed 2472 unchanged, original inactive libvirt hash unchanged, no PnP or other configuration change. Same 73 pairs and 58 observed doorbells in each run, 39 using tokens from outside the newly sampled allocations. Host-side reference in volatile memory. 13 observed BAR0 offsets. Six differing count buckets represent three polled registers, each read and its prior unsatisfied access.
+- Next one 12-second idle interval and two SHA-verified direct/copy windows with the same gates. Bound the channel token by the observed C36F0108h RX tail through the FREE request TX head. Compare the FB flush and MMU invalidate counts and busy/skipped bits. Do not persist matching symbols, raw tokens or full traces. Stop on any incident. Guest RTC came up in host local time three hours ahead of guest UTC. No clock-based cross-system attribution.
+- On clean hardware only, prepare the separate stock run after these gates. No hot installation of the port. Restore ordinary VM mappings before measuring FPS.
+
+---
+
 ## 2026-12-17 22:13 UTC • temporary VFIO register visibility
 
 - Parent dc3aea5b748802063c947a0ae90d2e79c2f34908. Clean guest boot 20261217-140953. Signed 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB unchanged. Correct post-restart readback. Extra adapter traffic during startup, including another 84-byte auxiliary descriptor. All channels observed, no incidents. Prior minidumps preserved.
