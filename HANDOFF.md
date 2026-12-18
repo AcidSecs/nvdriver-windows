@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · R620 deadline dispatch
+
+Previous main 23953b778d25aa44bd4ec08a4b00ef9723b9982b. Guest read-only REA returned 758 and 759. The new no_std deadline checker agreed with 12,288 bounded 140119C80 cases including source flags, report suppression and independent device-state stops. Windows validation passed 6/6 with 243 core and 258 miniport tests. See parity.md 601 for the provider boundaries. The deployed wait is unchanged. Continue the 1409F6ED0 shared-descriptor trace and verify runtime G+2168 defaults and selection before integration. No new load or game run. Stock 621.01 remains the control with the existing stop conditions.
+
+---
+
 ## 2026-12-18 · Queue order comparison
 
 Previous main 529ae4571adde3438bc7c48e497f03e957d98b0f verified by git ls-remote. The passive tool now accepts Window(ordered=True). Accumulate each side separately and use both compare and compare_order per tools/compare_gpu_messages.md. The second consumes its samples. Twenty queue tests pass on the host, including 5,040 sampling permutations. A separate host replay using the compiled Rust ring endpoints and a synthetic peer matched all 300 pairs. No new live observations. Continue clock and delay analysis on the guest. Keep the 2472 stop conditions and stock 621.01 setup unchanged.

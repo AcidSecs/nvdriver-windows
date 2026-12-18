@@ -4,6 +4,7 @@
 //! Ported from `nvdriver/src/nvidia/src/mmu.rs`.
 
 pub mod activation;
+pub mod deadline;
 pub mod directory;
 pub mod process;
 pub mod progress;
