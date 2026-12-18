@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:50 UTC • actual stock paging channel bound on the RTX 5090
+
+Validated and pushed 2e7c55378c169176f4e05d8c1fbde6493bc81f13. Boot 20261217-173008, original mappings, stock image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Two correct readbacks, identical scheduler histograms, measured change in stock CE commands. All 161 complete groups matched addresses, tickets and endings after translating the GP and PB mappings. Confirmed D+168, the preferred CAB5 role at node 12 of 17, actual GP count 16384, 96 reserved entries, and the alternate credit sentinel. See S03/Y13 in parity.md for the active profile and limits. The four CPU targets are within BAR1. No observation of completion yet.
+
+Next, keep stock active. Before reads, verify the allocation and CPU reader in 621.01, exact page mapping, descriptor bounds, health and boot. Limit any device-memory samples to aligned 32-bit semaphore values at the REA-proven offsets. Revalidate identities and stop on ambiguity. Compare idle and repeated D3D12 control SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3. Trace GP addresses, publication, tracking, final and preemption separately. Retain counts and differences only. Classify dropped records and wrap. No GPU writes by observer, no configuration changes, no new PnP switch or games. Do not use an observed count as a production constant.
+
+---
+
 ## 2026-12-17 22:35 UTC • distinguish resident messages from changed submissions
 
 4ca8495fb20fe5292a383ad72e9c9f76e34dd1eb passed all gates. Normal stock boot 20261217-173008, nvlddmkm 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. The two NVML queries returned 3. Two idle reads found 16 pages of matching method sequences, static on both scans. See W02. Next use the same validated workload and original mappings to identify changes on these pages, ticket chains and candidate descriptor bindings under repeat and idle conditions. Restrict observations to structured graphics messages, keeping aggregates and differences only. Require clean health before and after. No mode change.
