@@ -218,6 +218,25 @@ enum Msg620 {
     GmcApi(GmcApiHeader, usize),
 }
 
+/// Evidence about the candidate handle on our delegated transport.
+/// 621.01 0x1402fd728 and 0x1402fd7be can report a payload field even
+/// after a transport failure. Only a correlated reply proves refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AllocReceipt {
+    Accepted,
+    Absent(NvStatus),
+    Unresolved(NvStatus),
+}
+
+impl AllocReceipt {
+    pub(crate) fn status(self) -> NvStatus {
+        match self {
+            Self::Accepted => NvStatus::OK,
+            Self::Absent(s) | Self::Unresolved(s) => s,
+        }
+    }
+}
+
 /// NonPagedPool-allocated coherent DMA state for an active live `GB202` GSP-RM session.
 /// Kept strictly off the kernel stack to preserve `largest_stack <= 1024`.
 pub struct GspRuntimeSession {
@@ -1974,7 +1993,7 @@ impl GspRuntimeSession {
 
     /// Allocates an RM object live on RTX 5090 GSP-RM (`func::GSP_RM_ALLOC = 0x67`, `RmAllocHeader`).
     #[inline(never)]
-    pub fn forward_rm_alloc_live(
+    pub(crate) fn forward_rm_alloc_live(
         &mut self,
         bar0: &mut MappedBar0,
         client: u32,
@@ -1982,18 +2001,12 @@ impl GspRuntimeSession {
         object: u32,
         class: u32,
         params: &mut [u8],
-    ) -> Result<NvStatus, NvStatus> {
-        use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RM_ALLOC_HEADER_BYTES};
+    ) -> AllocReceipt {
+        use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RPC_MAX_LENGTH_620};
         if !self.ready || client == 0 {
-            return Err(NvStatus::NOT_SUPPORTED);
+            return AllocReceipt::Absent(NvStatus::NOT_SUPPORTED);
         }
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > self.wire_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let req_hdr = RmAllocHeader {
+        let req = RmAllocHeader {
             client,
             parent,
             object,
@@ -2001,10 +2014,34 @@ impl GspRuntimeSession {
             status: 0,
             params_size: params.len() as u32,
         };
-        let encoded_len = req_hdr
-            .encode(params, &mut self.wire_buf)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_ALLOC, encoded_len)?;
+        let Ok(len) = req.encode(params, &mut self.wire_buf) else {
+            return AllocReceipt::Absent(NvStatus::INVALID_ARGUMENT);
+        };
+        let seq = match self.push_wire_rpc(Some(bar0), func::GSP_RM_ALLOC, len) {
+            Ok(seq) => seq,
+            // A failed single-chunk send never published its cursor.
+            // Earlier chunks may have escaped on a segmented send.
+            Err(e) if len <= RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES => {
+                return AllocReceipt::Absent(e);
+            }
+            Err(e) => return AllocReceipt::Unresolved(e),
+        };
+        match self.alloc_reply(bar0, seq, req, params) {
+            Ok(NvStatus::OK) => AllocReceipt::Accepted,
+            Ok(s) => AllocReceipt::Absent(s),
+            Err(e) => AllocReceipt::Unresolved(e),
+        }
+    }
+
+    #[inline(never)]
+    fn alloc_reply(
+        &mut self,
+        bar0: &mut MappedBar0,
+        seq: u32,
+        request: nv_win_core::gpu::gsp_rpc::RmAllocHeader,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::gsp_rpc::{rpc_status, RmAllocHeader, RM_ALLOC_HEADER_BYTES};
         let dl = now_us().saturating_add(500_000);
         while now_us() < dl {
             let left = dl.saturating_sub(now_us());
@@ -2015,7 +2052,7 @@ impl GspRuntimeSession {
                 {
                     let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
                     if rpc.rpc_result != 0 {
-                        return Ok(NvStatus(rpc.rpc_result));
+                        return Err(rpc_status(rpc.rpc_result, false));
                     }
                     if plen < RM_ALLOC_HEADER_BYTES || pstart + plen > self.scratch.len() {
                         return Err(NvStatus::INVALID_DATA);
@@ -2023,6 +2060,15 @@ impl GspRuntimeSession {
                     let (rep_hdr, rep_params) =
                         RmAllocHeader::decode(&self.scratch[pstart..pstart + plen])
                             .map_err(|_| NvStatus::INVALID_DATA)?;
+                    // 518a/b verified this tuple before admitting each
+                    // ALLOC pair. Preserve inputs on a foreign response.
+                    if rep_hdr.client != request.client
+                        || rep_hdr.parent != request.parent
+                        || rep_hdr.object != request.object
+                        || rep_hdr.class != request.class
+                    {
+                        return Err(NvStatus::INVALID_DATA);
+                    }
                     let copy_len = rep_params.len().min(params.len());
                     params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
                     return Ok(NvStatus(rep_hdr.status));

@@ -19,12 +19,12 @@ impl HwVaSpace {
         self.rm_client = client;
         self.rm_device = device;
         self.gsp_vaspace_handle = handle;
-        self.uncertain_release = false;
+        self.uncertain_owner = false;
     }
 
     pub(super) fn owned_by(&self, client: u32, device: u32) -> bool {
         self.in_use
-            && !self.uncertain_release
+            && !self.uncertain_owner
             && self.gsp_vaspace_handle != 0
             && client != 0
             && self.rm_client == client
@@ -54,7 +54,7 @@ impl HwVaSpace {
             // lost reply cannot authorize a second FREE of the same ID.
             Ok(_) => false,
             Err(_) => {
-                self.uncertain_release = true;
+                self.uncertain_owner = true;
                 false
             }
         }
@@ -96,6 +96,66 @@ impl Session<'_> {
 }
 
 impl HwChannel {
+    /// An unstarted group may be unwound only after the candidate
+    /// child is known absent. Retain each parent until its FREE succeeds.
+    #[inline(never)]
+    pub(super) fn rollback_start(&mut self, gsp: &mut GspRuntimeSession, bar: &mut MappedBar0) {
+        self.owner = Owner::Unresolved;
+        let device = gsp.static_info.internal_device;
+        let mut session = Session {
+            gsp,
+            bar,
+            client: self.rm_client,
+        };
+        if session.free(self.tsg_handle, &mut self.chan_handle)
+            && session.free(device, &mut self.tsg_handle)
+        {
+            self.retire_storage();
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn retire_storage(&mut self) {
+        use super::Ordering;
+        self.owner = Owner::Empty;
+        self.work_submit_token = 0;
+        self.cid = 0;
+        self.main_ctx_va = 0;
+        self.patch_ctx_va = 0;
+        self.instance_dma.take();
+        self.userd_dma.take();
+        self.mthdbuf_dma.take();
+        self.err_notif_dma.take();
+        self.gpfifo_dma.take();
+        self.fence_pb_dma.take();
+        self.sem_dma.take();
+        self.main_ctx_dma.take();
+        self.patch_ctx_dma.take();
+        self.num_siblings = 0;
+        for sib in &mut self.siblings {
+            sib.ready = false;
+            sib.work_submit_token = 0;
+            sib.submitted_fence.store(0, Ordering::Release);
+            sib.sem_cpu_va.store(0, Ordering::Release);
+            sib.chan_handle = 0;
+            sib.compute_handle = 0;
+            sib.gr3d_handle = 0;
+            sib.twod_handle = 0;
+            sib.i2m_handle = 0;
+            sib.i2m_class = 0;
+            sib.grce_handle = 0;
+            sib.instance_dma.take();
+            sib.userd_dma.take();
+            sib.mthdbuf_dma.take();
+            sib.gpfifo_dma.take();
+            sib.fence_pb_dma.take();
+            sib.sem_dma.take();
+        }
+        self.in_use = false;
+        self.ready = false;
+        self.context_handle = 0;
+    }
+
     /// The caller has withdrawn admission under the manager guard or
     /// joined the last worker. Match the complete allocation domain before
     /// issuing the first operation. Closing a child can invalidate handles

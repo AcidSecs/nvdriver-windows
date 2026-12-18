@@ -129,22 +129,45 @@ pub fn allocate_gr_objects(
     mut alloc: impl FnMut(u32, u32) -> Option<u32>,
 ) -> Option<GrObjects> {
     let mut objects = GrObjects::default();
-    let mut required = |cls, engine| alloc(cls, engine).filter(|&h| h != 0);
-    let engine = match role {
-        GrRole::Graphics => partners.primary,
-        GrRole::Producer => 0,
-        GrRole::Child => partners.secondary,
-    };
-    if engine != 0 {
-        objects.copy = required(0xcab5, engine)?;
-    }
-    if role == GrRole::Graphics {
-        objects.inline = required(0xcd40, 0)?;
-        objects.twod = required(0x902d, 0)?;
-        objects.threed = required(0xce97, 0)?;
-    }
-    objects.compute = required(0xcec0, 0)?;
+    objects.allocate(role, partners, |class, engine, slot| {
+        *slot = alloc(class, engine)?;
+        Some(())
+    })?;
     Some(objects)
+}
+
+impl GrObjects {
+    /// Construct in stock order while preserving the accepted prefix.
+    /// A lost receipt leaves the candidate in its slot and returns None.
+    /// A confirmed rejection leaves its slot empty. Never reuse a partial set.
+    pub fn allocate(
+        &mut self,
+        role: GrRole,
+        partners: GrPartners,
+        mut alloc: impl FnMut(u32, u32, &mut u32) -> Option<()>,
+    ) -> Option<()> {
+        if *self != Self::default() {
+            return None;
+        }
+        let mut required = |cls, engine, slot: &mut u32| {
+            alloc(cls, engine, slot)?;
+            (*slot != 0).then_some(())
+        };
+        let engine = match role {
+            GrRole::Graphics => partners.primary,
+            GrRole::Producer => 0,
+            GrRole::Child => partners.secondary,
+        };
+        if engine != 0 {
+            required(0xcab5, engine, &mut self.copy)?;
+        }
+        if role == GrRole::Graphics {
+            required(0xcd40, 0, &mut self.inline)?;
+            required(0x902d, 0, &mut self.twod)?;
+            required(0xce97, 0, &mut self.threed)?;
+        }
+        required(0xcec0, 0, &mut self.compute)
+    }
 }
 
 /// An ordering marker needs no channel. Any real work retains its slot

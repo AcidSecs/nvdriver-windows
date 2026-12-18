@@ -839,6 +839,31 @@ fn check_queue_frames(hw: &crate::hw_exec::HwExecManager) {
 }
 
 fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]) {
+    fail_copy_channel(node, engine, failed, ids, Construction::Refused);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Construction {
+    Refused,
+    OuterError,
+    Invalid,
+    WrongOwner(usize),
+    Lost,
+    Free(usize),
+}
+impl Construction {
+    fn ambiguous(self) -> bool {
+        !matches!(self, Self::Refused | Self::Free(_))
+    }
+}
+
+fn fail_copy_channel(
+    node: u32,
+    engine: Option<u32>,
+    failed: usize,
+    ids: &[u32],
+    fault: Construction,
+) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::gpu::gsp_rpc::{
         unpack_message_620, FreePayload, RmAllocHeader, FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES,
@@ -870,7 +895,16 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
         body
     };
     let count = if engine.is_some() { 2 * failed + 1 } else { 0 };
-    for i in 0..count {
+    let issued = match fault {
+        Construction::Refused => count,
+        Construction::Free(index) => {
+            assert!(index < failed);
+            failed + 2 + index
+        }
+        _ => failed + 1,
+    };
+    let received = issued - usize::from(fault == Construction::Lost);
+    for i in 0..received {
         let mut body = [0; RM_ALLOC_HEADER_BYTES];
         let (function, bytes) = if i <= failed {
             let header = RmAllocHeader {
@@ -886,8 +920,22 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
             body[..FREE_PAYLOAD_BYTES].copy_from_slice(&free(count - i - 1));
             (func::FREE, FREE_PAYLOAD_BYTES)
         };
+        let mut bytes = bytes;
+        if i == failed {
+            match fault {
+                Construction::Invalid => bytes -= 1,
+                Construction::WrongOwner(field) => body[4 * field] ^= 1,
+                _ => {}
+            }
+        }
         let mut rpc = RpcHeader::request(function, bytes as u32, i as u32, 0);
-        rpc.rpc_result = 0;
+        rpc.rpc_result = if i == failed && fault == Construction::OuterError
+            || i > failed && fault == Construction::Free(i - failed - 1)
+        {
+            0x56
+        } else {
+            0
+        };
         pack_message_620(
             f.page(i as u32),
             NVDM_TYPE_RM_RPC,
@@ -898,7 +946,7 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
         )
         .unwrap();
     }
-    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count as u32);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, received as u32);
     let s = unsafe { &mut *f.session };
     s.static_info.internal_client = 123;
     s.static_info.internal_device = 234;
@@ -955,7 +1003,9 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
     if registered {
         // This fixture explicitly requests fresh kind selection.
         check_queue_words(hw, 0x68f);
-        if failed == 2 {
+        if failed == 2 && fault.ambiguous() {
+            assert_eq!(children.calls, [0x5080, first + 3]);
+        } else if failed == 2 {
             assert_eq!(children.calls, [0x5080, first + 3, 0xffff]);
         } else {
             assert!(children.calls.is_empty());
@@ -966,7 +1016,36 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
         assert_eq!(before, hw.next_rm_handle);
     }
     assert_eq!(result, None);
-    assert!(hw.channels.iter().all(|ch| !ch.in_use));
+    if fault == Construction::Refused {
+        assert!(hw.channels.iter().all(|ch| !ch.in_use));
+    } else {
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && !ch.ready, "lost owner {failed} {fault:?}");
+        assert_eq!(hw.find_channel(11), None);
+        assert_eq!(ch.context_handle, 11);
+        assert_eq!(ch.tsg_handle, first);
+        let channel =
+            (failed >= 1 && fault.ambiguous()) || (failed == 2 && fault == Construction::Free(0));
+        assert_eq!(ch.chan_handle, if channel { first + 1 } else { 0 });
+        let child = failed == 2 && fault.ambiguous();
+        assert_eq!(ch.copy_handle, if child { first + 2 } else { 0 });
+        assert!(ch.instance_dma.is_some() && ch.userd_dma.is_some() && ch.mthdbuf_dma.is_some());
+        assert_eq!(ch.gpfifo_dma.is_some(), !registered);
+        let before = hw.next_rm_handle;
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+        assert_eq!(before, hw.next_rm_handle);
+        // Repeated destroy must not retry an ambiguous command, release
+        // the directory, or recycle its storage on behalf of this owner.
+        for _ in 0..2 {
+            unsafe { hw.destroy_channel(Some(s), &mut f.bar, 0, 11) };
+            assert!(hw.channels[0].in_use && hw.channels[0].instance_dma.is_some());
+            assert!(hw.vaspaces[0].in_use);
+            assert_eq!(hw.vaspaces[0].gsp_vaspace_handle, 345);
+            if registered {
+                check_queue_words(hw, 0x68f);
+            }
+        }
+    }
     if engine.is_none() {
         assert!(hw.vaspaces[0].kmd_gr_pts.iter().all(Option::is_none));
         assert_eq!(hw.next_rm_handle, first);
@@ -981,10 +1060,10 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
     if registered {
         crate::dma::physical::tests::expect("CMOAFLUD");
     }
-    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), count as u32);
-    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count as u32);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), issued as u32);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), received as u32);
     let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
-    for i in 0..count {
+    for i in 0..issued {
         let start = s.queues.cmdq_entry(i as u32) as usize;
         let (kind, rpc, bytes) =
             unpack_message_620(&mem[start..start + MSG_PAGE_BYTES], false).unwrap();
@@ -1014,6 +1093,43 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
         } else {
             assert_eq!(rpc.function, func::FREE);
             assert_eq!(bytes, free(count - i - 1));
+        }
+    }
+}
+
+#[test]
+fn ambiguous_allocations_preserve_every_pending_copy_owner() {
+    let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
+    for (node, engine) in [(2, 14), (1, 13)] {
+        for stage in 0..3 {
+            for fault in [
+                Construction::OuterError,
+                Construction::Invalid,
+                Construction::Lost,
+            ] {
+                fail_copy_channel(node, Some(engine), stage, &ids, fault);
+            }
+            for field in 0..4 {
+                fail_copy_channel(
+                    node,
+                    Some(engine),
+                    stage,
+                    &ids,
+                    Construction::WrongOwner(field),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rollback_stops_at_the_first_failed_parent_free() {
+    let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
+    for (node, engine) in [(2, 14), (1, 13)] {
+        for stage in 1..3 {
+            for index in 0..stage {
+                fail_copy_channel(node, Some(engine), stage, &ids, Construction::Free(index));
+            }
         }
     }
 }
@@ -1498,6 +1614,10 @@ fn service_requires_both_owned_bindings_then_publishes_once() {
 // so no kick is possible. These are the existing port's physical
 // channels. Logical GP descriptors do not identify group owners.
 fn gr_token_failure(stop: usize, release: Option<usize>) {
+    gr_construction(stop, release, None);
+}
+
+fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
     use nv_win_core::rmapi::engines::EngineInventory;
@@ -1533,13 +1653,15 @@ fn gr_token_failure(stop: usize, release: Option<usize>) {
         (TOKEN, c, 0),
         (ENABLE, g, 0),
     ];
-    let cutoff = packets
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
-        .nth(stop)
-        .unwrap()
-        .0;
+    let cutoff = pending.unwrap_or_else(|| {
+        packets
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
+            .nth(stop)
+            .unwrap()
+            .0
+    });
     let packets = &packets[..=cutoff];
     let count = packets.len() as u32;
     for (i, &(op, object, parent)) in packets.iter().enumerate() {
@@ -1569,7 +1691,7 @@ fn gr_token_failure(stop: usize, release: Option<usize>) {
             (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
         };
         let mut rpc = RpcHeader::request(function, len as u32, i as u32, 0);
-        rpc.rpc_result = 0;
+        rpc.rpc_result = if pending == Some(i) { 0x56 } else { 0 };
         pack_message_620(
             f.page(i as u32),
             NVDM_TYPE_RM_RPC,
@@ -1626,6 +1748,46 @@ fn gr_token_failure(stop: usize, release: Option<usize>) {
     assert!(hw.find_channel(11).is_none());
     assert!(hw.channels[0].in_use && !hw.channels[0].ready);
     let ch = &hw.channels[0];
+    if let Some(at) = pending {
+        assert_eq!(ch.tsg_handle, g);
+        assert_eq!(ch.chan_handle, a);
+        assert!(ch.instance_dma.is_some() && ch.gpfifo_dma.is_some());
+        assert!(ch.main_ctx_dma.is_some());
+        for (index, retained) in [
+            (3, ch.copy_handle),
+            (4, ch.i2m_handle),
+            (5, ch.twod_handle),
+            (6, ch.gr3d_handle),
+            (7, ch.compute_handle),
+        ] {
+            assert_eq!(retained, if at >= index { packets[index].1 } else { 0 });
+        }
+        for (index, slot) in [(10, nv_win_core::wddm_state::GP_PRODUCER), (14, 2)] {
+            let sib = &ch.siblings[slot];
+            assert_eq!(
+                sib.chan_handle,
+                if at >= index { packets[index].1 } else { 0 }
+            );
+            assert_eq!(
+                sib.compute_handle,
+                if at > index { packets[index + 1].1 } else { 0 }
+            );
+            assert_eq!(sib.instance_dma.is_some(), at >= index);
+            assert_eq!(sib.gpfifo_dma.is_some(), at >= index);
+            assert!(!sib.ready);
+        }
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) }.is_none());
+        if packets[at].2 != 0 {
+            unsafe { hw.destroy_channel(Some(s), &mut f.bar, 0, 11) };
+        }
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), count);
+        assert!(hw.channels[0].in_use && hw.vaspaces[0].in_use);
+        unsafe {
+            core::ptr::drop_in_place(manager);
+            ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+        }
+        return;
+    }
     assert_eq!(ch.gp_put, 0);
     assert_eq!(ch.num_siblings, stop.saturating_sub(1) as u8);
     assert_eq!(ch.work_submit_token != 0, stop > 0);
@@ -1653,6 +1815,20 @@ fn gr_token_failure(stop: usize, release: Option<usize>) {
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+}
+
+#[test]
+fn incomplete_gr_objects_and_members_keep_their_ancestry() {
+    for at in [3, 4, 5, 6, 7, 10, 11, 14, 15] {
+        gr_construction(0, None, Some(at));
+    }
+}
+
+#[test]
+fn failed_promotion_retains_backing_before_any_rollback() {
+    for at in [2, 8, 12, 16] {
+        gr_construction(0, None, Some(at));
     }
 }
 
@@ -1983,5 +2159,83 @@ fn adapter_stop_retries_only_rejected_directory_after_service_release() {
             mdl,
         );
         assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+#[test]
+fn unresolved_directory_allocation_blocks_reuse_and_a_second_request() {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::{
+        gpu::gsp_rpc::{RmAllocHeader, RM_ALLOC_HEADER_BYTES},
+        mmu::Aperture,
+    };
+    for fault in [
+        Construction::OuterError,
+        Construction::Invalid,
+        Construction::WrongOwner(1),
+        Construction::Lost,
+    ] {
+        let mut f = Fixture::new();
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        let hw = unsafe { &mut *manager };
+        let handle = hw.next_rm_handle;
+        if fault != Construction::Lost {
+            let mut bytes = [0u8; RM_ALLOC_HEADER_BYTES];
+            RmAllocHeader {
+                client: 123,
+                parent: if fault == Construction::WrongOwner(1) {
+                    567
+                } else {
+                    234
+                },
+                object: handle,
+                class: 0x90f1,
+                status: 0x56,
+                params_size: 0,
+            }
+            .encode(&[], &mut bytes)
+            .unwrap();
+            let len = bytes.len() - usize::from(fault == Construction::Invalid);
+            let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, len as u32, 0, 0);
+            rpc.rpc_result = if fault == Construction::OuterError {
+                0x56
+            } else {
+                0
+            };
+            pack_message_620(
+                f.page(0),
+                NVDM_TYPE_RM_RPC,
+                &rpc,
+                &bytes[..len],
+                false,
+                None,
+            )
+            .unwrap();
+            f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        }
+        let s = unsafe { &mut *f.session };
+        s.static_info.internal_client = 123;
+        s.static_info.internal_device = 234;
+        s.ready = true;
+        for _ in 0..2 {
+            assert_eq!(
+                unsafe {
+                    hw.bind_vaspace_live(s, &mut f.bar, 0x1234000, 0, Aperture::SystemCoherent)
+                },
+                None
+            );
+            let va = &hw.vaspaces[0];
+            assert!(va.in_use && !va.pd_bound && va.pd4_dma.is_some());
+            assert_eq!(va.gsp_vaspace_handle, handle, "{fault:?}");
+            assert_eq!(hw.next_rm_handle, handle + 1);
+            assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 1);
+        }
+        assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 1);
+        unsafe {
+            core::ptr::drop_in_place(manager);
+            ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+        }
     }
 }

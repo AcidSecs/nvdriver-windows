@@ -11,7 +11,7 @@
 pub mod primary;
 mod release;
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
-use crate::gsp_session::GspRuntimeSession;
+use crate::gsp_session::{AllocReceipt, GspRuntimeSession};
 use crate::klog;
 use crate::nt::{
     ExAllocatePool2, ExFreePoolWithTag, KeDelayExecutionThread, KeQueryUnbiasedInterruptTime,
@@ -27,10 +27,10 @@ use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_G
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{encode_dual_pde0_v3, encode_pde_v3, Aperture, K4, V3_PDE_INVALID};
 use nv_win_core::wddm_state::{
-    allocate_gr_objects, descriptor_route, gp_completion_offset, gp_fits, gp_identity, gp_progress,
-    gp_slot_retired, gp_sync_offset, gr_page_entry, split_gp_prefix, user_channel_flags, GpRoute,
-    GpSync, GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES,
-    GP_PRODUCER, GR_GLOBAL_COUNT,
+    descriptor_route, gp_completion_offset, gp_fits, gp_identity, gp_progress, gp_slot_retired,
+    gp_sync_offset, gr_page_entry, split_gp_prefix, user_channel_flags, GpRoute, GpSync,
+    GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES, GP_PRODUCER,
+    GR_GLOBAL_COUNT,
 };
 
 pub const MAX_HW_VASPACES: usize = 64;
@@ -171,7 +171,7 @@ pub struct HwVaSpace {
     pub gsp_vaspace_handle: u32,
     rm_client: u32,
     rm_device: u32,
-    uncertain_release: bool,
+    uncertain_owner: bool,
     pub pd_bound: bool,
     pub pd4_dma: Option<DmaAllocation>,
     pub pd3_dma: Option<DmaAllocation>,
@@ -476,7 +476,9 @@ impl HwExecManager {
         }
         let mut slot = None;
         for i in 0..MAX_HW_VASPACES {
-            if !self.vaspaces[i].in_use {
+            if !self.vaspaces[i].in_use
+                && matches!(self.vaspaces[i].paging_backing, primary::Backing::Empty)
+            {
                 slot = Some(i);
                 break;
             }
@@ -990,7 +992,9 @@ impl HwExecManager {
         bar0: &mut MappedBar0,
         chan_h: u32,
         role: GrRole,
-    ) -> Option<GrObjects> {
+        ch_idx: usize,
+        objects: &mut GrObjects,
+    ) -> Option<()> {
         let client = gsp.static_info.internal_client;
         if self.gr_partners.primary == 0 {
             if let Some(inventory) = gsp
@@ -1024,7 +1028,7 @@ impl HwExecManager {
                 })?;
             }
         }
-        allocate_gr_objects(role, self.gr_partners, |class, engine| {
+        objects.allocate(role, self.gr_partners, |class, engine, slot| {
             let h = self.alloc_rm_handle();
             // Flat R620 class parameters used by this GSP interface, as
             // verified by successful GB202 RM allocations before binding.
@@ -1047,15 +1051,21 @@ impl HwExecManager {
             };
             let result =
                 gsp.forward_rm_alloc_live(bar0, client, chan_h, h, class, &mut self.rpc_buf[..len]);
-            if matches!(result, Ok(NvStatus::OK)) {
-                Some(h)
+            if !matches!(result, AllocReceipt::Absent(_)) {
+                *slot = h;
+            }
+            if result == AllocReceipt::Accepted {
+                Some(())
             } else {
+                if matches!(result, AllocReceipt::Unresolved(_)) {
+                    self.channels[ch_idx].owner = release::Owner::Unresolved;
+                }
                 klog::record(
                     b"GrObjErr",
                     u64::from(chan_h),
                     u64::from(class),
                     u64::from(engine),
-                    u64::from(result.unwrap_or_else(|e| e).0),
+                    u64::from(result.status().0),
                 );
                 None
             }
@@ -1139,31 +1149,15 @@ impl HwExecManager {
                 CLASS_BLACKWELL_CHANNEL_GPFIFO_B,
                 &mut self.rpc_buf[..0x178],
             );
-            if !matches!(r_ch, Ok(NvStatus::OK)) {
+            if matches!(r_ch, AllocReceipt::Absent(_)) {
                 break;
             }
-            // Shared backing is already initialized by the TSG owner.
-            flush_tlb_gb202(bar0);
-            let Some(objects) = self.gr_objects(gsp, bar0, chan_h, role).filter(|_| {
-                self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
-                    .is_some()
-            }) else {
-                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
-                break;
-            };
+            if matches!(r_ch, AllocReceipt::Unresolved(_)) {
+                self.channels[ch_idx].owner = release::Owner::Unresolved;
+            }
             let sib = &mut self.channels[ch_idx].siblings[s];
             sib.ready = false;
             sib.chan_handle = chan_h;
-            sib.compute_handle = objects.compute;
-            sib.gr3d_handle = objects.threed;
-            sib.twod_handle = objects.twod;
-            sib.i2m_handle = objects.inline;
-            sib.i2m_class = if objects.inline != 0 {
-                CLASS_BLACKWELL_INLINE_TO_MEMORY
-            } else {
-                0
-            };
-            sib.grce_handle = objects.copy;
             sib.work_submit_token = 0;
             sib.gp_put = 0;
             sib.gpfifo_va = gp_va;
@@ -1179,13 +1173,38 @@ impl HwExecManager {
             unsafe { ptr::write_volatile(fpb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
             sib.fence_pb_dma = Some(fpb);
             sib.sem_dma = Some(sem);
+            if r_ch != AllocReceipt::Accepted {
+                break;
+            }
+            // Shared backing is already initialized by the TSG owner.
+            flush_tlb_gb202(bar0);
+            let mut objects = GrObjects::default();
+            let built = self.gr_objects(gsp, bar0, chan_h, role, ch_idx, &mut objects);
+            let sib = &mut self.channels[ch_idx].siblings[s];
+            sib.compute_handle = objects.compute;
+            sib.gr3d_handle = objects.threed;
+            sib.twod_handle = objects.twod;
+            sib.i2m_handle = objects.inline;
+            sib.i2m_class = if objects.inline != 0 {
+                CLASS_BLACKWELL_INLINE_TO_MEMORY
+            } else {
+                0
+            };
+            sib.grce_handle = objects.copy;
+            if built.is_none()
+                || self
+                    .bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
+                    .is_none()
+            {
+                break;
+            }
             // 14198220a invokes 14197fa50 inside the constructor. Do
             // not visit the next member on failure. Storage order is
             // independent of construction order (producer lives last).
             let Some(token) = Self::submit_token(gsp, bar0, chan_h) else {
                 break;
             };
-            sib.work_submit_token = token;
+            self.channels[ch_idx].siblings[s].work_submit_token = token;
             created += 1;
         }
         flush_tlb_gb202(bar0);
@@ -1514,6 +1533,11 @@ impl HwExecManager {
         {
             return;
         }
+        // A pending ALLOC still owns the key. It cannot be replaced or
+        // released until the original registration has a known outcome.
+        if va.uncertain_owner {
+            return;
+        }
         // PD2 can be recycled by Windows before an older CE invalidate
         // retires. Detach this key even if RM is temporarily unavailable.
         va.root_pd2_pa = 0;
@@ -1589,10 +1613,7 @@ impl HwExecManager {
                 CLASS_FERMI_VASPACE_A,
                 &mut self.rpc_buf[..0x38],
             );
-            let st_raw = match res {
-                Ok(s) => s.0,
-                Err(e) => e.0,
-            };
+            let st_raw = res.status().0;
             klog::record(
                 b"HwVaAl",
                 u64::from(va_h),
@@ -1600,9 +1621,13 @@ impl HwExecManager {
                 root_pd2_pa,
                 root_pd2_pa >> 32,
             );
-            if matches!(res, Ok(NvStatus::OK)) {
-                self.vaspaces[idx].record_directory(client, device, va_h);
-            } else {
+            if matches!(res, AllocReceipt::Absent(_)) {
+                return None;
+            }
+            let va = &mut self.vaspaces[idx];
+            va.record_directory(client, device, va_h);
+            if matches!(res, AllocReceipt::Unresolved(_)) {
+                va.uncertain_owner = true;
                 return None;
             }
         }
@@ -1748,6 +1773,33 @@ impl HwExecManager {
                 GPFIFO_ENTRIES,
             )
         };
+        // Install ownership before the first ALLOC. Until there is a
+        // confirmed reply, neither scheduling nor destruction is allowed.
+        let ch = &mut self.channels[ch_idx];
+        ch.in_use = true;
+        ch.owner = release::Owner::Unresolved;
+        ch.ready = false;
+        ch.context_handle = context_handle;
+        ch.node_ordinal = node_ordinal;
+        ch.vaspace_idx = va_idx;
+        ch.rm_client = client;
+        ch.gp_put = 0;
+        ch.gpfifo_va = gpfifo_va;
+        ch.fence_pb_va = fence_pb_va;
+        ch.sem_va = sem_va;
+        ch.pb0_ring_base = 0;
+        ch.pending_sib_mask.store(0, Ordering::Release);
+        ch.instance_dma = Some(instance_dma);
+        ch.userd_dma = Some(userd_dma);
+        ch.mthdbuf_dma = Some(mthdbuf_dma);
+        ch.err_notif_dma = Some(err_notif_dma);
+        ch.gpfifo_dma = gpfifo_dma;
+        ch.fence_pb_dma = fence_pb_dma;
+        ch.sem_dma = sem_dma;
+        if let Some(ref mut pb) = ch.fence_pb_dma {
+            unsafe { ptr::write_volatile(pb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
+        }
+
         // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B).
         let tsg_h = self.alloc_rm_handle();
         zero_slice(&mut self.rpc_buf[..0x20]);
@@ -1761,10 +1813,7 @@ impl HwExecManager {
             CLASS_KEPLER_CHANNEL_GROUP_A,
             &mut self.rpc_buf[..0x20],
         );
-        let st_tsg = match res_tsg {
-            Ok(s) => s.0,
-            Err(e) => e.0,
-        };
+        let st_tsg = res_tsg.status().0;
         klog::record(
             b"HwTsg",
             u64::from(context_handle),
@@ -1772,7 +1821,13 @@ impl HwExecManager {
             u64::from(tsg_h),
             u64::from(st_tsg),
         );
-        if !matches!(res_tsg, Ok(NvStatus::OK)) {
+        let ch = &mut self.channels[ch_idx];
+        if matches!(res_tsg, AllocReceipt::Absent(_)) {
+            ch.retire_storage();
+            return None;
+        }
+        ch.tsg_handle = tsg_h;
+        if res_tsg != AllocReceipt::Accepted {
             return None;
         }
 
@@ -1782,6 +1837,10 @@ impl HwExecManager {
         self.rpc_buf[0x08..0x10].copy_from_slice(&gpfifo_va.to_le_bytes());
         self.rpc_buf[0x10..0x14].copy_from_slice(&entries.to_le_bytes());
         self.rpc_buf[0x88..0x8c].copy_from_slice(&engine_type.to_le_bytes());
+        let ch = &self.channels[ch_idx];
+        let instance_dma = ch.instance_dma.as_ref()?;
+        let userd_dma = ch.userd_dma.as_ref()?;
+        let mthdbuf_dma = ch.mthdbuf_dma.as_ref()?;
         // Physical memory descriptors for GSP-RM client mode
         write_mem_desc(&mut self.rpc_buf, 0x98, instance_dma.phys_addr(), 0x1000);
         write_mem_desc(&mut self.rpc_buf, 0xb0, userd_dma.phys_addr(), 0x200);
@@ -1799,10 +1858,7 @@ impl HwExecManager {
             CLASS_BLACKWELL_CHANNEL_GPFIFO_B,
             &mut self.rpc_buf[..0x178],
         );
-        let st_ch = match res_ch {
-            Ok(s) => s.0,
-            Err(e) => e.0,
-        };
+        let st_ch = res_ch.status().0;
         let cid = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
         klog::record(
             b"HwCh",
@@ -1811,60 +1867,52 @@ impl HwExecManager {
             u64::from(cid),
             u64::from(st_ch),
         );
-        if !matches!(res_ch, Ok(NvStatus::OK)) {
-            let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+        let ch = &mut self.channels[ch_idx];
+        if matches!(res_ch, AllocReceipt::Absent(_)) {
+            ch.rollback_start(gsp, bar0);
             return None;
         }
+        ch.chan_handle = chan_h;
+        if res_ch != AllocReceipt::Accepted {
+            return None;
+        }
+        ch.cid = cid;
+        ch.owner = if service.is_some() {
+            release::Owner::Registered { device }
+        } else {
+            release::Owner::Ordinary {
+                device,
+                subdevice: gsp.static_info.internal_subdevice,
+            }
+        };
 
         // 3. Allocate engine class objects on the channel.
-        let mut compute_h = 0u32;
-        let mut gr3d_h = 0u32;
-        let mut i2m_h = 0u32;
-        let mut twod_h = 0u32;
-        let copy_h;
-        let mut main_ctx_dma: Option<DmaAllocation> = None;
-        let mut patch_ctx_dma: Option<DmaAllocation> = None;
-        let mut main_ctx_va: u64 = 0;
-        let mut patch_ctx_va: u64 = 0;
         let primary_token;
         let mut objects = primary::StartObjects::NEW;
         let mut num_siblings: u8 = 0;
         if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             // The parent of each graphics object is the channel, one
             // level below its TSG (621.01 0x1405b3d26..0x1405b3d36).
-            let Some((m_dma, p_dma, m_va, p_va, ok)) =
-                (unsafe { self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h) })
-            else {
-                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
-                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
-                return None;
-            };
-            if !ok {
-                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
-                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+            let (main, patch, main_ctx_va, patch_ctx_va, promoted) =
+                unsafe { self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h)? };
+            let ch = &mut self.channels[ch_idx];
+            ch.main_ctx_dma = Some(main);
+            ch.patch_ctx_dma = patch;
+            ch.main_ctx_va = main_ctx_va;
+            ch.patch_ctx_va = patch_ctx_va;
+            if !promoted {
                 return None;
             }
-            main_ctx_dma = Some(m_dma);
-            patch_ctx_dma = p_dma;
-            main_ctx_va = m_va;
-            patch_ctx_va = p_va;
-
-            let Some(objects) = self
-                .gr_objects(gsp, bar0, chan_h, GrRole::Graphics)
-                .filter(|_| {
-                    self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)
-                        .is_some()
-                })
-            else {
-                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
-                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
-                return None;
-            };
-            compute_h = objects.compute;
-            gr3d_h = objects.threed;
-            i2m_h = objects.inline;
-            twod_h = objects.twod;
-            copy_h = objects.copy;
+            let mut gr = GrObjects::default();
+            let built = self.gr_objects(gsp, bar0, chan_h, GrRole::Graphics, ch_idx, &mut gr);
+            let ch = &mut self.channels[ch_idx];
+            ch.compute_handle = gr.compute;
+            ch.gr3d_handle = gr.threed;
+            ch.i2m_handle = gr.inline;
+            ch.twod_handle = gr.twod;
+            ch.copy_handle = gr.copy;
+            built?;
+            self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)?;
             // 140e0f091..af: complete primary setup before v168.
             primary_token = Self::submit_token(gsp, bar0, chan_h);
             if primary_token.is_some() && members != 0 {
@@ -1884,8 +1932,8 @@ impl HwExecManager {
         } else if service.is_some() && !self.vaspaces[va_idx].paging.software(chan_h, &mut objects)
         {
             // Preserve the channel and any created child for reverse teardown.
-            copy_h = 0;
-            primary_token = None;
+            self.channels[ch_idx].software_handle = objects.software;
+            return None;
         } else {
             let h_ce = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x08]);
@@ -1900,37 +1948,35 @@ impl HwExecManager {
                 CLASS_BLACKWELL_DMA_COPY_B,
                 &mut self.rpc_buf[..0x08],
             );
-            let s_ce = match r_ce {
-                Ok(s) => s.0,
-                Err(e) => e.0,
-            };
-            if !matches!(r_ce, Ok(NvStatus::OK)) {
+            let ch = &mut self.channels[ch_idx];
+            ch.software_handle = objects.software;
+            if r_ce != AllocReceipt::Accepted {
                 klog::record(
                     b"GrObjErr",
                     u64::from(chan_h),
                     u64::from(CLASS_BLACKWELL_DMA_COPY_B),
                     u64::from(engine_type),
-                    u64::from(s_ce),
+                    u64::from(r_ce.status().0),
                 );
-                if self.vaspaces[va_idx].paging.rollback(chan_h, &mut objects) {
-                    let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
-                    let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
-                    return None;
+                if matches!(r_ce, AllocReceipt::Unresolved(_)) {
+                    ch.copy_handle = h_ce;
+                    ch.owner = release::Owner::Unresolved;
+                } else if self.vaspaces[va_idx].paging.rollback(chan_h, &mut objects) {
+                    ch.software_handle = 0;
+                    ch.rollback_start(gsp, bar0);
                 }
-                copy_h = 0;
-                primary_token = None;
-            } else {
-                copy_h = h_ce;
-                primary_token = if service.is_none()
-                    || self.vaspaces[va_idx]
-                        .paging
-                        .copy(chan_h, copy_h, &mut objects)
-                {
-                    Self::submit_token(gsp, bar0, chan_h)
-                } else {
-                    None
-                };
+                return None;
             }
+            ch.copy_handle = h_ce;
+            primary_token = if service.is_none()
+                || self.vaspaces[va_idx]
+                    .paging
+                    .copy(chan_h, h_ce, &mut objects)
+            {
+                Self::submit_token(gsp, bar0, chan_h)
+            } else {
+                None
+            };
         }
 
         // A partial construction must never schedule. Keep the owner
@@ -1941,52 +1987,10 @@ impl HwExecManager {
             && complete
             && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         let ch = &mut self.channels[ch_idx];
-        ch.in_use = true;
-        ch.owner = if service.is_some() {
-            release::Owner::Registered { device }
-        } else {
-            release::Owner::Ordinary {
-                device,
-                subdevice: gsp.static_info.internal_subdevice,
-            }
-        };
         ch.ready = enabled && service.is_none();
         let work_submit_token = primary_token.unwrap_or(0);
-        ch.context_handle = context_handle;
-        ch.node_ordinal = node_ordinal;
-        ch.vaspace_idx = va_idx;
-        ch.tsg_handle = tsg_h;
-        ch.chan_handle = chan_h;
-        ch.rm_client = client;
-        ch.compute_handle = compute_h;
-        ch.gr3d_handle = gr3d_h;
-        ch.i2m_handle = i2m_h;
-        ch.twod_handle = twod_h;
-        ch.copy_handle = copy_h;
-        ch.software_handle = objects.software;
         ch.work_submit_token = work_submit_token;
-        ch.cid = cid;
-        ch.gp_put = 0;
-        ch.gpfifo_va = gpfifo_va;
-        ch.fence_pb_va = fence_pb_va;
-        ch.sem_va = sem_va;
-        ch.main_ctx_va = main_ctx_va;
-        ch.patch_ctx_va = patch_ctx_va;
-        ch.pb0_ring_base = 0;
         ch.num_siblings = num_siblings;
-        ch.pending_sib_mask.store(0, Ordering::Release);
-        ch.instance_dma = Some(instance_dma);
-        ch.userd_dma = Some(userd_dma);
-        ch.mthdbuf_dma = Some(mthdbuf_dma);
-        ch.err_notif_dma = Some(err_notif_dma);
-        ch.gpfifo_dma = gpfifo_dma;
-        ch.fence_pb_dma = fence_pb_dma;
-        ch.sem_dma = sem_dma;
-        if let Some(ref mut pb) = ch.fence_pb_dma {
-            unsafe { ptr::write_volatile(pb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
-        }
-        ch.main_ctx_dma = main_ctx_dma;
-        ch.patch_ctx_dma = patch_ctx_dma;
 
         if service.is_some() {
             ch.ready = false;
@@ -2517,39 +2521,8 @@ impl HwExecManager {
                 if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0) {
                     return;
                 }
-                self.channels[i].instance_dma.take();
-                self.channels[i].userd_dma.take();
-                self.channels[i].mthdbuf_dma.take();
-                self.channels[i].err_notif_dma.take();
-                self.channels[i].gpfifo_dma.take();
-                self.channels[i].fence_pb_dma.take();
-                self.channels[i].sem_dma.take();
-                self.channels[i].main_ctx_dma.take();
-                self.channels[i].patch_ctx_dma.take();
-                self.channels[i].num_siblings = 0;
-                for sib in &mut self.channels[i].siblings {
-                    sib.ready = false;
-                    sib.submitted_fence.store(0, Ordering::Release);
-                    sib.sem_cpu_va.store(0, Ordering::Release);
-                    sib.chan_handle = 0;
-                    sib.compute_handle = 0;
-                    sib.gr3d_handle = 0;
-                    sib.twod_handle = 0;
-                    sib.i2m_handle = 0;
-                    sib.i2m_class = 0;
-                    sib.grce_handle = 0;
-                    sib.instance_dma.take();
-                    sib.userd_dma.take();
-                    sib.mthdbuf_dma.take();
-                    sib.gpfifo_dma.take();
-                    sib.fence_pb_dma.take();
-                    sib.sem_dma.take();
-                }
-                let va_idx = self.channels[i].vaspace_idx;
-                self.channels[i].in_use = false;
-                self.channels[i].ready = false;
-                self.channels[i].context_handle = 0;
-                self.reclaim_directory(va_idx, retained, gsp.as_deref_mut(), bar0);
+                self.channels[i].retire_storage();
+                self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
                 break;
             }
         }

@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 12:09 UTC • delegated construction and 592a results
+
+Parent 6755e7c9c5e58f5ba15737e6cb5e80bbb502378b. Recovered the five pending source and test files from the host. Windows resume591 passed 6/6, 239 core, 11 comparator, 248 miniport, stack 952 bytes. Failed allocation receipts retain the affected RM hierarchy. No new device run. The earlier 592a observation matched 11 strict groups across both workloads, 1,127 GP slots and 308 PB words. Provisional groups excluded. See parity.md §8 for the distinction between local C572 and delegated control.
+
+Next verify the lifetime of private queue, semaphore and graphics mappings in shared or retained directories, including late construction errors. Preserve the registered service ownership rules. The stock extent dispatch does not establish the exact invalidation completion mechanism. Keep physical quiescence and local registration open.
+
+---
+
+## 2026-12-18 10:42:30 UTC • VFIO stock and miniport worker comparison 592a
+
+Main 6755e7c9c5e58f5ba15737e6cb5e80bbb502378b, clean gate590 Windows 6/6, 243 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection, format-3, 3Eh allocation source and STOP provider fields, class CA6F and A06C ownership links, ADL record invariants, runlist offsets and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict and separately labeled provisional samples to a host-only callback fixture 8eeae6c144f6d853dadbb2d224dbcc50a72ef3949742ce56169d6e81540f8090 with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses contiguous mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
 ## 2026-12-18 10:37 UTC • registered queue leaf policy and 589b status
 
 Parent 297eb6807b36441b7c78f302402b4475a8220aff. Windows p590a 6/6, largest stack 952, tests 239/11/243. See parity §8. 589b on diagnostic software scheduling, 621.01 boot 20261217-224035, two stock workloads between idle windows, health clean. All nine owner observations agree on the class 3Eh descriptor and exact 43 frames. 59 pre-completion groups, 6,021 GP slots and 1,652 PB words matched the deferred fixture, with 874 active provisional groups excluded. Physical queue descriptor and static REA give 08Fh, old code 68Dh. Both branches now match 4,819 isolated synthetic entries each. Both full-word miniport tests went red before the implementation.
