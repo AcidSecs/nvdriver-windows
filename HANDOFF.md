@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:32 UTC • compare stock at the common command boundary
+
+cde93b7cc11cb1bd9de9d2876a2b282c0e085d9e validated and pushed. Clean boot 20261217-173008, signed NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 and regular VFIO mappings verified, healthy. No independently visible R620 header versus two on 2472. Next tests are bounded read-only NVML GSP mode and the same direct/copy D3D12 readback SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 with process-scoped ETW and passive shared-memory inspection for REA-derived GPU descriptors. Only aggregate counts, coverage and differences may persist. Require pre/post health, actual ownership before attribution and no unverified BAR reads or mapping changes. No PnP or game testing in these samples.
+
+---
+
 ## 2026-12-17 22:28 UTC • stock recovery and scope of the next message comparison
 
 Validated main d3bc2952cdd417fbfae77b0838c66e7f41bfdb07. STOP all experiments with full BAR trapping. The 2472 to 621.01 transition succeeded at PnP level but adapter enumeration timed out (193/815, WinDbg dxgkrnl!DxgkEnumAdapters2Impl). The later guest emulation stop was at 621.01 RVA 89A3AF on BAR3+525C18. Guest REA confirms an aligned eight-byte structured output field in the 89A280 family followed by larger copies. It is unsuitable for register trapping. See W02 in parity.md. Stock workload was never started. Do not attribute this to the port's original 141/116 incidents.
