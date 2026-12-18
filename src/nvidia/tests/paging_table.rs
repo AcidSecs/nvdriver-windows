@@ -338,3 +338,113 @@ fn internal_page_pad_is_consumed_once_and_cannot_become_a_method() {
         ]
     );
 }
+
+#[test]
+fn cancellation_between_encode_and_commit_invalidates_the_retained_prefix() {
+    let mut b = Batches::<1>::default();
+    let mut q = packet(0);
+    let mut w = [0xcccc_cccc; 1024];
+    let mut data = [0; PRIVATE_SIZE];
+    let first = b
+        .stage(
+            ID,
+            &mut q,
+            physical(&mut Input(65), SOURCE),
+            &mut w,
+            &mut data,
+        )
+        .unwrap();
+    q.offset = first.bytes as u32;
+    let prefix = data;
+    let next = b
+        .prepare_table(ID, &mut q, &mut w[first.bytes / 4..], &mut data)
+        .unwrap()
+        .encode(physical(&mut Input(65), SOURCE))
+        .unwrap();
+    b.discard_context(ID.context);
+    assert_eq!(next.commit(&mut b), Err(Error::Invalid));
+    assert_eq!(data, prefix);
+    assert_eq!(
+        (q.cursor, q.capacity, b.progress.issued[0]),
+        (4096 + 192, 3904, 1)
+    );
+    // The data may be staged in the free tail. There is no new GP entry.
+    assert_eq!(w[48], 0x1234601);
+    assert_eq!(
+        b.take_snapshot(ID, 192, 0, &mut [0; DESCRIPTORS]),
+        Err(Error::Invalid)
+    );
+}
+
+#[test]
+fn full_queue_does_not_stage_a_different_dma_allocation() {
+    let mut b = Batches::<1>::default();
+    let mut w = [0xcccc_cccc; 1024];
+    let mut p = [0; PRIVATE_SIZE];
+    let _ = b
+        .stage(
+            ID,
+            &mut packet(0),
+            physical(&mut Input(65), SOURCE),
+            &mut w,
+            &mut p,
+        )
+        .unwrap();
+    let mut other = [0xaaaa_aaaa; 1024];
+    let mut private = [0x55; PRIVATE_SIZE];
+    assert_eq!(
+        b.stage(
+            Identity { private: 3, ..ID },
+            &mut packet(0),
+            physical(&mut Input(65), SOURCE),
+            &mut other,
+            &mut private
+        ),
+        Err(Error::Full)
+    );
+    assert_eq!(other, [0xaaaa_aaaa; 1024]);
+    assert_eq!(private, [0x55; PRIVATE_SIZE]);
+    assert_eq!(b.progress.issued[0], 1);
+}
+
+#[test]
+fn repeated_constant_also_tracks_the_physical_table_extent() {
+    struct Run(Option<(u64, u64)>);
+    impl nv_win_core::paging::table::Source for Run {
+        fn entry(&self, secondary: bool, i: u32) -> Entry {
+            assert!(!secondary && i == 0);
+            Entry::default()
+        }
+        fn resolve(&self, _: u32) -> Segment {
+            panic!("constant has no data page")
+        }
+        fn record(&mut self, address: u64, bytes: u64) {
+            assert!(self.0.replace((address, bytes)).is_none())
+        }
+    }
+    let mut src = Run(None);
+    let args = Physical {
+        table: 0x10000,
+        request: Update {
+            start: 10,
+            progress: 2,
+            flags: 1,
+            ..SOURCE
+        },
+        source: &mut src,
+        policy: Policy::default(),
+        allocation: None,
+    };
+    let mut b = Batches::<1>::default();
+    let step = b
+        .stage(
+            ID,
+            &mut packet(0),
+            args,
+            &mut [0; 1024],
+            &mut [0; PRIVATE_SIZE],
+        )
+        .unwrap();
+    assert_eq!(step.bytes, 64);
+    assert_eq!(src.0, Some((0x10060, 112)));
+}

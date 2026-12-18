@@ -5031,6 +5031,36 @@ unsafe fn build_page_dma(
         u32,
     )>,
 ) -> Result<(), NtStatusRaw> {
+    unsafe {
+        build_dma_with(ctx, arg, |ctx, id, packet, dma, private| {
+            let _guard = ctx.state_lock.lock_raise_to_dpc();
+            let n = ctx
+                .paging_batches
+                .issue_with(id, packet, cmd, dma, private, || {
+                    if let Some((charge, mode, size)) = accounting {
+                        charge.update(mode, size, &mut ctx.allocations.bytes, None);
+                    }
+                })?;
+            Ok((n, ()))
+        })
+    }
+}
+
+/// The build operation owns its lock scope. In particular, do not hold
+/// state_lock while reading page-table input arrays at PASSIVE_LEVEL.
+/// The callback returns the consumed extent separately from its progress.
+#[inline(never)]
+unsafe fn build_dma_with<R>(
+    ctx: &mut WddmAdapterContext,
+    arg: &mut DxgkArgBuildPagingBuffer,
+    build: impl FnOnce(
+        &mut WddmAdapterContext,
+        paging::Identity,
+        &mut paging::builder::Packet,
+        &mut [u32],
+        &mut [u8],
+    ) -> Result<(usize, R), paging::Error>,
+) -> Result<R, NtStatusRaw> {
     if arg.p_dma_buffer.is_null()
         || arg.p_dma_buffer_private_data.is_null()
         || (arg.dma_buffer_private_data_size as usize) < paging::PRIVATE_SIZE
@@ -5088,16 +5118,8 @@ unsafe fn build_page_dma(
             wide_signal: ctx.preemption_caps.wide_signal,
         },
     };
-    let result = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.paging_batches
-            .issue_with(id, &mut packet, cmd, dma, private, || {
-                if let Some((charge, mode, size)) = accounting {
-                    charge.update(mode, size, &mut ctx.allocations.bytes, None);
-                }
-            })
-    };
-    let n = match result {
+    let result = build(ctx, id, &mut packet, dma, private);
+    let (n, progress) = match result {
         Ok(n) => n,
         Err(paging::Error::Full) => return Err(0xc01e_0001u32 as i32),
         Err(paging::Error::Invalid) => {
@@ -5111,12 +5133,12 @@ unsafe fn build_page_dma(
             return Err(NtStatus::INVALID_PARAMETER.raw());
         }
     };
-    // Each supported request is atomic. If it does not fit, retry it
-    // unchanged on the next buffer. Preserve the WDK private cursor.
+    // A partial table copy publishes its real cursor before the caller
+    // requests a new buffer. The private cursor remains unchanged.
     core::sync::atomic::fence(Ordering::Release);
     arg.dma_size = packet.capacity;
     arg.p_dma_buffer = unsafe { arg.p_dma_buffer.cast::<u8>().add(n).cast() };
-    Ok(())
+    Ok(progress)
 }
 
 unsafe extern "system" fn dxgk_ddi_build_paging_buffer(

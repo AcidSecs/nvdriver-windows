@@ -124,18 +124,38 @@ pub struct Step {
     pub more: bool,
 }
 
+/// Staging reads the WDK entry arrays but writes only into the DMA
+/// buffer. It never needs a CPU mapping of the destination page table.
+pub trait Source {
+    fn entry(&self, secondary: bool, index: u32) -> Entry;
+    fn resolve(&self, id: u32) -> Segment;
+    fn record(&mut self, address: u64, bytes: u64);
+}
+
+impl<T: Tables> Source for T {
+    fn entry(&self, secondary: bool, index: u32) -> Entry {
+        self.source(secondary, index)
+    }
+    fn resolve(&self, id: u32) -> Segment {
+        self.segment(id)
+    }
+    fn record(&mut self, address: u64, bytes: u64) {
+        self.track(address, bytes)
+    }
+}
+
 struct Staging<'a, T> {
     source: &'a mut T,
     data: &'a mut [u32],
     first_word: usize,
 }
 
-impl<T: Tables> Tables for Staging<'_, T> {
+impl<T: Source> Tables for Staging<'_, T> {
     fn source(&self, secondary: bool, index: u32) -> Entry {
-        self.source.source(secondary, index)
+        self.source.entry(secondary, index)
     }
     fn segment(&self, id: u32) -> Segment {
-        self.source.segment(id)
+        self.source.resolve(id)
     }
     fn store(&mut self, word: usize, value: u64) {
         let i = (word - self.first_word) * 2;
@@ -147,7 +167,7 @@ impl<T: Tables> Tables for Staging<'_, T> {
         u64::from(self.data[i]) | (u64::from(self.data[i + 1]) << 32)
     }
     fn track(&mut self, address: u64, bytes: u64) {
-        self.source.track(address, bytes)
+        self.source.record(address, bytes)
     }
 }
 
@@ -156,7 +176,7 @@ struct Slice<'a, T> {
     written: &'a mut Written,
 }
 
-impl<T: Tables> Operation for Slice<'_, T> {
+impl<T: Source> Operation for Slice<'_, T> {
     fn emit(self, room: Room, out: &mut [u32]) -> Result<Span, Error> {
         let Physical {
             table,
@@ -190,7 +210,7 @@ impl<T: Tables> Operation for Slice<'_, T> {
         // 14199e049..082. Only repeated L0 constants bypass staging.
         // 1419a66f0 and the 140e9fc78 table give 0/8 for zero mappings.
         let fill = if request.level == Level::Leaf && request.flags & 1 != 0 {
-            let bits = source.source(false, 0).flags;
+            let bits = source.entry(false, 0).flags;
             if bits & 1 == 0 {
                 Some(0)
             } else if bits & 2 != 0 {
@@ -209,6 +229,9 @@ impl<T: Tables> Operation for Slice<'_, T> {
         };
         let bytes = count.checked_mul(stride).ok_or(Error::Invalid)?;
         dst.checked_add(u64::from(bytes)).ok_or(Error::Invalid)?;
+        // 14199e19b / 1419a2e3c. The physical table interval is
+        // tracked even for a constant fill with no staged words.
+        source.record(dst, u64::from(bytes));
         let data_words = if fill.is_some() {
             0
         } else {
@@ -278,7 +301,30 @@ impl<const N: usize> Batches<N> {
         self.build(id, packet, Some(flush), out, private, || {})
     }
 
-    pub fn stage<T: Tables>(
+    /// Check the retained prefix under the producer lock, then return
+    /// exclusive access to the input packet without borrowing the queue.
+    /// VidMm holds these extents through the whole build callback.
+    pub fn prepare_table<'a>(
+        &self,
+        id: Identity,
+        packet: &'a mut Packet,
+        out: &'a mut [u32],
+        private: &'a mut [u8],
+    ) -> Result<TableBuffer<'a>, Error> {
+        let (_, existing) = self.validate(id, packet, false, private)?;
+        let available = existing.is_some() || self.batches.iter().any(|b| b.count == 0);
+        let count = packet.count(id.base, private)?;
+        Ok(TableBuffer {
+            id,
+            packet,
+            out,
+            private,
+            available,
+            count,
+        })
+    }
+
+    pub fn stage<T: Source>(
         &mut self,
         id: Identity,
         packet: &mut Packet,
@@ -286,30 +332,95 @@ impl<const N: usize> Batches<N> {
         out: &mut [u32],
         private: &mut [u8],
     ) -> Result<Step, Error> {
+        self.prepare_table(id, packet, out, private)?
+            .encode(args)?
+            .commit(self)
+    }
+}
+
+#[must_use]
+pub struct TableBuffer<'a> {
+    id: Identity,
+    packet: &'a mut Packet,
+    out: &'a mut [u32],
+    private: &'a mut [u8],
+    available: bool,
+    count: usize,
+}
+
+impl<'a> TableBuffer<'a> {
+    /// May fault on Windows source pages. Call at PASSIVE_LEVEL.
+    /// The result retains the DMA borrow, never the source or queue.
+    #[inline(never)]
+    pub fn encode<T: Source>(self, args: Physical<'_, T>) -> Result<EncodedTable<'a>, Error> {
         let mut written = Written {
             progress: args.request.progress,
             association: None,
         };
         let count = args.request.count;
-        let bytes = if written.progress >= count {
-            self.issue(id, packet, None, out, private)?
+        let span = if written.progress >= count {
+            None
         } else {
-            self.build(
-                id,
-                packet,
-                Some(Slice {
-                    args,
-                    written: &mut written,
-                }),
-                out,
-                private,
-                || {},
-            )?
+            if self.id.base == 0 {
+                return Err(Error::Invalid);
+            }
+            if !self.available {
+                return Err(Error::Full);
+            }
+            let (room, len) = self.packet.room(
+                self.id.base,
+                self.packet.available(self.count, false),
+                self.out.len(),
+            );
+            let slice = Slice {
+                args,
+                written: &mut written,
+            };
+            // Preserve a short-buffer result until commit. The private
+            // candidate changes even when no command could be written.
+            Some(Encoded(slice.emit(room, &mut self.out[..len])))
         };
+        Ok(EncodedTable {
+            buffer: self,
+            span,
+            written,
+            count,
+        })
+    }
+}
+
+// Only a TableBuffer may construct this operation. The exclusive borrow
+// prevents a change of base, capacity, entry count, or encoded contents.
+struct Encoded(Result<Span, Error>);
+impl Operation for Encoded {
+    fn emit(self, _: Room, _: &mut [u32]) -> Result<Span, Error> {
+        self.0
+    }
+}
+
+#[must_use]
+pub struct EncodedTable<'a> {
+    buffer: TableBuffer<'a>,
+    span: Option<Encoded>,
+    written: Written,
+    count: u32,
+}
+impl EncodedTable<'_> {
+    /// Back under the producer lock. Revalidate the complete private
+    /// prefix and publish the executable methods and cursor together.
+    pub fn commit<const N: usize>(self, queues: &mut Batches<N>) -> Result<Step, Error> {
+        let TableBuffer {
+            id,
+            packet,
+            out,
+            private,
+            ..
+        } = self.buffer;
+        let bytes = queues.build(id, packet, self.span, out, private, || {})?;
         Ok(Step {
             bytes,
-            written,
-            more: written.progress < count,
+            written: self.written,
+            more: self.written.progress < self.count,
         })
     }
 }

@@ -613,7 +613,7 @@ fn paging_progress_is_a_logical_entry_count_and_complete_reentry_touches_nothing
 }
 
 #[test]
-fn paging_declines_an_unimplemented_gpu_update_before_reporting_progress() {
+fn paging_declines_gpu_virtual_and_unknown_physical_segment_before_progress() {
     with_adapter(|ctx| {
         ctx.access.bind();
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
@@ -5294,6 +5294,156 @@ fn completion_window_bounds_sync_work_and_does_not_skip_records() {
         assert_eq!(trace.dpcs, 3);
         for (i, v) in trace.packets.iter().enumerate() {
             assert_eq!(*v, [1, (i as u32 + 1) * 3, 0, 1, 0, 0]);
+        }
+    });
+}
+
+#[test]
+fn local_physical_update_keeps_data_out_of_gp_and_resumes_after_short_copy() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        ctx.preemption_caps.update_architecture(0x1b0, 2);
+        let mut owner = 0usize;
+        let token = from_mut(&mut owner) as usize;
+        let pending = ctx
+            .wddm_state
+            .prepare_process(ArchFamily::Blackwell2, token, 7, 0)
+            .unwrap();
+        let _ = ctx.wddm_state.finish_process(pending, 7, true);
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        c.policy.class = 0;
+        c.factory = nv_win_core::wddm_state::context::Factory::Virtual;
+        let entries: [DxgkPte; 16] = core::array::from_fn(|i| DxgkPte {
+            flags: 65,
+            page_address: 0x1234 + i as u64,
+        });
+        let mut page = PagingBytes([0; 1024]);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        let mut progress = 0;
+        for (capacity, n, more, sequence) in
+            [(2056, 0, true, 0), (2064, 2, true, 1), (4096, 14, false, 2)]
+        {
+            page.0.fill(0x5a5a5a5a);
+            private.fill(0x55);
+            let mut q = build_args(&mut page, &mut private, &mut c, 11);
+            q.dma_size = capacity;
+            q.multipass_offset = progress;
+            let u = unsafe {
+                &mut *q
+                    .payload
+                    .as_mut_ptr()
+                    .cast::<DxgkBuildPagingUpdatePageTable>()
+            };
+            u.update_mode = 2;
+            u.h_process = token as Pvoid;
+            u.page_table_address_lo = 2;
+            u.page_table_address_hi = 0x10000;
+            u.start_index = 4;
+            u.num_page_table_entries = 16;
+            u.p_page_table_entries = entries.as_ptr();
+            u.first_pte_virtual_address = 0x8000000;
+            let before = q.p_dma_buffer as usize;
+            let result = build_paging_callback(ctx, &mut q) as u32;
+            assert_eq!(result, if more { 0xc01e_0001 } else { 0 });
+            let bytes = if n == 0 { 0 } else { n * 8 + 64 };
+            assert_eq!(q.p_dma_buffer as usize - before, bytes as usize);
+            assert_eq!(q.dma_size, capacity - bytes);
+            assert_eq!(q.multipass_offset, progress + n);
+            assert_eq!(private_word(&private, 4), bytes);
+            assert_eq!(private_word(&private, 0xf0), u32::from(n > 0));
+            assert_eq!(private_word(&private, 0x39c), sequence.max(1));
+            assert_eq!(ctx.paging_batches.progress.issued[0], sequence);
+            assert_eq!(page.0[bytes as usize / 4], 0x5a5a5a5a);
+            if n != 0 {
+                let method = (n * 2) as usize;
+                for i in 0..n {
+                    assert_eq!(
+                        page.0[2 * i as usize],
+                        ((0x1234 + progress + i) << 12) | 0x601
+                    );
+                    assert_eq!(page.0[2 * i as usize + 1], 0);
+                }
+                assert_eq!(
+                    &page.0[method..method + 16],
+                    &[
+                        0x20028098,
+                        0,
+                        0,
+                        0x20068102,
+                        0,
+                        0x10000 + (4 + progress) * 8,
+                        0xfffff000,
+                        0xfffff000,
+                        n * 8,
+                        1,
+                        0x20018101,
+                        0x400000,
+                        0x20018100,
+                        0,
+                        0x200180c0,
+                        0x2186
+                    ]
+                );
+                let id = paging::Identity {
+                    context: q.h_system_context as usize,
+                    private: q.p_dma_buffer_private_data as usize,
+                    base: 0x400000,
+                };
+                let mut gp = [0; paging::DESCRIPTORS];
+                let (count, snapshot) = ctx
+                    .paging_batches
+                    .take_snapshot(id, bytes, 0, &mut gp)
+                    .unwrap();
+                assert_eq!((count, snapshot.sequence), (1, sequence));
+                assert_eq!(gp[0], (64 << 40) | (0x400000 + u64::from(n * 8)));
+            }
+            progress = q.multipass_offset;
+        }
+        assert_eq!(progress, 16);
+        let _ = ctx.wddm_state.release_process(token).unwrap();
+    });
+}
+
+#[test]
+fn unsupported_physical_table_owners_and_ranges_never_publish_a_descriptor() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        ctx.preemption_caps.update_architecture(0x1b0, 2);
+        let mut c = context(ctx);
+        let mut page = PagingBytes([0x55555555; 1024]);
+        let mut private = [0xa5; paging::PRIVATE_SIZE];
+        let entries = [DxgkPte {
+            flags: 65,
+            page_address: 0x1234,
+        }; 2];
+        for (level, first, base, owner, expected) in [
+            (3, 0, 0, 0, NtStatus::NOT_SUPPORTED),
+            (1, 0, 0, 0, NtStatus::NOT_SUPPORTED),
+            (0, 0, 0, 1, NtStatus::NOT_SUPPORTED),
+            (0, 511, 0, 0, NtStatus::INVALID_PARAMETER),
+            (0, 0, u64::MAX - 7, 0, NtStatus::INVALID_PARAMETER),
+        ] {
+            let mut q = build_args(&mut page, &mut private, &mut c, 11);
+            let u = unsafe {
+                &mut *q
+                    .payload
+                    .as_mut_ptr()
+                    .cast::<DxgkBuildPagingUpdatePageTable>()
+            };
+            u.update_mode = 2;
+            u.page_table_level = level;
+            u.page_table_address_lo = 2;
+            u.page_table_address_hi = base;
+            u.start_index = first;
+            u.h_allocation = owner as Pvoid;
+            u.num_page_table_entries = 2;
+            u.p_page_table_entries = entries.as_ptr();
+            assert_eq!(build_paging_callback(ctx, &mut q), expected.raw());
+            assert_eq!(q.multipass_offset, 0);
+            assert_eq!(q.dma_size, 4096);
+            assert_eq!(private, [0xa5; paging::PRIVATE_SIZE]);
+            assert_eq!(page.0, [0x55555555; 1024]);
         }
     });
 }

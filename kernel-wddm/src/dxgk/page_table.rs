@@ -1,32 +1,35 @@
-//! CPU-virtual UpdatePageTable. Keep Windows pointer handling here and
+//! CPU-virtual and physical UpdatePageTable. Keep Windows pointer handling here and
 //! hardware encoding in the OS-independent core.
 use super::*;
 use nv_win_core::mmu::update::{Entry, Error, Level, Policy, Segment, Tables, Update};
 
+use paging::table::{Physical, Source};
+
 struct CpuTable<'a> {
-    request: &'a DxgkBuildPagingUpdatePageTable,
+    input: Input<'a>,
     dst: *mut u64,
     ctx: &'a WddmAdapterContext,
 }
 
-impl Tables for CpuTable<'_> {
-    fn source(&self, secondary: bool, index: u32) -> Entry {
+struct Input<'a>(&'a DxgkBuildPagingUpdatePageTable);
+impl Source for Input<'_> {
+    fn entry(&self, secondary: bool, index: u32) -> Entry {
         let ptr = if secondary {
             // Our current 47-bit four-level profile advertises a 4 KiB
             // source only. A missing 64 KiB bank is inactive in this layout.
-            if self.request.p_page_table_entries_64kb.is_null() {
+            if self.0.p_page_table_entries_64kb.is_null() {
                 return Entry::default();
             }
-            self.request.p_page_table_entries_64kb
+            self.0.p_page_table_entries_64kb
         } else {
-            self.request.p_page_table_entries
+            self.0.p_page_table_entries
         };
         // SAFETY: Windows supplies a DXGK_PTE per source entry, or only
         // entry zero when Repeat is set. The writer bounds the index.
         unsafe { ptr.add(index as usize).read() }
     }
 
-    fn segment(&self, id: u32) -> Segment {
+    fn resolve(&self, id: u32) -> Segment {
         // Same two roles and GPU base addresses as fill_segment_descriptor4.
         // BAR1's CPU translated resource is not a GPU page-table base.
         Segment::resolve(
@@ -38,6 +41,19 @@ impl Tables for CpuTable<'_> {
         )
     }
 
+    fn record(&mut self, _address: u64, _bytes: u64) {
+        // 14199b600 requires adapter +1A50 bit 4 and a resident range
+        // bitmap. This adapter has no such bitmap enabled.
+    }
+}
+
+impl Tables for CpuTable<'_> {
+    fn source(&self, secondary: bool, index: u32) -> Entry {
+        self.input.entry(secondary, index)
+    }
+    fn segment(&self, id: u32) -> Segment {
+        self.input.resolve(id)
+    }
     fn load(&self, word: usize) -> u64 {
         // SAFETY: only called on an entry already emitted into this table.
         unsafe { self.dst.add(word).read_volatile() }
@@ -46,7 +62,7 @@ impl Tables for CpuTable<'_> {
     fn store(&mut self, word: usize, value: u64) {
         // Keep the private mapping and its lock scope while this adapter
         // still uses a single hardware page as its level-three root.
-        if self.request.page_table_level == 3 && word == crate::hw_exec::KMD_PD2_INDEX {
+        if self.input.0.page_table_level == 3 && word == crate::hw_exec::KMD_PD2_INDEX {
             // SAFETY: this CPU table must be resident throughout the DDI.
             let root = unsafe { MmGetPhysicalAddress(self.dst.cast()) };
             let _guard = unsafe { self.ctx.state_lock.lock_raise_to_dpc() };
@@ -63,23 +79,23 @@ impl Tables for CpuTable<'_> {
         }
     }
 
-    fn track(&mut self, _address: u64, _bytes: u64) {
-        // 14199b600 requires adapter +1A50 bit 4 and a resident range
-        // bitmap. This adapter has no such bitmap enabled.
+    fn track(&mut self, address: u64, bytes: u64) {
+        self.input.record(address, bytes)
     }
 }
 
-/// Called with the WDK BuildPagingBuffer update union live. No stored
-/// pointer survives this call. Do not acknowledge GPU modes on this path.
+/// The caller holds both passive paging mutexes and supplies a live WDK
+/// update union. Only entry pointers are followed, never hProcess or
+/// hAllocation. No WDK pointer is retained after the callback.
 pub(super) unsafe fn apply(
-    ctx: &WddmAdapterContext,
+    ctx: &mut WddmAdapterContext,
     arg: &mut DxgkArgBuildPagingBuffer,
 ) -> Result<(), NtStatus> {
     let u = unsafe {
-        &*arg
-            .payload
+        arg.payload
             .as_ptr()
             .cast::<DxgkBuildPagingUpdatePageTable>()
+            .read()
     };
     let level = match u.page_table_level {
         0 => Level::Leaf,
@@ -87,18 +103,18 @@ pub(super) unsafe fn apply(
         2 | 3 => Level::Upper,
         _ => return Err(NtStatus::INVALID_PARAMETER),
     };
-    if u.update_mode != 0 {
-        return Err(NtStatus::NOT_SUPPORTED);
-    }
-    if arg.multipass_offset >= u.num_page_table_entries {
-        return Ok(());
-    }
-    let dst = u.page_table_address_lo as *mut u64;
-    if dst.is_null()
-        || !dst.is_aligned()
-        || u.p_page_table_entries.is_null()
-        || !u.p_page_table_entries.is_aligned()
-        || (level == Level::Middle && !u.p_page_table_entries_64kb.is_aligned())
+    let physical = match u.update_mode {
+        0 => false,
+        // 1419a32eb diagnoses physical levels above two. The CPU
+        // profile still publishes a fourth level for its private mapping.
+        2 if u.page_table_level <= 2 && u.page_table_address_lo as u32 == segments::LOCAL => true,
+        _ => return Err(NtStatus::NOT_SUPPORTED),
+    };
+    let active = arg.multipass_offset < u.num_page_table_entries;
+    if active
+        && (u.p_page_table_entries.is_null()
+            || !u.p_page_table_entries.is_aligned()
+            || (level == Level::Middle && !u.p_page_table_entries_64kb.is_aligned()))
     {
         return Err(NtStatus::INVALID_PARAMETER);
     }
@@ -118,14 +134,77 @@ pub(super) unsafe fn apply(
         allocation_offset: u.allocation_offset_in_bytes,
         first_va: u.first_pte_virtual_address,
     };
-    let mut tables = CpuTable {
-        request: u,
-        dst,
-        ctx,
-    };
     let policy = Policy {
         system,
         ..Policy::default()
+    };
+    if physical {
+        // 14199e140, 1419a2de3. LOCAL has base zero. The two-segment
+        // profile does not enable the optional adapter displacement.
+        // No secondary placement or allocation association is available
+        // on the unallocated branch. Never encode a guessed allocation kind.
+        if !u.h_allocation.is_null()
+            || active && level == Level::Middle && u.p_page_table_entries_64kb.is_null()
+        {
+            return Err(NtStatus::NOT_SUPPORTED);
+        }
+        let table = u.page_table_address_hi;
+        let stride = if level == Level::Middle { 16 } else { 8 };
+        let end = (u64::from(request.start) + u64::from(request.count)) * stride;
+        if active
+            && (end > 4096
+                || table & 7 != 0
+                || table
+                    .checked_add(end)
+                    .is_none_or(|end| end > segments::local_bytes(ctx.adapter.bar1.size)))
+        {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let args = Physical {
+            table,
+            request,
+            policy,
+            allocation: None,
+            source: &mut Input(&u),
+        };
+        // SAFETY: VidMm retains the system context, source arrays and
+        // disjoint private and writable DMA ranges until we return.
+        let step = unsafe {
+            build_dma_with(ctx, arg, |ctx, id, packet, out, private| {
+                let buffer = {
+                    let _guard = ctx.state_lock.lock_raise_to_dpc();
+                    ctx.paging_batches.prepare_table(id, packet, out, private)?
+                };
+                let encoded = buffer.encode(args)?;
+                let _guard = ctx.state_lock.lock_raise_to_dpc();
+                let step = encoded.commit(&mut ctx.paging_batches)?;
+                Ok((step.bytes, step))
+            })
+        }
+        .map_err(NtStatus)?;
+        arg.multipass_offset = step.written.progress;
+        return if step.more {
+            Err(NtStatus(0xc01e_0001u32 as i32))
+        } else {
+            Ok(())
+        };
+    }
+    let dst = u.page_table_address_lo as *mut u64;
+    if active && (dst.is_null() || !dst.is_aligned()) {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    // 141994e80 refreshes the candidate even when the CPU does all
+    // writes. A CPU-only callback may have no DMA or private allocation.
+    if !arg.p_dma_buffer.is_null() || !arg.p_dma_buffer_private_data.is_null() {
+        unsafe { build_page_dma(ctx, arg, None, None) }.map_err(NtStatus)?;
+    }
+    if !active {
+        return Ok(());
+    }
+    let mut tables = CpuTable {
+        input: Input(&u),
+        dst,
+        ctx,
     };
     // fill_page_table_level_desc currently publishes 4096 bytes for every
     // level. The 44-bit OS root spans multiple hardware pages on stock.

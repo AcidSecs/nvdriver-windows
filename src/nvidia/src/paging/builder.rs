@@ -83,17 +83,7 @@ impl Packet {
             .ok_or(Error::Invalid)
     }
 
-    /// 141994e80. Refresh the operation and candidate sequence even if
-    /// admission later fails or the operation emits no DMA. The table
-    /// starts at a fixed offset. The batch owner retains the CPU origin
-    /// and device identity outside the byte buffer.
-    pub(super) fn begin(
-        &self,
-        signal: bool,
-        base: u64,
-        sequence: u32,
-        p: &mut [u8],
-    ) -> Result<usize, Error> {
+    pub(super) fn count(&self, base: u64, p: &[u8]) -> Result<usize, Error> {
         self.origin()?;
         if self.cursor & 3 != 0
             || self.offset > DMA_SIZE
@@ -104,8 +94,6 @@ impl Packet {
             return Err(Error::Invalid);
         }
         let count = if self.offset == 0 {
-            p[..PRIVATE_SIZE].fill(0);
-            p[0x38..0x40].copy_from_slice(&base.to_le_bytes());
             0
         } else {
             let n = get32(p, 0xf0) as usize;
@@ -119,6 +107,25 @@ impl Packet {
             }
             n
         };
+        Ok(count)
+    }
+
+    /// 141994e80. Refresh the operation and candidate sequence even if
+    /// admission later fails or the operation emits no DMA. The table
+    /// starts at a fixed offset. The batch owner retains the CPU origin
+    /// and device identity outside the byte buffer.
+    pub(super) fn begin(
+        &self,
+        signal: bool,
+        base: u64,
+        sequence: u32,
+        p: &mut [u8],
+    ) -> Result<usize, Error> {
+        let count = self.count(base, p)?;
+        if self.offset == 0 {
+            p[..PRIVATE_SIZE].fill(0);
+            p[0x38..0x40].copy_from_slice(&base.to_le_bytes());
+        }
         let flags = get32(p, 0x388) & !(1 << 14);
         set(p, 0x388, flags | (u32::from(signal) << 14));
         set(p, 0x39c, sequence.wrapping_add(1));
@@ -136,6 +143,18 @@ impl Packet {
     pub fn available(self, count: usize, signal: bool) -> usize {
         let reserve = usize::from(!signal && self.engine.paging_flags & 0x0208_0000 != 0);
         (DESCRIPTORS - reserve).saturating_sub(count)
+    }
+
+    pub(super) fn room(self, base: u64, descriptors: usize, len: usize) -> (Room, usize) {
+        let words = len.min(self.capacity.min(DMA_SIZE - self.offset) as usize / 4);
+        (
+            Room {
+                address: base + u64::from(self.offset),
+                descriptors,
+                wide_signal: self.engine.wide_signal,
+            },
+            words,
+        )
     }
 
     /// Write a single ordinary descriptor. On a short buffer the header
@@ -171,18 +190,9 @@ impl Packet {
         if descriptors == 0 {
             return Err(Error::Full);
         }
-        let room = out
-            .len()
-            .min(self.capacity.min(DMA_SIZE - self.offset) as usize / 4);
-        let address = base + u64::from(self.offset);
-        let span = command.emit(
-            Room {
-                address,
-                descriptors,
-                wide_signal: self.engine.wide_signal,
-            },
-            &mut out[..room],
-        )?;
+        let (info, room) = self.room(base, descriptors, out.len());
+        let address = info.address;
+        let span = command.emit(info, &mut out[..room])?;
         let n = span
             .data_words
             .checked_add(span.method_words)

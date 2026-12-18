@@ -4,6 +4,48 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 02:42 UTC • Local physical UpdatePageTable dispatch
+Base 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545. Windows guest remains on stock 621.01. 564a linked stock diagnostics to GP work by CPU and GPU interval, owner and QPC. See parity.md for exact coverage and limits. Reproduced the 0/0/84 miniport construction in CPU mode with an explicitly registered process, and a rejected physical update. Stock PE offline returned 0/88/84 CPU and 192/88/84 physical with retained roots and tracking storage. Physical branch now produces 192/0/84 in the miniport fixture. No evidence that the missing 2472 bytes represented that sequence.
+Windows validation 6/6 and 201 release miniport tests on each OS. Compared 1,540 synthetic stock calls to the callback including partial progress, 179,504 DMA bytes matched. No new driver installed. Next establish retained process and tracking storage before CE flush publication, implement allocated and auxiliary table paths, compare submission and completion. Avoid the 2472 hot switch. Keep real Windows measurements separate from offline comparisons.
+
+---
+
+## 2026-12-18 02:22:16 UTC • VFIO stock root comparison 564a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:20:40 UTC • VFIO stock root comparison 563a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:16:57 UTC • VFIO stock root comparison 562a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:13:28 UTC • VFIO stock root comparison 561b
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:12:32 UTC • VFIO stock root comparison 561a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:10:41 UTC • VFIO stock root comparison 560a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
 ## 2026-12-18 02:09 UTC • private 00801809 query
 
 Based on dec0deb31fa297da110daac98bb0f2077f213bec. Windows 6/6, release miniport 199 tests on each host. 3,072 offline stock directory controls matched at the prepared-memory boundary (638,976 bytes), 828 association regressions matched. Scope and REA paths in parity.md C09b. Stock driver still running, boot 20261217-173008. Active 559a, 138 strict command groups with 92 invalidates and 45 conditional root matches. Next verify event bank 3 on the stock guest for independent target identity and correlate with paired DMA spans. Finish actual preparation, backing and mapping, ordered physical WDDM DMA and registered-channel delivery before retesting a custom bind. Earlier 2472 paging timeout remains unexplained. No hot install or x-no-mmap retry. Keep games under Eric.

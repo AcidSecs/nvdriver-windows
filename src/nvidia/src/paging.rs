@@ -307,41 +307,35 @@ impl<const N: usize> Batches<N> {
         self.build(id, packet, command, out, private, enter)
     }
 
-    #[inline(never)]
-    fn build(
-        &mut self,
+    // Check both the VidMm handle and our retained copy of every
+    // executable interval. Staging drops the scheduler lock between
+    // this initial check and build, which repeats it before publication.
+    fn validate(
+        &self,
         id: Identity,
-        packet: &mut Packet,
-        command: Option<impl builder::Operation>,
-        out: &mut [u32],
-        private: &mut [u8],
-        enter: impl FnOnce(),
-    ) -> Result<usize, Error> {
+        packet: &Packet,
+        emits: bool,
+        private: &[u8],
+    ) -> Result<(usize, Option<usize>), Error> {
         let offset = packet.offset;
         let origin = packet.origin()?;
         if id.context == 0
             || id.private == 0
-            || (id.base == 0 && command.is_some())
+            || (id.base == 0 && emits)
             || id.base & 4095 != 0
             || private.len() < PRIVATE_SIZE
         {
             return Err(Error::Invalid);
         }
-        let sequence = self
-            .progress
+        self.progress
             .issued
-            .get_mut(packet.engine.member as usize)
+            .get(packet.engine.member as usize)
             .ok_or(Error::Invalid)?;
         let existing = self
             .batches
             .iter()
             .position(|b| b.count != 0 && b.id.private == id.private);
-        if offset == 0 {
-            // Reinitializing the same allocation supersedes a cancelled build.
-            if let Some(i) = existing {
-                self.batches[i].count = 0;
-            }
-        } else {
+        if offset != 0 {
             let b = &self.batches[existing.ok_or(Error::Invalid)?];
             if b.id != id
                 || origin != b.cpu_origin
@@ -357,6 +351,28 @@ impl<const N: usize> Batches<N> {
                     *entry != get64(private,TABLE+8*i))
             {
                 return Err(Error::Invalid);
+            }
+        }
+        Ok((origin, existing))
+    }
+
+    #[inline(never)]
+    fn build(
+        &mut self,
+        id: Identity,
+        packet: &mut Packet,
+        command: Option<impl builder::Operation>,
+        out: &mut [u32],
+        private: &mut [u8],
+        enter: impl FnOnce(),
+    ) -> Result<usize, Error> {
+        let offset = packet.offset;
+        let (origin, existing) = self.validate(id, packet, command.is_some(), private)?;
+        let sequence = &mut self.progress.issued[packet.engine.member as usize];
+        if offset == 0 {
+            // Reinitializing the same allocation supersedes a cancelled build.
+            if let Some(i) = existing {
+                self.batches[i].count = 0;
             }
         }
         let Some(command) = command else {
