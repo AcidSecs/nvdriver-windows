@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:35 UTC • distinguish resident messages from changed submissions
+
+4ca8495fb20fe5292a383ad72e9c9f76e34dd1eb passed all gates. Normal stock boot 20261217-173008, nvlddmkm 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. The two NVML queries returned 3. Two idle reads found 16 pages of matching method sequences, static on both scans. See W02. Next use the same validated workload and original mappings to identify changes on these pages, ticket chains and candidate descriptor bindings under repeat and idle conditions. Restrict observations to structured graphics messages, keeping aggregates and differences only. Require clean health before and after. No mode change.
+
+---
+
 ## 2026-12-17 22:32 UTC • compare stock at the common command boundary
 
 cde93b7cc11cb1bd9de9d2876a2b282c0e085d9e validated and pushed. Clean boot 20261217-173008, signed NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 and regular VFIO mappings verified, healthy. No independently visible R620 header versus two on 2472. Next tests are bounded read-only NVML GSP mode and the same direct/copy D3D12 readback SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 with process-scoped ETW and passive shared-memory inspection for REA-derived GPU descriptors. Only aggregate counts, coverage and differences may persist. Require pre/post health, actual ownership before attribution and no unverified BAR reads or mapping changes. No PnP or game testing in these samples.
