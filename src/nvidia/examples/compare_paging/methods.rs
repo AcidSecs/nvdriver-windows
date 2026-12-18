@@ -1,5 +1,7 @@
 //! Structural checks on ordinary paging commands. Reconstructed operands
 //! are counted separately. No source bytes from the allocation are needed.
+#[path = "requests.rs"]
+mod requests;
 use nv_win_core::{
     mmu::update::{Entry, Level, Policy, Segment, Update},
     paging::{
@@ -50,6 +52,7 @@ pub struct Report {
     all_width_differences: [usize; 4],
     pub rejected: usize,
     pub unresolved_fills: usize,
+    inputs: requests::Coverage,
 }
 
 fn fresh() -> Packet {
@@ -69,7 +72,10 @@ fn fresh() -> Packet {
 
 impl Report {
     pub fn failed(&self) -> bool {
-        self.rejected != 0 || self.unresolved_fills != 0 || self.differing_words != [0; 4]
+        self.inputs.failed()
+            || self.rejected != 0
+            || self.unresolved_fills != 0
+            || self.differing_words != [0; 4]
     }
 
     fn compare(&mut self, kind: usize, inputs: usize, expected: &[u32], observed: &[u32]) {
@@ -134,6 +140,9 @@ impl Report {
     }
 
     pub fn row(&mut self, line: &str) -> Option<()> {
+        if line.split_ascii_whitespace().next() == Some("3") {
+            return self.request(line);
+        }
         let mut fields = line.split_ascii_whitespace();
         let mut next = || fields.next()?.parse::<u64>().ok();
         if next()? != 2 {
@@ -354,5 +363,171 @@ mod tests {
             replay(0x400000, 0, 0, &bad).unwrap().position_masks[CLEAR],
             1 << 4
         );
+    }
+    fn from_request(fields: &[u64], words: &[u32]) -> Option<Report> {
+        let mut report = Report::default();
+        let row = fields
+            .iter()
+            .copied()
+            .chain(words.iter().copied().map(u64::from))
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        report.row(&row)?;
+        Some(report)
+    }
+
+    #[test]
+    fn independent_root_detects_operand_substitution_and_all_method_changes() {
+        let fields = [
+            3,
+            12,
+            0x400000,
+            192,
+            3904,
+            0,
+            0x75_4321_9000,
+            0x12345678,
+            0x12_3456_7000,
+            0,
+            0x34567000,
+            0x3456e000,
+            0x4000c0,
+            0,
+            88,
+            0,
+            0,
+        ];
+        let r = from_request(&fields, &INVALIDATE).unwrap();
+        assert!(!r.failed());
+        assert_eq!((r.words, r.reconstructed_words), (22, 0));
+        for i in 0..22 {
+            let mut observed = INVALIDATE;
+            observed[i] ^= if i == 15 { 0x1000 } else { 1 };
+            let report = from_request(&fields, &observed).unwrap();
+            assert!(report.failed());
+            assert_eq!(report.position_masks[FLUSH], 1 << i);
+        }
+        for i in 12..17 {
+            let mut bad = fields;
+            bad[i] ^= 1;
+            assert!(from_request(&bad, &INVALIDATE).unwrap().failed());
+        }
+        for i in 0..fields.len() {
+            assert!(from_request(&fields[..i], &INVALIDATE).is_none());
+        }
+    }
+    #[test]
+    fn update_uses_initial_capacity_progress_and_actual_cursor() {
+        let mut fields = [
+            3,
+            11,
+            0x400000,
+            0xc0,
+            2176,
+            2,
+            0,
+            5,
+            24,
+            0x15765ffc8,
+            0,
+            1,
+            0x400140,
+            128,
+            192,
+            0xc01e0001,
+            18,
+        ];
+        let mut observed = TABLE;
+        observed[11] = 0x4000c0;
+        let report = from_request(&fields, &observed).unwrap();
+        assert!(!report.failed(), "{report:?}");
+        assert_eq!(report.reconstructed_words, 0);
+        for i in 0..observed.len() {
+            let mut bad = observed;
+            bad[i] ^= 1;
+            let r = from_request(&fields, &bad).unwrap();
+            assert_eq!(r.position_masks[COPY], 1 << i);
+        }
+        fields[10] = 1;
+        assert!(from_request(&fields, &observed).is_none());
+        fields[10] = 0;
+        fields[4] += 8;
+        assert!(from_request(&fields, &observed).unwrap().failed());
+    }
+    #[test]
+    fn fill_uses_supplied_allocation_metadata_and_accounts_for_dma_padding() {
+        let fields = [
+            3,
+            9,
+            0x400000,
+            4012,
+            4096,
+            0,
+            0x100400000,
+            8192,
+            0,
+            0,
+            1,
+            0,
+            4096,
+            8192,
+            0x400fac,
+            0,
+            92,
+            0,
+            4,
+        ];
+        let report = from_request(&fields, &FILL_1).unwrap();
+        assert!(!report.failed(), "{report:?}");
+        for i in [1, 2, 8, 15, 16, 17] {
+            let mut bad = FILL_1;
+            bad[i] ^= 1;
+            assert_eq!(
+                from_request(&fields, &bad).unwrap().position_masks[FILL],
+                1 << i
+            );
+        }
+        let mut bad = fields;
+        bad[13] = 4096;
+        assert!(from_request(&bad, &FILL_1).unwrap().failed());
+        bad[10] = 0;
+        assert!(from_request(&bad, &FILL_1).is_none());
+    }
+    #[test]
+    fn repeated_clear_needs_absence_of_a_valid_first_entry() {
+        let mut fields = [
+            3,
+            11,
+            0x400000,
+            0,
+            4096,
+            1,
+            0,
+            5,
+            17,
+            0x15765ffd0,
+            1,
+            0,
+            0x400000,
+            0,
+            64,
+            0,
+            17,
+        ];
+        let clear = [
+            0x20028098, 0, 0, 0x200381c0, 0, 0, 0x01130054, 0x20068102, 1, 0x57660000, 0xfffff000,
+            0xfffff000, 16, 1, 0x200180c0, 0x2586,
+        ];
+        let good = from_request(&fields, &clear).unwrap();
+        assert!(!good.failed());
+        assert_eq!(good.packets[CLEAR], 1);
+        fields[9] += 8;
+        assert_eq!(
+            from_request(&fields, &clear).unwrap().position_masks[CLEAR],
+            1 << 9
+        );
+        fields[11] = 1;
+        assert!(from_request(&fields, &clear).is_none());
     }
 }

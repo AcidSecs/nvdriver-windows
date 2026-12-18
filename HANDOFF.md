@@ -4,6 +4,11 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 02:50 UTC • Separate source operands from observed methods
+Base 4d5850de70357076a6a9678364c5dc119fa12bfd. Added type 3 request replay to compare_paging and verified its response and mutation tests, 8/8 on both systems. A changed root is now detected when the process root was observed separately. Miniport release tests 201 on each OS and Windows validation 6/6. Next bracket live table, flush and fill inputs and compare emitted methods using the new mode. No custom install. The 2472 timeout and RM/CE integration remain open.
+
+---
+
 ## 2026-12-18 02:44 UTC • Validate the paging comparator
 Base 350029344e08363c87d196f20a5abf65aa296f16. Explicit example testing exposed the replay source rejecting the newly tracked table extent. Replaced the unreachable callback and checked actual tracking. Gate 4 now includes this target. Passed host and Windows 4/4 comparator tests, 201 miniport tests and Windows 6/6. No hardware switch. Next use independent input operands for ordered flush, table and fill replay. Resolve per-process directory provenance and tracking storage before activating CE flush in the supported hardware profile.
 

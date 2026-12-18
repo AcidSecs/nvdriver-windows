@@ -78,3 +78,21 @@ For each stable work command from the **same** submission, the observer may also
 Supported commands are the 16-DWORD ordinary table copy or clear, 22-DWORD extended local-root invalidation with four tracking rows, and 21-DWORD single-pass zero-pattern virtual fill. The packet and position arrays are ordered copy, clear, invalidate, fill. Position masks use bit zero for the first word. Width arrays are ordered 1, 2, 4, 8 bytes per element. The reader returns failure for unsupported rows, unresolved fills, a declared-width mismatch or any compared difference. Type 1 rows are still required. Upstream must account for excluded commands, missed groups, and incomplete intervals.
 
 The method check is conditional. It reconstructs table destinations, clear counts, flush ranges and roots, and fill destinations and lengths from the supplied command. The report counts words used as inputs. It tests the other fields and relationships against the driver encoders. Unknown fill widths require a unique exact match among the four supported alternatives. These matches are counted in `unique_widths`. Inferring a width from the command cannot verify allocation selection. A nonzero declared width always selects the comparison, even if another width fits better. The reader never sees page-table contents and cannot validate the memory translation or show that commands completed on the GPU.
+
+### Compare with separately observed BuildPagingBuffer inputs
+
+Use one type 3 row in place of a type 2 row when input provenance is available. Join the entry and exit by operation, context, allocation and thread. Require the same adapter, ordered request and submission timestamps, a unique buffer generation, original CPU cursor, mapped base, consumed interval and a stable private prefix. Keep channels with only post-completion sampling in a separate aggregate. Never choose between possible owners by matching the command output.
+
+All fields are whitespace-separated unsigned decimal integers. The six leading values are 3, operation, DMA GPU base, write offset in bytes, initial available bytes and initial multipass progress. Then supply these operands in order.
+
+| Operation | Input fields |
+|---|---|
+| 11 | Level, start index, entry count, resolved table base before indexing, observed flag bits 3/2/0 in their original positions, valid-first-entry indicator (0 or 1) |
+| 12 | Tracking GPU base, prior counter, translated process root, aperture, first VA, end VA |
+| 9 | Destination VA, requested bytes, allocation byte offset, zero pattern, element width, selector, primary extent, progress extent |
+
+Finish with the observed method GPU address, number of staged bytes, consumed bytes including any page-end pad, unsigned status, final progress and exact method DWORDs. A failed operation without an emitted command cannot be checked here. Track it separately at the observer.
+
+The ordinary, single-member copy profile uses levels 0–2 and no auxiliary pass. Exclude repeated leaves with a valid first entry, ambiguous addressing modes, unverified segment bases and unknown adapter displacement. The staging model only predicts the method, length and progress. It never imports source PTEs. For flushes, the channel and target process have distinct owners. Read the tracking header and initial counter independently, account for all producers, and obtain the root from the process descriptor through the observed translation. A root recovered from a method is ineligible. For fills the generation must remain valid through metadata sampling. Report conditional samples in a separate stream when this lifetime cannot be proved.
+
+The nested inputs report counts separately supplied operations, predicted partial returns, method-word masks and response differences. Each response row counts mismatches in method address, staged length, consumed length, status and final progress. The order of operations follows the method report. An operand substitution can therefore fail even when the entire instruction is structurally valid.

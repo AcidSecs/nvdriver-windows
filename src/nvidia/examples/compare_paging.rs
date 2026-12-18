@@ -200,7 +200,7 @@ fn main() -> io::Result<()> {
     let mut work = methods::Report::default();
     for row in io::stdin().lock().lines() {
         let line = row?;
-        if line.split_ascii_whitespace().next() == Some("2") {
+        if matches!(line.split_ascii_whitespace().next(), Some("2" | "3")) {
             if work.row(&line).is_none() {
                 work.rejected += 1;
             }
