@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-17 22:20 UTC • verified return to 621.01 for paired register comparison
+
+- Parent 824313f1a21049e8b9463a6d1ec788a477d27f3b. The recovered boot and two subsequent independent boots on 2472 completed CPU, firmware and real-channel checks. No new incident on boot 20261217-171407 with the temporary GPU-only VFIO override. Windows still runs 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. Historical 141/116 postmortem preserved. The hot installation *of 2472* must not be retried.
+- Next guarded, time-bounded return from that verified healthy package to the staged signed NVIDIA 32.0.16.2101, nv_dispi.inf SHA256 961550EE349921B5938B08E10768E4EE36BEEEEA78FE5A02BC8EAFC48529C15A, nvlddmkm.sys SHA256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Check driver, kernel logs, compositor, MTT, audio, sessions, application and dump guards first. Check again before normal guest restart, interrupt on any new incident. Do not alter persistent libvirt settings, reset the bus or touch host power.
+- On verified stock boot, scan only for the validated queue geometry and capture one idle and up to four bounded identical readback controls with adapter-specific BAR0 observations and ETW. If queues are observable, follow the additional paired control with the original private in-memory reference. Preserve unobservable layers as unknown. The nonpersistent diagnostic mode must end before performance measurement. Compare repeated MMIO differences to polling and background variance. No raw transcript or screenshot.
+
+---
+
 ## 2026-12-17 22:18 UTC • bound reused tokens and establish idle activity
 
 - Parent 2df68d50b7be0c7b70d361edb24fe93306f9033a. Guest-only diagnostic 20261217-171407. Verified signed 2472 unchanged, original inactive libvirt hash unchanged, no PnP or other configuration change. Same 73 pairs and 58 observed doorbells in each run, 39 using tokens from outside the newly sampled allocations. Host-side reference in volatile memory. 13 observed BAR0 offsets. Six differing count buckets represent three polled registers, each read and its prior unsatisfied access.
