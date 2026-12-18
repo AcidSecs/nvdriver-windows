@@ -4593,7 +4593,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             if !hw.self_test_failed {
                 break;
             }
-            // GSP-RM has shut the channel down; work given to it would never finish. Build a new one.
+            // The channel never ran; work given to it would never finish. Build a new one.
             unsafe { hw.destroy_channel(Some(&mut *gsp), &mut ctx.bar0_map, ctx_h) };
             klog::record(
                 b"HwRetry",

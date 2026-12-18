@@ -623,6 +623,11 @@ fn now_us() -> u64 {
     crate::nt::qpc_us()
 }
 
+/// Longest wait for a new GA10x channel's self-test. A busy GPU can keep it waiting for its first turn.
+const SELF_TEST_MAX_US: u64 = 2_000_000;
+/// Hardware channel id in a GA10x work submit token (the runlist id is above it).
+const GA10X_TOKEN_CHID_MASK: u32 = 0xfff;
+
 #[inline(never)]
 fn sleep_100us() {
     if crate::sync::SpinLock::at_or_above_dpc() {
@@ -2399,9 +2404,13 @@ impl HwExecManager {
                 }
             }
             flush_tlb_gb202(bar0);
-            let (sv, gg, el) = unsafe {
+            crate::ga10x::os::clear_channel_error(work_submit_token & GA10X_TOKEN_CHID_MASK);
+            let (mut sv, gg, mut el) = unsafe {
                 self.submit_and_wait(bar0, ch_idx, &init_gp[..init_cnt], 0x55aa, 100_000)
             };
+            if sv != 0x55aa && is_ampere() {
+                (sv, el) = self.wait_slow_self_test(gsp, bar0, ch_idx, el);
+            }
             klog::record(
                 b"HwSelf",
                 sv,
@@ -2444,6 +2453,42 @@ impl HwExecManager {
         } else {
             None
         }
+    }
+
+    /// GA10x: a new channel that has not finished its self-test yet may only be waiting for its turn on a busy
+    /// GPU (measured: up to 138 ms with six processes running). Waits on, up to
+    /// [`SELF_TEST_MAX_US`] in all, unless GSP-RM reports that it shut the channel down. Returns the semaphore
+    /// and the time taken; `HwSlow`: that, the time, the channel id, and whether GSP-RM reported an error.
+    #[inline(never)]
+    fn wait_slow_self_test(
+        &self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        waited_us: u64,
+    ) -> (u64, u64) {
+        let ch = &self.channels[ch_idx];
+        let chid = ch.work_submit_token & GA10X_TOKEN_CHID_MASK;
+        let start = now_us();
+        let (mut sv, mut el, mut dead) = (0, waited_us, false);
+        if let Some(ref sem) = ch.sem_dma {
+            let p = sem.as_ptr().cast::<u64>();
+            loop {
+                // The semaphore first: a channel that finished is good whatever came in since.
+                sv = unsafe { ptr::read_volatile(p) };
+                el = waited_us + now_us().saturating_sub(start);
+                if sv == 0x55aa || dead || el >= SELF_TEST_MAX_US {
+                    break;
+                }
+                gsp.drain_events_to_klog(bar0);
+                dead = crate::ga10x::os::channel_error_seen(chid);
+                if !dead {
+                    sleep_100us();
+                }
+            }
+        }
+        klog::record(b"HwSlow", sv, el, u64::from(chid), u64::from(dead));
+        (sv, el)
     }
 
     /// After a failed channel self-test, `HwWinBad`: the KMD window's entry read back from the process's root
