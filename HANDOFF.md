@@ -4,6 +4,50 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 01:03 UTC • Process activation and capture ownership
+
+Typed RM activation, discovery and separate withdrawal are covered by 960 emulated transactions, packet and failure-boundary regressions, host and Windows 195/195 release miniport tests and 6/6 validation. These functions require the RM namespace, so they have not replaced Windows-only registration in the live miniport. No new driver installed. Stock 621.01 MTT 1080p boot 173008 remains healthy.
+
+547a matched 1,003 provisional scheduler replays but only 61 groups were still held before the completion stamp. Two torn copy observations were identified and excluded. The earlier 545a first-work difference remains unattributed. Continue lifetime-sensitive comparison and CM/RM owner integration. REA 140E40576 clears the private pointer during cleanup after reporting. The live port still combines phases and reports a last fence. Confirm reporting gates and failure behavior before changing it. No hot rebind of 2472.
+
+---
+
+## 2026-12-18 01:00 UTC • Capture lifetime cohorts
+
+546a rejected an overrun, no guest errors or alerts. Try 547a stock-only as in the preceding entry against 325b947afdd222788b6b1a34351f7a90df24738e (clean 6/6). Defer normalized difference reporting until after capture. Compare completion stamps and retained pointers, acknowledge P+39C continuation. No timing limit relaxed. Abort and inspect any gaps.
+
+---
+
+## 2026-12-18 00:57 UTC • Attribute 545a differences
+
+Run 546a, two idle windows and paired stock-only D3D12 readbacks, against the clean 325b947afdd222788b6b1a34351f7a90df24738e replay (verifygate539 6/6). Same stock 621.01, boot 173008, audio disabled, normal VFIO, 1080p MTT. Bound each passive read, verify health, record P+39C vs R+1D0 relation and normalized copy/descriptor differences only, retain different generations as suspect. Observer self-tests passed. No custom driver switch. Fail comparison after checking health and both bookends.
+
+---
+
+## 2026-12-18 00:51 UTC • Identify process RM owners
+
+543a matched the 90F1 handle derivation and auxiliary resources across all 1,060 active observations. The next passive pairing on the same 325b947afdd222788b6b1a34351f7a90df24738e stock 621.01 baseline checks E.v18 and the two process RM handle sets using normalized code offsets and aggregate equality predicates. Continue to keep raw owner identifiers private and reject unstable data.
+
+---
+
+## 2026-12-18 00:45 UTC • Verify activation fields
+
+542a returned four full matches including exact eight-byte payloads and statuses. Explicit cleanup succeeded. Current 325b947afdd222788b6b1a34351f7a90df24738e, clean 6/6. Stock 621.01 boot 20261217-173008. Bounded 543a passive pairing extends 540a with capability-bank, 90F1 ownership and allocation-bound predicates, never recording individual handles or addresses. No driver switch or raw traffic storage.
+
+---
+
+## 2026-12-18 00:42 UTC • Revised paired reader
+
+541a ended during local setup because the test decoder got a payload instead of a header. Zero control comparisons and no explicit free on process exit, guest health verified. Reader 542 SHA-256 DE27A1064F5AD12AFAF81620A15473B36ACFB197320469AC9399C7EED932EE46 fixed the local decode, handles setup failure through cleanup and passed its Windows offline preflight. Repeat the bounded four read-only Device pairs with this reader. Same 325b947afdd222788b6b1a34351f7a90df24738e gate, same stock driver and boot. No custom bind.
+
+---
+
+## 2026-12-18 00:41 UTC • Paired Device test
+
+Confirmed 325b947afdd222788b6b1a34351f7a90df24738e on main and clean Windows 6/6. Use the bounded stock test and reader described below on 20261217-173008. Read-only Device query, own RM handles, four patterns, actual guest CPUID, offline PCI predicates from 540a. No custom driver bind. Compare the entire eight-byte reply and status.
+
+---
+
 ## 2026-12-18 00:41 UTC • Classification and startup fields
 
 Stock 621.01, boot 20261217-173008, healthy after 540a. No driver switch. Validation based on 6a54f66 plus Device classification and startup identity changes passed 6/6 and 195 miniport tests on each system. Confirm the pushed revision and clean gate before pairing the four 00800289h controls with the new offline server using stock-observed role and PCI classification inputs and fresh guest CPUID. Reader SHA-256 D9FA523A5A9C0A231C6B3B99996BB5CD288A3CF4E8804AAE15E3F7EAFEBD0D92.

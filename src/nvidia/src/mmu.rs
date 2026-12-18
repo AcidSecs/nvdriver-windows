@@ -3,6 +3,7 @@
 //!
 //! Ported from `nvdriver/src/nvidia/src/mmu.rs`.
 
+pub mod activation;
 pub mod process;
 pub mod root;
 pub mod update;
