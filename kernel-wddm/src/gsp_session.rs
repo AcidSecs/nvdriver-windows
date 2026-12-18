@@ -2293,6 +2293,26 @@ impl GspRuntimeSession {
         out
     }
 
+    /// GA10x: the board's highest graphics, memory and video clocks from GSP-RM's P-state table (see
+    /// [`clk_pmumon::pstates_max_clocks`]).
+    #[inline(never)]
+    pub fn max_clocks(&mut self, bar0: &mut MappedBar0) -> Option<clk_pmumon::ReportedClocks> {
+        const SIZE: usize = clk_pmumon::PSTATES_INFO_SIZE;
+        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, SIZE, NVWIN_POOL_TAG) };
+        if raw.is_null() {
+            return None;
+        }
+        // ExAllocatePool2 zeroes the buffer: an all-zero request asks for every P-state.
+        let p = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), SIZE) };
+        let st = self.forward_rm_control_live(bar0, clk_pmumon::CMD_PSTATES_GET_INFO, p);
+        let out = match st {
+            Ok(NvStatus::OK) => clk_pmumon::pstates_max_clocks(p),
+            _ => None,
+        };
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        out
+    }
+
     /// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (`0x2080_2068`): the current P-state as a bit
     /// mask (`0x1` = P0, `0x2` = P1, ... `0x100` = P8), or 0 on failure.
     pub fn current_pstate_mask(&mut self, bar0: &mut MappedBar0) -> u32 {

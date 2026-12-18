@@ -1423,6 +1423,13 @@ pub fn fill_umdriver_private_with_vram(
         out[0x00a8..0x00ac].copy_from_slice(&c.gr_khz.to_le_bytes());
         out[0x00ac..0x00b0].copy_from_slice(&c.mem_khz.to_le_bytes());
         out[0x00b0..0x00b4].copy_from_slice(&c.video_khz.to_le_bytes());
+        // The same three domains' highest clocks, as nvmlDeviceGetMaxClockInfo (621.47) reads them.
+        if out.len() >= 0x00c0 {
+            let m = clk_pmumon::reported_max();
+            out[0x00b4..0x00b8].copy_from_slice(&m.gr_khz.to_le_bytes());
+            out[0x00b8..0x00bc].copy_from_slice(&m.mem_khz.to_le_bytes());
+            out[0x00bc..0x00c0].copy_from_slice(&m.video_khz.to_le_bytes());
+        }
     }
 
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {

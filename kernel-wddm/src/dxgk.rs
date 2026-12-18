@@ -5390,6 +5390,18 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
     BOOST_STATUS.store(status, Ordering::Release);
     BOOST_REQUESTED.store(1, Ordering::Release);
     klog::record(b"BoostOn", u64::from(status), sent, 0, 0);
+    if crate::hw_exec::is_ampere() {
+        // Fixed for the board, so once is enough. "ClkMax": graphics, memory and video kHz, 0 = not known.
+        let m = gsp.max_clocks(&mut ctx.bar0_map).unwrap_or_default();
+        nv_win_core::gpu::clk_pmumon::publish_max(m);
+        klog::record(
+            b"ClkMax",
+            u64::from(m.gr_khz),
+            u64::from(m.mem_khz),
+            u64::from(m.video_khz),
+            0,
+        );
+    }
     true
 }
 

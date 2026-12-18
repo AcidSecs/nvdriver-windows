@@ -134,6 +134,57 @@ pub fn reported(rated: ReportedClocks) -> ReportedClocks {
     }
 }
 
+/// `NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO` (`0x2080_a0a7`): the clock range of every P-state.
+///
+/// Reply as read on an RTX 3060 (GA106, GSP-RM 620.85.02): entries from +0x0c, 0x228 bytes each, with the
+/// P-state bit at +0x04 (`1` = P0) and one 0x1c byte record per clock domain from +0x14: type, then min, max and
+/// nominal in kHz, each without and with the board's clock offset. The domains come in the order of
+/// `0x2080_9019`: graphics is 0, memory 2, video 5.
+pub const CMD_PSTATES_GET_INFO: u32 = 0x2080_a0a7;
+/// Parameter size of [`CMD_PSTATES_GET_INFO`].
+pub const PSTATES_INFO_SIZE: usize = 0x450c;
+
+/// Highest clocks of P0 in a [`CMD_PSTATES_GET_INFO`] reply (GA10x domain order), `None` when the reply has no
+/// P0 entry or no believable value in it.
+pub fn pstates_max_clocks(params: &[u8]) -> Option<ReportedClocks> {
+    const FIRST: usize = 0x0c;
+    const STRIDE: usize = 0x228;
+    if params.len() < PSTATES_INFO_SIZE {
+        return None;
+    }
+    let p0 = (FIRST..=PSTATES_INFO_SIZE - STRIDE)
+        .step_by(STRIDE)
+        .find(|&e| read_u32(params, e) != 0 && read_u32(params, e + 4) == 1)?;
+    let max = |domain: usize| read_u32(params, p0 + 0x14 + domain * 0x1c + 0x10);
+    let c = ReportedClocks {
+        gr_khz: max(0),
+        mem_khz: max(2),
+        video_khz: max(5),
+    };
+    let ok = |khz: u32| (100_000..=40_000_000).contains(&khz);
+    (ok(c.gr_khz) && ok(c.mem_khz) && ok(c.video_khz)).then_some(c)
+}
+
+static MAX_GR_KHZ: AtomicU32 = AtomicU32::new(0);
+static MAX_MEM_KHZ: AtomicU32 = AtomicU32::new(0);
+static MAX_VIDEO_KHZ: AtomicU32 = AtomicU32::new(0);
+
+/// Stores the board's highest clocks (see [`reported_max`]).
+pub fn publish_max(c: ReportedClocks) {
+    MAX_GR_KHZ.store(c.gr_khz, Ordering::Relaxed);
+    MAX_MEM_KHZ.store(c.mem_khz, Ordering::Relaxed);
+    MAX_VIDEO_KHZ.store(c.video_khz, Ordering::Relaxed);
+}
+
+/// The highest clocks published with [`publish_max`], 0 when not known.
+pub fn reported_max() -> ReportedClocks {
+    ReportedClocks {
+        gr_khz: MAX_GR_KHZ.load(Ordering::Relaxed),
+        mem_khz: MAX_MEM_KHZ.load(Ordering::Relaxed),
+        video_khz: MAX_VIDEO_KHZ.load(Ordering::Relaxed),
+    }
+}
+
 fn read_u32(b: &[u8], off: usize) -> u32 {
     let mut v = [0u8; 4];
     v.copy_from_slice(&b[off..off + 4]);
@@ -226,6 +277,34 @@ mod tests {
     fn unsampled_domains_have_no_mhz_value() {
         assert_eq!(ClkSample::mhz(NOT_SAMPLED), None);
         assert_eq!(ClkSample::mhz(13_801_000), Some(13_801));
+    }
+
+    fn put_pstate(b: &mut [u8], index: usize, pstate: u32, max: [u32; 3]) {
+        let e = 0x0c + index * 0x228;
+        put_u32(b, e, 4);
+        put_u32(b, e + 4, pstate);
+        for (domain, khz) in [0usize, 2, 5].into_iter().zip(max) {
+            put_u32(b, e + 0x14 + domain * 0x1c + 0x10, khz);
+        }
+    }
+
+    #[test]
+    fn max_clocks_come_from_the_p0_entry() {
+        let mut b = [0u8; PSTATES_INFO_SIZE];
+        // Values of an RTX 3060: P8, P2 and P0.
+        put_pstate(&mut b, 0, 0x100, [420_000, 405_000, 555_000]);
+        put_pstate(&mut b, 4, 0x4, [2_130_000, 7_301_000, 1_950_000]);
+        assert_eq!(pstates_max_clocks(&b), None);
+        put_pstate(&mut b, 6, 0x1, [2_130_000, 7_501_000, 1_950_000]);
+        assert_eq!(
+            pstates_max_clocks(&b),
+            Some(ReportedClocks {
+                gr_khz: 2_130_000,
+                mem_khz: 7_501_000,
+                video_khz: 1_950_000,
+            })
+        );
+        assert_eq!(pstates_max_clocks(&b[..PSTATES_INFO_SIZE - 1]), None);
     }
 
     // The only test that touches the global live clocks, so parallel tests do not race on them
