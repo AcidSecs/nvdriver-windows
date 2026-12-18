@@ -56,7 +56,7 @@ impl Class {
 // Use the lowest public class number as the comparison key for each
 // family used by a parent list or a single-instance constraint. This
 // groups aliases without changing the class reported by a reference.
-fn family(class: u32) -> u32 {
+pub(super) fn family(class: u32) -> u32 {
     match class {
         0x0000 | 0x0001 | 0x0041 => 0x0000,
         0x906f | 0xa06f | 0xa16f | 0xb06f | 0xc06f | 0xc36f | 0xc46f | 0xc56f | 0xc86f | 0xc96f

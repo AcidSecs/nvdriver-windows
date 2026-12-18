@@ -1,4 +1,5 @@
 //! R620 public RM engine IDs. These are independent of WDDM node ordinals.
+use crate::wddm_state::GrPartners;
 use nv_win_abi::NvStatus;
 
 pub const CAPACITY: usize = 84;
@@ -6,6 +7,36 @@ pub const SIZE: usize = 4 + 4 * CAPACITY;
 pub const ATTR_SIZE: usize = 3 * 4 * CAPACITY;
 // 621.01 0x14031bdb0, physical RM API with internal handles only.
 pub const STUBBED_CE_CMD: u32 = 0x2080_2a06;
+
+/// 1402D1530. Map a resolved hardware selector to the public RM ID.
+/// Alternate CE numbers 64..83 are accepted as inputs only.
+pub(crate) const fn public_id(selector: u32) -> u32 {
+    match selector {
+        0..=18 => selector,
+        19..=28 => selector + 33,
+        29..=39 => selector - 10,
+        40 => 63,
+        41..=62 => selector - 11,
+        63 => 62,
+        64..=83 | 0x8000_0000..=u32::MAX => 0,
+        _ => 84,
+    }
+}
+
+/// 1402D1F10. RM accepts both copy engine namespaces. The stored
+/// selector is shared with class lookup and the FIFO record table.
+pub(crate) const fn internal_id(id: u32) -> u32 {
+    match id {
+        0..=18 => id,
+        19..=29 => id + 10,
+        30..=51 => id + 11,
+        52..=61 => id - 33,
+        62 => 63,
+        63 => 40,
+        64..=83 => id - 55,
+        _ => 84,
+    }
+}
 
 fn copy_instance(id: u8) -> Option<u8> {
     match id {
@@ -20,6 +51,11 @@ pub const ATTR_CMD: u32 = 0x2080_0184;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EngineInventory {
+    // WDDM mask selection and the local class constructor consume
+    // different projections of the same two 20800147 replies.
+    queried: bool,
+    partners: Option<GrPartners>,
+    related: [Result<u32, NvStatus>; 2],
     ids: [u8; CAPACITY],
     count: u8,
     status: NvStatus,
@@ -27,6 +63,9 @@ pub struct EngineInventory {
 
 impl EngineInventory {
     pub const EMPTY: Self = Self {
+        queried: false,
+        partners: None,
+        related: [Err(NvStatus::NOT_SUPPORTED); 2],
         ids: [0; CAPACITY],
         count: 0,
         status: NvStatus::NOT_SUPPORTED,
@@ -57,6 +96,67 @@ impl EngineInventory {
             self.status = self.load(&bytes, u32::from_le_bytes(mask));
         }
         self.status
+    }
+
+    /// Resolve the two GR0 associations on the negotiated subdevice.
+    /// The caller holds the adapter lifetime guard at PASSIVE_LEVEL.
+    /// Never interpret a failed 1404A9BC0's fallback array as success.
+    #[inline(never)]
+    pub fn discover_associations(
+        &mut self,
+        mut read: impl FnMut(u32, &mut [u8]) -> Result<NvStatus, NvStatus>,
+    ) {
+        self.related = [Err(NvStatus::NOT_SUPPORTED); 2];
+        self.queried = true;
+        self.partners = None;
+        let mut scratch = [0; SIZE];
+        self.partners = GrPartners::discover(&mut scratch, |cmd, p| {
+            if cmd == super::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
+                return self.write(p) == NvStatus::OK;
+            }
+            let queue = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+            let status = read(cmd, p).unwrap_or_else(|s| s);
+            if status != NvStatus::OK {
+                self.related[queue] = Err(status);
+                return false;
+            }
+            self.related[queue] = self.resolve_related(p);
+            true
+        });
+    }
+
+    /// 1403D7B40 and 1405AC94F. The traversal tests class presence on
+    /// each owner. Its result count retains duplicate associations, even
+    /// when a WDDM availability mask would collapse them into one bit.
+    fn resolve_related(&self, p: &[u8]) -> Result<u32, NvStatus> {
+        let n = u32::from_le_bytes(p[12..16].try_into().unwrap()) as usize;
+        let ids = p[16..]
+            .as_chunks::<4>()
+            .0
+            .get(..n)
+            .ok_or(NvStatus::INVALID_DATA)?;
+        let mut eligible = ids
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .filter(|&id| self.registered(internal_id(id)));
+        let engine = eligible.next().ok_or(NvStatus(0x40))?;
+        if eligible.next().is_some() {
+            return Err(NvStatus(0x40));
+        }
+        Ok(engine)
+    }
+
+    pub fn associations_queried(&self) -> bool {
+        self.queried
+    }
+    pub fn gr_partners(&self) -> Option<GrPartners> {
+        self.partners
+    }
+    pub fn gr_related(&self, index: u32) -> Result<u32, NvStatus> {
+        self.related
+            .get(index as usize)
+            .copied()
+            .ok_or(NvStatus::INVALID_ARGUMENT)?
     }
 
     fn load(&mut self, bytes: &[u8; SIZE], stubbed: u32) -> NvStatus {
@@ -97,6 +197,13 @@ impl EngineInventory {
 
     // 0x14196b520..56f, 0x141957ef8..f15. Membership is computed
     // from the final IDs, including any remapped copy engines.
+    pub(crate) fn registered(&self, selector: u32) -> bool {
+        self.status == NvStatus::OK
+            && self.ids[..usize::from(self.count)]
+                .iter()
+                .any(|&id| internal_id(u32::from(id)) == selector)
+    }
+
     pub fn mask(&self) -> [u64; 2] {
         let mut bits = [0; 2];
         for &id in &self.ids[..self.count as usize] {

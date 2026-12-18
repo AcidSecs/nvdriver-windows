@@ -2314,6 +2314,15 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 last_cmd = cmd;
                 gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
             });
+            // 14196B4F0, 14196CA50. Query the GR0 relationships once,
+            // after CE class filtering. Preserve the per-association
+            // status for local 906F0101 and reuse the WDDM selection in
+            // channel construction. Both belong to this adapter attach.
+            if identity.boot_id.chip_id == 0x1b2 && status == nv_win_abi::NvStatus::OK {
+                ctx.rm_server.engines.discover_associations(|cmd, p| {
+                    gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
+                });
+            }
             gsp.r620_engines = Some(ctx.rm_server.engines);
             // 1400f6475, 1401b6db4 and 140564ee0. This physical
             // adapter's R620 client completed GSP_INIT. A PCI ID

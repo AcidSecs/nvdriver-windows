@@ -6,6 +6,7 @@ mod allocation;
 #[cfg(test)]
 mod allocation_tests;
 mod capabilities;
+pub mod channel;
 mod classes;
 mod dma;
 pub mod groups;
@@ -111,6 +112,9 @@ impl RmClient {
 struct RmObjectEntry {
     in_use: bool,
     depth: u8,
+    channel_cursor: channel::Cursor,
+    engine: Option<channel::Route>,
+    channel_child: Option<channel::Object>,
     h_client: u32,
     h_parent: u32,
     h_object: u32,
@@ -123,6 +127,9 @@ impl RmObjectEntry {
     const fn empty() -> Self {
         Self {
             depth: 0,
+            channel_cursor: channel::Cursor::NEW,
+            engine: None,
+            channel_child: None,
             in_use: false,
             h_client: 0,
             h_parent: 0,
@@ -341,6 +348,17 @@ impl RmServer {
         h_new: u32,
         class_id: u32,
     ) -> Result<u32, NvStatus> {
+        self.allocate_with_input(h_root, h_parent, h_new, class_id, None)
+    }
+
+    fn allocate_with_input(
+        &mut self,
+        h_root: u32,
+        h_parent: u32,
+        h_new: u32,
+        class_id: u32,
+        input: Option<&[u8]>,
+    ) -> Result<u32, NvStatus> {
         if matches!(
             class_id,
             rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
@@ -348,7 +366,12 @@ impl RmServer {
             return self.alloc_root(h_new);
         }
         self.check_class(h_root, h_parent, h_new, class_id)?;
-        self.alloc_reference(h_root, h_parent, h_new, class_id)
+        let index = self.insert_object(h_root, h_parent, h_new, class_id)?;
+        if let Err(status) = self.register_channel_resource(index, input) {
+            self.release_object(index);
+            return Err(status);
+        }
+        self.finish_object(index)
     }
 
     fn alloc_reference(
@@ -832,7 +855,13 @@ impl RmServer {
         {
             self.alloc_va_object(h.h_root, h.h_parent, h.h_new, h.class, params)
         } else {
-            self.alloc_object(h.h_root, h.h_parent, h.h_new, h.class)
+            self.allocate_with_input(
+                h.h_root,
+                h.h_parent,
+                h.h_new,
+                h.class,
+                capabilities::gb202(identity).then_some(params),
+            )
         };
         // 1418c4af6..4bb7 preserves hRoot and hParent, including zeros.
         // The status location moves in the extended form. Never overwrite
@@ -876,6 +905,9 @@ impl RmServer {
                 | controls::cmd::NV0080_CTRL_CMD_DMA_GET_CAPS
         ) {
             return dma::control(identity, cmd, params, Some((self, h_client, h_object)));
+        }
+        if cmd == channel::GET_CLASS_ENGINE_ID && capabilities::gb202(identity) {
+            return self.channel_binding(h_client, h_object, params);
         }
         if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
             return self.engines.write(params);
@@ -4360,3 +4392,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod channel_tests;

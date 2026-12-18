@@ -894,27 +894,36 @@ impl HwExecManager {
     ) -> Option<GrObjects> {
         let client = gsp.static_info.internal_client;
         if self.gr_partners.primary == 0 {
-            let subdev = gsp.static_info.internal_subdevice;
-            self.gr_partners = GrPartners::discover(&mut self.rpc_buf, |cmd, p| {
-                // Reuse the same ordered class inventory as KMT and RM.
-                if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
-                    if let Some(inv) = &gsp.r620_engines {
-                        return inv.write(p) == NvStatus::OK;
+            if let Some(inventory) = gsp
+                .r620_engines
+                .as_ref()
+                .filter(|inv| inv.associations_queried())
+            {
+                self.gr_partners = inventory.gr_partners()?;
+            } else {
+                let subdev = gsp.static_info.internal_subdevice;
+                self.gr_partners = GrPartners::discover(&mut self.rpc_buf, |cmd, p| {
+                    // Reuse the same ordered class inventory as KMT and RM.
+                    if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+                    {
+                        if let Some(inv) = &gsp.r620_engines {
+                            return inv.write(p) == NvStatus::OK;
+                        }
                     }
-                }
-                let result = gsp.forward_rm_control_obj_live(bar0, client, subdev, cmd, p);
-                if !matches!(result, Ok(NvStatus::OK)) {
-                    klog::record(
-                        b"GrQuery",
-                        u64::from(cmd),
-                        p.len() as u64,
-                        u64::from(result.unwrap_or_else(|e| e).0),
-                        0,
-                    );
-                    return false;
-                }
-                true
-            })?;
+                    let result = gsp.forward_rm_control_obj_live(bar0, client, subdev, cmd, p);
+                    if !matches!(result, Ok(NvStatus::OK)) {
+                        klog::record(
+                            b"GrQuery",
+                            u64::from(cmd),
+                            p.len() as u64,
+                            u64::from(result.unwrap_or_else(|e| e).0),
+                            0,
+                        );
+                        return false;
+                    }
+                    true
+                })?;
+            }
         }
         allocate_gr_objects(role, self.gr_partners, |class, engine| {
             let h = self.alloc_rm_handle();

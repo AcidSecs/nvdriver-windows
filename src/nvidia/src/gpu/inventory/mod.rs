@@ -129,6 +129,44 @@ pub struct Binding {
     pub owner: u32,
 }
 impl Binding {
+    /// Lookup in the GB202 registration template. The caller selects the
+    /// owner from the attached engine set, not from the public class ID.
+    pub(crate) fn gb202(class: u32, owner: u32) -> Option<Self> {
+        gb202::BINDINGS
+            .iter()
+            .find(|r| {
+                r.child == owner >> 8 && r.instances > owner as u8 && r.public.contains(&class)
+            })
+            .map(|_| Self { class, owner })
+    }
+
+    /// Resolve a public class against a selected FIFO engine. The
+    /// registration must match both fields (140282430).
+    pub(crate) fn for_engine(class: u32, selector: u32) -> Option<Self> {
+        let &(base, family, _) = ENGINES
+            .iter()
+            .find(|&&(base, _, n)| selector.wrapping_sub(base) < n)?;
+        Self::gb202(class, (family << 8) | (selector - base))
+    }
+
+    /// 14012B3F0 searches all 57 rows, including the four rows omitted
+    /// by the *enumeration* at 14012B250. No class equality is required.
+    pub fn engine_selector(self) -> Option<u32> {
+        let instance = self.owner & 0xff;
+        for &(start, family, count) in ENGINES {
+            if self.owner >> 8 == family && instance < count {
+                return Some(start + instance);
+            }
+        }
+        match self.owner {
+            0x23486d00 => Some(0x33),
+            0xf3d72200 => Some(0x34),
+            0x8a20bf00 => Some(0x35),
+            0xf3e15500 => Some(0x32),
+            _ => None,
+        }
+    }
+
     fn read(bytes: &[u8; 8]) -> Self {
         let words = bytes.as_chunks::<4>().0;
         Self {

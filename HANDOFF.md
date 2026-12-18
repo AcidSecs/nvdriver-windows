@@ -4,6 +4,52 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 04:41 UTC • Local channel binding and engine selection
+
+Base d864291ea03b47d1c3dcbc8d482c56d125d476e1. This revision implements local 906F0101 on owned channel children and the unpartitioned group and channel engine gates. Discovery preserves failure and duplicate information separately from WDDM selection. 14,856 isolated PE comparisons passed. Fresh Windows 6/6, 216 core, 11 replay, 204 release miniport, 952-byte maximum frame. Discarded the earlier stale run of 208 core tests. Rebuild from fresh Cargo outputs after any guest clock rollback. SYS SHA-256 3f25c04b15d454c3b637019c361394a37a4f855e7c0e3eed8cb2261ce1555562 was compiled only.
+
+Stock remains active on VFIO boot 20261217-224035 with diagnostic HwSchMode=1, pending restoration to absent. See parity.md §8 entries 576a through 577 for live routing and software scheduling observations. No custom rerun of 2472. The 84-byte packet is missing. Its operation is unknown. The timing failure remains open.
+
+Next connect the local binding results to 140E4C840 programming and the real shared semaphore mappings, including 5080 lifetime. Confirm 140B9AE80 token source and registration, ordering of mutually exclusive scheduling controls, adapter queries and physical ownership. A matching isolated packet cannot substitute for the live submission and completion experiment.
+
+---
+
+## 2026-12-18 04:30:23 UTC • VFIO stock idle FIFO callback-bounded latency provider verification 577d
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:29:46 UTC • VFIO stock idle FIFO type 3 association and capability check 577c
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:25:35 UTC • VFIO stock idle FIFO ownership and runlist provider selection 577b
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:23:54 UTC • VFIO stock idle host RM class, engine and remap validation 577a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:14:23 UTC • VFIO stock dual Rust replay with independent admission and class selection checks 576a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:12:18 UTC • VFIO stock dual Rust replay and binding and allocation timing 575a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
 ## 2026-12-18 04:11 UTC • Paired secondary replay
 
 0e312f1 predecessor. Primary 573a 18 paired packets and 1,387 flushes agree, one provisional fill mismatch retained. 574a software runs on 0e312f1 included 260 separately predicted service DWORDs with zero differences and both bind aliases checked. See parity.md. 575 core isolated service writer and replay match 4,608 offline PE cases, Windows 6/6. No live custom loading. Boot 20261217-224035 621.01 software scheduler guest only, original HwSchMode absent pending restoration. Next run both Rust replays with independent queue aliases, inspect 906F0101 object bindings, take separate earlier and delayed allocation observations. 2472 remains open. Implement the owners and service protocol before issuing coupled waits.
