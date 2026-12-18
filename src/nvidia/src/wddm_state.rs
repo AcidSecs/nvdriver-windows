@@ -204,23 +204,56 @@ impl GrBufferSpec {
     }
 }
 
-/// The GR context range is reserved to the engine. Queue and semaphore
-/// pages use the ordinary user mapping. 621.01 0x140773957 requests
+/// GB202 registered primary queue, fresh uncompressed class 3Eh allocation.
+/// This is a type-zero physical request, with the query override clear.
+/// 621.01 0x1405522c1 clears the kind before 0x1403d8d40 decides whether
+/// to preserve it or select a new kind. This policy belongs to the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PagingQueueKind {
+    Pitch = 0,
+    Generic = 6,
+}
+
+impl PagingQueueKind {
+    /// G.A89 allows reuse. The joint predicate at 0x1401aa340 forces
+    /// selection even when reuse is available.
+    pub const fn from_policy(allow_reuse: bool, force_selection: bool) -> Self {
+        if allow_reuse && !force_selection {
+            Self::Pitch
+        } else {
+            Self::Generic
+        }
+    }
+
+    /// 0x14066277c selects aperture 3 for this system allocation.
+    /// 0x140664350 uses PCF 0x11 and inserts the descriptor's kind.
+    pub fn page_entry(self, physical: u64) -> Option<u64> {
+        system_page_entry(physical, Aperture::SystemNonCoherent, self as u8)
+    }
+}
+
+/// The GR context range is reserved to the engine. Private queue and
+/// semaphore pages use the ordinary user mapping. 621.01 0x140773957 requests
 /// protected contiguous FECS storage. In Ver3 PCF the privilege bit is
 /// bit 1 of bits 7:3 (uncached RW atomic ACD 0x11 -> 0x13).
 pub fn gr_page_entry(physical: u64, context: bool) -> Option<u64> {
-    let entry = mmu::encode_pte_v3_with_kind(
+    let entry = system_page_entry(physical, Aperture::SystemCoherent, 6)?;
+    Some(entry | (u64::from(context) << 4))
+}
+
+fn system_page_entry(physical: u64, aperture: Aperture, kind: u8) -> Option<u64> {
+    mmu::encode_pte_v3_with_kind(
         mmu::Pte {
             address: physical,
-            aperture: Aperture::SystemCoherent,
+            aperture,
             protection: mmu::Protection::ReadWriteAtomic,
             cached: false,
             access_counters_disabled: true,
         },
-        6,
+        kind,
     )
-    .ok()?;
-    Some(entry | (u64::from(context) << 4))
+    .ok()
 }
 
 /// 621.01 0x1405b38f0 selects the ordered candidates. 0x1405b3ad0
@@ -2496,6 +2529,23 @@ mod tests {
         let mut p = GrPromotion::new(&mut b, 0, 1, 4).unwrap();
         assert_eq!(p.initialize_globals(0, |_| None), Some(0));
         assert!(p.finish().is_none());
+    }
+
+    #[test]
+    fn registered_queue_preserves_the_descriptor_kind_and_system_aperture() {
+        for (reuse, force, flags) in [
+            (true, false, 0x08f),
+            (true, true, 0x68f),
+            (false, false, 0x68f),
+            (false, true, 0x68f),
+        ] {
+            let kind = PagingQueueKind::from_policy(reuse, force);
+            for pa in [0, 0x12345000, 1 << 47, (1 << 52) - 4096] {
+                assert_eq!(kind.page_entry(pa), Some(pa | flags));
+                assert_eq!(kind.page_entry(pa + 1), None);
+            }
+            assert_eq!(kind.page_entry(1 << 52), None);
+        }
     }
 
     #[test]

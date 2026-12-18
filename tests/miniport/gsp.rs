@@ -710,6 +710,7 @@ fn install_surface(
     owner: &mut ServiceChildren,
     table: &mut DmaAllocation,
     mdl: bool,
+    page_kind: nv_win_core::wddm_state::PagingQueueKind,
 ) {
     use crate::hw_exec::primary::Surface;
     use nv_win_core::{
@@ -778,7 +779,7 @@ fn install_surface(
     } else {
         backing::provider()
     };
-    unsafe { hw.install_paging_surface(0, 123, view) }.unwrap();
+    unsafe { hw.install_paging_surface(0, 123, view, page_kind) }.unwrap();
     check_provider(mdl, false);
 }
 
@@ -805,26 +806,36 @@ fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
         .sum()
 }
 
-// Synthetic addresses, same page count and run count as the stock
-// paging queue. Include a high adapter frame and two discontinuities.
-fn check_queue_frames(hw: &crate::hw_exec::HwExecManager) {
-    let mut frames = hw.vaspaces[0]
-        .kmd_gr_pts
-        .iter()
-        .flatten()
-        .flat_map(|pt| unsafe { pt.as_bytes() }.chunks_exact(8))
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-        .filter(|entry| entry & 1 != 0)
-        .map(|entry| (entry & 0x000f_ffff_ffff_f000) >> 12);
-    for i in 0..43 {
+// Synthetic pages, same count and three physical runs as the 621.01
+// registered queue. Compare all bits, including neighbors in the same
+// leaf. Filtering for valid entries loses their actual positions.
+fn check_queue_words(hw: &crate::hw_exec::HwExecManager, flags: u64) {
+    // First primary GP slot at FF_F800_0000h, separate from GR storage.
+    let leaf = hw.vaspaces[0].kmd_gr_pts[192].as_ref().unwrap();
+    let bytes = unsafe { leaf.as_bytes() };
+    assert_eq!(bytes.len(), 4096);
+    for (i, word) in bytes.chunks_exact(8).enumerate() {
         let run = match i {
             0..=6 => 0,
             7..=24 => 0x20000,
-            _ => 1 << 36,
+            _ => 1u64 << 36,
         };
-        assert_eq!(frames.next(), Some(0x1000 + i + run), "adapter page {i}");
+        let expected = if i < 43 {
+            ((0x1000 + i as u64 + run) << 12) | flags
+        } else {
+            0
+        };
+        assert_eq!(
+            u64::from_le_bytes(word.try_into().unwrap()),
+            expected,
+            "primary leaf word {i}"
+        );
     }
-    assert_eq!(frames.next(), None);
+    assert_eq!(queue_pages(hw), 43);
+}
+
+fn check_queue_frames(hw: &crate::hw_exec::HwExecManager) {
+    check_queue_words(hw, 0x08f);
 }
 
 fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]) {
@@ -921,7 +932,8 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
     };
     let registered = engine.is_some() && node == nv_win_core::wddm_state::PAGING_NODE;
     if registered {
-        install_surface(hw, s, &mut children, &mut table, false);
+        let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(false, false);
+        install_surface(hw, s, &mut children, &mut table, false, kind);
         if failed == 0 {
             // Primary slot zero occupies the first 43 entries at
             // FF_F800_0000h. A collision at the very last page must
@@ -941,7 +953,8 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
     }
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
     if registered {
-        assert_eq!(queue_pages(hw), 43);
+        // This fixture explicitly requests fresh kind selection.
+        check_queue_words(hw, 0x68f);
         if failed == 2 {
             assert_eq!(children.calls, [0x5080, first + 3, 0xffff]);
         } else {
@@ -1118,7 +1131,8 @@ fn copy_attempt(
         ..Default::default()
     };
     if service {
-        install_surface(hw, s, &mut owner, &mut table, mdl);
+        let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(true, false);
+        install_surface(hw, s, &mut owner, &mut table, mdl, kind);
     }
     let result = unsafe {
         hw.ensure_channel_live(

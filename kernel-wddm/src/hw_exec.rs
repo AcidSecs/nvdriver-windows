@@ -533,8 +533,8 @@ impl HwExecManager {
     }
 
     /// Validate the entire ADL before exposing any mapping. A primary
-    /// slot is 256 KiB aligned within one 2 MiB leaf table. Keep the
-    /// delegated engine's existing PTE policy independent of CPU WC.
+    /// slot is 256 KiB aligned within one 2 MiB leaf table. The
+    /// registered physical owner determines the queue leaf attributes.
     #[inline(never)]
     unsafe fn map_paging_queue(
         &mut self,
@@ -553,7 +553,12 @@ impl HwExecManager {
             return None;
         }
         let va = self.vaspaces.get_mut(va_idx)?;
-        let primary::Backing::Owned { slot, dma } = &mut va.paging_backing else {
+        let primary::Backing::Owned {
+            slot,
+            dma,
+            page_kind,
+        } = &mut va.paging_backing
+        else {
             return None;
         };
         if slot.is_some() || dma.size() != size {
@@ -570,7 +575,7 @@ impl HwExecManager {
         }
         let mut entries = [0u64; GPFIFO_RING_BYTES / 4096];
         for (p, entry) in entries[..count].iter_mut().enumerate() {
-            *entry = gr_page_entry(dma.page(p)?, false)?;
+            *entry = page_kind.page_entry(dma.page(p)?)?;
         }
         let mut fresh = None;
         let mut publish = None;

@@ -17,7 +17,7 @@ use nv_win_core::{
         semaphore::Layout,
         TRACKING_LIMIT,
     },
-    wddm_state::PAGING_NODE,
+    wddm_state::{PagingQueueKind, PAGING_NODE},
 };
 
 // 621.01 GB202 software profile, 583a. The ordinary paging constructor
@@ -466,12 +466,14 @@ impl super::HwExecManager {
     /// adapter access and has initialized the scheduler and padding.
     /// The Children provider stays pinned and exclusively available to
     /// this manager through the final release, including failure paths.
+    /// Supply the class 3Eh physical allocation policy of this VA owner.
     #[inline(never)]
     pub unsafe fn install_paging_surface(
         &mut self,
         index: usize,
         client: u32,
         view: Surface,
+        page_kind: PagingQueueKind,
     ) -> Result<(), Failure> {
         let va = self.vaspaces.get_mut(index).ok_or(Failure::Ownership)?;
         if !va.in_use
@@ -516,7 +518,11 @@ impl super::HwExecManager {
         }
         let dma =
             unsafe { self.physical.queue(geometry.allocation as usize) }.ok_or(Failure::Mapping)?;
-        va.paging_backing = Backing::Owned { slot: None, dma };
+        va.paging_backing = Backing::Owned {
+            slot: None,
+            dma,
+            page_kind,
+        };
         va.paging = Source::Live {
             client,
             vaspace: va.gsp_vaspace_handle,
@@ -587,6 +593,7 @@ pub(super) enum Backing {
     Owned {
         slot: Option<usize>,
         dma: physical::Allocation,
+        page_kind: PagingQueueKind,
     } = 1,
     Retired(physical::Allocation) = 2,
 }

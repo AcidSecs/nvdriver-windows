@@ -4,6 +4,26 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 10:37 UTC • registered queue leaf policy and 589b status
+
+Parent 297eb6807b36441b7c78f302402b4475a8220aff. Windows p590a 6/6, largest stack 952, tests 239/11/243. See parity §8. 589b on diagnostic software scheduling, 621.01 boot 20261217-224035, two stock workloads between idle windows, health clean. All nine owner observations agree on the class 3Eh descriptor and exact 43 frames. 59 pre-completion groups, 6,021 GP slots and 1,652 PB words matched the deferred fixture, with 874 active provisional groups excluded. Physical queue descriptor and static REA give 08Fh, old code 68Dh. Both branches now match 4,819 isolated synthetic entries each. Both full-word miniport tests went red before the implementation.
+
+The queue policy is supplied by the registered owner, as are the scheduler and pad aliases. Normal startup still lacks that physical owner. No custom .sys install, proof of engine-visible leaf bytes or crash resolution. Continue the S06 CA6F physical receiver and waits, stored backing visibility and provider analysis. Reproduce lost ALLOC and failed FREE during construction of 90F1, A06C, CA6F and children, retaining the entire unresolved owner. Keep the 2472 recovery hold and restore the absent HwSchMode override after software-path probes before any performance run.
+
+---
+
+## 2026-12-18 10:33:50 UTC • VFIO stock and miniport worker comparison 589b
+
+Main 297eb6807b36441b7c78f302402b4475a8220aff, clean gate588 Windows 6/6, 243 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection, format-3, 3Eh allocation source and STOP provider fields, ADL record invariants, runlist offsets and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict and separately labeled provisional samples to a host-only callback fixture 80673ba8cd9b54075d31bdaeb56e1393c53568912eb79698808a781161e88f6f with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses contiguous mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
+## 2026-12-18 10:16:02 UTC • VFIO stock and miniport worker comparison 589a
+
+Main 297eb6807b36441b7c78f302402b4475a8220aff, clean gate588 Windows 6/6, 243 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch, allocator selection, format-3 and STOP provider fields, ADL record invariants, runlist offsets and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict and separately labeled provisional samples to a host-only callback fixture 80673ba8cd9b54075d31bdaeb56e1393c53568912eb79698808a781161e88f6f with independent GP slots and scheduling words. Use a mock primary registration from the measured profile, observed starting PUT and pre-reservation cursor, empty credits and a sentinel. Retain counts and differences. The fixture exercises the actual deferred worker and uses contiguous mock owners and combined DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
 ## 2026-12-18 10:11 UTC • Channel and directory lifetime
 
 Parent b91f91aec297a9f2c189083320ba154310a1af4e. REA 734, 739 and 741–744. The worker now scans channel memory under the existing manager guard. Individual destruction withdraws admission, checks the allocating domain and guards each delegated STOP, eviction and child/parent release. An ambiguous channel keeps its backing. Adapter teardown reuses directory reclamation, retains the manager on failure and propagates failure on Stop. Null DestroyContext matches the observed stock no-op. No change to unproved physical control payloads. After seven red checks, 243 miniport tests passed on host and Windows, with all 6 validation gates, 238 core, 11 comparator and 952-byte largest frame.
