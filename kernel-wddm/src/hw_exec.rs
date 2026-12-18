@@ -90,8 +90,6 @@ const CTRL_STATIC_KGR_GET_CTX_BUFS: u32 = 0x2080_0a32;
 const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
 const CTRL_GR_CTXSW_ZCULL_BIND: u32 = 0x2080_1207;
 const CTRL_GPU_EVICT_CTX: u32 = 0x2080_012c;
-const CTRL_TSG_GPFIFO_SCHEDULE: u32 = 0xa06c_0101;
-const CTRL_CHAN_GPFIFO_SCHEDULE: u32 = 0xa06f_0103;
 const CTRL_CHAN_STOP_CHANNEL: u32 = 0xa06f_0112;
 const CTRL_CHAN_GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
 
@@ -962,7 +960,7 @@ impl HwExecManager {
         })
     }
 
-    /// Allocates the auxiliary `GR0` channels inside `tsg_h` before `CTRL_TSG_GPFIFO_SCHEDULE`.
+    /// Allocates the auxiliary `GR0` channels inside `tsg_h` before scheduling the group.
     #[inline(never)]
     unsafe fn alloc_gr0_siblings(
         &mut self,
@@ -1079,73 +1077,86 @@ impl HwExecManager {
             unsafe { ptr::write_volatile(fpb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
             sib.fence_pb_dma = Some(fpb);
             sib.sem_dma = Some(sem);
+            // 14198220a invokes 14197fa50 inside the constructor. Do
+            // not visit the next member on failure. Storage order is
+            // independent of construction order (producer lives last).
+            let Some(token) = Self::submit_token(gsp, bar0, chan_h) else {
+                break;
+            };
+            sib.work_submit_token = token;
             created += 1;
         }
         flush_tlb_gb202(bar0);
         created
     }
 
-    /// Schedule each requested channel and bind only its selected objects.
+    /// C36F0108 is mandatory for this capability-43 path (14197fc49).
+    /// Keep transport failure distinct from a status returned by RM.
     #[inline(never)]
-    unsafe fn schedule_and_init_gr0_siblings(
-        &mut self,
+    fn submit_token(
         gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        channel: u32,
+    ) -> Option<u32> {
+        let mut bytes = [0u8; 4];
+        let result = gsp.forward_rm_control_obj_live(
+            bar0,
+            gsp.static_info.internal_client,
+            channel,
+            CTRL_CHAN_GET_WORK_SUBMIT_TOKEN,
+            &mut bytes,
+        );
+        let token = u32::from_le_bytes(bytes);
+        (matches!(result, Ok(NvStatus::OK)) && token != 0).then_some(token)
+    }
+
+    /// One enable for the current shared group. For the compact copy
+    /// path 1418a7629..7687 sets F12 and 141982310 selects the command.
+    /// Ordinary graphics also has a late enable at 141983c62, including
+    /// when the additional channel list is empty.
+    #[inline(never)]
+    fn enable_group(
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        channel: u32,
+        group: u32,
+        node: u32,
+    ) -> bool {
+        let Some((descriptor, options)) = nv_win_core::rmapi::schedule_descriptor(node) else {
+            return false;
+        };
+        let schedule = nv_win_core::scheduler::schedule::Schedule {
+            channel,
+            group,
+            flags: 1 << 12,
+            descriptor,
+            options,
+        };
+        let client = gsp.static_info.internal_client;
+        let status = schedule
+            .issue(|obj, cmd, p| gsp.forward_rm_control_obj_live(bar0, client, obj, cmd, p));
+        // This provider submits to firmware directly. A failed or absent
+        // enable is no evidence of runnable hardware. Retain ownership.
+        matches!(status, Some(Ok(NvStatus::OK)))
+    }
+
+    /// Initialize members only after the parent group is enabled.
+    #[inline(never)]
+    unsafe fn init_gr0_siblings(
+        &mut self,
         bar0: &mut MappedBar0,
         ch_idx: usize,
         num_siblings: u8,
     ) -> bool {
-        let client = gsp.static_info.internal_client;
         let mut ok_cnt = 0u32;
-        let mut dbg_s0 = 0u64;
         let mut s = 0usize;
         while s < GR0_SIBLING_COUNT {
-            let chan_h = self.channels[ch_idx].siblings[s].chan_handle;
-            if chan_h == 0 {
+            let sib = &mut self.channels[ch_idx].siblings[s];
+            if sib.chan_handle == 0 {
                 s += 1;
                 continue;
             }
-            self.rpc_buf[0] = 1;
-            self.rpc_buf[1] = 0;
-            self.rpc_buf[2] = 0;
-            let r_sch = gsp.forward_rm_control_obj_live(
-                bar0,
-                client,
-                chan_h,
-                CTRL_CHAN_GPFIFO_SCHEDULE,
-                &mut self.rpc_buf[..3],
-            );
-            zero_slice(&mut self.rpc_buf[..4]);
-            let r_tok = gsp.forward_rm_control_obj_live(
-                bar0,
-                client,
-                chan_h,
-                CTRL_CHAN_GET_WORK_SUBMIT_TOKEN,
-                &mut self.rpc_buf[..4],
-            );
-            let tok = u32::from_le_bytes(self.rpc_buf[0..4].try_into().unwrap());
-            let sib = &mut self.channels[ch_idx].siblings[s];
-            if s == 0 {
-                let sch_c = match r_sch {
-                    Ok(v) => v.0,
-                    Err(e) => e.0,
-                } & 0xff;
-                let tok_c = match r_tok {
-                    Ok(v) => v.0,
-                    Err(e) => e.0,
-                } & 0xff;
-                let om = (u32::from(sib.compute_handle != 0))
-                    | (u32::from(sib.gr3d_handle != 0) << 1)
-                    | (u32::from(sib.twod_handle != 0) << 2)
-                    | (u32::from(sib.i2m_handle != 0) << 3)
-                    | (u32::from(sib.grce_handle != 0) << 4);
-                dbg_s0 = (u64::from(sch_c) << 24)
-                    | (u64::from(tok_c) << 16)
-                    | (u64::from(tok != 0) << 8)
-                    | u64::from(om);
-            }
-            sib.work_submit_token = tok;
-            sib.ready =
-                tok != 0 && matches!(r_sch, Ok(NvStatus::OK)) && matches!(r_tok, Ok(NvStatus::OK));
+            sib.ready = sib.work_submit_token != 0;
             if sib.ready {
                 let mut init_gp = 0u64;
                 if let Some(ref mut fpb) = sib.fence_pb_dma {
@@ -1236,13 +1247,6 @@ impl HwExecManager {
             }
             s += 1;
         }
-        klog::record(
-            b"HwSibs",
-            u64::from(ch_idx as u32),
-            u64::from(num_siblings),
-            u64::from(ok_cnt),
-            dbg_s0,
-        );
         ok_cnt == u32::from(num_siblings)
     }
 
@@ -1685,6 +1689,7 @@ impl HwExecManager {
         let mut patch_ctx_dma: Option<DmaAllocation> = None;
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
+        let primary_token;
         let mut num_siblings: u8 = 0;
         if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             // The parent of each graphics object is the channel, one
@@ -1722,8 +1727,9 @@ impl HwExecManager {
             i2m_h = objects.inline;
             twod_h = objects.twod;
             copy_h = objects.copy;
-            // Allocate auxiliary GR0 channels inside the same TSG BEFORE CTRL_TSG_GPFIFO_SCHEDULE!
-            if members != 0 {
+            // 140e0f091..af: complete primary setup before v168.
+            primary_token = Self::submit_token(gsp, bar0, chan_h);
+            if primary_token.is_some() && members != 0 {
                 num_siblings = unsafe {
                     self.alloc_gr0_siblings(
                         gsp,
@@ -1736,25 +1742,6 @@ impl HwExecManager {
                         members,
                     )
                 };
-            }
-            if u32::from(num_siblings) != members.count_ones() {
-                // Never schedule a partial group. Undo unpublished objects
-                // while their backing is still pinned.
-                for sib in &mut self.channels[ch_idx].siblings {
-                    if sib.chan_handle != 0 {
-                        let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, sib.chan_handle);
-                        sib.chan_handle = 0;
-                        sib.instance_dma.take();
-                        sib.userd_dma.take();
-                        sib.mthdbuf_dma.take();
-                        sib.gpfifo_dma.take();
-                        sib.fence_pb_dma.take();
-                        sib.sem_dma.take();
-                    }
-                }
-                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
-                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
-                return None;
             }
         } else {
             let h_ce = self.alloc_rm_handle();
@@ -1787,87 +1774,20 @@ impl HwExecManager {
                 return None;
             }
             copy_h = h_ce;
+            primary_token = Self::submit_token(gsp, bar0, chan_h);
         }
 
-        // 4. Schedule TSG & Channel (`bEnable = 1`).
-        self.rpc_buf[0] = 1;
-        self.rpc_buf[1] = 0;
-        self.rpc_buf[2] = 0;
-        let r_stsg = gsp.forward_rm_control_obj_live(
-            bar0,
-            client,
-            tsg_h,
-            CTRL_TSG_GPFIFO_SCHEDULE,
-            &mut self.rpc_buf[..3],
-        );
-        self.rpc_buf[0] = 1;
-        self.rpc_buf[1] = 0;
-        self.rpc_buf[2] = 0;
-        let r_sch = gsp.forward_rm_control_obj_live(
-            bar0,
-            client,
-            chan_h,
-            CTRL_CHAN_GPFIFO_SCHEDULE,
-            &mut self.rpc_buf[..3],
-        );
-        let s_stsg = match r_stsg {
-            Ok(s) => s.0,
-            Err(e) => e.0,
-        };
-        let s_sch = match r_sch {
-            Ok(s) => s.0,
-            Err(e) => e.0,
-        };
-
-        // 5. Query work submit token (`NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN = 0xc36f_0108`).
-        zero_slice(&mut self.rpc_buf[..4]);
-        let r_tok = gsp.forward_rm_control_obj_live(
-            bar0,
-            client,
-            chan_h,
-            CTRL_CHAN_GET_WORK_SUBMIT_TOKEN,
-            &mut self.rpc_buf[..4],
-        );
-        let s_tok = match r_tok {
-            Ok(s) => s.0,
-            Err(e) => e.0,
-        };
-        let work_submit_token = u32::from_le_bytes(self.rpc_buf[0..4].try_into().unwrap());
-        klog::record(
-            b"HwSch",
-            u64::from(s_stsg),
-            u64::from(s_sch),
-            u64::from(s_tok),
-            u64::from(work_submit_token),
-        );
-        // Inspect what GSP-RM wrote into instance_dma (RAMFC + NV_RAMIN_PAGE_DIR_BASE at +0x200)
-        // and check BAR1 mode register (NV_PBUS_BAR1_BLOCK = 0x1704).
-        let inst_p = instance_dma.as_ptr().cast::<u32>();
-        let i0 = unsafe { ptr::read_volatile(inst_p.add(0x48 / 4)) };
-        let i1 = unsafe { ptr::read_volatile(inst_p.add(0x4c / 4)) };
-        let pdb_lo = unsafe { ptr::read_volatile(inst_p.add(0x200 / 4)) };
-        let pdb_hi = unsafe { ptr::read_volatile(inst_p.add(0x204 / 4)) };
-        klog::record(
-            b"HwInst",
-            u64::from(i0),
-            u64::from(i1),
-            u64::from(pdb_lo),
-            u64::from(pdb_hi),
-        );
-        klog::record(
-            b"Bar1Blk",
-            u64::from(bar0.read32(0x0000_1704)),
-            u64::from(bar0.read32(0x0000_1714)),
-            u64::from(unsafe { ptr::read_volatile(inst_p.add(0x00)) }),
-            u64::from(unsafe { ptr::read_volatile(inst_p.add(0x50 / 4)) }),
-        );
-
+        // A partial construction must never schedule. Keep the owner
+        // reachable for teardown while RM could still hold references.
+        let complete = route != nv_win_core::rmapi::ChannelEngine::Graphics
+            || u32::from(num_siblings) == members.count_ones();
+        let enabled = primary_token.is_some()
+            && complete
+            && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         let ch = &mut self.channels[ch_idx];
         ch.in_use = true;
-        ch.ready = matches!(r_stsg, Ok(NvStatus::OK))
-            && work_submit_token != 0
-            && matches!(r_sch, Ok(NvStatus::OK))
-            && matches!(r_tok, Ok(NvStatus::OK));
+        ch.ready = enabled;
+        let work_submit_token = primary_token.unwrap_or(0);
         ch.context_handle = context_handle;
         ch.node_ordinal = node_ordinal;
         ch.vaspace_idx = va_idx;
@@ -1999,9 +1919,7 @@ impl HwExecManager {
                 }
             }
             gsp.drain_events_to_klog(bar0);
-            if num_siblings > 0
-                && !unsafe { self.schedule_and_init_gr0_siblings(gsp, bar0, ch_idx, num_siblings) }
-            {
+            if num_siblings > 0 && !unsafe { self.init_gr0_siblings(bar0, ch_idx, num_siblings) } {
                 // Keep channel backing pinned until the context teardown.
                 self.channels[ch_idx].ready = false;
                 return None;

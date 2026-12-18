@@ -8,6 +8,7 @@ pub mod push;
 pub mod query;
 pub mod reset;
 pub mod ring;
+pub mod schedule;
 pub mod semaphore;
 pub mod service;
 pub mod topology;

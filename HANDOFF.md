@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 07:43 UTC • Grouped token acquisition, production comparison gap
+
+581 based on c926dbc. Real Windows gate p581b passed 6/6, 231 core, 11 comparator, 208 release miniport and stack 952. The stock software-scheduler observation 581a was before these changes. Boot 20261217-224035 remains stock 621.01, diagnostic HwSchMode override pending restoration. No performance run or custom load. New token and scheduling tests are synthetic. See parity.md 696–699 for limitations including physical ownership across contexts.
+
+Prioritize the earliest measured difference on one paging transaction from WDDM input to GPU publication and fence response. Drive the real Rust miniport submission path from independent stock observations, keeping the Rust comparison model separate. Preserve failures and coverage, discard matching payloads. The 2472 watchdog has no recovered DMA payload. A constructed fill of the same length is not a replay of that failure. Avoid another hot install. Retire mappings, verify ownership of command and semaphore buffers and prove usable hardware acknowledgement before loading a new build. Keep tracking new differences while solving the critical path.
+
+---
+
+## 2026-12-18 06:44:29 UTC • VFIO stock idle translation and teardown bindings 581a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main c926dbc7c1727680db8b32a3352f5e8984f69bbb clean validation 6/6, 206 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
 ## 2026-12-18 06:04 UTC • Logical copy and paging queues
 
 580 on f3787c7. Idle 580aa, stock software 621.01 boot 20261217-224035, confirms cap50 and 140E4FCA0 enabled. Dedicated role 1D inherits B. E/F/10 share C here. The compact projection now uses nine roles and paging 5 rather than the full 21 and paging 16. p580a Windows passed 6/6 with 229 core, 11 comparator and 206 miniport tests, largest stack 952. Matched 7,802 synthetic stock alias plans. No custom load or timed benchmark. 2472 remains unresolved. Continue the DMA lifetime investigation at 1406613C0/140663920, then ownership and physical queue integration. The guest and stock GPU are healthy despite external network timeouts. Confirm push independently. Temporary HwSchMode override still pending restoration.

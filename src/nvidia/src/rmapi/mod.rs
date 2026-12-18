@@ -2180,6 +2180,13 @@ pub fn context_descriptor(
     Some((node.id, caps.context_flags(node.physical_role())?))
 }
 
+/// Physical scheduling consumes the same +04 word exported to the UMD.
+/// The compact GB202 descriptors all have zero in the +08 option word.
+pub fn schedule_descriptor(ordinal: u32) -> Option<(u32, u32)> {
+    let node = NODES.get(ordinal as usize)?;
+    Some((PAGING.flags(ordinal, node.flags), 0))
+}
+
 /// Resolved engine used by all three channel allocation messages.
 /// Node ordinals are local to the advertised topology, engine IDs are
 /// public RM values. A graphics copy child uses a separate GR partner.
