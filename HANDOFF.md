@@ -4,6 +4,38 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 05:16 UTC • S05 / Y13 — copy selection and paging
+
+579 on 4320c11. The two live stock D3D12 windows matched all 923 admitted paired groups, 93,895 GP entries and four independently admitted secondary responses. Also matched resident first GP and startup PB for graphics and one copy role. Stock 621.01 software scheduler boot 20261217-224035 is temporary, restore the absent HwSchMode override and confirm enabled after observations. No custom load, no performance comparison.
+
+The previous port advertised 13/14 for B/C yet transmitted engine 9 for both and forced paging ordinal 2. Queue regression red on 4320c11, corrected ordinary routes and compact fallback green. Windows p579a 6/6, stack 952, core 226, comparator 11, miniport 206. Keep historical node-2 incident reconstruction unchanged. Stock 21-role topology, dedicated 1D and additional copy roles still need population. Every injected allocation rejection leaves 96 valid PTEs in the live VA after backing drops. Resolve mapping retirement, TLB ownership and local scheduler backing, then the physical paired service submission, response and completion path before attempting custom hardware. The 2472 timeout is unresolved. Avoid reissuing the failed hot update.
+
+---
+
+## 2026-12-18 05:08:35 UTC • VFIO stock idle local VRAM provider and exported paging descriptor flags 579b
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 4320c11fc7b9234c6cd01fd41dde36d29064cf79 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 05:00:36 UTC • VFIO stock active engine selection and paired Rust replay 579a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 4320c11fc7b9234c6cd01fd41dde36d29064cf79 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two direct and copy D3D12 readbacks, bracketed by two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:57:25 UTC • VFIO stock idle Rust startup and scheduler mapping correlation 578d
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 4320c11fc7b9234c6cd01fd41dde36d29064cf79 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:56:56 UTC • VFIO stock idle Rust startup and scheduler mapping correlation 578c
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 4320c11fc7b9234c6cd01fd41dde36d29064cf79 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
 ## 2026-12-18 04:55 UTC • S05 startup message encoder validated offline
 
 Parent 63152c004a96eb7c680dfab96371996a4884355d. Guest on the stock 621.01 software-scheduler reference boot 20261217-224035 with temporary HwSchMode 1 pending restoration to absent. No custom driver load. Do not retry the 2472 live switch. 578ba matched resident stock PB and GP for graphics and one copy channel. The active copy ring did not retain the startup packet. Old encoder red on all three isolated inputs. New core passed 10,818 stock PE comparisons and p578b Windows gates 6/6, 223 core, 11 replay, 204 miniport tests, largest frame 952. This checkpoint has no live custom parity claim.

@@ -1898,7 +1898,7 @@ pub fn fill_umdriver_private_with_inventory(
             out[0xbccc..0xbcd0].copy_from_slice(&(sysmem_budget as u32).to_le_bytes());
         }
         if single_gb202 {
-            write_engine_attachments(&mut out[0x1cdb..0x3df2]);
+            write_engine_attachments(&mut out[0x1cdb..0x3df2], engines);
         } else {
             // Existing compatibility profile for other architectures.
             for node_i in 0..8usize {
@@ -2082,6 +2082,31 @@ const NODES: [EngineNode; crate::wddm_state::SCHEDULER_NODES as usize] = [
     },
 ];
 
+/// The compact GB202 software profile has capabilities 25 and 50.
+/// Derive paging from the same order as the UMD and public metadata.
+/// Adding a preferred descriptor changes the lookup before fallback.
+pub(crate) const PAGING: crate::scheduler::query::Paging = {
+    let mut i = 0;
+    let mut roles = [0; NODES.len()];
+    let mut preferred = u32::MAX;
+    while i < NODES.len() {
+        roles[i] = NODES[i].id;
+        if roles[i] == 0x1d {
+            preferred = i as u32;
+        }
+        i += 1;
+    }
+    match crate::scheduler::query::Paging::select(
+        &roles,
+        preferred,
+        (1 << 25) | (1 << 50),
+        WDDM_VERSION,
+    ) {
+        Some(choice) => choice,
+        None => panic!("GB202 topology requires a paging engine"),
+    }
+};
+
 /// 1419a9830 obtains the descriptor type for the caller and every
 /// dependent node from the active inventory.
 pub fn dependent_nodes(ordinal: u32) -> Option<u64> {
@@ -2098,21 +2123,60 @@ pub fn context_descriptor(
     Some((role, caps.context_flags(role)?))
 }
 
+/// Resolved engine used by all three channel allocation messages.
+/// Node ordinals are local to the advertised topology, engine IDs are
+/// public RM values. A graphics copy child uses a separate GR partner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelEngine {
+    Graphics,
+    Copy(u32),
+}
+
+impl ChannelEngine {
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Graphics => 1,
+            Self::Copy(id) => id,
+        }
+    }
+}
+
+pub fn channel_engine(
+    ordinal: u32,
+    inventory: Option<&engines::EngineInventory>,
+) -> Option<ChannelEngine> {
+    let role = NODES.get(ordinal as usize)?.id;
+    match role {
+        1 | 0x16..=0x18 | 0x24 => Some(ChannelEngine::Graphics),
+        0x0b..=0x0d => Some(ChannelEngine::Copy(inventory?.copy_map()?.ordinary(role)?)),
+        _ => None,
+    }
+}
+
 /// The parallel attachment area contains two bitmaps, one byte per
 /// ordinal and 31 records (0x141956a38..c87). Do not compact the records
 /// or copy stock ordinals. The UMD looks them up via the ID-to-ordinal
 /// map it built from +7327 (0x18021b4a7, 0x18022a445).
-fn write_engine_attachments(area: &mut [u8]) {
+fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory) {
     area.fill(0);
     let mut mask = 0u32;
     for (ordinal, node) in NODES.iter().enumerate() {
         // Complete nonzero DWORDs observed under software scheduling.
         // 0x141956af3..b1e ties record bit 5 to the first bitmap.
-        let (flags, engine): (u32, u32) = match node.id {
-            1 | 23 => (0x1b4, 9),
-            11 | 12 => (0x1b0, node.id + 2),
-            24 => (0x1a4, 9),
-            _ => continue,
+        let Some(route) = channel_engine(ordinal as u32, Some(engines)) else {
+            continue;
+        };
+        let (flags, engine): (u32, u32) = match route {
+            ChannelEngine::Graphics => {
+                let Some(partner) = engines.gr_partners().map(|g| g.primary) else {
+                    continue;
+                };
+                if !engines.registered(engines::internal_id(partner)) {
+                    continue;
+                }
+                (if node.id == 0x18 { 0x1a4 } else { 0x1b4 }, partner)
+            }
+            ChannelEngine::Copy(id) => (0x1b0, id),
         };
         if flags & 0x20 != 0 {
             mask |= 1 << ordinal;
@@ -2131,7 +2195,11 @@ fn write_engine_attachments(area: &mut [u8]) {
 /// lookup, as nvwgf2umx does at 0x18021b4a7. Clear unused rows as well.
 fn write_node_table(table: &mut [u8]) {
     table.fill(0);
-    for (node, row) in NODES.iter().zip(table.as_chunks_mut::<0x28>().0.iter_mut()) {
+    for (index, (node, row)) in NODES
+        .iter()
+        .zip(table.as_chunks_mut::<0x28>().0.iter_mut())
+        .enumerate()
+    {
         row[..4].copy_from_slice(&node.id.to_le_bytes());
         row[4] = 1;
         // 0x1419443b7..c0, bit 7 in the source node flags.
@@ -2139,7 +2207,12 @@ fn write_node_table(table: &mut [u8]) {
         // The software branch uses four levels on this adapter.
         row[0x14] = 4;
         // 0x1419443cd..f5, per-node bit 14 under adapter bit 45.
-        row[0x18] = u8::from(matches!(node.id, 1 | 11 | 12));
+        let before_paging = if matches!(node.id, 1 | 11 | 12) {
+            0x4000
+        } else {
+            0
+        };
+        row[0x18] = u8::from(PAGING.flags(index as u32, before_paging) & 0x4000 != 0);
     }
     table[0x4d8..0x4dc].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
 }
@@ -2889,10 +2962,56 @@ mod tests {
         assert_eq!(&legacy[0x124..0x143], &[0; 31]);
     }
 
+    fn copy_inventory(ids: &[u32], partners: [u32; 2]) -> engines::EngineInventory {
+        let bits = ids.iter().fold(0u64, |b, &x| b | (1 << x));
+        let mut inv = engines::EngineInventory::from_compact_mask([bits, 0]).unwrap();
+        inv.discover_associations(|cmd, p| {
+            assert_eq!(cmd, 0x2080_0147);
+            let id = partners[p[8] as usize];
+            if id != 0 {
+                p[12] = 1;
+                p[16..20].copy_from_slice(&id.to_le_bytes());
+            }
+            Ok(NvStatus::OK)
+        });
+        inv
+    }
+
+    #[test]
+    fn compact_copy_nodes_and_private_attachments_use_the_same_survivors() {
+        let inv = copy_inventory(&[1, 9, 10, 14, 52, 58], [10, 14]);
+        let mut area = [0xab; 0x2117];
+        write_engine_attachments(&mut area, &inv);
+        for (ordinal, engine) in [(1, 9), (2, 52)] {
+            let route = channel_engine(ordinal, Some(&inv)).unwrap();
+            assert_eq!(route, ChannelEngine::Copy(engine));
+            let off = 39 + ordinal as usize * 0x110 + 12;
+            assert_eq!(area[off..off + 4], route.id().to_le_bytes());
+        }
+        assert_eq!(inv.copy_map().unwrap().ordinary(13), Some(58));
+        assert_eq!(channel_engine(0, Some(&inv)), Some(ChannelEngine::Graphics));
+        assert_eq!(area[51..55], 10u32.to_le_bytes());
+        assert_eq!(channel_engine(u32::MAX, Some(&inv)), None);
+    }
+
+    #[test]
+    fn no_copy_route_before_discovery_or_when_all_engines_are_reserved() {
+        let inv = copy_inventory(&[1, 9, 14], [9, 14]);
+        for inventory in [None, Some(&engines::EngineInventory::EMPTY), Some(&inv)] {
+            assert_eq!(channel_engine(1, inventory), None);
+            assert_eq!(channel_engine(2, inventory), None);
+        }
+        let mut area = [0xab; 0x2117];
+        write_engine_attachments(&mut area, &inv);
+        assert_eq!(area[0] & 6, 0);
+        assert!(area[39 + 0x110..39 + 3 * 0x110].iter().all(|&b| b == 0));
+    }
+
     #[test]
     fn gb202_attachments_follow_the_same_ordinal_mapping_and_clear_unused_slots() {
         let mut area = vec![0xa5; 0x2118];
-        write_engine_attachments(&mut area[..0x2117]);
+        let inv = copy_inventory(&[1, 9, 13, 14], [9, 0]);
+        write_engine_attachments(&mut area[..0x2117], &inv);
         assert_eq!(&area[..4], &0x1fu32.to_le_bytes());
         assert_eq!(&area[4..39], &[0; 35]);
         let expected: [(u32, u32); 5] =
@@ -3825,6 +3944,7 @@ mod tests {
 
         let mut caps_raw = [0u8; 0x250];
         fill_driver_caps_baseline(&mut caps_raw).unwrap();
+        assert_eq!(&caps_raw[0x48..0x4c], &PAGING.ordinal.to_le_bytes());
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
             0x77
@@ -3938,12 +4058,13 @@ mod tests {
     #[test]
     fn gb202_software_node_pairs_match_stock_by_engine_id() {
         let mut private = vec![0xa5; 0x4dc];
+        assert_eq!((PAGING.ordinal, PAGING.mirror), (1, Some(1)));
         write_node_table(&mut private);
         assert_eq!(&private[0x4d8..], &5u32.to_le_bytes());
         assert!(private[5 * 40..0x4d8].iter().all(|&b| b == 0));
         let rows: [([u32; 10], u32, &str); 5] = [
             ([1, 1, 0, 1, 0, 4, 1, 0, 0, 0], 1, ""),
-            ([11, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([11, 1, 0, 0, 0, 4, 0, 0, 0, 0], 6, ""),
             ([12, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
             ([23, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Graphics_1"),
             ([24, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Compute_1"),

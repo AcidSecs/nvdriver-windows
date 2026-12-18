@@ -649,3 +649,152 @@ fn uuid_requires_a_complete_ready_reply_and_nonzero_bytes() {
         assert_eq!(s.ordinary_uuid(), None);
     }
 }
+
+// Synthetic replies exercise the real command queue and channel constructor.
+// No successful schedule or completion is injected. At each allocation boundary
+// the final request is rejected and only its accepted ancestors may be freed.
+fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, FreePayload, RmAllocHeader, FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES,
+    };
+    use nv_win_core::rmapi::engines::EngineInventory;
+    let mut f = Fixture::new();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let first = hw.next_rm_handle;
+    let classes = [(0xa06c, 0x0c, 0x20), (0xca6f, 0x88, 0x178), (0xcab5, 4, 8)];
+    let owner = |index: usize| {
+        if index == 0 {
+            234
+        } else {
+            first + index as u32 - 1
+        }
+    };
+    let free = |index: usize| {
+        let mut body = [0; FREE_PAYLOAD_BYTES];
+        FreePayload {
+            client: 123,
+            parent: owner(index),
+            object: first + index as u32,
+            status: 0,
+        }
+        .encode(&mut body)
+        .unwrap();
+        body
+    };
+    let count = if engine.is_some() { 2 * failed + 1 } else { 0 };
+    for i in 0..count {
+        let mut body = [0; RM_ALLOC_HEADER_BYTES];
+        let (function, bytes) = if i <= failed {
+            let header = RmAllocHeader {
+                client: 123,
+                parent: owner(i),
+                object: first + i as u32,
+                class: classes[i].0,
+                status: if i == failed { 0x56 } else { 0 },
+                params_size: 0,
+            };
+            (func::GSP_RM_ALLOC, header.encode(&[], &mut body).unwrap())
+        } else {
+            body[..FREE_PAYLOAD_BYTES].copy_from_slice(&free(count - i - 1));
+            (func::FREE, FREE_PAYLOAD_BYTES)
+        };
+        let mut rpc = RpcHeader::request(function, bytes as u32, i as u32, 0);
+        rpc.rpc_result = 0;
+        pack_message_620(
+            f.page(i as u32),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &body[..bytes],
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count as u32);
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    if !ids.is_empty() {
+        let mut inventory = EngineInventory::from_compact_mask([
+            ids.iter().fold(0, |mask, &id| mask | 1u64 << id),
+            0,
+        ])
+        .unwrap();
+        inventory.discover_associations(|cmd, p| {
+            assert_eq!(cmd, 0x2080_0147);
+            if p[8] == 0 {
+                p[12] = 1;
+                p[16] = 9;
+            }
+            Ok(NvStatus::OK)
+        });
+        assert_eq!(inventory.gr_partners().unwrap().primary, 9);
+        s.r620_engines = Some(inventory);
+    }
+    hw.vaspaces[0].in_use = true;
+    hw.vaspaces[0].gsp_vaspace_handle = 345;
+    hw.vaspaces[0].kmd_pd0_dma =
+        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    assert!(hw.vaspaces[0].kmd_pd0_dma.is_some());
+    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
+    assert_eq!(result, None);
+    assert!(hw.channels.iter().all(|ch| !ch.in_use));
+    if engine.is_none() {
+        assert!(hw.vaspaces[0].kmd_gr_pts.iter().all(Option::is_none));
+        assert_eq!(hw.next_rm_handle, first);
+    }
+    unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) };
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), count as u32);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count as u32);
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for i in 0..count {
+        let start = s.queues.cmdq_entry(i as u32) as usize;
+        let (kind, rpc, bytes) =
+            unpack_message_620(&mem[start..start + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((kind, rpc.sequence), (NVDM_TYPE_RM_RPC, i as u32));
+        if i <= failed {
+            assert_eq!(rpc.function, func::GSP_RM_ALLOC);
+            let (h, p) = RmAllocHeader::decode(bytes).unwrap();
+            let (class, field, size) = classes[i];
+            assert_eq!(
+                h,
+                RmAllocHeader {
+                    client: 123,
+                    parent: owner(i),
+                    object: first + i as u32,
+                    class,
+                    status: 0,
+                    params_size: size
+                }
+            );
+            assert_eq!(
+                u32::from_le_bytes(p[field..field + 4].try_into().unwrap()),
+                engine.unwrap()
+            );
+        } else {
+            assert_eq!(rpc.function, func::FREE);
+            assert_eq!(bytes, free(count - i - 1));
+        }
+    }
+}
+
+#[test]
+fn copy_channel_allocations_use_the_descriptor_engine_at_every_level() {
+    let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
+    for (node, engine) in [(1, 13), (2, 14)] {
+        for failed in 0..3 {
+            check_copy_channel(node, Some(engine), failed, &ids);
+        }
+    }
+}
+
+#[test]
+fn missing_or_reserved_copy_engines_issue_no_requests_or_mappings() {
+    check_copy_channel(1, None, 0, &[]);
+    check_copy_channel(1, None, 0, &[1, 9]);
+    check_copy_channel(2, None, 0, &[1, 9, 13]);
+}

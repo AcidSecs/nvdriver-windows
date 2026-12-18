@@ -156,7 +156,6 @@ pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
 
 /// Engine types (`NV2080_ENGINE_TYPE_*`, `621.73.03`).
 const ENGINE_GR0: u32 = 1;
-const ENGINE_COPY0: u32 = 9;
 
 /// `NV_ADDRESS_SPACE` / `NV_MEMORY_*` (`621.73.03`).
 const ADDR_SYSMEM: u32 = 1;
@@ -1551,9 +1550,16 @@ impl HwExecManager {
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
             return None;
         }
+        // 14197f14b, 140e4a44b and 14197fbc3 consume the same
+        // descriptor engine. Resolve it before allocating or mapping DMA.
+        let route = nv_win_core::rmapi::channel_engine(node_ordinal, gsp.r620_engines.as_ref())?;
+        let engine_type = route.id();
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
-                return if self.channels[i].ready && self.channels[i].vaspace_idx == va_idx {
+                return if self.channels[i].ready
+                    && self.channels[i].vaspace_idx == va_idx
+                    && self.channels[i].node_ordinal == node_ordinal
+                {
                     Some(i)
                 } else {
                     None
@@ -1601,12 +1607,6 @@ impl HwExecManager {
         }
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
-        let engine_type = if node_ordinal == 1 || node_ordinal == 2 {
-            ENGINE_COPY0
-        } else {
-            ENGINE_GR0
-        };
-
         // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B).
         let tsg_h = self.alloc_rm_handle();
         zero_slice(&mut self.rpc_buf[..0x20]);
@@ -1686,7 +1686,7 @@ impl HwExecManager {
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
         let mut num_siblings: u8 = 0;
-        if node_ordinal == 0 || node_ordinal == 3 || node_ordinal == 4 {
+        if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             // The parent of each graphics object is the channel, one
             // level below its TSG (621.01 0x1405b3d26..0x1405b3d36).
             let Some((m_dma, p_dma, m_va, p_va, ok)) =
@@ -1759,7 +1759,7 @@ impl HwExecManager {
         } else {
             let h_ce = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x08]);
-            // NVB0B5_ALLOCATION_PARAMETERS: version=1, engineType=engine_type (COPY0=9 or COPY2=11)
+            // NVB0B5_ALLOCATION_PARAMETERS: version 1 and the descriptor engine
             self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
             self.rpc_buf[0x04..0x08].copy_from_slice(&engine_type.to_le_bytes());
             let r_ce = gsp.forward_rm_alloc_live(

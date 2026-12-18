@@ -38,6 +38,42 @@ pub(crate) const fn internal_id(id: u32) -> u32 {
     }
 }
 
+/// 141942bd0..c84. The WDDM templates address a compact *ordered*
+/// list. Do not confuse the template selector with its public engine,
+/// or the two GR-associated engines with standalone copy channels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CopyMap(u64);
+
+impl CopyMap {
+    pub fn new(enabled: u64, partners: GrPartners) -> Self {
+        let excluded = 1u64.checked_shl(partners.primary).unwrap_or(0)
+            | 1u64.checked_shl(partners.secondary).unwrap_or(0);
+        Self(enabled & crate::wddm_state::COPY_ENGINES & !excluded)
+    }
+
+    pub fn resolve(self, selector: u32) -> Option<u32> {
+        let rank = match selector {
+            9..=18 => selector - 9,
+            52..=61 => selector - 42,
+            _ => return None,
+        };
+        let mut remaining = self.0;
+        for _ in 0..rank {
+            remaining &= remaining.checked_sub(1)?;
+        }
+        (remaining != 0).then_some(remaining.trailing_zeros())
+    }
+
+    /// 141940920 templates 69..89 and 141942ced. Cloned descriptors
+    /// inherit a resolved engine and never participate in this lookup.
+    pub fn ordinary(self, role: u32) -> Option<u32> {
+        match role {
+            0x0b..=0x0d => self.resolve(role - 2),
+            _ => None,
+        }
+    }
+}
+
 fn copy_instance(id: u8) -> Option<u8> {
     match id {
         9..=18 => Some(id - 9),
@@ -202,6 +238,11 @@ impl EngineInventory {
             && self.ids[..usize::from(self.count)]
                 .iter()
                 .any(|&id| internal_id(u32::from(id)) == selector)
+    }
+
+    pub fn copy_map(&self) -> Option<CopyMap> {
+        let partners = self.gr_partners()?;
+        Some(CopyMap::new(self.mask()[0], partners))
     }
 
     pub fn mask(&self) -> [u64; 2] {

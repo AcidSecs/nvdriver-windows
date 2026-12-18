@@ -40,6 +40,9 @@ pub fn user_channel_flags(scheduling: u32) -> (u32, u32) {
     )
 }
 
+/// Two disjoint sets of physical copy IDs in the low availability word.
+pub(crate) const COPY_ENGINES: u64 = 0x3ff0_0000_0007_fe00;
+
 /// GR0 copy partners, one selector per runqueue on GB202.
 /// 621.01 0x14196b4f0..62d, 0x14196ca50..cce5. The pointer-bearing
 /// enumeration uses the same engine IDs as the flat control at 0x141943719.
@@ -71,7 +74,7 @@ impl GrPartners {
         if !control(0x2080_0170, buf) {
             return None;
         }
-        let copy = engine_bits(buf)? & 0x3ff0_0000_0007_fe00;
+        let copy = engine_bits(buf)? & COPY_ENGINES;
         let mut select = |queue: u32| {
             let p = &mut buf[..0x90];
             p.fill(0);
@@ -861,7 +864,7 @@ pub const SCHEDULER_NODES: u32 = 5;
 
 /// Current single-adapter topology. DriverCaps and PhysicalAdapterCaps
 /// both expose the same selected paging ordinal (141951275, 1419525da).
-pub const PAGING_NODE: u32 = 2;
+pub const PAGING_NODE: u32 = crate::rmapi::PAGING.ordinal;
 
 /// The adapter owner supplies these values. Keep the VPR mirror
 /// separate, since 141944e82 initializes both before querying caps.

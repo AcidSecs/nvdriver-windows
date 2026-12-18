@@ -523,7 +523,7 @@ fn paging_table_levels_use_the_provider_roles_and_keep_implicit_system_memory() 
                 let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
                 arg.operation = 11;
                 let mut system = context(ctx);
-                system.node_ordinal = 2;
+                system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
                 arg.h_system_context = from_mut(&mut system).cast();
                 let u = unsafe {
                     &mut *arg
@@ -574,7 +574,7 @@ fn paging_progress_is_a_logical_entry_count_and_complete_reentry_touches_nothing
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
         arg.operation = 11;
         let mut system = context(ctx);
-        system.node_ordinal = 2;
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
         arg.h_system_context = from_mut(&mut system).cast();
         arg.multipass_offset = 1;
         let u = unsafe {
@@ -619,7 +619,7 @@ fn paging_declines_gpu_virtual_and_unknown_physical_segment_before_progress() {
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
         arg.operation = 11;
         let mut system = context(ctx);
-        system.node_ordinal = 2;
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
         arg.h_system_context = from_mut(&mut system).cast();
         for mode in [1, 2] {
             let u = unsafe {
@@ -648,7 +648,7 @@ fn paging_missing_large_allocation_rejects_before_updating_either_bank() {
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
         arg.operation = 11;
         let mut system = context(ctx);
-        system.node_ordinal = 2;
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
         arg.h_system_context = from_mut(&mut system).cast();
         let primary = [
             DxgkPte {
@@ -1990,7 +1990,7 @@ fn physical_caps_preserve_storage_and_report_the_actual_paging_mode() {
             assert_eq!(segment_query(ctx, 15, &mut out), 0);
             let mut expected = [fill; 32];
             expected[..2].copy_from_slice(&5u16.to_le_bytes());
-            expected[2..4].copy_from_slice(&2u16.to_le_bytes());
+            expected[2..4].copy_from_slice(&1u16.to_le_bytes());
             expected[8..16].copy_from_slice(&handle.to_le_bytes());
             expected[16] = (fill & !1) | 6;
             assert_eq!(out, expected);
@@ -2009,7 +2009,7 @@ fn physical_caps_only_write_the_conditional_vpr_dword_on_success() {
         );
         assert_eq!(out, [0x51; 32]);
         assert_eq!(segment_query(ctx, 15, &mut out), 0);
-        assert_eq!(&out[16..24], &[0x5e, 0x51, 0x51, 0x51, 2, 0, 0, 0]);
+        assert_eq!(&out[16..24], &[0x5e, 0x51, 0x51, 0x51, 1, 0, 0, 0]);
         assert_eq!(&out[24..], [0x51; 8]);
         ctx.vpr_setting = 2;
         out.fill(0x51);
@@ -5467,7 +5467,9 @@ fn paging_owners(ctx: &mut WddmAdapterContext, token: usize) -> (WddmContextWrap
         .publish_context_root(target, 0x20000, 0x30004)
         .unwrap();
     let paging_device = state.create_device(0).unwrap();
-    let sys = state.create_context(paging_device, 2, 1).unwrap();
+    let sys = state
+        .create_context(paging_device, nv_win_core::wddm_state::PAGING_NODE, 1)
+        .unwrap();
     state.publish_context_root(sys, 0x40000, 0x50004).unwrap();
     assert!(state.publish_system_context(sys));
     assert!(state.publish_installed(
@@ -5480,7 +5482,7 @@ fn paging_owners(ctx: &mut WddmAdapterContext, token: usize) -> (WddmContextWrap
     ));
     c.handle = sys;
     c.device = paging_device as usize;
-    c.node_ordinal = 2;
+    c.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
     c.policy.class = 0;
     (c, target)
 }
@@ -5580,7 +5582,7 @@ fn process_flush_orders_the_table_copy_and_fill_through_virtual_submission() {
                 s.h_context = from_mut(&mut c).cast();
                 s.dma_buffer_private_data = private.as_mut_ptr().cast();
                 s.flags = 1;
-                s.node_ordinal = 2;
+                s.node_ordinal = c.node_ordinal;
                 s.submission_fence_id = 49;
                 s.dma_buffer_virtual_address = 0x400000;
                 s.dma_buffer_size = copy as u32 + 88;
@@ -5609,7 +5611,7 @@ fn process_flush_orders_the_table_copy_and_fill_through_virtual_submission() {
                     retained_directories(&ctx.paging_batches, &ctx.tracking),
                     mask
                 );
-                let lane = gp_lane(2, 0).unwrap();
+                let lane = gp_lane(c.node_ordinal, 0).unwrap();
                 assert_eq!(ctx.tracking[lane].directories(), mask);
                 assert_eq!(ctx.tracking[lane].outstanding(), 2);
                 // No hardware in the fixture. Abandon the unissued queue.

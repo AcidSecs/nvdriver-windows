@@ -8,6 +8,53 @@ fn member(mask: u64, role: u32) -> bool {
     role < 64 && mask & (1u64 << role) != 0
 }
 
+/// Topology fields at 3058h and 305ch. The preferred descriptor is
+/// looked up in the role map, independently of the ordinal scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Paging {
+    pub ordinal: u32,
+    pub mirror: Option<u32>,
+    adjust: bool,
+}
+
+impl Paging {
+    /// 141944d00. A missing capability or candidate leaves both caller
+    /// fields untouched. Flags 19 and 25 do not disqualify a candidate.
+    pub const fn select(roles: &[u32], preferred: u32, caps: u64, model: u32) -> Option<Self> {
+        if caps & (1 << 25) == 0 {
+            return None;
+        }
+        let mut ordinal = preferred;
+        if ordinal as usize >= roles.len() {
+            ordinal = 0;
+            loop {
+                if ordinal as usize >= roles.len() {
+                    return None;
+                }
+                if matches!(roles[ordinal as usize], 0x0b..=0x10 | 0x1d) {
+                    break;
+                }
+                ordinal += 1;
+            }
+        }
+        Some(Self {
+            ordinal,
+            mirror: if model >= 0x2100 { Some(ordinal) } else { None },
+            adjust: caps & (1 << 50) != 0,
+        })
+    }
+
+    /// 141944e45..e82. This updates descriptor +4 only. The attachment
+    /// at +30 is normalized separately when constructing a clone.
+    pub const fn flags(self, node: u32, original: u32) -> u32 {
+        if self.adjust && node == self.ordinal && original & 0x0208_0000 == 0 {
+            (original & !0x4000) | 4
+        } else {
+            original
+        }
+    }
+}
+
 /// 1419a98f1..9ad9 and the two selector tables immediately after it.
 /// The Windows callback supplies an ordinal into the active node list.
 pub fn dependent_mask(roles: &[u32], node: u32) -> Option<u64> {
@@ -127,5 +174,33 @@ mod tests {
         }
         .timed_out(3000, 1000));
         assert!(!Progress { processed: 0, ..p }.timed_out(3000, 1000));
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::Paging;
+
+    #[test]
+    fn preferred_and_fallback_preserve_distinct_owners_and_flags() {
+        let roles = [
+            1, 22, 26, 34, 11, 12, 10, 20, 21, 54, 33, 39, 23, 36, 24, 28, 29, 14, 15, 16, 59,
+        ];
+        let caps = (1 << 25) | (1 << 50);
+        let p = Paging::select(&roles, 16, caps, 0x3200).unwrap();
+        assert_eq!((p.ordinal, p.mirror), (16, Some(16)));
+        assert_eq!(p.flags(4, 0x1420a), 0x1420a);
+        assert_eq!(p.flags(16, 0x1420a), 0x1020e);
+        let fallback = Paging::select(&roles, u32::MAX, caps, 0x2000).unwrap();
+        assert_eq!((fallback.ordinal, fallback.mirror), (4, None));
+        assert_eq!(fallback.flags(4, 0x1420a), 0x1020e);
+        for flag in [1 << 19, 1 << 25] {
+            assert_eq!(fallback.flags(4, 0x1420a | flag), 0x1420a | flag);
+        }
+        assert_eq!(Paging::select(&roles, 16, 0, 0x3200), None);
+        assert_eq!(Paging::select(&[1, 7, 18], 3, caps, 0x2100), None);
+        let p = Paging::select(&roles, 99, 1 << 25, 0x2100).unwrap();
+        assert_eq!(p.mirror, Some(4));
+        assert_eq!(p.flags(4, 0x1420a), 0x1420a);
     }
 }
