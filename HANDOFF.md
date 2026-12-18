@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 · Admission and teardown
+
+Previous main 2ffd577a24ce3a9ed86c58d4e76e3e2aea40dbf0 verified. See §8 of parity.md for 597. The surface and cache checks failed on that revision, then passed with the common owner predicate. Both host and guest ran 258 miniport tests. Windows 6/6. The supplied-owner path is still offline. Do not infer that normal startup installs a paging surface. No package switch. Current guest remains 621.01 stock 20261218-131628 on the restored default scheduler. Continue the lifetime and F10 timeout investigations. Preserve the stock game controls, verify uncapped presentation separately from DXGI's requested interval, and collect a signed-in custom Wobbly run only after the custom transition is safe.
+
+---
+
 ## 2026-12-18 · Y13 cache progress on e01b61a
 
 The previous milestone e01b61a5e13a763edc9a66c2deac366bf8bd2be8 passed 6/6 and was verified on main. The next change fixes the common GB202 F10/F14 polling comparison. Each isolated 621.01 branch went from 4,800 differences to none on 35,584 input pairs. The three new tests failed on the old loop and passed on the new. Host and Windows miniport tests 257/257, Windows validation 6/6. This is offline evidence only. No custom load or new hardware run. Keep the previous stock configuration.

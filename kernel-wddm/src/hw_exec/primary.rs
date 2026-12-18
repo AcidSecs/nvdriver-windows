@@ -472,13 +472,12 @@ impl super::HwExecManager {
         &mut self,
         index: usize,
         client: u32,
+        device: u32,
         view: Surface,
         page_kind: PagingQueueKind,
     ) -> Result<(), Failure> {
         let va = self.vaspaces.get_mut(index).ok_or(Failure::Ownership)?;
-        if !va.in_use
-            || va.gsp_vaspace_handle == 0
-            || client == 0
+        if !va.owned_by(client, device)
             || !matches!(va.paging, Source::Absent)
             || !matches!(va.paging_backing, Backing::Empty)
             || self

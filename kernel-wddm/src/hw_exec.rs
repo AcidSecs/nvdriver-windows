@@ -1622,19 +1622,18 @@ impl HwExecManager {
         // descriptor engine. Resolve it before allocating or mapping DMA.
         let route = nv_win_core::rmapi::channel_engine(node_ordinal, gsp.r620_engines.as_ref())?;
         let engine_type = route.id();
-        for i in 0..MAX_HW_CHANNELS {
-            if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
-                return if self.channels[i].ready
-                    && self.channels[i].vaspace_idx == va_idx
-                    && self.channels[i].node_ordinal == node_ordinal
-                {
-                    Some(i)
-                } else {
-                    None
-                };
+        let va = &self.vaspaces[va_idx];
+        for (i, ch) in self.channels.iter().enumerate() {
+            if ch.in_use && ch.context_handle == context_handle {
+                let registered = matches!(ch.owner, release::Owner::Registered { .. });
+                return (ch.ready
+                    && ch.vaspace_idx == va_idx
+                    && ch.node_ordinal == node_ordinal
+                    && ch.matches_session(va, gsp)
+                    && (!registered || members == 0))
+                    .then_some(i);
             }
         }
-        let va = &self.vaspaces[va_idx];
         let va_h = va.gsp_vaspace_handle;
         if !va.owned_by(
             gsp.static_info.internal_client,

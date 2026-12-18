@@ -704,14 +704,11 @@ impl crate::hw_exec::primary::Children for ServiceChildren {
     }
 }
 
-fn install_surface(
-    hw: &mut crate::hw_exec::HwExecManager,
+fn paging_view(
     s: &GspRuntimeSession,
     owner: &mut ServiceChildren,
     table: &mut DmaAllocation,
-    mdl: bool,
-    page_kind: nv_win_core::wddm_state::PagingQueueKind,
-) {
+) -> crate::hw_exec::primary::Surface {
     use crate::hw_exec::primary::Surface;
     use nv_win_core::{
         rmapi::channel::{Cursor, Route},
@@ -764,7 +761,7 @@ fn install_surface(
             None,
         )
         .unwrap();
-    let view = Surface {
+    Surface {
         children: core::ptr::NonNull::from(owner),
         engine,
         channel,
@@ -772,15 +769,65 @@ fn install_surface(
         cpu: core::ptr::NonNull::new(table.as_mut_ptr()).unwrap(),
         bytes: table.size(),
         pad_bytes: 8192,
-    };
+    }
+}
+
+fn install_surface(
+    hw: &mut crate::hw_exec::HwExecManager,
+    s: &GspRuntimeSession,
+    owner: &mut ServiceChildren,
+    table: &mut DmaAllocation,
+    mdl: bool,
+    page_kind: nv_win_core::wddm_state::PagingQueueKind,
+) {
+    let view = paging_view(s, owner, table);
     use crate::dma::physical::tests as backing;
     hw.physical = if mdl {
         backing::legacy::provider()
     } else {
         backing::provider()
     };
-    unsafe { hw.install_paging_surface(0, 123, view, page_kind) }.unwrap();
+    unsafe { hw.install_paging_surface(0, 123, 234, view, page_kind) }.unwrap();
     check_provider(mdl, false);
+}
+
+#[test]
+fn paging_surface_rejects_a_different_directory_owner_before_allocation() {
+    use crate::dma::physical::tests as backing;
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::rmapi::engines::EngineInventory;
+    use nv_win_core::scheduler::copy::primary::Failure;
+    use nv_win_core::wddm_state::PagingQueueKind;
+    let f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.r620_engines = Some(EngineInventory::from_compact_mask([0x6202, 0]).unwrap());
+    let mut owner = ServiceChildren::default();
+    let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    hw.vaspaces[0].in_use = true;
+    hw.physical = backing::provider();
+    let kind = PagingQueueKind::from_policy(true, false);
+    for (client, device) in [(456, 234), (123, 0), (123, 567)] {
+        hw.vaspaces[0].record_directory(client, device, 345);
+        let view = paging_view(s, &mut owner, &mut table);
+        assert_eq!(
+            unsafe { hw.install_paging_surface(0, 123, 234, view, kind) },
+            Err(Failure::Ownership)
+        );
+        assert!(hw.queue_mapping(0).is_none());
+        backing::expect("");
+    }
+    hw.vaspaces[0].record_directory(123, 234, 345);
+    let view = paging_view(s, &mut owner, &mut table);
+    unsafe { hw.install_paging_surface(0, 123, 234, view, kind) }.unwrap();
+    backing::expect("CMOA");
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    backing::expect("CMOAFLUD");
 }
 
 fn check_provider(mdl: bool, closed: bool) {
@@ -1290,6 +1337,25 @@ fn copy_attempt(
     };
     assert_eq!(result, enabled.then_some(0));
     assert_eq!(hw.find_channel(11), enabled.then_some(0));
+    if enabled {
+        let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+        let next = hw.next_rm_handle;
+        let held = crate::host::pool_balance();
+        let node = nv_win_core::wddm_state::PAGING_NODE;
+        // A cached context is still in the original RM namespace.
+        for (client, device) in [(456, 234), (123, 567), (0, 234), (123, 0), (123, 234)] {
+            s.static_info.internal_client = client;
+            s.static_info.internal_device = device;
+            let found = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
+            assert_eq!(found, ((client, device) == (123, 234)).then_some(0));
+        }
+        if service {
+            assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 1) }.is_none());
+        }
+        assert_eq!(hw.next_rm_handle, next);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+        assert_eq!(crate::host::pool_balance(), held);
+    }
     let ch = &hw.channels[0];
     assert!(ch.in_use);
     assert_eq!(ch.ready, enabled);
@@ -2365,6 +2431,22 @@ fn unresolved_directory_allocation_blocks_reuse_and_a_second_request() {
             assert_eq!(hw.next_rm_handle, handle + 1);
             assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 1);
         }
+        // The pending handle still has a number, but must never have a
+        // surface attached until a confirmed allocation owns it.
+        s.r620_engines = Some(
+            nv_win_core::rmapi::engines::EngineInventory::from_compact_mask([0x6202, 0]).unwrap(),
+        );
+        let mut owner = ServiceChildren::default();
+        let mut table =
+            unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+        let view = paging_view(s, &mut owner, &mut table);
+        hw.physical = crate::dma::physical::tests::provider();
+        let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(true, false);
+        assert_eq!(
+            unsafe { hw.install_paging_surface(0, 123, 234, view, kind) },
+            Err(nv_win_core::scheduler::copy::primary::Failure::Ownership)
+        );
+        crate::dma::physical::tests::expect("");
         assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 1);
         unsafe {

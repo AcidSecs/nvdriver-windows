@@ -96,6 +96,28 @@ impl Session<'_> {
 }
 
 impl HwChannel {
+    /// A channel cache hit and its eventual release must name the
+    /// same RM allocation domain, even when the WDDM handle is unchanged.
+    pub(super) fn matches_session(&self, va: &HwVaSpace, g: &GspRuntimeSession) -> bool {
+        let info = &g.static_info;
+        if self.rm_client != info.internal_client
+            || !va.owned_by(self.rm_client, info.internal_device)
+            || self.chan_handle == 0
+            || self.tsg_handle == 0
+        {
+            return false;
+        }
+        match self.owner {
+            Owner::Ordinary { device, subdevice } => {
+                device == info.internal_device
+                    && (!matches!(self.node_ordinal, 0 | 3 | 4)
+                        || (subdevice != 0 && subdevice == info.internal_subdevice))
+            }
+            Owner::Registered { device } => device == info.internal_device,
+            Owner::Empty | Owner::Unresolved => false,
+        }
+    }
+
     /// An unstarted group may be unwound only after the candidate
     /// child is known absent. Retain each parent until its FREE succeeds.
     #[inline(never)]
@@ -174,28 +196,13 @@ impl HwChannel {
         };
         let client = self.rm_client;
         let device = g.static_info.internal_device;
-        if self.ready
-            || self.primary_bound()
-            || client != g.static_info.internal_client
-            || !va.owned_by(client, device)
-            || self.chan_handle == 0
-            || self.tsg_handle == 0
-        {
+        if self.ready || self.primary_bound() || !self.matches_session(va, g) {
             return false;
         }
-        let Owner::Ordinary {
-            device: original,
-            subdevice,
-        } = self.owner
-        else {
+        let Owner::Ordinary { subdevice, .. } = self.owner else {
             return self.release_service(va, Some(g), bar);
         };
         let graphics = matches!(self.node_ordinal, 0 | 3 | 4);
-        if original != device
-            || (graphics && (subdevice == 0 || subdevice != g.static_info.internal_subdevice))
-        {
-            return false;
-        }
         self.owner = Owner::Unresolved;
         g.drain_events_to_klog(bar);
         let mut session = Session {
