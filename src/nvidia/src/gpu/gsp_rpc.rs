@@ -967,7 +967,12 @@ impl GspSystemInfo {
     /// Encodes the R620 (`621.01` `0x1401adba0`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) 64-bit
     /// TLV input stream containing PCI identity, BAR0/1/2/IO addresses, BDF, bus/OS types,
     /// VA/page-size config, feature masks, and `"NVRM"` / `"621.01"` version tags.
-    pub fn encode_r620_gsp_init_tlv(&self, out: &mut [u8]) -> Result<usize, Error> {
+    pub fn encode_r620_gsp_init_tlv(
+        &self,
+        platform: super::gsp_boot::request::PlatformRecord,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let [selector, stb] = platform.words();
         let host_pg = if self.host_page_size != 0 {
             self.host_page_size as u32
         } else {
@@ -1017,9 +1022,9 @@ impl GspSystemInfo {
             0x0000_0003_1000_00a0,
             0x001b_7740_001b_7740,
             0x0000_0000_01c9_c380,
-            // Tag 0x0040: hypervisor type + domain (2 x u32, verified at 621.01 0x1401ae376 -> 0x1401c4ac9)
+            // 1401AE359..390, from the same platform as Device 00800289.
             0x0000_0002_1000_0040,
-            4,
+            u64::from(selector) | (u64::from(stb) << 32),
             // Tag 0x0060: inline u32 = 0 (CPU/OS capability flags)
             0x0000_0000_0000_0060,
             // Tag 0x1000: feature flag bitmasks (4 x u64, 0x20 verified at 621.01 0x1401ae539)
@@ -1583,7 +1588,19 @@ mod tests {
             ..GspSystemInfo::default()
         };
         let mut tlv = [0u8; 512];
-        let tlv_len = sys.encode_r620_gsp_init_tlv(&mut tlv).unwrap();
+        let platform = crate::gpu::gsp_boot::request::PlatformRecord {
+            selector: Some(3),
+            stb: 0x5689,
+        };
+        let tlv_len = sys.encode_r620_gsp_init_tlv(platform, &mut tlv).unwrap();
+        assert_eq!(
+            &tlv[28 * 8..29 * 8],
+            &0x0000_0002_1000_0040u64.to_le_bytes()
+        );
+        assert_eq!(
+            &tlv[29 * 8..30 * 8],
+            &0x0000_5689_0000_0003u64.to_le_bytes()
+        );
         assert_eq!(tlv_len, 46 * 8);
         let mut gframe = [0u8; 512];
         let ghdr = GmcApiHeader::request(gmcapi_cmd::GSP_INIT, tlv_len as u32, 0, 0xc000);

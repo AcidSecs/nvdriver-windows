@@ -144,7 +144,11 @@ unsafe extern "system" fn write(_: Pvoid, _: u32, _: Pvoid, _: u32, _: u32) -> u
     panic!("unexpected PCI write")
 }
 unsafe extern "system" fn read(c: Pvoid, space: u32, out: Pvoid, off: u32, n: u32) -> u32 {
-    assert_eq!((c as usize, space, off, n), (0x1122, 0, 0, 256));
+    assert_eq!((c as usize, space), (0x1122, 0));
+    assert!(matches!(
+        (off, n),
+        (0, 256) | (0x34, 1) | (0 | 0x14 | 0x18, 4)
+    ));
     DEVICE.with_borrow_mut(|d| {
         d.operations.push("read");
         for i in 0..n.min(d.count) {
@@ -313,5 +317,21 @@ fn all_windows_device_and_function_numbers_and_zero_key_fallback() {
         nv_win_core::rmapi::registered_gpu_id(s.location(), 0x4000),
         0
     );
+    assert_eq!(pool_balance(), 0);
+}
+
+#[test]
+fn retained_interface_uses_pci_space_and_native_request_widths() {
+    start(0, 0, 7, 4, 0, 0);
+    let bus = unsafe { Bus::attach(pdo()) }.unwrap();
+    assert_eq!(bus.config_word(0), Some(0x03020100));
+    assert_eq!(bus.config_word(0x14), Some(0x03020100));
+    DEVICE.with_borrow_mut(|d| d.count = 1);
+    assert_eq!(bus.capabilities(), Some(0));
+    assert_eq!(bus.config_word(0x18), Some(0));
+    DEVICE.with_borrow_mut(|d| d.count = 0);
+    assert_eq!(bus.capabilities(), None);
+    assert_eq!(bus.config_word(0), None);
+    drop(bus);
     assert_eq!(pool_balance(), 0);
 }

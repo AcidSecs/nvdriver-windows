@@ -3,6 +3,15 @@
 use core::arch::x86_64::{__cpuid_count, _rdtsc};
 use nv_win_core::rmapi::cpu::{measure_mhz, CpuInfo};
 
+/// Capture at StartDevice. All sixteen signatures use subleaf zero.
+#[inline(never)]
+pub fn platform() -> nv_win_core::rmapi::virtualization::Platform {
+    nv_win_core::rmapi::virtualization::Platform::discover(|leaf| {
+        let cpu = __cpuid_count(leaf, 0);
+        [cpu.eax, cpu.ebx, cpu.ecx, cpu.edx]
+    })
+}
+
 #[inline(never)]
 pub fn capture(active: u32, os_fxsave: bool, counter: impl FnMut() -> (u64, u64)) -> CpuInfo {
     let features = __cpuid_count(1, 0);

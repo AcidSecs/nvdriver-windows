@@ -17,6 +17,9 @@ pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
 mod va_tests;
+pub mod virtualization;
+#[cfg(test)]
+mod virtualization_tests;
 /// DXGKDDI_WDDMVERSION for our registered, unlinked adapter.
 /// This is distinct from the DDI registration interface number.
 pub const WDDM_VERSION: u32 = 0x2600;
@@ -227,6 +230,14 @@ impl RmServer {
     /// record. The association is retried if the group arrives later.
     pub fn attach_instance(&mut self, instance: u32) {
         self.registration.attach(instance);
+    }
+
+    /// Publish the per-GPU classification only for the attached instance.
+    /// Detach and replacement both discard it, including on startup failure.
+    pub fn set_virtualization(&mut self, device: virtualization::Device) {
+        if self.registration.attached() {
+            self.registration.virtualization = Some(device);
+        }
     }
 
     pub fn set_gpu_properties(&mut self, properties: groups::GpuProperties) {

@@ -138,6 +138,44 @@ impl Features {
     }
 }
 
+/// R620 record 0040h (1401AE359). The upper DWORD comes from the
+/// STB vendor capability, independently of the PCI segment in tag 1020h.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PlatformRecord {
+    pub selector: Option<u32>,
+    pub stb: u16,
+}
+impl PlatformRecord {
+    pub fn words(self) -> [u32; 2] {
+        [self.selector.unwrap_or(4), u32::from(self.stb)]
+    }
+
+    /// 14019C180..21C. Called after pass-through admission and a fresh
+    /// PCI token. Preserve the prior value if no signature matches. A
+    /// repeated pointer is rejected defensively to bound malformed lists.
+    pub fn scan_stb(&mut self, mut cursor: u8, mut read: impl FnMut(u32) -> Option<u32>) {
+        let mut seen = [0u64; 4];
+        while cursor != 0 {
+            let bit = 1u64 << (cursor & 63);
+            let slot = &mut seen[usize::from(cursor >> 6)];
+            if *slot & bit != 0 {
+                return;
+            }
+            *slot |= bit;
+            let at = u32::from(cursor);
+            let Some(header) = read(at) else { return };
+            if header as u8 == 9 {
+                let Some(data) = read(at + 4) else { return };
+                if (header >> 24) | ((data & 0xffff) << 8) == 0x535442 {
+                    self.stb = (data >> 16) as u16;
+                    return;
+                }
+            }
+            cursor = (header >> 8) as u8;
+        }
+    }
+}
+
 /// Machine state at request construction. The registry table is passed
 /// separately because it has its own allocation and failure lifetime.
 #[derive(Clone, Copy, Debug, Default)]
@@ -154,6 +192,7 @@ pub struct Request<'a> {
     pub host: Option<&'a Host>,
     pub indexed: Option<Indexed<'a>>,
     pub hypervisor: Option<u32>,
+    /// G+E5A, the STB capability field, independent of location.
     pub domain: u16,
     pub tag_80: [u32; 2],
     pub tag_1050: [u64; 3],
@@ -372,7 +411,11 @@ impl Request<'_> {
         }
         w.dwords(
             0x40,
-            &[self.hypervisor.unwrap_or(4), u32::from(self.domain)],
+            &PlatformRecord {
+                selector: self.hypervisor,
+                stb: self.domain,
+            }
+            .words(),
         );
         w.dwords(0x80, &self.tag_80);
         w.qwords(0x1050, &self.tag_1050);

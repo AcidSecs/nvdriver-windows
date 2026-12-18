@@ -143,6 +143,23 @@ impl Bus {
         Ok(bus)
     }
 
+    /// 1400FD0A0 uses a byte request for the capability list head.
+    pub(crate) fn capabilities(&self) -> Option<u8> {
+        let mut head = [0u8; 1];
+        self.read(0x34, &mut head).then_some(head[0])
+    }
+
+    /// Matched PDO at PASSIVE_LEVEL (1400FCE30 / 1400FD2B0). The
+    /// classification probe tests the bus callback's nonzero result.
+    /// Full header acquisition below still requires an exact transfer.
+    pub(crate) fn config_word(&self, offset: u32) -> Option<u32> {
+        let i = unsafe { self.0.as_ref() };
+        let get = i.get?;
+        let mut word = 0u32;
+        let count = unsafe { get(i.context, 0, from_mut(&mut word).cast(), offset, 4) };
+        (count != 0).then_some(word)
+    }
+
     fn read(&self, offset: u32, buf: &mut [u8]) -> bool {
         let i = unsafe { self.0.as_ref() };
         let Some(get) = i.get else { return false };

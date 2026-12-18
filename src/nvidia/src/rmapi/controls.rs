@@ -910,10 +910,15 @@ pub(super) fn dispatch_registered(
             NvStatus::OK
         }
         cmd::NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE => {
-            if params.len() < 4 {
-                return NvStatus::INVALID_ARGUMENT;
+            // 140EB2800 and 140402BB1. A missing GPU fails before
+            // either caller-owned DWORD is touched (14042933B).
+            if params.len() != 8 {
+                return NvStatus(0x3a);
             }
-            wr32(params, 0, 0); // NONE / bare-metal (no hypervisor penalty)
+            let Some(device) = registration.virtualization else {
+                return NvStatus::INVALID_ARGUMENT;
+            };
+            wr32(params, 0, device.mode(None));
             NvStatus::OK
         }
         cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => handle_dev_classlist(identity, params),

@@ -4,6 +4,44 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 00:41 UTC • Classification and startup fields
+
+Stock 621.01, boot 20261217-173008, healthy after 540a. No driver switch. Validation based on 6a54f66 plus Device classification and startup identity changes passed 6/6 and 195 miniport tests on each system. Confirm the pushed revision and clean gate before pairing the four 00800289h controls with the new offline server using stock-observed role and PCI classification inputs and fresh guest CPUID. Reader SHA-256 D9FA523A5A9C0A231C6B3B99996BB5CD288A3CF4E8804AAE15E3F7EAFEBD0D92.
+
+The extra reservation is zero on stock, exactly 512 MiB at system VA 512 MiB and 4 GiB at ordinary VA 4 GiB. Continue comparing registration, dedicated channel +390/158/2C8 and GP invalidation ownership at message level. Build 2472's paging timeout is unresolved. Do not retry its hot bind or disable QEMU memory mappings.
+
+---
+
+## 2026-12-18 00:31 UTC • Physical address reservations
+
+538a recovered full active evidence. Next 540a repeats those two stock readback windows and idle bookends with A+3C90, system and ordinary interval classification, G+E5A presence and P+54 selector. Only aggregate comparisons. Same stock 621.01 and validated checkout 6a54f666756dce2773293bd1dd0981618e85c748. Host-side red tests for the next change remain offline. No change to the installed driver.
+
+---
+
+## 2026-12-18 00:24 UTC • Registration sampling
+
+537a did not keep up after adding per-message monitor translations. Stock 621.01 verified healthy, same boot and same validated 6a54f666756dce2773293bd1dd0981618e85c748. Retry the bounded passive pairing with registration-scoped translations, per-message owner and tuple checks. Continue to reject overruns and unstable evidence.
+
+---
+
+## 2026-12-18 00:23 UTC • Active role and binding verification
+
+Stock 621.01 on 20261217-173008. 6a54f666756dce2773293bd1dd0981618e85c748 passed the six gates. All four Device controls on stock replied mode 1 versus 0 in the offline port. No alerts. Repeat the bounded 535a workload with active owner rechecks, classification and range aggregates. No custom driver installation. Continue to keep raw process data and payloads out of logs.
+
+---
+
+## 2026-12-18 00:20 UTC • Device role differential
+
+Validated reference 6a54f666756dce2773293bd1dd0981618e85c748. Stock 621.01 boot 20261217-173008 remains healthy after 534a and 535a. Both confirm local role 2, +5473 set. The next bounded test issues the read-only Device 00800289h status query on a new user-owned RM client and Device and frees them, with four initial patterns. Reader SHA-256 A031D55123BEE7A45A1EBCF651E67DCC39ECDC548E141857D4955E96BF6C28D3. No writes to settings or hardware. Compare the local results against the same input buffers. Further paired controls will verify stable per-process directory and message relationships against passive snapshots.
+
+---
+
+## 2026-12-18 00:16 UTC • stock RM role and GPU message routing
+
+At 6a54f666756dce2773293bd1dd0981618e85c748 clean 6/6 on unchanged stock 621.01 boot 20261217-173008. Same tightly bounded and paired D3D12 readbacks with idle controls. Verify the registered GPU in the stock RM manager by independent instance, mask, list and dispatch checks. Sample forwarding flags before and after. No changes to the guest configuration, no undocumented writes, no install. Keep only coverage and differences, never raw memory.
+
+---
+
 ## 2026-12-18 00:14 UTC • scheduler ordering and physical root ownership
 
 Parent 6ca03c0592f2c16274aac8a481e691bad0e222b1. 532b active pair verified 1,068/1,068 invalidate tuples against the registered process list, only 188 matching the channel owner. 531b both 8 KiB target boundary and all tail samples matched the live CPU mapping. No ownership changes to the guest, no health alerts. All six Windows gates and 194 miniport tests passed after the preemption and processing-order fixes. Ticket bounds, replacement and reset have independent tests.

@@ -154,6 +154,10 @@ impl BootProbe {
     pub const fn has_saved_id(self, saved_id: u32) -> bool {
         self.ordinary && saved_id != 0
     }
+    /// This selector precedes the firmware preparation decision.
+    pub const fn is_function(self) -> bool {
+        self.function
+    }
     pub const fn role(self, prepared: bool) -> Role {
         if self.function {
             Role::Function

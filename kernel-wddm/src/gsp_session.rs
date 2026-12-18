@@ -46,6 +46,14 @@ use nv_win_core::gpu::gsp_rpc::{
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
+/// Values captured from this PDO before the GSP session starts.
+pub(crate) struct BootBoard {
+    pub location: u64,
+    pub identity: [u32; 3],
+    pub passthrough: bool,
+    pub platform: nv_win_core::gpu::gsp_boot::request::PlatformRecord,
+}
+
 /// Maximum coherent DMA chunks for `.fwimage` (`24 * 1 MiB = 24 MiB` > 18 MiB `gsp_ga10x.bin`).
 const MAX_IMAGE_RUNS: usize = 24;
 /// Maximum coherent DMA chunks for `ucodes_ga10x.bin` (`64 * 1 MiB = 64 MiB` > 53.5 MiB).
@@ -872,14 +880,14 @@ impl GspRuntimeSession {
 
     /// Live `GB202` (RTX 5090) FSP CoT -> WPR2 -> LibOS3 -> R620 MCTP -> GSP-RM bring-up.
     #[inline(never)]
-    pub unsafe fn try_start_live(
+    pub(crate) unsafe fn try_start_live(
         &mut self,
         bar0: &mut MappedBar0,
         identity: ProbedIdentity,
         bar0_info: PciResourceBar,
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
-        location: u64,
+        board: &BootBoard,
     ) -> Result<(), NvStatus> {
         if self.fsp_sent || self.ready {
             return Err(NvStatus::STATE_IN_USE);
@@ -1085,7 +1093,7 @@ impl GspRuntimeSession {
         }
 
         // 9. Pre-queue R620 `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) into `shm` `cmdq`.
-        self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, location)?;
+        self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, board)?;
 
         // Start the GSP and bind the R620 GMCAPI initialization response.
         let res = self.execute_fsp_and_gsp_handshake(bar0, &fmc, fmc_addr, fmc_args_addr);
@@ -1353,7 +1361,7 @@ impl GspRuntimeSession {
         bar0_info: PciResourceBar,
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
-        location: u64,
+        board: &BootBoard,
     ) -> Result<(), NvStatus> {
         // Probe BAR0 PCI config mirror (`NV_EP_PCFGM_BASE`): Hopper/Blackwell (`GB202`) uses
         // `0x0009_2000` (`621.01` `0x1409b5880`); legacy pre-Hopper uses `0x0008_8000` (`0x140616780`).
@@ -1383,7 +1391,7 @@ impl GspRuntimeSession {
             gpu_phys_fb_addr: bar1_info.physical_address,
             gpu_phys_inst_addr: bar2_info.physical_address,
             gpu_phys_io_addr: 0,
-            nv_domain_bus_device_func: location,
+            nv_domain_bus_device_func: board.location,
             max_user_va: 0x0000_7fff_ffff_0000,
             // Linux nvdriver PR #776: GB202..GB207 uses (0x92000, 0x1000); keep Rubin (arch 0x1c) at (0, 0).
             pci_config_mirror_base: if ((bar0.read32(0) >> 24) & 0x1f) == 0x1c {
@@ -1396,14 +1404,14 @@ impl GspRuntimeSession {
             } else {
                 0x1000
             },
-            pci_vendor_device_id: (0x2b85 << 16) | 0x10de,
-            pci_sub_id: (0x1761 << 16) | 0x19da,
-            pci_rev_id: 0xa1,
+            pci_vendor_device_id: board.identity[0],
+            pci_sub_id: board.identity[1],
+            pci_rev_id: board.identity[2],
             cl_pdb_properties: 1,
             behind_bridge: true,
             flr_supported: true,
             bar0_64b: true,
-            is_passthru: true,
+            is_passthru: board.passthrough,
             link_cap: 0,
             host_page_size: 0x1000,
         };
@@ -1411,7 +1419,7 @@ impl GspRuntimeSession {
         // (`0x26`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`, `max_response_size = 0xc000`) carrying
         // the 64-bit TLV stream built at `0x1401adba0`.
         let tlv_len = sys_info
-            .encode_r620_gsp_init_tlv(&mut self.wire_buf)
+            .encode_r620_gsp_init_tlv(board.platform, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         self.init_sequence =
             self.push_wire_gmcapi(None, gmcapi_cmd::GSP_INIT, tlv_len, INIT_REPLY_CAPACITY)? as u32;
@@ -2221,7 +2229,7 @@ impl GspRuntimeSession {
                         let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
                         let is_cpu_local = matches!(
                             ch.cmd,
-                            0x0080_0289 // unlock caps
+                            0x0080_0289 // Device role from host RM
                                 | 0x2080_0142 // CPU-side timer/OS info
                                 | 0x2080_0406 // TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
                         );

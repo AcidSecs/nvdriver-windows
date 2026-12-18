@@ -2005,6 +2005,43 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
     ctx.bar1_size = 0;
 }
 
+/// Fresh GB202 device. 140680460 takes the low revision byte and
+/// two full IDs. The snapshot is the header read from this device's PDO.
+/// 14019C180 reacquires the PCI token for STB separately from BAR discovery.
+#[inline(never)]
+fn boot_board(
+    ctx: &WddmAdapterContext,
+    platform: nv_win_core::rmapi::virtualization::Platform,
+    device: nv_win_core::rmapi::virtualization::Device,
+) -> crate::gsp_session::BootBoard {
+    let mut record = nv_win_core::gpu::gsp_boot::request::PlatformRecord {
+        selector: platform.hypervisor.map(|vendor| vendor as u32),
+        stb: 0,
+    };
+    if device.passthrough {
+        if let Some(bus) = &ctx.pci_bus {
+            if let Some(head) = bus.config_word(0).and_then(|_| bus.capabilities()) {
+                record.scan_stb(head, |off| bus.config_word(off));
+            }
+        }
+    }
+    let header = &ctx.pci_snapshot.config;
+    let dword = |off: usize| {
+        u32::from_le_bytes([
+            header[off],
+            header[off + 1],
+            header[off + 2],
+            header[off + 3],
+        ])
+    };
+    crate::gsp_session::BootBoard {
+        location: ctx.pci_snapshot.location(),
+        identity: [dword(0), dword(0x2c), u32::from(header[8])],
+        passthrough: device.passthrough,
+        platform: record,
+    }
+}
+
 /// PASSIVE_LEVEL. The caller serializes adapter start and stop.
 /// 1400F648C → 1400F698F → 1400F3D75 → 14193A792. The session owns
 /// boot retries. Only an initialized session can be published. A failed
@@ -2210,7 +2247,25 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     // The host RM is attached to this adapter after PCI and BAR admission.
     // As at 1400f6b69, this is independent of subsequent GSP startup.
+    let platform = cpu_sample::platform();
+    let Some(boot) = ctx.adapter.boot_probe else {
+        unsafe { release_device_info(ctx) };
+        return NtStatus::UNSUCCESSFUL.raw();
+    };
+    let device = match nv_win_core::rmapi::virtualization::Device::probe(
+        boot,
+        platform,
+        &ctx.bar0_map,
+        |offset| ctx.pci_bus.as_ref()?.config_word(offset),
+    ) {
+        Ok(device) => device,
+        Err(status) => {
+            unsafe { release_device_info(ctx) };
+            return NtStatus::from_nv_status(status).raw();
+        }
+    };
     ctx.rm_server.attach_instance(instance);
+    ctx.rm_server.set_virtualization(device);
     klog::record(
         b"ProbeOK",
         u64::from(identity.boot0),
@@ -2237,9 +2292,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // error on this path cannot fall through to adapter publication.
     let mut uuid = None;
     if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
+        let board = boot_board(ctx, platform, device);
         let result = unsafe {
             start_gsp(ctx, |session, bar| {
-                session.try_start_live(bar, identity, bar0, bar1, bar2, location)
+                session.try_start_live(bar, identity, bar0, bar1, bar2, &board)
             })
         };
         if let Err(status) = result {

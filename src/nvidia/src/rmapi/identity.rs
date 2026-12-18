@@ -29,6 +29,7 @@ pub(super) struct Registration {
     key: u64,
     pub groups: DeviceGroups,
     pub properties: GpuProperties,
+    pub virtualization: Option<super::virtualization::Device>,
     status: Option<NvStatus>,
     uuid: [u8; UUID_BYTES],
 }
@@ -39,6 +40,7 @@ impl Registration {
         key: 0,
         groups: DeviceGroups::EMPTY,
         properties: GpuProperties::single_board(VACANT),
+        virtualization: None,
         status: None,
         uuid: [0; UUID_BYTES],
     };
@@ -61,6 +63,7 @@ impl Registration {
             key: ((id as u64 >> 16) << 32) | (id & 0xffff) as u64,
             status: Some(NvStatus::OK),
             groups: DeviceGroups::SINGLE,
+            virtualization: None,
             properties: GpuProperties::single_board(id),
             uuid: [0; UUID_BYTES],
         }
@@ -76,6 +79,7 @@ impl Registration {
 
     pub fn detach(&mut self) {
         self.groups.publish(NO_DEVICE);
+        self.virtualization = None;
         self.uuid = [0; UUID_BYTES];
     }
 
