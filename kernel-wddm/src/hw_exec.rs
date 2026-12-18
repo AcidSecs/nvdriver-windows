@@ -1,6 +1,6 @@
 //! Live RTX 5090 (`GB202` / R620) hardware execution engine:
 //! - Per-process Blackwell `GMMU_FMT_VERSION_3` 6-level wrapper (`PD4 -> PD3 -> WDDM PD2`)
-//!   with private KMD 40-bit sub-window at `0x0000_00ff_ffe0_0000` (`PD2[3] -> KMD_PD1[511] -> KMD_PD0[255] -> KMD_PT_4K`).
+//!   with a private 512 MiB window at `0x0000_00ff_e000_0000` (`PD2[3] -> PD1[511] -> PD0[0..256]`).
 //! - Live GSP-RM `FERMI_VASPACE_A` (`0x90f1`, externally owned) + `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (`0x0080_1813`).
 //! - Per-context live GSP-RM `KEPLER_CHANNEL_GROUP_A` (`0xa06c`) + `BLACKWELL_CHANNEL_GPFIFO_B` (`0xca6f`)
 //!   + `BLACKWELL_COMPUTE_B` (`0xcec0`) / `BLACKWELL_B` (`0xce97`) / `BLACKWELL_DMA_COPY_B` (`0xcab5`).
@@ -9,7 +9,9 @@
 //! Allocated exclusively in NonPagedPool to maintain `largest_stack <= 1024` and `simd_instructions == 0`.
 
 pub mod primary;
+mod private;
 mod release;
+
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
 use crate::gsp_session::{AllocReceipt, GspRuntimeSession};
 use crate::klog;
@@ -32,6 +34,7 @@ use nv_win_core::wddm_state::{
     GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES, GP_PRODUCER,
     GR_GLOBAL_COUNT,
 };
+use private::Span;
 
 pub const MAX_HW_VASPACES: usize = 64;
 const _: () = assert!(MAX_HW_VASPACES <= u64::BITS as usize);
@@ -41,7 +44,8 @@ pub const MAX_HW_CHANNELS: usize = 64;
 /// - `0x0000_00ff_e000_0000..0x0000_00ff_e400_0000` (64 MiB): GPU-global GR context buffers
 /// - `0x0000_00ff_e400_0000..0x0000_00ff_f400_0000` (256 MiB): 64 x 4 MiB fixed per-channel `MAIN` + `PATCH`
 /// - `0x0000_00ff_f400_0000..0x0000_00ff_f800_0000` (64 MiB): 512 pooled 128 KiB auxiliary channel ranges
-/// - `0x0000_00ff_ff80_0000..0x0000_0100_0000_0000` (8 MiB): 64 x 128 KiB primary GPFIFO/fence/sem
+/// - `0x0000_00ff_f800_0000..0x0000_00ff_f900_0000` (16 MiB): 64 x 256 KiB primary GP slots
+/// - `0x0000_00ff_ff80_0000..0x0000_0100_0000_0000` (8 MiB): 64 x 128 KiB private fence and semaphore slots
 pub const KMD_VA_BASE: u64 = 0x0000_00ff_ff80_0000;
 const KMD_WINDOW_END: u64 = 0x0000_0100_0000_0000;
 pub const KMD_GR_VA_BASE: u64 = 0x0000_00ff_e000_0000;
@@ -178,7 +182,10 @@ pub struct HwVaSpace {
     pub kmd_pd1_dma: Option<DmaAllocation>,
     pub kmd_pd0_dma: Option<DmaAllocation>,
     pub kmd_pt_dma: Option<DmaAllocation>,
-    /// Lazy 4 KiB page tables for `PD0[224..254]` (`KMD_GR_VA_BASE`, 62 MiB GR context window).
+    // Fixed private aliases remain reserved for the directory lifetime.
+    private: [Option<private::Reservation>; MAX_HW_CHANNELS],
+    auxiliary: [u64; AUX_VA_COUNT / 64],
+    /// Lazy 4 KiB leaf tables covering the private 512 MiB window.
     pub kmd_gr_pts: [Option<DmaAllocation>; KMD_GR_PT_SLOTS],
     /// Mapped GPU VAs for the 8 GPU-global GR context buffers inside this VASpace.
     pub global_gr_vas: [u64; GR_GLOBAL_COUNT],
@@ -501,7 +508,7 @@ impl HwExecManager {
             ptr::write_volatile(pd4.as_mut_ptr().cast::<u64>(), pde4);
             ptr::write_volatile(kmd_pd1.as_mut_ptr().cast::<u64>().add(KMD_PD1_INDEX), pde1);
         }
-        // PD0[0..256] page tables are lazily wired by map_gr_va_at.
+        // PD0[0..256] page tables are lazily wired by the mapping helpers.
         fence(Ordering::SeqCst);
 
         let va = &mut self.vaspaces[idx];
@@ -579,14 +586,12 @@ impl HwExecManager {
         for (p, entry) in entries[..count].iter_mut().enumerate() {
             *entry = page_kind.page_entry(dma.page(p)?)?;
         }
+        let pd0 = va.kmd_pd0_dma.as_mut()?;
+        private::check_parent(pd0, pd_index, table.as_ref())?;
         let mut fresh = None;
         let mut publish = None;
         if table.is_none() {
             let page = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS)? };
-            let pd0 = va.kmd_pd0_dma.as_mut()?;
-            if pd0.size() < (pd_index + 1) * 16 {
-                return None;
-            }
             let words = encode_dual_pde0_v3(
                 None,
                 Some((page.phys_addr(), Aperture::SystemCoherent, true)),
@@ -626,57 +631,6 @@ impl HwExecManager {
         Some(())
     }
 
-    /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
-    /// inside `vaspaces[va_idx]`'s 254 MiB KMD GR context window (`PD0[128..254]`).
-    #[inline(never)]
-    unsafe fn map_gr_va_at(
-        &mut self,
-        va_idx: usize,
-        va_start: u64,
-        phys_base: u64,
-        size: usize,
-    ) -> Option<u64> {
-        let aligned = (size + 0xfff) & !0xfff;
-        if va_start < KMD_GR_VA_BASE || va_start.checked_add(aligned as u64)? > KMD_WINDOW_END {
-            return None;
-        }
-        let pages = aligned / 0x1000;
-        let mut p = 0usize;
-        while p < pages {
-            let cur_va = va_start + (p as u64) * K4;
-            let pd0_idx = ((cur_va >> 21) & 0xff) as usize;
-            if !(KMD_GR_PD0_START..KMD_GR_PD0_START + KMD_GR_PT_SLOTS).contains(&pd0_idx) {
-                return None;
-            }
-            let slot = pd0_idx - KMD_GR_PD0_START;
-            if self.vaspaces[va_idx].kmd_gr_pts[slot].is_none() {
-                let pt = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-                let pt_pa = pt.phys_addr();
-                let pd0 = self.vaspaces[va_idx].kmd_pd0_dma.as_mut()?;
-                let [lo, hi] =
-                    encode_dual_pde0_v3(None, Some((pt_pa, Aperture::SystemCoherent, true)))
-                        .ok()?;
-                unsafe {
-                    let dst = pd0.as_mut_ptr().cast::<u64>().add(pd0_idx * 2);
-                    ptr::write_volatile(dst, lo);
-                    ptr::write_volatile(dst.add(1), hi);
-                }
-                self.vaspaces[va_idx].kmd_gr_pts[slot] = Some(pt);
-            }
-            let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
-            if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {
-                let pte = gr_page_entry(
-                    phys_base.checked_add((p as u64) * K4)?,
-                    cur_va < KMD_SIB_VA_BASE,
-                )?;
-                unsafe { ptr::write_volatile(pt.as_mut_ptr().cast::<u64>().add(pt_idx), pte) };
-            }
-            p += 1;
-        }
-        fence(Ordering::SeqCst);
-        Some(va_start)
-    }
-
     #[inline(never)]
     unsafe fn alloc_and_map_gr_va(
         &mut self,
@@ -685,15 +639,16 @@ impl HwExecManager {
         size: usize,
         alignment: usize,
     ) -> Option<u64> {
-        let aligned = (size + 0xfff) & !0xfff;
+        let aligned = size.checked_add(0xfff)? & !0xfff;
         let mask = alignment.max(65536) as u64 - 1;
         let va_start = self.vaspaces[va_idx].next_gr_va.checked_add(mask)? & !mask;
         if va_start.checked_add(aligned as u64)? > KMD_CH_GR_VA_BASE {
             return None;
         }
-        let mapped = unsafe { self.map_gr_va_at(va_idx, va_start, phys_base, aligned)? };
-        self.vaspaces[va_idx].next_gr_va = va_start + (aligned as u64);
-        Some(mapped)
+        let span = Span::new(va_start, phys_base, aligned)?;
+        unsafe { self.vaspaces[va_idx].map_private(&[span])? };
+        self.vaspaces[va_idx].next_gr_va = va_start + aligned as u64;
+        Some(va_start)
     }
 
     /// Queries `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (`0x2080_0a32`) once
@@ -820,21 +775,6 @@ impl HwExecManager {
             }
             g += 1;
         }
-        // Map per-channel MAIN + PATCH into fixed non-leaking 4 MiB slot for `ch_idx`.
-        let ch_gr_base = KMD_CH_GR_VA_BASE + (ch_idx as u64) * KMD_CH_GR_STRIDE;
-        let main_va = unsafe {
-            self.map_gr_va_at(va_idx, ch_gr_base, main_dma.phys_addr(), main_dma.size())
-        }?;
-        let patch_va = match patch_dma.as_ref() {
-            Some(d) => unsafe {
-                Some(self.map_gr_va_at(va_idx, ch_gr_base + patch_off, d.phys_addr(), d.size())?)
-            },
-            None => None,
-        };
-
-        // Synchronous GB202 TLB + L2 flush so GSP/FECS sees the newly mapped GR context buffer PTEs.
-        flush_tlb_gb202(bar0);
-
         // No explicit context share. Legacy groups select the full
         // candidate set even when compute is created first (621.01
         // 0x1405b39e5). PM is absent. Initialize shared pages once.
@@ -849,11 +789,25 @@ impl HwExecManager {
         packet.add(2, patch_dma.as_ref().map(init), None)?;
         let globals = &self.gr_global;
         let pending = packet.initialize_globals(globals.initialized, |i| globals.backing(i))?;
+        let main_va = KMD_CH_GR_VA_BASE + ch_idx as u64 * KMD_CH_GR_STRIDE;
+        let main = Span::dma(main_va, &main_dma)?;
+        let va = &mut self.vaspaces[va_idx];
+        let patch_va = if let Some(dma) = &patch_dma {
+            let start = main_va + patch_off;
+            unsafe { va.map_private(&[main, Span::dma(start, dma)?])? };
+            start
+        } else {
+            unsafe { va.map_private(&[main])? };
+            0
+        };
+        // No fallible return after publishing MAIN or PATCH. The caller
+        // retains both even when the promotion control fails.
+        flush_tlb_gb202(bar0);
         let ok = Self::send_promotion(gsp, bar0, packet, chan_h, 0).is_some();
         if ok {
             self.gr_global.initialized = pending;
         }
-        Some((main_dma, patch_dma, main_va, patch_va.unwrap_or(0), ok))
+        Some((main_dma, patch_dma, main_va, patch_va, ok))
     }
 
     // 621.01 0x1405b3d83..0x1405b3db3 tests the control result before
@@ -954,34 +908,6 @@ impl HwExecManager {
         }
         packet.bind_globals(self.gr_global.initialized, mappings)?;
         Self::send_promotion(gsp, bar0, packet, channel, 2)
-    }
-
-    /// Keep logical slots independent of VA position. The GR auxiliary
-    /// window is private to one address space. Include in-progress
-    /// siblings of the channel currently being built. Caller holds gsp_lock.
-    #[inline(never)]
-    fn auxiliary_va(&self, va_idx: usize, building: usize) -> Option<u64> {
-        let mut busy = [0u64; AUX_VA_COUNT / 64];
-        for (i, ch) in self.channels.iter().enumerate() {
-            if i != building && (!ch.in_use || ch.vaspace_idx != va_idx) {
-                continue;
-            }
-            for sib in &ch.siblings {
-                if sib.chan_handle == 0 {
-                    continue;
-                }
-                let n =
-                    ((sib.gpfifo_va.checked_sub(KMD_SIB_VA_BASE)?) / KMD_SIB_SLOT_STRIDE) as usize;
-                *busy.get_mut(n / 64)? |= 1u64 << (n % 64);
-            }
-        }
-        for (i, b) in busy.into_iter().enumerate() {
-            if b != u64::MAX {
-                let n = (64 * i) as u64 + u64::from(b.trailing_ones());
-                return Some(KMD_SIB_VA_BASE + n * KMD_SIB_SLOT_STRIDE);
-            }
-        }
-        None
     }
 
     /// Resolve both runqueues once per live adapter under the GSP lock.
@@ -1106,19 +1032,24 @@ impl HwExecManager {
             ) else {
                 break;
             };
-            let Some(base_va) = self.auxiliary_va(va_idx, ch_idx) else {
+            let Some((slot, base_va)) = self.vaspaces[va_idx].next_auxiliary() else {
                 break;
             };
             let gp_va = base_va;
             let fpb_va = base_va + 0x8000;
             let sem_va = base_va + 0x1_8000;
-            if unsafe { self.map_gr_va_at(va_idx, gp_va, gp.phys_addr(), SIB_GPFIFO_RING_BYTES) }
-                .is_none()
-                || unsafe { self.map_gr_va_at(va_idx, fpb_va, fpb.phys_addr(), 0x1_0000) }.is_none()
-                || unsafe { self.map_gr_va_at(va_idx, sem_va, sem.phys_addr(), 0x1000) }.is_none()
-            {
+            let (Some(a), Some(b), Some(c)) = (
+                Span::dma(gp_va, &gp),
+                Span::dma(fpb_va, &fpb),
+                Span::dma(sem_va, &sem),
+            ) else {
+                break;
+            };
+            let va = &mut self.vaspaces[va_idx];
+            if unsafe { va.map_private(&[a, b, c]) }.is_none() {
                 break;
             }
+            va.auxiliary[slot / 64] |= 1u64 << (slot % 64);
             let chan_h = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x178]);
             self.rpc_buf[0x08..0x10].copy_from_slice(&gp_va.to_le_bytes());
@@ -1149,6 +1080,11 @@ impl HwExecManager {
                 CLASS_BLACKWELL_CHANNEL_GPFIFO_B,
                 &mut self.rpc_buf[..0x178],
             );
+            // Rejection still leaves the private aliases published.
+            let sib = &mut self.channels[ch_idx].siblings[s];
+            sib.gpfifo_dma = Some(gp);
+            sib.fence_pb_dma = Some(fpb);
+            sib.sem_dma = Some(sem);
             if matches!(r_ch, AllocReceipt::Absent(_)) {
                 break;
             }
@@ -1168,11 +1104,9 @@ impl HwExecManager {
             sib.instance_dma = Some(inst);
             sib.userd_dma = Some(userd);
             sib.mthdbuf_dma = Some(mthd);
-            sib.gpfifo_dma = Some(gp);
-            let mut fpb = fpb;
-            unsafe { ptr::write_volatile(fpb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
-            sib.fence_pb_dma = Some(fpb);
-            sib.sem_dma = Some(sem);
+            if let Some(fpb) = &mut sib.fence_pb_dma {
+                unsafe { ptr::write_volatile(fpb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
+            }
             if r_ch != AllocReceipt::Accepted {
                 break;
             }
@@ -1556,6 +1490,11 @@ impl HwExecManager {
         for pt in &mut va.kmd_gr_pts {
             pt.take();
         }
+        // The released directory no longer contains any private leaves.
+        for slot in &mut va.private {
+            slot.take();
+        }
+        va.auxiliary.fill(0);
         va.paging_backing.retire();
         va.paging = primary::Source::Absent;
         va.global_gr_vas = [0; GR_GLOBAL_COUNT];
@@ -1727,6 +1666,7 @@ impl HwExecManager {
         };
         let ch_idx = (0..MAX_HW_CHANNELS).find(|&i| {
             !self.channels[i].in_use
+                && va.private[i].is_none()
                 && !self
                     .vaspaces
                     .iter()
@@ -1759,11 +1699,16 @@ impl HwExecManager {
             let pb = unsafe { DmaAllocation::alloc_coherent(0x1_f000, DEFAULT_DMA_MAX_PHYS)? };
             let sem = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
             let sem_va = ch_va_base + 0x1_f000;
+            let reservation = private::Reservation::new()?;
+            let va = &mut self.vaspaces[va_idx];
             unsafe {
-                self.map_gr_va_at(va_idx, gpfifo_va, gp.phys_addr(), gp.size())?;
-                self.map_gr_va_at(va_idx, ch_va_base, pb.phys_addr(), pb.size())?;
-                self.map_gr_va_at(va_idx, sem_va, sem.phys_addr(), sem.size())?;
+                va.map_private(&[
+                    Span::dma(gpfifo_va, &gp)?,
+                    Span::dma(ch_va_base, &pb)?,
+                    Span::dma(sem_va, &sem)?,
+                ])?;
             }
+            va.private[ch_idx] = Some(reservation);
             (
                 Some(gp),
                 Some(pb),
@@ -1823,7 +1768,7 @@ impl HwExecManager {
         );
         let ch = &mut self.channels[ch_idx];
         if matches!(res_tsg, AllocReceipt::Absent(_)) {
-            ch.retire_storage();
+            ch.retire_storage(self.vaspaces[va_idx].private[ch_idx].as_mut());
             return None;
         }
         ch.tsg_handle = tsg_h;
@@ -1869,7 +1814,7 @@ impl HwExecManager {
         );
         let ch = &mut self.channels[ch_idx];
         if matches!(res_ch, AllocReceipt::Absent(_)) {
-            ch.rollback_start(gsp, bar0);
+            ch.rollback_start(gsp, bar0, self.vaspaces[va_idx].private[ch_idx].as_mut());
             return None;
         }
         ch.chan_handle = chan_h;
@@ -1963,7 +1908,7 @@ impl HwExecManager {
                     ch.owner = release::Owner::Unresolved;
                 } else if self.vaspaces[va_idx].paging.rollback(chan_h, &mut objects) {
                     ch.software_handle = 0;
-                    ch.rollback_start(gsp, bar0);
+                    ch.rollback_start(gsp, bar0, self.vaspaces[va_idx].private[ch_idx].as_mut());
                 }
                 return None;
             }
@@ -2521,7 +2466,7 @@ impl HwExecManager {
                 if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0) {
                     return;
                 }
-                self.channels[i].retire_storage();
+                self.channels[i].retire_storage(va.private[i].as_mut());
                 self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
                 break;
             }

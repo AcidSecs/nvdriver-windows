@@ -792,6 +792,22 @@ fn check_provider(mdl: bool, closed: bool) {
     }
 }
 
+// Match get_or_create_vaspace: both halves of every unused dual PDE
+// carry the Ver3 invalid sentinel. A zero-filled directory is different.
+fn private_pd0() -> DmaAllocation {
+    let mut pd = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    for entry in unsafe { pd.as_bytes_mut() }.as_chunks_mut::<8>().0 {
+        entry.copy_from_slice(&0x10u64.to_le_bytes());
+    }
+    pd
+}
+
+fn set_parent(hw: &mut crate::hw_exec::HwExecManager, slot: usize, words: [u64; 2]) {
+    let pd = hw.vaspaces[0].kmd_pd0_dma.as_mut().unwrap();
+    let dst = &mut unsafe { pd.as_bytes_mut() }[slot * 16..][..16];
+    dst.copy_from_slice(words.map(u64::to_le_bytes).as_flattened());
+}
+
 fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
     hw.vaspaces[0]
         .kmd_gr_pts
@@ -970,8 +986,7 @@ fn fail_copy_channel(
     }
     hw.vaspaces[0].in_use = true;
     hw.vaspaces[0].record_directory(123, 234, 345);
-    hw.vaspaces[0].kmd_pd0_dma =
-        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    hw.vaspaces[0].kmd_pd0_dma = Some(private_pd0());
     assert!(hw.vaspaces[0].kmd_pd0_dma.is_some());
     let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
     let mut children = ServiceChildren {
@@ -983,6 +998,18 @@ fn fail_copy_channel(
         let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(false, false);
         install_surface(hw, s, &mut children, &mut table, false, kind);
         if failed == 0 {
+            for pair in [[0x10, 0x55501c], [0x55501c, 0x10]] {
+                set_parent(hw, 192, pair);
+                assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+                assert_eq!(hw.next_rm_handle, first);
+                assert_eq!(queue_pages(hw), 0);
+                let pd = hw.vaspaces[0].kmd_pd0_dma.as_ref().unwrap();
+                let raw = unsafe { pd.as_bytes() };
+                assert_eq!(
+                    &raw[192 * 16..][..16],
+                    pair.map(u64::to_le_bytes).as_flattened()
+                );
+            }
             // Primary slot zero occupies the first 43 entries at
             // FF_F800_0000h. A collision at the very last page must
             // preserve every preceding page and consume no RM handle.
@@ -990,6 +1017,7 @@ fn fail_copy_channel(
                 unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) }.unwrap();
             let last = unsafe { pt.as_mut_ptr().cast::<u64>().add(42) };
             unsafe { last.write_volatile(0x12345001) };
+            set_parent(hw, 192, [0x10, 0x101c]);
             hw.vaspaces[0].kmd_gr_pts[192] = Some(pt);
             assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
             assert_eq!(hw.next_rm_handle, first);
@@ -997,6 +1025,7 @@ fn fail_copy_channel(
             assert_eq!(unsafe { last.read_volatile() }, 0x12345001);
             check_provider(false, false);
             hw.vaspaces[0].kmd_gr_pts[192].take();
+            set_parent(hw, 192, [0x10, 0x10]);
         }
     }
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
@@ -1238,8 +1267,7 @@ fn copy_attempt(
     s.r620_engines = Some(inventory);
     hw.vaspaces[0].in_use = true;
     hw.vaspaces[0].record_directory(123, 234, 345);
-    hw.vaspaces[0].kmd_pd0_dma =
-        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    hw.vaspaces[0].kmd_pd0_dma = Some(private_pd0());
     let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
     let mut owner = ServiceChildren {
         parent: channel,
@@ -1336,9 +1364,16 @@ fn copy_attempt(
         if service {
             check_provider(mdl, false);
         }
-        if service && case == ReleaseCase::Clean {
-            retire_directory(hw, &mut f, mdl);
-        } else if case != ReleaseCase::Clean {
+        if case == ReleaseCase::Clean {
+            if service {
+                retire_directory(hw, &mut f, mdl);
+            } else {
+                // Withdraw the synthetic second user. A retained
+                // directory now owns these mappings independently.
+                hw.channels[1].in_use = false;
+                retire_private_directory(hw, &mut f, 96);
+            }
+        } else {
             let pinned = crate::host::pool_balance();
             let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
             // Previously a failed service release kept the channel in
@@ -1448,17 +1483,36 @@ fn retire_copy(
     if case == WrongClient {
         s.static_info.internal_client += 1;
     }
+    let shared = !service && case == Clean;
+    if shared {
+        hw.channels[1].in_use = true;
+        hw.channels[1].vaspace_idx = 0;
+        hw.channels[1].context_handle = 12;
+        assert_eq!(queue_pages(hw), 96);
+    }
+    let before = crate::host::pool_balance();
     let limit = first + expected.len() as u32;
     crate::host::script_reply_tail(Some(limit));
     unsafe {
         hw.destroy_channel(
             (case != NoSession).then_some(&mut *s),
             &mut f.bar,
-            u64::MAX,
+            if shared { 0 } else { u64::MAX },
             11,
         );
     }
     crate::host::script_reply_tail(None);
+    if shared {
+        // Only instance, USERD, method buffer and error notifier are
+        // unmapped. All 96 private leaves must still have an owner.
+        assert!(hw.vaspaces[0].in_use && hw.channels[1].in_use);
+        assert_eq!(queue_pages(hw), 96);
+        assert_eq!(
+            before - crate::host::pool_balance(),
+            4,
+            "mapped DMA dropped"
+        );
+    }
     let ch = &hw.channels[0];
     assert!(
         !ch.ready && hw.find_channel(11).is_none(),
@@ -1508,26 +1562,30 @@ fn retire_copy(
     }
 }
 
-// The simulated RM owns the directory beyond channel release. A
-// retained directory or a failed release must keep all 43 pages pinned.
-fn retire_directory(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture, mdl: bool) {
+fn retire_private_directory(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture, pages: usize) {
+    let held = crate::host::pool_balance();
+    let check = |hw: &crate::hw_exec::HwExecManager| {
+        assert_eq!(queue_pages(hw), pages);
+        assert_eq!(crate::host::pool_balance(), held);
+    };
+    check(hw);
+    release_directory_replies(hw, f, check);
+    assert!(hw.vaspaces[0].kmd_gr_pts.iter().all(Option::is_none));
+    assert!(crate::host::pool_balance() < held);
+}
+
+fn release_directory_replies(
+    hw: &mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    check: impl Fn(&crate::hw_exec::HwExecManager),
+) {
     use nv_win_core::gpu::gsp_rpc::FreePayload;
     let start = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
-    // A recycled session must never free another client's VA.
-    let session = unsafe { &mut *f.session };
-    for (client, device) in [(987, 234), (123, 987)] {
-        session.static_info.internal_client = client;
-        session.static_info.internal_device = device;
-        hw.reclaim_directory(0, 0, Some(session), &mut f.bar);
-        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), start, "foreign release");
-        check_queue_frames(hw);
-    }
-    session.static_info.internal_client = 123;
-    session.static_info.internal_device = 234;
+    // The retirement mask must protect private and registered mappings alike.
     hw.reclaim_directory(0, 1, Some(unsafe { &mut *f.session }), &mut f.bar);
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), start);
     assert!(hw.take_retired_queue().is_none());
-    check_queue_frames(hw);
+    check(hw);
     for (slot, status) in [(start, 0x56), (start + 1, 0)] {
         let mut body = [0; 64];
         let n = FreePayload {
@@ -1554,12 +1612,33 @@ fn retire_directory(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture, mdl
         crate::host::script_reply_tail(None);
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), slot + 1);
         assert_eq!(hw.vaspaces[0].in_use, status != 0);
-        check_provider(mdl, false);
         if status != 0 {
-            check_queue_frames(hw);
+            check(hw);
             assert!(hw.take_retired_queue().is_none());
         }
     }
+}
+
+// The simulated RM owns the directory beyond channel release. A
+// retained directory or a failed release must keep all 43 pages pinned.
+fn retire_directory(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture, mdl: bool) {
+    let start = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    // A recycled session must never free another client's VA.
+    let session = unsafe { &mut *f.session };
+    for (client, device) in [(987, 234), (123, 987)] {
+        session.static_info.internal_client = client;
+        session.static_info.internal_device = device;
+        hw.reclaim_directory(0, 0, Some(session), &mut f.bar);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), start, "foreign release");
+        check_queue_frames(hw);
+    }
+    session.static_info.internal_client = 123;
+    session.static_info.internal_device = 234;
+    release_directory_replies(hw, f, |hw| {
+        check_queue_frames(hw);
+        check_provider(mdl, false);
+    });
+    check_provider(mdl, false);
     assert_eq!(queue_pages(hw), 0);
     crate::host::set_irql(2);
     let blocked = hw.take_retired_queue();
@@ -1614,10 +1693,10 @@ fn service_requires_both_owned_bindings_then_publishes_once() {
 // so no kick is possible. These are the existing port's physical
 // channels. Logical GP descriptors do not identify group owners.
 fn gr_token_failure(stop: usize, release: Option<usize>) {
-    gr_construction(stop, release, None);
+    gr_construction(stop, release, None, false);
 }
 
-fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>) {
+fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
     use nv_win_core::rmapi::engines::EngineInventory;
@@ -1672,7 +1751,11 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>) 
                 parent,
                 object,
                 class: op,
-                status: 0,
+                status: if refusal && pending == Some(i) {
+                    0x56
+                } else {
+                    0
+                },
                 params_size: 0,
             };
             (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
@@ -1691,7 +1774,11 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>) 
             (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
         };
         let mut rpc = RpcHeader::request(function, len as u32, i as u32, 0);
-        rpc.rpc_result = if pending == Some(i) { 0x56 } else { 0 };
+        rpc.rpc_result = if !refusal && pending == Some(i) {
+            0x56
+        } else {
+            0
+        };
         pack_message_620(
             f.page(i as u32),
             NVDM_TYPE_RM_RPC,
@@ -1719,11 +1806,29 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>) 
     s.r620_engines = Some(inventory);
     hw.vaspaces[0].in_use = true;
     hw.vaspaces[0].record_directory(123, 234, 345);
-    hw.vaspaces[0].kmd_pd0_dma =
-        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    hw.vaspaces[0].kmd_pd0_dma = Some(private_pd0());
     hw.gr_global.queried = true;
-    hw.gr_global.main_size = 4096;
+    // Cross a table boundary with MAIN and leave a 64 KiB alignment
+    // gap before PATCH. Check every word, including that gap.
+    hw.gr_global.main_size = 0x201000;
+    hw.gr_global.patch_size = 4096;
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) };
+    for (table, index) in [(32, 0), (33, 512)] {
+        let pt = hw.vaspaces[0].kmd_gr_pts[table].as_ref().unwrap();
+        for (i, bytes) in unsafe { pt.as_bytes() }
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let expected = match index + i {
+                page @ 0..=512 => 0x169d + page as u64 * 4096,
+                528 => 0x169d,
+                _ => 0,
+            };
+            assert_eq!(u64::from_le_bytes(*bytes), expected);
+        }
+    }
     let sent = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
     let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
     let mut observed = std::vec::Vec::new();
@@ -1766,18 +1871,34 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>) 
             let sib = &ch.siblings[slot];
             assert_eq!(
                 sib.chan_handle,
-                if at >= index { packets[index].1 } else { 0 }
+                if at > index || at == index && !refusal {
+                    packets[index].1
+                } else {
+                    0
+                }
             );
             assert_eq!(
                 sib.compute_handle,
                 if at > index { packets[index + 1].1 } else { 0 }
             );
-            assert_eq!(sib.instance_dma.is_some(), at >= index);
+            assert_eq!(
+                sib.instance_dma.is_some(),
+                at > index || at == index && !refusal
+            );
             assert_eq!(sib.gpfifo_dma.is_some(), at >= index);
             assert!(!sib.ready);
         }
         assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) }.is_none());
-        if packets[at].2 != 0 {
+        if refusal {
+            let members = if at == 10 { 1 } else { 2 };
+            assert_eq!(queue_pages(hw), 96 + 514 + 25 * members);
+            let rejected = &hw.channels[0].siblings[if at == 10 {
+                nv_win_core::wddm_state::GP_PRODUCER
+            } else {
+                2
+            }];
+            assert!(rejected.fence_pb_dma.is_some() && rejected.sem_dma.is_some());
+        } else if packets[at].2 != 0 {
             unsafe { hw.destroy_channel(Some(s), &mut f.bar, 0, 11) };
         }
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), count);
@@ -1821,14 +1942,14 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>) 
 #[test]
 fn incomplete_gr_objects_and_members_keep_their_ancestry() {
     for at in [3, 4, 5, 6, 7, 10, 11, 14, 15] {
-        gr_construction(0, None, Some(at));
+        gr_construction(0, None, Some(at), false);
     }
 }
 
 #[test]
 fn failed_promotion_retains_backing_before_any_rollback() {
     for at in [2, 8, 12, 16] {
-        gr_construction(0, None, Some(at));
+        gr_construction(0, None, Some(at), false);
     }
 }
 
@@ -1836,6 +1957,15 @@ fn failed_promotion_retains_backing_before_any_rollback() {
 fn gr_construction_orders_member_tokens() {
     for stop in 0..4 {
         gr_token_failure(stop, None);
+    }
+}
+
+#[test]
+fn denied_group_member_retains_its_already_mapped_private_buffers() {
+    for at in [10, 14] {
+        let before = crate::host::pool_balance();
+        gr_construction(0, None, Some(at), true);
+        assert_eq!(crate::host::pool_balance(), before);
     }
 }
 
@@ -2021,6 +2151,11 @@ fn gr_release(
         unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
         assert_eq!(crate::host::pool_balance(), before);
+    } else {
+        // Primary loses four unaliased allocations, each member
+        // loses three. Keep both sets of queue pages and MAIN/PATCH.
+        assert_eq!(before - crate::host::pool_balance(), 4 + 2 * 3);
+        retire_private_directory(hw, f, 96 + 514 + 2 * 25);
     }
 }
 
@@ -2059,8 +2194,7 @@ fn lost_directory_reply_does_not_allow_a_duplicate_free() {
     let hw = unsafe { &mut *manager };
     hw.vaspaces[0].in_use = true;
     hw.vaspaces[0].record_directory(123, 234, 345);
-    hw.vaspaces[0].kmd_pd0_dma =
-        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    hw.vaspaces[0].kmd_pd0_dma = Some(private_pd0());
     // The command is published, but there is no reply.
     for _ in 0..2 {
         hw.reclaim_directory(0, 0, Some(s), &mut f.bar);
@@ -2238,4 +2372,181 @@ fn unresolved_directory_allocation_blocks_reuse_and_a_second_request() {
             ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
         }
     }
+}
+
+// The two primary extents live in different 2 MiB leaf tables. A late
+// table fault must not publish even one reference to temporary storage.
+#[test]
+fn private_queue_mapping_is_all_or_nothing() {
+    use crate::hw_exec::HwExecManager;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    let before = crate::host::pool_balance();
+    // Four unaliased allocations, three mapped, the reservation and
+    // both leaf tables. Also reject a collision at the final entry.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        Allocation(usize),
+        Leaf,
+        ForeignParent,
+        WrongParent,
+    }
+    use Fault::*;
+    for fault in (1..=10)
+        .map(Allocation)
+        .chain([Leaf, ForeignParent, WrongParent])
+    {
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        let hw = unsafe { &mut *manager };
+        let va = &mut hw.vaspaces[0];
+        va.in_use = true;
+        va.record_directory(123, 234, 345);
+        va.kmd_pd0_dma = Some(private_pd0());
+        let first = hw.next_rm_handle;
+        if fault == Leaf {
+            // Occupied semaphore, the last page of the last extent.
+            let mut pt =
+                unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+            unsafe {
+                pt.as_mut_ptr()
+                    .cast::<u64>()
+                    .add(31)
+                    .write_volatile(0x777001)
+            };
+            va.kmd_gr_pts[252] = Some(pt);
+            set_parent(hw, 252, [0x10, 0x101c]);
+        } else if matches!(fault, ForeignParent | WrongParent) {
+            // The directory can already refer to another leaf table.
+            // Never replace a descriptor we did not allocate.
+            if fault == WrongParent {
+                va.kmd_gr_pts[252] =
+                    unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+            }
+            set_parent(hw, 252, [0x10, 0x55501c]);
+        } else if let Allocation(n) = fault {
+            crate::host::fail_allocation(n);
+        }
+        let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 0) };
+        crate::host::fail_allocation(0);
+        assert!(result.is_none());
+        assert_eq!(
+            queue_pages(hw),
+            usize::from(fault == Leaf),
+            "fault {fault:?}"
+        );
+        assert_eq!(hw.next_rm_handle, first);
+        assert!(hw.channels.iter().all(|ch| !ch.in_use));
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 0);
+        if matches!(fault, ForeignParent | WrongParent) {
+            let pd = hw.vaspaces[0].kmd_pd0_dma.as_ref().unwrap();
+            assert_eq!(
+                unsafe { pd.as_ptr().cast::<u64>().add(2 * 252 + 1).read_volatile() },
+                0x55501c
+            );
+        }
+        if fault == Leaf {
+            let leaf = hw.vaspaces[0].kmd_gr_pts[252].as_ref().unwrap();
+            assert_eq!(
+                unsafe { leaf.as_ptr().cast::<u64>().add(31).read_volatile() },
+                0x777001
+            );
+        }
+        unsafe {
+            core::ptr::drop_in_place(manager);
+            ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+        }
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+#[test]
+fn shared_directory_keeps_private_queue_backing_through_release() {
+    let before = crate::host::pool_balance();
+    copy_attempt(0x56, 0, false, 0, false, Some(ReleaseCase::Clean), false);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+// A confirmed refusal can recycle the RM slot immediately. Its private
+// translations and backing still belong to the original directory.
+#[test]
+fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RM_ALLOC_HEADER_BYTES};
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    let before = crate::host::pool_balance();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let empty = crate::host::pool_balance();
+    for (vi, slot) in [(0, 0), (0, 1), (1, 0), (0, 2), (0, 0)] {
+        let va = &mut hw.vaspaces[vi];
+        if !va.in_use {
+            va.in_use = true;
+            va.record_directory(123, 234, 345 + vi as u32);
+            va.kmd_pd0_dma = Some(private_pd0());
+        }
+        let seq = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+        let mut body = [0; RM_ALLOC_HEADER_BYTES];
+        RmAllocHeader {
+            client: 123,
+            parent: 234,
+            object: hw.next_rm_handle,
+            class: 0xa06c,
+            status: 0x56,
+            params_size: 0,
+        }
+        .encode(&[], &mut body)
+        .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, seq + 1);
+        let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, vi, 0) };
+        assert!(result.is_none());
+        assert!(hw.channels.iter().all(|ch| !ch.in_use));
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), seq + 1);
+        let va = &hw.vaspaces[vi];
+        for (table, width) in [(192, 64), (252, 32)] {
+            let pt = va.kmd_gr_pts[table].as_ref().unwrap();
+            for (i, word) in unsafe { pt.as_bytes() }
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                // Each mock DMA begins at 1000h. The final tracking
+                // page is a separate allocation after 31 PB pages.
+                let expected = if i >= (slot + 1) * width {
+                    0
+                } else if width == 32 && i % width == 31 {
+                    0x168d
+                } else {
+                    0x168d + (i % width) as u64 * 4096
+                };
+                assert_eq!(u64::from_le_bytes(*word), expected);
+            }
+        }
+        if slot == 2 {
+            retire_private_directory(hw, &mut f, 3 * 96);
+            assert!(hw.vaspaces[1].in_use);
+            assert!(hw.vaspaces[1].kmd_gr_pts[192].is_some());
+            // The untouched second directory owns PD0, two tables,
+            // three mapped allocations and one reservation.
+            assert_eq!(crate::host::pool_balance(), empty + 7);
+        }
+    }
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    assert_eq!(crate::host::pool_balance(), before);
 }

@@ -99,7 +99,12 @@ impl HwChannel {
     /// An unstarted group may be unwound only after the candidate
     /// child is known absent. Retain each parent until its FREE succeeds.
     #[inline(never)]
-    pub(super) fn rollback_start(&mut self, gsp: &mut GspRuntimeSession, bar: &mut MappedBar0) {
+    pub(super) fn rollback_start(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar: &mut MappedBar0,
+        storage: Option<&mut super::private::Reservation>,
+    ) {
         self.owner = Owner::Unresolved;
         let device = gsp.static_info.internal_device;
         let mut session = Session {
@@ -110,13 +115,18 @@ impl HwChannel {
         if session.free(self.tsg_handle, &mut self.chan_handle)
             && session.free(device, &mut self.tsg_handle)
         {
-            self.retire_storage();
+            self.retire_storage(storage);
         }
     }
 
     #[inline(never)]
-    pub(super) fn retire_storage(&mut self) {
+    pub(super) fn retire_storage(&mut self, storage: Option<&mut super::private::Reservation>) {
         use super::Ordering;
+        // Registered queues already belong to the VA. Private channels
+        // transfer their mapped storage to the preallocated reservation.
+        if let Some(storage) = storage {
+            storage.retain(self);
+        }
         self.owner = Owner::Empty;
         self.work_submit_token = 0;
         self.cid = 0;
@@ -126,11 +136,6 @@ impl HwChannel {
         self.userd_dma.take();
         self.mthdbuf_dma.take();
         self.err_notif_dma.take();
-        self.gpfifo_dma.take();
-        self.fence_pb_dma.take();
-        self.sem_dma.take();
-        self.main_ctx_dma.take();
-        self.patch_ctx_dma.take();
         self.num_siblings = 0;
         for sib in &mut self.siblings {
             sib.ready = false;
@@ -147,9 +152,6 @@ impl HwChannel {
             sib.instance_dma.take();
             sib.userd_dma.take();
             sib.mthdbuf_dma.take();
-            sib.gpfifo_dma.take();
-            sib.fence_pb_dma.take();
-            sib.sem_dma.take();
         }
         self.in_use = false;
         self.ready = false;

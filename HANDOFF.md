@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 12:19 UTC • private DMA lifetime in shared directories
+
+Parent 0735504f1d44e835b69ef9c374e458a85881b34d. Windows resume593c passed 6/6 with 253 miniport tests, 239 core tests, 11 comparator tests, maximum stack frame 952 bytes and zero SIMD. Host tests passed. Only offline work. No device load or scheduler change.
+
+Private mappings now validate both parent words and every destination in a group before publishing any leaf. Previously the second table allocation failure left 64 entries referring to released memory. After a confirmed channel release the directory now holds the mapped pages through its own lifetime, including auxiliary members and MAIN/PATCH. Registered queue ownership remains with its original provider.
+
+The next task is to prove the actual per-range withdrawal and completion providers on 621.01. Trace the selected +80, +420 and +F8 paths described in parity.md §8, including the caller suppression bit and cache conditions. The current conservative reservation can exhaust a long-lived directory after 64 primary mappings or 512 auxiliary mappings. Exercise churn with a live peer before any custom activation. The physical STOP result, registered service startup and the earlier hot-install incident remain open.
+
+---
+
 ## 2026-12-18 12:09 UTC • delegated construction and 592a results
 
 Parent 6755e7c9c5e58f5ba15737e6cb5e80bbb502378b. Recovered the five pending source and test files from the host. Windows resume591 passed 6/6, 239 core, 11 comparator, 248 miniport, stack 952 bytes. Failed allocation receipts retain the affected RM hierarchy. No new device run. The earlier 592a observation matched 11 strict groups across both workloads, 1,127 GP slots and 308 PB words. Provisional groups excluded. See parity.md §8 for the distinction between local C572 and delegated control.
