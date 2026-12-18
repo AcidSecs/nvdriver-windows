@@ -6092,7 +6092,7 @@ unsafe fn dxgk_ddi_escape_inner(
                     }
                     let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
                     let rm_st = {
-                        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                        // PASSIVE_LEVEL only: never wait for `gsp_lock` while holding `state_lock`.
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
                         let gsp_ok = if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
@@ -6206,7 +6206,7 @@ unsafe fn dxgk_ddi_escape_inner(
                         }
                     }
                     let res = {
-                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                        // PASSIVE_LEVEL only: never wait for `gsp_lock` while holding `state_lock`.
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
                         if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
