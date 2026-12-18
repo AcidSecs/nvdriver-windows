@@ -6,6 +6,7 @@
 
 pub mod allocation;
 pub mod context;
+pub mod directory;
 pub mod publication;
 
 use crate::channels::{GpEntry, HostFormat};
@@ -1169,6 +1170,7 @@ pub struct WddmContextEntry {
     // Copied under the adapter state lock. Paging must never borrow the
     // live hardware manager or create DMA objects while updating a root.
     root_pa: u64,
+    directory: Option<directory::Binding>,
     private_pde: u64,
     gp: GpContext,
     gp_owner: u32,
@@ -1199,6 +1201,7 @@ impl WddmContextEntry {
                 parent: 0,
             },
             root_pa: 0,
+            directory: None,
             private_pde: 0,
             gp_owner: 0,
             gp_valid: false,
@@ -1430,6 +1433,7 @@ impl WddmState {
             system: false,
             gp: GpContext::default(),
             root_pa: 0,
+            directory: None,
             private_pde: 0,
             gp_owner: 0,
             gp_valid: false,
@@ -1686,6 +1690,9 @@ impl WddmState {
                 .set_root_page_table(pa, Aperture::SystemCoherent)
                 .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         }
+        if self.contexts[i].root_pa != pa {
+            self.contexts[i].directory = None;
+        }
         self.contexts[i].root_pa = pa;
         self.contexts[i].private_pde = pde;
         Ok(())
@@ -1705,6 +1712,7 @@ impl WddmState {
             .find(|c| c.in_use && c.handle == context)
         {
             c.root_pa = 0;
+            c.directory = None;
             c.private_pde = 0;
         }
     }

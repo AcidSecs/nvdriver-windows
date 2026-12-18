@@ -46,6 +46,12 @@ pub(super) fn span_end(descriptor: u64, base: u64) -> Option<u64> {
 /// Only trusted builders in this module can describe non-executable
 /// leading data. The external contiguous-table decoder stays strict.
 pub(super) trait Operation {
+    /// External PDB slots referenced by this command. Only an installed
+    /// directory selected for the target process can supply a dependency.
+    fn directories(&self) -> u64 {
+        0
+    }
+
     fn signal(&self) -> bool {
         false
     }

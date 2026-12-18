@@ -8,6 +8,7 @@ fn command(ticket: u32, fence: u32, candidate: u32) -> SubmissionRecord {
     let mut r = SubmissionRecord::new(ticket, fence, 18, true);
     r.private_kind = 0;
     r.paging = Some(Snapshot {
+        directories: 0,
         sequence: candidate,
         callback: true,
     });
@@ -133,12 +134,14 @@ fn callback_and_store_have_separate_gates() {
     assert_eq!(events, [Event::Adapter, Event::Ready]);
     assert_eq!(p.completed[0], 0);
     r.paging = Some(Snapshot {
+        directories: 0,
         sequence: 45,
         callback: false,
     });
     p.apply(Phase::Cleaned, 7, &r, |_| panic!());
     assert_eq!(p.completed[7], 45);
     r.paging = Some(Snapshot {
+        directories: 0,
         sequence: 99,
         callback: true,
     });
@@ -150,4 +153,30 @@ fn callback_and_store_have_separate_gates() {
     p.apply(Phase::Cleaned, 8, &r, |_| panic!());
     r.paging = None;
     p.apply(Phase::Cleaned, 7, &r, |_| panic!());
+}
+
+#[test]
+fn directory_slots_survive_observation_and_processed_publication_until_cleanup() {
+    use nv_win_core::scheduler::{SubmissionRecord, Tracking};
+    let mut lane = Tracking::new();
+    let mask = (1 << 2) | (1 << 63);
+    let mut record = SubmissionRecord::new(1, 49, 4, true);
+    record.private_kind = 0;
+    record.paging = Some(Snapshot {
+        sequence: 8,
+        callback: true,
+        directories: mask,
+    });
+    let ticket = lane.accept(record).unwrap();
+    assert_eq!(lane.directories(), mask);
+    assert!(lane.begin_issue(ticket, 4, 1));
+    assert!(lane.end_issue(ticket, false));
+    assert_eq!(lane.directories(), mask);
+    lane.observe(|_| false);
+    assert!(!lane.ready());
+    lane.observe(|_| true);
+    assert_eq!(lane.process_ready(1, || None, |_, _, _| {}), Some(49));
+    assert_eq!(lane.directories(), mask);
+    lane.cleanup(1, |_, _| {});
+    assert_eq!(lane.directories(), 0);
 }

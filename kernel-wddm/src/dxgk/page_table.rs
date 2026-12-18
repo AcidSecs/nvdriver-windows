@@ -218,3 +218,51 @@ pub(super) unsafe fn apply(
     arg.multipass_offset = result.progress;
     Ok(())
 }
+
+/// DXGK_OPERATION_FLUSH_TLB, 621.01 141995cc0. Emit in order between
+/// the updates and first consumer. The Windows root is the logical PD2
+/// on the external path and cannot be encoded directly in MEM_OP_C.
+#[inline(never)]
+pub(super) unsafe fn flush(
+    ctx: &mut WddmAdapterContext,
+    arg: &mut DxgkArgBuildPagingBuffer,
+) -> Result<(), NtStatusRaw> {
+    let request = unsafe {
+        arg.payload
+            .as_ptr()
+            .cast::<DxgkBuildPagingFlushTlb>()
+            .read()
+    };
+    // native_preemption_for_model derives these fields from the probed
+    // GB202 boot identity. Other capability combinations need their own
+    // verified producer. Never turn a missing channel into a BAR0 flush.
+    if !ctx.preemption_caps.architecture_1b0 || !ctx.preemption_caps.wide_signal {
+        return Err(NtStatus::NOT_SUPPORTED.raw());
+    }
+    let Some(system) = (unsafe { arg.h_system_context.cast::<WddmContextWrapper>().as_ref() })
+    else {
+        return Err(NtStatus::INVALID_PARAMETER.raw());
+    };
+    let handle = system.handle;
+    if system.policy.class != 0 || system.node_ordinal != nv_win_core::wddm_state::PAGING_NODE {
+        return Err(NtStatus::INVALID_PARAMETER.raw());
+    }
+    unsafe {
+        build_dma_with(ctx, arg, |ctx, id, packet, dma, private| {
+            let _guard = ctx.state_lock.lock_raise_to_dpc();
+            let command = ctx
+                .wddm_state
+                .channel_flush(
+                    handle,
+                    request.h_process as usize,
+                    request.start_virtual_address,
+                    request.end_virtual_address,
+                )
+                .ok_or(paging::Error::Invalid)?;
+            let n = ctx
+                .paging_batches
+                .flush_channel(id, packet, command, dma, private)?;
+            Ok((n, ()))
+        })
+    }
+}

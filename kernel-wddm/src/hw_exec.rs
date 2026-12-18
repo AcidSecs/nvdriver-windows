@@ -32,6 +32,7 @@ use nv_win_core::wddm_state::{
 };
 
 pub const MAX_HW_VASPACES: usize = 64;
+const _: () = assert!(MAX_HW_VASPACES <= u64::BITS as usize);
 pub const MAX_HW_CHANNELS: usize = 64;
 
 /// Private 512 MiB KMD GPU VA window inside 40-bit GPFIFO segment (`PD2[3] -> PD1[511] -> PD0[0..256]`):
@@ -1341,6 +1342,99 @@ impl HwExecManager {
         unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id, None, 0) };
     }
 
+    /// Read the scheduled channel under gsp_lock. Slot identity and
+    /// backing must both match. An 1813 response alone is insufficient.
+    #[inline(never)]
+    pub fn installed_directory(
+        &self,
+        index: usize,
+    ) -> Option<nv_win_core::wddm_state::directory::Installed> {
+        let ch = self.channels.get(index)?;
+        let va = self.vaspaces.get(ch.vaspace_idx)?;
+        if !ch.in_use
+            || !ch.ready
+            || ch.work_submit_token == 0
+            || !va.in_use
+            || !va.pd_bound
+            || va.gsp_vaspace_handle == 0
+            || va.root_ap != Aperture::SystemCoherent
+            || ch.fence_pb_dma.as_ref()?.size() < nv_win_core::wddm_state::GP_HEADER_BYTES
+        {
+            return None;
+        }
+        let instance = ch.instance_dma.as_ref()?;
+        if instance.size() < 0x208 {
+            return None;
+        }
+        // The live, coherent instance is page aligned. Sample both
+        // halves of RAMIN.PAGE_DIR_BASE as a single aligned field.
+        let pdb = unsafe { ptr::read_volatile(instance.as_ptr().add(0x200).cast::<u64>()) };
+        nv_win_core::wddm_state::directory::Installed::coherent(
+            va.root_pd2_pa,
+            ch.vaspace_idx,
+            va.pd4_dma.as_ref()?.phys_addr(),
+            pdb,
+            ch.fence_pb_va,
+        )
+    }
+
+    /// Called under gsp_lock after withdrawing the channel from the
+    /// producer. No new references can appear on a detached VA space.
+    /// The next bind reaps slots that finish asynchronously.
+    #[inline(never)]
+    pub(crate) fn reclaim_directory(
+        &mut self,
+        slot: usize,
+        retained: u64,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+    ) {
+        let Some(va) = self.vaspaces.get_mut(slot) else {
+            return;
+        };
+        if !va.in_use
+            || self
+                .channels
+                .iter()
+                .any(|ch| ch.in_use && ch.vaspace_idx == slot)
+        {
+            return;
+        }
+        // PD2 can be recycled by Windows before an older CE invalidate
+        // retires. Detach this key even if RM is temporarily unavailable.
+        va.root_pd2_pa = 0;
+        if retained & (1u64 << slot) != 0 {
+            return;
+        }
+        if va.gsp_vaspace_handle != 0 {
+            let Some(g) = gsp.filter(|s| s.ready) else {
+                return;
+            };
+            let result = g.forward_rm_free_live(
+                bar0,
+                g.static_info.internal_client,
+                g.static_info.internal_device,
+                va.gsp_vaspace_handle,
+            );
+            if !matches!(result, Ok(NvStatus::OK)) {
+                return;
+            }
+            va.gsp_vaspace_handle = 0;
+        }
+        va.pd_bound = false;
+        va.pd4_dma.take();
+        va.pd3_dma.take();
+        va.kmd_pd1_dma.take();
+        va.kmd_pd0_dma.take();
+        va.kmd_pt_dma.take();
+        for pt in &mut va.kmd_gr_pts {
+            pt.take();
+        }
+        va.global_gr_vas = [0; GR_GLOBAL_COUNT];
+        va.next_gr_va = KMD_GR_VA_BASE;
+        va.in_use = false;
+    }
+
     /// Ensures the `HwVaSpace` has a live GSP-RM `FERMI_VASPACE_A` bound to `PD4 -> PD3 -> root_pd2_pa`.
     #[inline(never)]
     pub unsafe fn bind_vaspace_live(
@@ -1348,48 +1442,14 @@ impl HwExecManager {
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
         root_pd2_pa: u64,
+        retained: u64,
         root_ap: Aperture,
     ) -> Option<usize> {
         if !gsp.ready || root_ap != Aperture::SystemCoherent {
             return None;
         }
-        // Reclaim any unreferenced HwVaSpace slots (e.g. transient DWM contexts) so the table never exhausts.
-        let client_r = gsp.static_info.internal_client;
-        let device_r = gsp.static_info.internal_device;
         for v in 0..MAX_HW_VASPACES {
-            if !self.vaspaces[v].in_use || self.vaspaces[v].root_pd2_pa == root_pd2_pa {
-                continue;
-            }
-            let mut has_ch = false;
-            for c in 0..MAX_HW_CHANNELS {
-                if self.channels[c].in_use && self.channels[c].vaspace_idx == v {
-                    has_ch = true;
-                    break;
-                }
-            }
-            if !has_ch {
-                if self.vaspaces[v].gsp_vaspace_handle != 0 {
-                    let _ = gsp.forward_rm_free_live(
-                        bar0,
-                        client_r,
-                        device_r,
-                        self.vaspaces[v].gsp_vaspace_handle,
-                    );
-                    self.vaspaces[v].gsp_vaspace_handle = 0;
-                }
-                self.vaspaces[v].pd4_dma.take();
-                self.vaspaces[v].pd3_dma.take();
-                self.vaspaces[v].kmd_pd1_dma.take();
-                self.vaspaces[v].kmd_pd0_dma.take();
-                self.vaspaces[v].kmd_pt_dma.take();
-                for pt in &mut self.vaspaces[v].kmd_gr_pts {
-                    pt.take();
-                }
-                self.vaspaces[v].global_gr_vas = [0; GR_GLOBAL_COUNT];
-                self.vaspaces[v].next_gr_va = KMD_GR_VA_BASE;
-                self.vaspaces[v].root_pd2_pa = 0;
-                self.vaspaces[v].in_use = false;
-            }
+            self.reclaim_directory(v, retained, Some(gsp), bar0);
         }
         let idx = unsafe { self.get_or_create_vaspace(root_pd2_pa)? };
         let pde3 = encode_pde_v3(root_pd2_pa, root_ap, true).ok()?;
@@ -2306,6 +2366,7 @@ impl HwExecManager {
         &mut self,
         mut gsp: Option<&mut GspRuntimeSession>,
         bar0: &mut MappedBar0,
+        retained: u64,
         context_handle: u32,
     ) {
         for i in 0..MAX_HW_CHANNELS {
@@ -2501,40 +2562,7 @@ impl HwExecManager {
                 self.channels[i].in_use = false;
                 self.channels[i].ready = false;
                 self.channels[i].context_handle = 0;
-                if va_idx < MAX_HW_VASPACES && self.vaspaces[va_idx].in_use {
-                    let mut still_used = false;
-                    for c in 0..MAX_HW_CHANNELS {
-                        if self.channels[c].in_use && self.channels[c].vaspace_idx == va_idx {
-                            still_used = true;
-                            break;
-                        }
-                    }
-                    if !still_used {
-                        if let Some(g) = gsp.as_deref_mut() {
-                            if g.ready && self.vaspaces[va_idx].gsp_vaspace_handle != 0 {
-                                let _ = g.forward_rm_free_live(
-                                    bar0,
-                                    g.static_info.internal_client,
-                                    g.static_info.internal_device,
-                                    self.vaspaces[va_idx].gsp_vaspace_handle,
-                                );
-                            }
-                        }
-                        self.vaspaces[va_idx].gsp_vaspace_handle = 0;
-                        self.vaspaces[va_idx].pd4_dma.take();
-                        self.vaspaces[va_idx].pd3_dma.take();
-                        self.vaspaces[va_idx].kmd_pd1_dma.take();
-                        self.vaspaces[va_idx].kmd_pd0_dma.take();
-                        self.vaspaces[va_idx].kmd_pt_dma.take();
-                        for pt in &mut self.vaspaces[va_idx].kmd_gr_pts {
-                            pt.take();
-                        }
-                        self.vaspaces[va_idx].global_gr_vas = [0; GR_GLOBAL_COUNT];
-                        self.vaspaces[va_idx].next_gr_va = KMD_GR_VA_BASE;
-                        self.vaspaces[va_idx].root_pd2_pa = 0;
-                        self.vaspaces[va_idx].in_use = false;
-                    }
-                }
+                self.reclaim_directory(va_idx, retained, gsp.as_deref_mut(), bar0);
                 break;
             }
         }
@@ -3083,7 +3111,7 @@ impl HwExecManager {
             for i in 0..MAX_HW_CHANNELS {
                 if mgr.channels[i].in_use {
                     let h = mgr.channels[i].context_handle;
-                    unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, h) };
+                    unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, u64::MAX, h) };
                 }
             }
             for i in 0..MAX_HW_VASPACES {

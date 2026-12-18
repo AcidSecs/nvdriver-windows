@@ -237,6 +237,9 @@ struct Batch {
     device: usize,
     size: u32,
     count: usize,
+    // The build retains a conservative union through partial submission.
+    // Once fully submitted, lifetime transfers entirely to the snapshots.
+    directories: u64,
     submitted: [u64; DESCRIPTORS / 64],
     gp: [u64; DESCRIPTORS],
 }
@@ -269,6 +272,7 @@ impl<const N: usize> Default for Batches<N> {
                 },
                 size: 0,
                 count: 0,
+                directories: 0,
                 submitted: [0; DESCRIPTORS / 64],
                 gp: [0; DESCRIPTORS],
             }; N],
@@ -389,7 +393,9 @@ impl<const N: usize> Batches<N> {
         let batch = &mut self.batches[i];
         if offset == 0 {
             batch.submitted.fill(0);
+            batch.directories = 0;
         }
+        let directories = command.directories();
         let result = packet.write_with(command, id.base, sequence, out, private, enter);
         // begin writes the next candidate before checking room. A short
         // continuation can still be followed by a flush of the prefix.
@@ -412,6 +418,7 @@ impl<const N: usize> Batches<N> {
             return Err(Error::Invalid);
         }
         batch.gp[index] = entry;
+        batch.directories |= directories;
         let count = index + 1;
         batch.id = id;
         batch.cpu_origin = origin;
@@ -470,17 +477,35 @@ impl<const N: usize> Batches<N> {
         if (first..last).any(|i| b.submitted[i / 64] & (1u64 << (i % 64)) != 0) {
             return Err(Error::Invalid);
         }
+        let directories = b.directories;
         out[..n].copy_from_slice(&entries[first..last]);
         for i in first..last {
             b.submitted[i / 64] |= 1u64 << (i % 64);
         }
+        if directories != 0
+            && b.submitted
+                .iter()
+                .map(|v| v.count_ones() as usize)
+                .sum::<usize>()
+                == b.count
+        {
+            b.directories = 0;
+        }
         Ok((
             n,
             completion::Snapshot {
+                directories,
                 sequence: b.sequence,
                 callback: true,
             },
         ))
+    }
+
+    pub fn directories(&self) -> u64 {
+        self.batches
+            .iter()
+            .filter(|b| b.count != 0)
+            .fold(0, |mask, batch| mask | batch.directories)
     }
 
     pub fn discard_context(&mut self, context: usize) {
@@ -989,6 +1014,7 @@ mod tests {
                 Ok((
                     1,
                     completion::Snapshot {
+                        directories: 0,
                         sequence: 2,
                         callback: true
                     }

@@ -6,6 +6,8 @@ use crate::scheduler::SubmissionRecord;
 /// installs 140e50410. Never call through an address in private storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
+    /// Referenced external directories. Never stored in the private DMA block.
+    pub directories: u64,
     pub sequence: u32,
     pub callback: bool,
 }

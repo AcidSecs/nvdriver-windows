@@ -4379,6 +4379,15 @@ unsafe fn install_private_root(
     result.ok()
 }
 
+/// Sample under state_lock while holding gsp_lock. The channel owning
+/// a retiring directory must already have withdrawn its publication.
+#[inline(never)]
+fn retained_directories(batches: &paging::Batches<256>, tracking: &[scheduler::Tracking]) -> u64 {
+    tracking.iter().fold(batches.directories(), |mask, lane| {
+        mask | lane.directories()
+    })
+}
+
 unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSetRootPageTable,
@@ -4420,7 +4429,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // PageTableSegmentId is zero at all four levels on this adapter.
     let binding = if arg.segment_id == 0 && arg.num_entries as usize > crate::hw_exec::KMD_PD2_INDEX
     {
-        unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, ap) }
+        let retained = {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            retained_directories(&ctx.paging_batches, &ctx.tracking)
+        };
+        unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, retained, ap) }
     } else {
         None
     };
@@ -4435,7 +4448,14 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 pde,
             )?
         };
-        unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, idx, members) }
+        let ch = unsafe {
+            hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, idx, members)
+        }?;
+        let installed = hw.installed_directory(ch)?;
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state
+            .publish_installed(ctx_h, installed)
+            .then_some(ch)
     });
     if ready.is_none() {
         // 621.01 0x14188903d..65 marks the context on failed dispatch.
@@ -4922,7 +4942,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
             } else {
                 Some(unsafe { &mut *ctx.gsp_session })
             };
-            {
+            let retained = {
                 let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                 ctx.wddm_state.withdraw_context_root(w.handle);
                 let hw = unsafe { &*ctx.hw_exec };
@@ -4944,8 +4964,11 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                         records.withdraw(w.handle);
                     }
                 }
-            }
-            unsafe { (*ctx.hw_exec).destroy_channel(gsp_opt, &mut ctx.bar0_map, w.handle) };
+                retained_directories(&ctx.paging_batches, &ctx.tracking)
+            };
+            unsafe {
+                (*ctx.hw_exec).destroy_channel(gsp_opt, &mut ctx.bar0_map, retained, w.handle)
+            };
         }
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.paging_batches.discard_context(h_context as usize);
@@ -5212,8 +5235,9 @@ unsafe fn dispatch_paging(
             }
         }
         PagingOperation::FlushTlb => {
-            // DXGK_OPERATION_FLUSH_TLB: synchronous Blackwell GB202 MMU TLB + L2 sysmem flush.
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            if let Err(status) = unsafe { page_table::flush(ctx, arg) } {
+                return status;
+            }
         }
         PagingOperation::FillVirtual => {
             // DXGK_OPERATION_VIRTUAL_FILL, 621.01 0x14199eb30, 0x141999530.

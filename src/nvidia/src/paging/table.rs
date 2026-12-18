@@ -41,6 +41,23 @@ pub struct Flush<'a> {
     pub channel: &'a mut Tracking,
 }
 
+/// Resolved by the WDDM state under the producer lock. Keep the slot
+/// references out of the wire representation.
+pub struct ChannelFlush<'a> {
+    pub(crate) directories: u64,
+    pub(crate) flush: Flush<'a>,
+}
+
+impl Operation for ChannelFlush<'_> {
+    fn directories(&self) -> u64 {
+        self.directories
+    }
+
+    fn emit(self, room: Room, out: &mut [u32]) -> Result<Span, Error> {
+        self.flush.emit(room, out)
+    }
+}
+
 impl Operation for Flush<'_> {
     fn emit(self, _: Room, out: &mut [u32]) -> Result<Span, Error> {
         if out.len() <= 40 {
@@ -290,6 +307,17 @@ impl<T: Source> Operation for Slice<'_, T> {
 }
 
 impl<const N: usize> Batches<N> {
+    pub fn flush_channel(
+        &mut self,
+        id: Identity,
+        packet: &mut Packet,
+        flush: ChannelFlush<'_>,
+        out: &mut [u32],
+        private: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.build(id, packet, Some(flush), out, private, || {})
+    }
+
     pub fn flush(
         &mut self,
         id: Identity,

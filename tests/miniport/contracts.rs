@@ -5447,3 +5447,301 @@ fn unsupported_physical_table_owners_and_ranges_never_publish_a_descriptor() {
         }
     });
 }
+
+// Synthetic external bindings. The paging channel is on a separate
+// device. Its own PDB and tracking header must never become the target.
+fn paging_owners(ctx: &mut WddmAdapterContext, token: usize) -> (WddmContextWrapper, u32) {
+    use nv_win_core::wddm_state::directory::Installed;
+    ctx.access.bind();
+    ctx.preemption_caps.update_architecture(0x1b0, 2);
+    let mut c = context(ctx);
+    let state = &mut ctx.wddm_state;
+    let p = state
+        .prepare_process(ArchFamily::Blackwell2, token, 7, 0)
+        .unwrap();
+    let _ = state.finish_process(p, 7, true);
+    let owner = state.process_owner(token).unwrap();
+    let device = state.create_device_for_process(0, owner).unwrap();
+    let target = state.create_context(device, 0, 1).unwrap();
+    state
+        .publish_context_root(target, 0x20000, 0x30004)
+        .unwrap();
+    let paging_device = state.create_device(0).unwrap();
+    let sys = state.create_context(paging_device, 2, 1).unwrap();
+    state.publish_context_root(sys, 0x40000, 0x50004).unwrap();
+    assert!(state.publish_system_context(sys));
+    assert!(state.publish_installed(
+        sys,
+        Installed::coherent(0x40000, 3, 0x280000, 0x280806, 0x8755400000).unwrap()
+    ));
+    assert!(state.publish_installed(
+        target,
+        Installed::coherent(0x20000, 17, 0x1234567000, 0x1234567806, 0x510000).unwrap()
+    ));
+    c.handle = sys;
+    c.device = paging_device as usize;
+    c.node_ordinal = 2;
+    c.policy.class = 0;
+    (c, target)
+}
+
+#[test]
+fn process_flush_orders_the_table_copy_and_fill_through_virtual_submission() {
+    use nv_win_core::wddm_state::context::Factory;
+    for factory in [Factory::Ordinary, Factory::Virtual] {
+        for physical in [false, true] {
+            with_adapter(move |ctx| {
+                let mut token_object = 0usize;
+                let token = from_mut(&mut token_object) as usize;
+                let (mut c, target) = paging_owners(ctx, token);
+                c.factory = factory;
+                let mut dma = PagingBytes([0x5a5a5a5a; 1024]);
+                let mut private = [0xa5; paging::PRIVATE_SIZE];
+                let mut ap = private_allocation([2; 3]);
+                ap[0x6e] = 1;
+                let h = registered_surface(ctx, &mut ap);
+                let mut pt = [0u64; 512];
+                let source = [DxgkPte {
+                    flags: 65,
+                    page_address: 0x1234,
+                }; 16];
+                let copy = if physical { 192 } else { 0 };
+                let mut offset = 0;
+                for (op, bytes, progress) in [(11, copy, 16), (12, 88, 0), (9, 84, 2)] {
+                    let mut q = build_args(&mut dma, &mut private, &mut c, op);
+                    q.p_dma_buffer = unsafe { dma.0.as_mut_ptr().cast::<u8>().add(offset).cast() };
+                    q.dma_buffer_write_offset = offset as u32;
+                    q.dma_size = 4096 - q.dma_buffer_write_offset;
+                    let capacity = q.dma_size;
+                    if op == 11 {
+                        let u = unsafe {
+                            &mut *q
+                                .payload
+                                .as_mut_ptr()
+                                .cast::<DxgkBuildPagingUpdatePageTable>()
+                        };
+                        u.page_table_address_lo = if physical { 2 } else { pt.as_mut_ptr() as u64 };
+                        u.page_table_address_hi = 0x10000;
+                        u.update_mode = if physical { 2 } else { 0 };
+                        u.h_process = token as Pvoid;
+                        u.num_page_table_entries = 16;
+                        u.first_pte_virtual_address = 0x100400000;
+                        u.p_page_table_entries = source.as_ptr();
+                    } else if op == 12 {
+                        q.payload[1] = 0x20000; // Windows PD2
+                        q.payload[2] = token as u64;
+                        q.payload[3] = 0x100400000;
+                        q.payload[4] = 0x100410000;
+                    } else {
+                        q.payload[0] = h as u64;
+                        q.payload[2] = 4096;
+                        q.payload[4] = 0x100400000;
+                    }
+                    let old = q.p_dma_buffer as usize;
+                    assert_eq!(build_paging_callback(ctx, &mut q), 0);
+                    assert_eq!(q.p_dma_buffer as usize - old, bytes);
+                    assert_eq!(q.multipass_offset, progress);
+                    assert_eq!(
+                        q.dma_size,
+                        capacity
+                            - if factory == Factory::Virtual {
+                                bytes as u32
+                            } else {
+                                0
+                            }
+                    );
+                    offset += bytes;
+                }
+                let start = copy / 4;
+                // 141995CC0, 140E1F120 and 141996E70. Independent
+                // constructor token zero, fourth row, aperture two.
+                assert_eq!(
+                    dma.0[start..start + 22],
+                    [
+                        0x20038090, 0x87, 0x55400060, 0, 0x200180c0, 0xc, 0x20058017, 0x55400060,
+                        0x87, 0, 0, 0, 0x2004800a, 0x400004, 1, 0x34567aa0, 0x48000012, 0x2004800a,
+                        0, 0, 0, 0x80000000
+                    ]
+                );
+                assert_eq!(dma.0[start + 22], 0x20048100);
+                assert_eq!(dma.0[offset / 4], 0x5a5a5a5a);
+                let mask = (1 << 17) | (1 << 3);
+                assert_eq!(ctx.paging_batches.directories(), mask);
+                ctx.wddm_state.withdraw_context_root(target);
+                // No new request can select this target. The existing
+                // one must survive through both partial submissions.
+                assert!(ctx
+                    .wddm_state
+                    .channel_flush(c.handle, token, 0, 0)
+                    .is_none());
+                ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+                assert!(!ctx.hw_exec.is_null());
+                let mut s: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+                s.h_context = from_mut(&mut c).cast();
+                s.dma_buffer_private_data = private.as_mut_ptr().cast();
+                s.flags = 1;
+                s.node_ordinal = 2;
+                s.submission_fence_id = 49;
+                s.dma_buffer_virtual_address = 0x400000;
+                s.dma_buffer_size = copy as u32 + 88;
+                assert_eq!(
+                    unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &s) },
+                    0
+                );
+                assert_eq!(ctx.paging_batches.directories(), mask);
+                let n = usize::from(physical);
+                assert_eq!(ctx.d3d_q[0].pre_n as usize, n + 1);
+                if physical {
+                    assert_eq!(ctx.d3d_q[0].pre_gp[0], 0x400000400080);
+                }
+                assert_eq!(ctx.d3d_q[0].pre_gp[n], 0x580000400000 + copy as u64);
+                s.dma_buffer_virtual_address += u64::from(s.dma_buffer_size);
+                s.dma_buffer_size = 84;
+                s.submission_fence_id = 50;
+                assert_eq!(
+                    unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &s) },
+                    0
+                );
+                assert_eq!(ctx.d3d_q[1].pre_n, 1);
+                assert_eq!(ctx.d3d_q[1].pre_gp[0], 0x540000400058 + copy as u64);
+                assert_eq!(ctx.paging_batches.directories(), 0);
+                assert_eq!(
+                    retained_directories(&ctx.paging_batches, &ctx.tracking),
+                    mask
+                );
+                let lane = gp_lane(2, 0).unwrap();
+                assert_eq!(ctx.tracking[lane].directories(), mask);
+                assert_eq!(ctx.tracking[lane].outstanding(), 2);
+                // No hardware in the fixture. Abandon the unissued queue.
+                ctx.tracking[lane].discard();
+                assert_eq!(retained_directories(&ctx.paging_batches, &ctx.tracking), 0);
+                assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 0);
+                unsafe {
+                    release_allocation_record(ctx, h);
+                    ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG)
+                };
+                ctx.hw_exec = null_mut();
+            });
+        }
+    }
+}
+
+#[test]
+fn flush_only_spends_a_token_after_admission_and_keeps_it_on_rebind() {
+    use nv_win_core::wddm_state::directory::Installed;
+    with_adapter(|ctx| {
+        let mut owner = 0usize;
+        let token = from_mut(&mut owner) as usize;
+        let (mut c, _) = paging_owners(ctx, token);
+        let mut page = PagingBytes([0xcccccccc; 1024]);
+        let mut private = [0xa5; paging::PRIVATE_SIZE];
+        let mut q = build_args(&mut page, &mut private, &mut c, 12);
+        for wrong in [0, token + 1] {
+            q.payload[2] = wrong as u64;
+            assert_eq!(
+                build_paging_callback(ctx, &mut q),
+                NtStatus::INVALID_PARAMETER.raw()
+            );
+            assert!(private.iter().all(|&v| v == 0xa5));
+        }
+        q.payload[2] = token as u64;
+        q.dma_size = 160;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0xc01e0001u32 as i32);
+        assert_eq!(private_word(&private, 0xf0), 0);
+        assert_eq!(ctx.paging_batches.directories(), 0);
+        assert_eq!(page.0[0], 0xcccccccc);
+        q.dma_size = 164;
+        for next in 0..2 {
+            q.p_dma_buffer = page.0.as_mut_ptr().cast();
+            assert_eq!(build_paging_callback(ctx, &mut q), 0);
+            assert_eq!(page.0[3], next);
+            assert_eq!(page.0[9], next);
+            // Both range endpoints zero. This is a process flush.
+            assert_eq!(page.0[13..17], [0, 0, 0x34567aa0, 0x48000012]);
+            assert!(ctx.wddm_state.publish_installed(
+                c.handle,
+                Installed::coherent(0x40000, 3, 0x280000, 0x280806, 0x8755400000).unwrap()
+            ));
+        }
+        assert_ne!(ctx.paging_batches.directories(), 0);
+        ctx.paging_batches
+            .discard_context(q.h_system_context as usize);
+        assert_eq!(ctx.paging_batches.directories(), 0);
+        ctx.wddm_state.release_process(token).unwrap();
+        q.p_dma_buffer = page.0.as_mut_ptr().cast();
+        assert_eq!(
+            build_paging_callback(ctx, &mut q),
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(ctx.paging_batches.directories(), 0);
+    });
+}
+
+#[test]
+fn installed_directory_requires_coherent_readback_and_successful_release() {
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use nv_win_core::mmu::Aperture;
+    use nv_win_core::wddm_state::directory::Installed;
+    let baseline = crate::host::pool_balance();
+    let ptr = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!ptr.is_null());
+    let hw = unsafe { &mut *ptr };
+    let mut bar = MappedBar0::unmapped();
+    let slot = 63;
+    let page = || unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let pd4 = page();
+    let pa = pd4.phys_addr();
+    let pd2 = pa + 0x2000;
+    let tracking = 0x8755400000;
+    let va = &mut hw.vaspaces[slot];
+    va.in_use = true;
+    va.pd_bound = true;
+    va.root_ap = Aperture::SystemCoherent;
+    va.root_pd2_pa = pd2;
+    va.gsp_vaspace_handle = 5;
+    va.pd4_dma = Some(pd4);
+    let channel = &mut hw.channels[0];
+    channel.in_use = true;
+    channel.ready = true;
+    channel.vaspace_idx = slot;
+    channel.work_submit_token = 17;
+    channel.fence_pb_va = tracking;
+    channel.fence_pb_dma = Some(page());
+    channel.instance_dma = Some(page());
+    let ramin = unsafe {
+        channel
+            .instance_dma
+            .as_mut()
+            .unwrap()
+            .as_mut_ptr()
+            .add(0x200)
+            .cast::<u64>()
+    };
+    for wrong in [0, pa, pa | 0x805, pa | 0x807, pd2 | 0x806] {
+        unsafe { core::ptr::write_volatile(ramin, wrong) };
+        assert_eq!(hw.installed_directory(0), None);
+    }
+    unsafe { core::ptr::write_volatile(ramin, pa | 0x806) };
+    let expected = Installed::coherent(pd2, slot, pa, pa | 0x806, tracking).unwrap();
+    assert_eq!(hw.installed_directory(0), Some(expected));
+    hw.channels[0].ready = false;
+    assert_eq!(hw.installed_directory(0), None);
+    hw.reclaim_directory(slot, 0, None, &mut bar);
+    assert_eq!(hw.vaspaces[slot].root_pd2_pa, pd2);
+    hw.channels[0].in_use = false;
+    hw.channels[0].fence_pb_dma.take();
+    hw.channels[0].instance_dma.take();
+    // With no RM service the old key must be detached, but owned storage
+    // cannot be freed until the handle and queued references are gone.
+    hw.reclaim_directory(slot, 0, None, &mut bar);
+    assert_eq!(hw.vaspaces[slot].root_pd2_pa, 0);
+    assert_eq!(hw.vaspaces[slot].gsp_vaspace_handle, 5);
+    assert!(hw.vaspaces[slot].pd4_dma.is_some());
+    hw.vaspaces[slot].gsp_vaspace_handle = 0;
+    hw.reclaim_directory(slot, 1 << slot, None, &mut bar);
+    assert!(hw.vaspaces[slot].in_use && hw.vaspaces[slot].pd4_dma.is_some());
+    hw.reclaim_directory(slot, 0, None, &mut bar);
+    assert!(!hw.vaspaces[slot].in_use && hw.vaspaces[slot].pd4_dma.is_none());
+    unsafe { ExFreePoolWithTag(ptr.cast(), NVWIN_POOL_TAG) };
+    assert_eq!(crate::host::pool_balance(), baseline);
+}

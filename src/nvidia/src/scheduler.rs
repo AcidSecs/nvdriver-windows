@@ -477,6 +477,15 @@ impl Tracking {
         self.state.outstanding = 0;
     }
 
+    /// Include accepted work waiting for dispatch and processed work
+    /// awaiting cleanup. Neither phase alone releases the dependency.
+    pub fn directories(&self) -> u64 {
+        (0..self.outstanding()).fold(0, |mask, off| {
+            let r = &self.records[Self::slot(self.start.wrapping_add(off))];
+            mask | r.paging.map_or(0, |s| s.directories)
+        })
+    }
+
     pub fn unresolved_dma(&self) -> bool {
         (0..self.outstanding()).any(|off| {
             let r = &self.records[Self::slot(self.start.wrapping_add(off))];

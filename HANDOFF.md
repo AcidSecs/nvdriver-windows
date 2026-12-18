@@ -4,6 +4,26 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 03:38 UTC • C09b queued process invalidate, offline
+
+Base b83e45daeceae21b506a8f7526a3235f564838b9. The GB202 miniport now uses the installed external PD4 and its own CE aperture after verifying RAMIN, separately selecting the registered target and system channel. The 88-byte method stays in order through submission. Two independently varied factory comparisons of 1,920 synthetic sequences each matched 621.01, including all short returns and DMA bytes. Separate zero destination negative controls are logged in parity.md. Host and Windows release callbacks 204 each, validation 6/6, largest frame 952 bytes.
+
+Keep 621.01 on the guest. No custom binary loaded. The 2472 timeout remains open. Do not retry that hot switch. Next compare the real miniport's deferred scheduler messages to stock. Resolve descriptor reservations, initial object and semaphore ownership, PDB lifetime before SetRoot and the still missing allocated UpdatePageTable effects. The observed standard NVIDIA-owned local directory and this port's coherent external wrapper have distinct origins. No new capability advertised.
+
+---
+
+## 2026-12-18 02:56:33 UTC • VFIO stock root comparison 568a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean b83e45daeceae21b506a8f7526a3235f564838b9 passed all six validation gates, 201 miniport tests. Count bank 0 creation markers, independently sample owned update and fill kind fields, read 621.01 event bank metadata, replay independently joined DDI paging inputs using type 3 and keep post-build conditional fill comparisons separate, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:52:00 UTC • VFIO stock root comparison 567a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean b83e45daeceae21b506a8f7526a3235f564838b9 passed all six validation gates, 201 miniport tests. Read 621.01 event bank metadata, replay independently joined DDI paging inputs using type 3 and keep post-build conditional fill comparisons separate, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
 ## 2026-12-18 02:50 UTC • Separate source operands from observed methods
 Base 4d5850de70357076a6a9678364c5dc119fa12bfd. Added type 3 request replay to compare_paging and verified its response and mutation tests, 8/8 on both systems. A changed root is now detected when the process root was observed separately. Miniport release tests 201 on each OS and Windows validation 6/6. Next bracket live table, flush and fill inputs and compare emitted methods using the new mode. No custom install. The 2472 timeout and RM/CE integration remain open.
 
