@@ -795,16 +795,17 @@ fn main() {
             )
         };
         let _ = query_adapter_info_raw(a.h_adapter, 31, id_bytes);
-        if ids.vendor_id == 0x10DE && ids.device_id == 0x2B85 {
-            nv_adapter = Some(a.h_adapter);
+        if ids.vendor_id == 0x10DE {
+            nv_adapter = Some((a.h_adapter, ids.device_id));
             break;
         }
     }
 
-    let Some(h_adapter) = nv_adapter else {
-        eprintln!("RTX 5090 not found");
+    let Some((h_adapter, detected_dev_id)) = nv_adapter else {
+        eprintln!("No NVIDIA (0x10DE) WDDM adapter found");
         return;
     };
+    println!("Matched NVIDIA WDDM adapter: h_adapter=0x{h_adapter:x}, device_id=0x{detected_dev_id:04x}");
 
     // Create a WDDM device handle on the RTX 5090 so D3DKMTEscape has a valid hDevice!
     let mut dev = D3dkmtCreateDevice {
@@ -985,8 +986,8 @@ fn main() {
         println!("\n=== [5] UMDRIVERPRIVATE (0xCDF8) live 621.01 field scan ===");
         // Search for known values: 0x0600 (Board ID), 0x2b85 (PCI dev), 62101 (driver ver)
         for (label, needle) in [
-            ("PCI_DEV_2B85", 0x0000_2b85u32),
-            ("PCI_VEN_DEV", 0x2b85_10deu32),
+            ("PCI_DEV_ID", detected_dev_id),
+            ("PCI_VEN_DEV", (detected_dev_id << 16) | 0x10deu32),
             ("BOARD_ID_600", 0x0000_0600u32),
             ("DRV_VER_62101", 62101u32),
             ("ARCH_01B0", 0x0000_01b0u32),
