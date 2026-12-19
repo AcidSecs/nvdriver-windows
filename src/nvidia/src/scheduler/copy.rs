@@ -157,12 +157,8 @@ impl Channel {
             at += words.len();
         };
         let generic = |emit: &mut dyn FnMut(&[u32]), a: u64, s: u32, c: u32| {
-            let (lo, hi) = (a as u32, (a >> 32) as u32);
-            if six {
-                emit(&[0x2005_0017, lo, hi, s, 0, c]);
-            } else {
-                emit(&[0x2004_0004, hi, lo, s, c]);
-            }
+            let (w, n) = super::push::semaphore(six, 0, a, s, c);
+            emit(&w[..n]);
         };
         let seq = dispatch.sequence;
         let acquire = if engine.cap66 { 0x1000 } else { 0x1001 };

@@ -84,15 +84,6 @@ impl Request {
     }
 }
 
-fn acquire(wide: bool, sub: u32, address: u64, value: u32, control: u32) -> ([u32; 6], usize) {
-    let (lo, hi) = (address as u32, (address >> 32) as u32);
-    if wide {
-        ([0x2005_0017 | sub, lo, hi, value, 0, control], 6)
-    } else {
-        ([0x2004_0004 | sub, hi, lo, value, control, 0], 5)
-    }
-}
-
 impl Issue {
     /// 140e30c80 reserves eight DWORDs but advances by five for the
     /// extended release. Only then is the new tracking value consumed.
@@ -132,7 +123,8 @@ impl Issue {
             self.phase = match self.phase {
                 Acquire => {
                     let control = if self.cap66 { 0x1000 } else { 0x1001 };
-                    let (w, n) = acquire(wide, 0, self.targets[0], self.seq, control);
+                    let (w, n) =
+                        super::push::semaphore(wide, 0, self.targets[0], self.seq, control);
                     buffer.append(ring, io, 6, &w[..n])?;
                     Bind
                 }
@@ -163,7 +155,8 @@ impl Issue {
                     Token(i)
                 }
                 Wait(i) => {
-                    let (w, n) = acquire(wide, sub, address, tracking.next, u32::from(!wide));
+                    let (w, n) =
+                        super::push::semaphore(wide, sub, address, tracking.next, u32::from(!wide));
                     buffer.append(ring, io, 6, &w[..n])?;
                     Token(i)
                 }

@@ -6,6 +6,7 @@ pub mod controller;
 pub mod copy;
 pub mod dpc;
 pub mod geometry;
+pub mod indexed;
 pub mod indices;
 pub mod matrix;
 pub mod publication;

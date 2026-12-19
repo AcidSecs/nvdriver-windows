@@ -10,6 +10,23 @@ pub trait Writer: Controller {
     fn write(&mut self, offset: u32, words: &[u32]);
 }
 
+/// 140010EA0. The subchannel is already in header bits 13..15.
+/// The narrow form still reserves six DWORDs before writing five.
+pub(crate) fn semaphore(
+    wide: bool,
+    sub: u32,
+    address: u64,
+    value: u32,
+    control: u32,
+) -> ([u32; 6], usize) {
+    let (lo, hi) = (address as u32, (address >> 32) as u32);
+    if wide {
+        ([0x2005_0017 | sub, lo, hi, value, 0, control], 6)
+    } else {
+        ([0x2004_0004 | sub, hi, lo, value, control, 0], 5)
+    }
+}
+
 pub struct Buffer {
     gpu: u64,
     usable: u32,
@@ -116,10 +133,29 @@ impl Buffer {
     /// per GP slot before a changed PUT. Keep progress if credits run
     /// out between chunks. An empty interval has no side effects.
     pub fn flush(&mut self, ring: &mut Ring, io: &mut impl Controller) -> Result<(), RingError> {
+        self.publish_interval(ring, io, true)
+    }
+
+    /// 140E30130 with its second argument set goes straight to
+    /// 140E2FE60. Only the per-chunk store fences apply here.
+    pub(super) fn publish(
+        &mut self,
+        ring: &mut Ring,
+        io: &mut impl Controller,
+    ) -> Result<(), RingError> {
+        self.publish_interval(ring, io, false)
+    }
+
+    fn publish_interval(
+        &mut self,
+        ring: &mut Ring,
+        io: &mut impl Controller,
+        initial_fence: bool,
+    ) -> Result<(), RingError> {
         if self.pending == self.cursor {
             return Ok(());
         }
-        if !self.flushing {
+        if initial_fence && !self.flushing {
             io.issue(Event::Fence);
             self.flushing = true;
         }

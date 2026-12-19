@@ -877,14 +877,17 @@ impl GpSync {
     /// 0x140e590ef-0x140e59119 and 0x140e593be-0x140e5941b.
     /// The producer sequence is distinct from the WFI completion word.
     pub fn words(self, wait: bool) -> [u32; 6] {
-        [
-            0x2005_0017,
-            self.address as u32,
-            (self.address >> 32) as u32,
-            self.value,
-            0,
-            if wait { 0x1003 } else { 0x1001 },
-        ]
+        self.method(true, true, wait).0
+    }
+
+    pub(crate) fn method(self, wide: bool, cap66: bool, wait: bool) -> ([u32; 6], usize) {
+        let control = match (wait, cap66) {
+            (true, true) => 0x1003,
+            (true, false) => 0x1004,
+            (false, true) => 0x1001,
+            (false, false) => 0x101002,
+        };
+        crate::scheduler::push::semaphore(wide, 0, self.address, self.value, control)
     }
 }
 
