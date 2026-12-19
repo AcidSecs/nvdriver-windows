@@ -57,6 +57,26 @@ pub(super) fn unmap_packet(owner: Handles, dma: u32, handle: u32, gpu: u64) -> [
     b
 }
 
+pub(super) fn cpu_packet(owner: Handles, handle: u32, length: u64) -> [u8; 48] {
+    let mut b = [0; 48];
+    put(&mut b, 0, owner.client);
+    put(&mut b, 4, owner.subdevice);
+    put(&mut b, 8, handle);
+    put64(&mut b, 24, length);
+    put(&mut b, 40, NvStatus::NOT_SUPPORTED.0);
+    b
+}
+
+pub(super) fn cpu_unmap_packet(owner: Handles, handle: u32, cpu: u64) -> [u8; 32] {
+    let mut b = [0; 32];
+    put(&mut b, 0, owner.client);
+    put(&mut b, 4, owner.subdevice);
+    put(&mut b, 8, handle);
+    put64(&mut b, 16, cpu);
+    put(&mut b, 24, NvStatus::NOT_SUPPORTED.0);
+    b
+}
+
 impl Backing {
     /// 1419621E0. Offset zero. A rejected request also clears the seed.
     pub fn map_gpu(
@@ -82,12 +102,7 @@ impl Backing {
         if blocked(p) {
             return None;
         }
-        let mut b = [0; 48];
-        put(&mut b, 0, self.owner.client);
-        put(&mut b, 4, self.owner.subdevice);
-        put(&mut b, 8, self.handle);
-        put64(&mut b, 24, length);
-        put(&mut b, 40, NvStatus::NOT_SUPPORTED.0);
+        let mut b = cpu_packet(self.owner, self.handle, length);
         let status = p.cpu_map(&mut b);
         *cpu = address(&b, 32, status);
         Some(status)
@@ -95,12 +110,7 @@ impl Backing {
 
     /// 1419629F0. Adapter state selects the third argument, never a veto.
     pub fn unmap_cpu(&self, p: &mut impl Maps, cpu: u64) -> NvStatus {
-        let mut b = [0; 32];
-        put(&mut b, 0, self.owner.client);
-        put(&mut b, 4, self.owner.subdevice);
-        put(&mut b, 8, self.handle);
-        put64(&mut b, 16, cpu);
-        put(&mut b, 24, NvStatus::NOT_SUPPORTED.0);
+        let mut b = cpu_unmap_packet(self.owner, self.handle, cpu);
         p.cpu_unmap(&mut b, p.state().0 != 0)
     }
 }

@@ -138,6 +138,18 @@ pub struct Backing {
     extent: u64,
 }
 
+fn heap_request(tag: u32, seed: u32, flags: u32, attributes: u32, bytes: u32) -> Packet {
+    let mut b = [0; 184];
+    put(&mut b, 8, 2);
+    put(&mut b, 0x28, tag);
+    put(&mut b, 0x2c, seed);
+    put(&mut b, 0x34, flags);
+    put(&mut b, 0x38, attributes);
+    put(&mut b, 0x58, bytes);
+    put(&mut b, 0x90, 8);
+    b
+}
+
 impl Resource {
     /// 140E34EE0 with one owner row, argument four true and no auxiliary output.
     #[inline(never)]
@@ -164,14 +176,7 @@ impl Resource {
         if policy.capabilities & (1 << 53) != 0 && policy.global_enabled && policy.adapter_enabled {
             attributes |= 0x4000;
         }
-        let mut b = [0; 184];
-        put(&mut b, 8, 2);
-        put(&mut b, 0x28, tag);
-        put(&mut b, 0x2c, seed);
-        put(&mut b, 0x34, flags);
-        put(&mut b, 0x38, attributes);
-        put(&mut b, 0x58, bytes);
-        put(&mut b, 0x90, 8);
+        let mut b = heap_request(tag, seed, flags, attributes, bytes);
         match send_memory(p, owner, &mut b) {
             None => Err(Failure::Blocked),
             Some(NvStatus::OK) => Ok(Backing {

@@ -5,6 +5,8 @@ use super::{duplicate_packet, free_packet, mapping, transition, Handles, NvStatu
 use crate::scheduler::indices::{update, Operation};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+pub mod backing;
+
 const FIRST: u32 = 0xff00_a000;
 
 #[derive(Debug, Clone, Copy)]
@@ -82,15 +84,12 @@ impl Member<'_> {
     fn clear(&mut self, i: u32) {
         update(self.occupied, Operation::Release(i));
     }
-    fn reserve(&mut self, r: &Registration, p: &mut impl Provider) -> Option<u32> {
+    fn reserve(&mut self, r: &Registration, p: &mut impl Provider) -> Option<(u32, bool)> {
         let i = update(self.occupied, Operation::Reserve)?;
         if self.group(i).is_none() {
             let mut page = None;
             let status = p.call(r, Some(self), Call::Create(&mut page));
-            let Some(page) = page.filter(|b| status == NvStatus::OK && b.cpu != 0) else {
-                if let Some(page) = page {
-                    p.call(r, Some(self), Call::Destroy(page));
-                }
+            let Some(page) = page.filter(|_| status == NvStatus::OK) else {
                 r.error(p, self, 0x17f0000);
                 self.clear(i);
                 return None;
@@ -103,16 +102,19 @@ impl Member<'_> {
         let group = self.group(i)?;
         group.references[(i & 7) as usize].fetch_add(1, Ordering::SeqCst);
         let cpu = group.page.cpu.checked_add(u64::from(i & 7) << 9);
-        if cpu.is_none_or(|cpu| p.call(r, Some(self), Call::Zero { cpu }) != NvStatus::OK) {
-            self.release(r, p, i);
-            return None;
+        if group.page.cpu == 0
+            || cpu.is_none_or(|cpu| p.call(r, Some(self), Call::Zero { cpu }) != NvStatus::OK)
+        {
+            // A failed nested wait leaves the group installed. Publish
+            // the reservation to the caller solely for a later release.
+            return (!self.release(r, p, i)).then_some((i, false));
         }
-        Some(i)
+        Some((i, true))
     }
-    fn release(&mut self, r: &Registration, p: &mut impl Provider, i: u32) {
+    fn release(&mut self, r: &Registration, p: &mut impl Provider, i: u32) -> bool {
         let Some(g) = self.group(i) else {
             p.call(r, Some(self), Call::Diagnostic);
-            return;
+            return true;
         };
         let count = &g.references[(i & 7) as usize];
         if count.load(Ordering::SeqCst) > 3 {
@@ -121,14 +123,17 @@ impl Member<'_> {
         if count.load(Ordering::SeqCst) != 0 {
             count.fetch_sub(1, Ordering::SeqCst);
             if count.load(Ordering::SeqCst) != 0 {
-                return;
+                return true;
             }
         }
         if g.references.iter().all(|x| x.load(Ordering::SeqCst) == 0) {
-            p.call(r, Some(self), Call::Destroy(g.page));
+            if p.call(r, Some(self), Call::Destroy(g.page)) != NvStatus::OK {
+                return false;
+            }
             self.groups[(i / 8) as usize] = None;
         }
         self.clear(i);
+        true
     }
     fn offset(&self, page: Page) -> u32 {
         if self.shared_handle == 0 {
@@ -151,7 +156,7 @@ impl Registration {
         if let Some(i) = self.slot {
             if i >= 512 {
                 p.call(self, Some(m), Call::Diagnostic);
-            } else if p.locked(self, m, |p, m| m.release(self, p, i)).is_none() {
+            } else if p.locked(self, m, |p, m| m.release(self, p, i)) != Some(true) {
                 return false;
             }
             self.slot = None;
@@ -176,9 +181,7 @@ impl Registration {
         let source = if m.shared_handle != 0 {
             m.shared_handle
         } else {
-            0xff08_0010u32
-                .wrapping_add(u32::from(m.ordinal) << 11)
-                .wrapping_add(u32::from(g.page.id))
+            backing::handle(m.ordinal, g.page.id)
         };
         if source > 0xff08_ffff {
             self.error(p, m, 0x2420000);
@@ -245,7 +248,11 @@ impl Registration {
             if self.slot.is_some() {
                 return None;
             }
-            self.slot = p.locked(self, m, |p, m| m.reserve(self, p))?;
+            let (i, ready) = p.locked(self, m, |p, m| m.reserve(self, p))??;
+            self.slot = Some(i);
+            if !ready {
+                return None;
+            }
         }
         let i = self.slot?;
         let offset = self.register(p, m, r, i);
