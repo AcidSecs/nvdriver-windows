@@ -2,6 +2,7 @@
 //! (node, physical engine). The ISR never waits for a DISPATCH_LEVEL lock.
 pub mod bind;
 pub mod capabilities;
+pub mod controller;
 pub mod copy;
 pub mod dpc;
 pub mod geometry;
