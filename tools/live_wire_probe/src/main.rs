@@ -805,7 +805,9 @@ fn main() {
         eprintln!("No NVIDIA (0x10DE) WDDM adapter found");
         return;
     };
-    println!("Matched NVIDIA WDDM adapter: h_adapter=0x{h_adapter:x}, device_id=0x{detected_dev_id:04x}");
+    println!(
+        "Matched NVIDIA WDDM adapter: h_adapter=0x{h_adapter:x}, device_id=0x{detected_dev_id:04x}"
+    );
 
     // Create a WDDM device handle on the RTX 5090 so D3DKMTEscape has a valid hDevice!
     let mut dev = D3dkmtCreateDevice {
