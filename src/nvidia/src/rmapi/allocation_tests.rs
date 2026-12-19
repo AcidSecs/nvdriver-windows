@@ -473,3 +473,67 @@ fn recovery_query_distinguishes_validator_and_lookup_failures() {
         assert_eq!(b[48..], payload);
     }
 }
+
+#[test]
+fn heap_dispatch_rejection_changes_only_status() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    for client in [c, 0] {
+        for (opcode, guard, status) in [
+            (4u32, 0u32, 0x1fu32),
+            (0x1_0002, 0xffff, 0x1f),
+            (0xff, 0x8000, 0x1f),
+            (0x100, 0x1_0000, 0x1f),
+            (5, 0x7fff, 0x56),
+            (2, 0xffff_0001, 0x56),
+            (0x1234, 1, 0x56),
+            (3, 0, 0x1f),
+        ] {
+            let mut b = packet(esc_id::RM_VID_HEAP_CONTROL, 0xe8);
+            let p = &mut b[48..];
+            p.fill(0xac);
+            p[..4].copy_from_slice(&client.to_le_bytes());
+            p[8..12].copy_from_slice(&opcode.to_le_bytes());
+            p[16..20].copy_from_slice(&guard.to_le_bytes());
+            let mut expected = b.clone();
+            expected[20..24].copy_from_slice(&1u32.to_le_bytes());
+            expected[44..48].copy_from_slice(&1u32.to_le_bytes());
+            expected[68..72].copy_from_slice(&status.to_le_bytes());
+            let usage = s.vram_used;
+            assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(0xe8));
+            assert_eq!(s.vram_used, usage);
+            assert_eq!(b, expected, "op={opcode} guard={guard}");
+        }
+    }
+}
+
+#[test]
+fn heap_free_uses_the_supplied_reference_and_restores_the_carrier() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 0x1001, 0x80).unwrap();
+    let child = s.alloc_object(c, d, 0x1002, 0x2080).unwrap();
+    let mut b = packet(esc_id::RM_VID_HEAP_CONTROL, 0xe8);
+    b[48..52].copy_from_slice(&c.to_le_bytes());
+    b[52..56].copy_from_slice(&d.to_le_bytes());
+    b[56..60].copy_from_slice(&3u32.to_le_bytes());
+    b[72..88].fill(0xac);
+    b[92..96].copy_from_slice(&child.to_le_bytes());
+    b[96..100].copy_from_slice(&3u32.to_le_bytes());
+    let mut gl = b.clone();
+    gl[12..16].copy_from_slice(&0x4e56_474cu32.to_le_bytes());
+    assert!(s.dispatch_nvl_escape(None, &mut gl).is_err());
+    assert_eq!(&gl[44..48], &(-10i32).to_le_bytes());
+    assert_eq!(&gl[8..12], &48u32.to_le_bytes());
+    assert_eq!(gl[48..], b[48..]);
+    assert!(s.has_object(c, child));
+    for status in [NvStatus::OK, NvStatus::OBJECT_NOT_FOUND] {
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(0xe8));
+        assert_eq!(&b[8..12], &232u32.to_le_bytes());
+        assert_eq!(&b[44..48], &1u32.to_le_bytes());
+        assert_eq!(&b[68..72], &status.0.to_le_bytes());
+        assert_eq!(&b[72..88], &[0xac; 16]);
+        assert!(!s.has_object(c, child));
+        assert!(s.has_object(c, d));
+    }
+}

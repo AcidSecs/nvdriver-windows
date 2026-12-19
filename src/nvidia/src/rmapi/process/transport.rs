@@ -134,7 +134,11 @@ fn map(
     OK
 }
 
-fn send_memory(p: &mut impl Transport, row: Handles, b: &mut [u8; 184]) -> Option<NvStatus> {
+pub(in crate::rmapi) fn send_memory(
+    p: &mut impl Transport,
+    row: Handles,
+    b: &mut [u8; 184],
+) -> Option<NvStatus> {
     if blocked(p) && !matches!(get(b, 8), 3 | 0x14) {
         return None;
     }
@@ -147,7 +151,7 @@ fn send_memory(p: &mut impl Transport, row: Handles, b: &mut [u8; 184]) -> Optio
 // 140E33920 and 140E352E3. Use one buffer for the entire release
 // sequence. Even a failed row can modify what later rows receive.
 #[inline(never)]
-fn release(
+pub(in crate::rmapi) fn release(
     p: &mut impl Transport,
     rows: impl Iterator<Item = Handles>,
     owner: u32,

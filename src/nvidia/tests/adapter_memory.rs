@@ -1,0 +1,163 @@
+//! 621.01 adapter memory (synthetic RM boundaries, no device I/O).
+use nv_win_abi::NvStatus;
+use nv_win_core::rmapi::memory::{self, Failure, Policy, Resource};
+use nv_win_core::{
+    mmu::activation::{Handles, Request},
+    rmapi::process::transport::{dispatch, Message, Transport},
+};
+
+const OWNER: Handles = Handles {
+    client: 11,
+    device: 21,
+    subdevice: 31,
+};
+
+struct Service {
+    state: (u8, u8),
+    observed: Vec<[u8; 184]>,
+    status: NvStatus,
+}
+impl Transport for Service {
+    fn adapter_state(&self) -> (u8, u8) {
+        self.state
+    }
+    fn synchronized<T>(&mut self, _: impl FnOnce(&mut Self) -> T) -> T {
+        panic!("single adapter")
+    }
+    fn send(&mut self, message: Message<'_>) -> NvStatus {
+        let Message::Memory(b) = message else {
+            panic!("unexpected dispatch")
+        };
+        self.observed.push(*b);
+        b[44..48].copy_from_slice(&12345u32.to_le_bytes());
+        b[88..96].copy_from_slice(&0x20000u64.to_le_bytes());
+        self.status
+    }
+}
+
+fn put(b: &mut [u8], offset: usize, value: u32) {
+    b[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[test]
+fn scheduler_and_pad_share_the_single_adapter_dispatch() {
+    for (pad, owner, handle, flags, bytes) in [
+        (false, 0x4c44_444d, 0xff00_00fa, 0x14004, 65536),
+        (true, 0xff08_000b, 0xff00_00ff, 0x1400c, 8192),
+    ] {
+        let mut b = [0u8; 184];
+        for (off, v) in [
+            (8, 2),
+            (40, owner),
+            (44, handle),
+            (52, flags),
+            (56, 0x800000),
+            (88, bytes),
+            (144, 8),
+        ] {
+            put(&mut b, off, v);
+        }
+        let mut service = Service {
+            state: (0, 0),
+            observed: Vec::new(),
+            status: NvStatus::OK,
+        };
+        let result = dispatch(
+            &mut service,
+            Request::Memory {
+                owners: &[OWNER],
+                packet: &mut b,
+            },
+            |_, _| panic!(),
+        );
+        assert_eq!(result, None);
+        assert!(service.observed.is_empty());
+        let kind = if pad {
+            Resource::Padding
+        } else {
+            Resource::Scheduler {
+                mode: 1,
+                words: 16384,
+            }
+        };
+        let policy = Policy {
+            capabilities: 1 << 17,
+            global_enabled: false,
+            adapter_enabled: false,
+        };
+        let backing = kind.acquire(&mut service, OWNER, policy).unwrap();
+        put(&mut b, 0, OWNER.client);
+        put(&mut b, 4, OWNER.device);
+        assert_eq!(service.observed, [b]);
+        assert_eq!((backing.handle(), backing.extent()), (12345, 0x20000));
+        service.state = (2, 1);
+        service.status = NvStatus::INVALID_ARGUMENT;
+        assert_eq!(
+            kind.acquire(&mut service, OWNER, policy).unwrap_err(),
+            Failure::Blocked
+        );
+        assert_eq!(service.observed.len(), 1);
+        // Releases are still dispatched in a state that bars allocations.
+        assert_eq!(
+            backing.release(&mut service),
+            Some(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut release = [0; 184];
+        for (off, v) in [(0, 11), (4, 21), (8, 3), (40, owner), (44, 12345), (48, 1)] {
+            put(&mut release, off, v);
+        }
+        assert_eq!(service.observed[1], release);
+        service.state = (0, 0);
+        assert_eq!(
+            kind.acquire(&mut service, OWNER, policy).unwrap_err(),
+            Failure::Provider(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(service.observed, [b, release, b]);
+    }
+}
+
+#[test]
+fn allocation_callback_failure_keeps_the_returned_fields_only() {
+    for (flags, attr, class) in [
+        (0x1400c, 0x800000, 0x40),
+        (0x4004, 0x2a000000, 0x3e),
+        (0, 0x4000000, 0x3e),
+        (0xa0002, 0x6000000, 0x50a0),
+    ] {
+        let mut b = core::array::from_fn(|i| i as u8);
+        put(&mut b, 8, 2);
+        put(&mut b, 0x34, flags);
+        put(&mut b, 0x38, attr);
+        let mut expected = b;
+        let mut entered = false;
+        let status = memory::allocate(&mut b, |a| {
+            entered = true;
+            assert_eq!(
+                (a.client, a.device, a.class),
+                (0x03020100, 0x07060504, class)
+            );
+            assert_eq!(*a.handle, if flags & 0x4000 != 0 { 0x2f2e2d2c } else { 0 });
+            assert_eq!(
+                &a.parameters[0x30..0x40],
+                if flags & 0x20000 != 0 {
+                    &expected[0x80..0x90]
+                } else {
+                    &[0u8; 16][..]
+                }
+            );
+            assert_eq!(a.parameters[0x40..0x68], expected[0x58..0x80]);
+            *a.handle = 44;
+            a.parameters.fill(0xad);
+            NvStatus::INVALID_CLIENT
+        });
+        assert!(entered);
+        assert_eq!(status, NvStatus::INVALID_CLIENT);
+        put(&mut expected, 0x2c, 44);
+        put(&mut expected, 0x48, 0x100);
+        expected[0x18..0x28].fill(0);
+        for range in [0x38..0x48, 0x58..0x60, 0x68..0x80, 0x90..0x98] {
+            expected[range].fill(0xad);
+        }
+        assert_eq!(b, expected);
+    }
+}

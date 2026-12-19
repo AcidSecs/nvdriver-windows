@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 00:45:00 UTC · 612 adapter requests and heap status
+
+Base af12cae18988e432066a0198056be0f7d85b3c62. Offline 621.01 operation-2 and memory guard comparisons matched, both negative escape controls now pass. Windows goal612 6/6. Startup still requires the RM placement and mapping provider, separate FF08000B backing and 4C44444D alias for the pad, and quiescence. Next verify external ALLOC_SIZE and INFO. Do not treat the old VRAM usage counter as a physical allocation. 621.01 boot untouched. Retain 2472 restrictions and current game caveats.
+
+---
+
 ## 2026-12-19 00:34:15 UTC · 611 single-member padding
 
 Base a157ba650dc462a2d272a2d6ae1bff185826a583. Default HAGS boot and 621.01 unchanged. Stock 610a/b and 611a/b passed health and owner validation, all 17 gate/clear pairs and all 2,048 padding words matched in each read. REA 768, offline 54-case initialization oracle and through-construction test pass. Fixed shifted-target admission before allocation. Windows goal611 all six passed, 263 miniport tests. No physical provider supplies the paired aliases at boot. Continue from that ownership boundary. Preserve 2472 stop, no live PnP retry or switch. No new games or valid four-game comparison.

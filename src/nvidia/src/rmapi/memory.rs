@@ -1,0 +1,192 @@
+//! 621.01 private RM heap operations. The adapter calls 140E34EE0
+//! directly. Only the separate 140E33650 entry requires a private range.
+use super::process::transport::{release, send_memory, Transport};
+use crate::mmu::activation::Handles;
+use nv_win_abi::NvStatus;
+
+pub type Packet = [u8; 184];
+
+fn word(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+
+fn put(b: &mut [u8], i: usize, v: u32) {
+    b[i..i + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// 14015D530. The signed short precedes even the operation lookup.
+/// No client, object or memory accounting is touched on either failure.
+pub fn operation(b: &Packet) -> Result<u32, NvStatus> {
+    if i16::from_le_bytes([b[16], b[17]]) > 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    match word(b, 8) {
+        op @ (2 | 3 | 5 | 6 | 14 | 15 | 16 | 18 | 19 | 20 | 27) => Ok(op),
+        _ => Err(NvStatus::INVALID_ARGUMENT),
+    }
+}
+
+/// The in/out arguments of the allocation callback at context slot zero.
+/// The provider, not the request encoder, owns resource construction.
+pub struct Allocation<'a> {
+    pub client: u32,
+    pub device: u32,
+    pub handle: &'a mut u32,
+    pub class: u32,
+    pub parameters: &'a mut [u8; 128],
+}
+
+/// 14015C9D0. Invoked only for a selected operation 2. Return the actual
+/// backend status to the dispatcher, which owns the status field at +14.
+#[inline(never)]
+pub fn allocate(b: &mut Packet, provider: impl FnOnce(Allocation<'_>) -> NvStatus) -> NvStatus {
+    let flags = word(b, 0x34);
+    let class = if flags & 0x80000 != 0 {
+        0x50a0
+    } else if word(b, 0x38) & 0x0600_0000 != 0 {
+        0x3e
+    } else {
+        0x40
+    };
+    let mut p = [0; 128];
+    p[0..4].copy_from_slice(&b[0x28..0x2c]);
+    p[4..12].copy_from_slice(&b[0x30..0x38]);
+    p[12..20].copy_from_slice(&b[0x4c..0x54]);
+    p[0x18..0x1c].copy_from_slice(&b[0x38..0x3c]);
+    p[0x1c..0x20].copy_from_slice(&b[0x90..0x94]);
+    p[0x20..0x2c].copy_from_slice(&b[0x3c..0x48]);
+    if flags & 0x20000 != 0 {
+        p[0x30..0x40].copy_from_slice(&b[0x80..0x90]);
+    }
+    p[0x40..0x68].copy_from_slice(&b[0x58..0x80]);
+    p[0x68..0x6c].copy_from_slice(&b[0x94..0x98]);
+    p[0x6c..0x70].copy_from_slice(&b[0x0c..0x10]);
+    p[0x78..0x7c].copy_from_slice(&b[0x98..0x9c]);
+    put(b, 0x48, 0x100);
+    let mut handle = if flags & 0x4000 != 0 {
+        word(b, 0x2c)
+    } else {
+        0
+    };
+    let status = provider(Allocation {
+        client: word(b, 0),
+        device: word(b, 4),
+        handle: &mut handle,
+        class,
+        parameters: &mut p,
+    });
+    // Failure still publishes the returned handle and selected fields.
+    // The input at +60 (parameters +48) does not get copied back.
+    put(b, 0x2c, handle);
+    b[0x58..0x60].copy_from_slice(&p[0x40..0x48]);
+    b[0x68..0x80].copy_from_slice(&p[0x50..0x68]);
+    b[0x38..0x3c].copy_from_slice(&p[0x18..0x1c]);
+    b[0x90..0x94].copy_from_slice(&p[0x1c..0x20]);
+    b[0x3c..0x48].copy_from_slice(&p[0x20..0x2c]);
+    b[0x94..0x98].copy_from_slice(&p[0x68..0x6c]);
+    b[0x18..0x28].fill(0);
+    status
+}
+
+/// 14015CF00. The parent in the request is not passed to the callback.
+pub fn free(b: &Packet, provider: impl FnOnce(u32, u32) -> NvStatus) -> NvStatus {
+    if word(b, 0x30) & 1 == 0 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    provider(word(b, 0), word(b, 0x2c))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Resource {
+    /// 1418C65A2, after layout initialization.
+    Scheduler { mode: u32, words: u32 },
+    /// 1418A82E4, the D021-clear branch with a separate DMA alias.
+    Padding,
+}
+
+/// Allocation policy from the owning adapter, sampled before dispatch.
+#[derive(Clone, Copy)]
+pub struct Policy {
+    pub capabilities: u64,
+    pub global_enabled: bool,
+    pub adapter_enabled: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    Blocked,
+    Provider(NvStatus),
+}
+
+/// The primary handle is published before mapping. Keep the returned
+/// extent separate from the logical length, even on a single adapter.
+#[must_use]
+#[derive(Debug)]
+pub struct Backing {
+    owner: Handles,
+    tag: u32,
+    handle: u32,
+    extent: u64,
+}
+
+impl Resource {
+    /// 140E34EE0 with one owner row, argument four true and no auxiliary output.
+    #[inline(never)]
+    pub fn acquire(
+        self,
+        p: &mut impl Transport,
+        owner: Handles,
+        policy: Policy,
+    ) -> Result<Backing, Failure> {
+        let (tag, seed, flags, mut attributes, bytes) = match self {
+            Self::Scheduler { mode, words } => {
+                let (flags, mut attrs) = match mode {
+                    1 => (0x14004, 0),
+                    0x40 => (0x4004, 0x2a00_0000),
+                    _ => (0x4004, 0x4a00_0000),
+                };
+                if policy.capabilities & (1 << 17) != 0 {
+                    attrs |= 0x80_0000;
+                }
+                (0x4c44_444d, 0xff00_00fa, flags, attrs, words << 2)
+            }
+            Self::Padding => (0xff08_000b, 0xff00_00ff, 0x1400c, 0x80_0000, 0x2000),
+        };
+        if policy.capabilities & (1 << 53) != 0 && policy.global_enabled && policy.adapter_enabled {
+            attributes |= 0x4000;
+        }
+        let mut b = [0; 184];
+        put(&mut b, 8, 2);
+        put(&mut b, 0x28, tag);
+        put(&mut b, 0x2c, seed);
+        put(&mut b, 0x34, flags);
+        put(&mut b, 0x38, attributes);
+        put(&mut b, 0x58, bytes);
+        put(&mut b, 0x90, 8);
+        match send_memory(p, owner, &mut b) {
+            None => Err(Failure::Blocked),
+            Some(NvStatus::OK) => Ok(Backing {
+                owner,
+                tag,
+                handle: word(&b, 0x2c),
+                extent: u64::from_le_bytes(b[0x58..0x60].try_into().unwrap()),
+            }),
+            Some(status) => Err(Failure::Provider(status)),
+        }
+    }
+}
+
+impl Backing {
+    pub fn handle(&self) -> u32 {
+        self.handle
+    }
+    pub fn extent(&self) -> u64 {
+        self.extent
+    }
+
+    /// 140E35910, one member. The caller must withdraw the aliases and
+    /// quiesce DMA first. The separate pad DMA handle has its own release.
+    pub fn release(self, p: &mut impl Transport) -> Option<NvStatus> {
+        release(p, core::iter::once(self.owner), self.tag, self.handle, 3)
+    }
+}

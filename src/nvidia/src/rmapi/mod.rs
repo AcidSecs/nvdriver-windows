@@ -11,6 +11,7 @@ mod classes;
 mod dma;
 pub mod groups;
 mod identity;
+pub mod memory;
 pub use identity::ControlStorage;
 mod packet;
 pub mod process;
@@ -642,13 +643,27 @@ impl RmServer {
         if payload.len() != RmVidHeapControl::SIZE {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        let request: &mut memory::Packet =
+            payload.try_into().map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let function = match memory::operation(request) {
+            Err(status) => {
+                request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
+                return Ok(());
+            }
+            Ok(3) => {
+                let status =
+                    memory::free(request, |client, handle| self.free_object(client, handle));
+                request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
+                return Ok(());
+            }
+            Ok(op) => op,
+        };
         let h_root = u32::from_le_bytes(payload[0x00..0x04].try_into().unwrap());
-        let function = u32::from_le_bytes(payload[0x08..0x0c].try_into().unwrap());
         let status = if !self.has_client(h_root) {
             NvStatus::INVALID_CLIENT
         } else {
             match function {
-                // NVOS32_FUNCTION_INFO (5) / FREE (4) / ALLOC_SIZE (2)
+                // Legacy accounting for ALLOC_SIZE and INFO.
                 2 => {
                     let size = u64::from_le_bytes(payload[0x38..0x40].try_into().unwrap());
                     let align_sz = (size.saturating_add(0xfff)) & !0xfff;
@@ -661,8 +676,11 @@ impl RmServer {
                         NvStatus::INSUFFICIENT_RESOURCES
                     }
                 }
-                4 | 5 => NvStatus::OK,
-                _ => NvStatus::OK,
+                5 => NvStatus::OK,
+                _ => {
+                    payload[0x14..0x18].copy_from_slice(&NvStatus::NOT_SUPPORTED.0.to_le_bytes());
+                    return Ok(());
+                }
             }
         };
         let free = self.vram_total.saturating_sub(self.vram_used);
@@ -1429,7 +1447,14 @@ impl RmServer {
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             }
-            esc_id::RM_VID_HEAP_CONTROL => self.handle_vid_heap_control(payload)?,
+            esc_id::RM_VID_HEAP_CONTROL => {
+                // 1418C3FD7 checks the section before entering RM.
+                if hdr.client_signature == 0x4e56_474c {
+                    packet::reply(buf, -10);
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.handle_vid_heap_control(payload)?;
+            }
             esc_id::RM_I2C_ACCESS => self.handle_i2c_access(payload)?,
             esc_id::RM_MAP_MEMORY => self.handle_map_memory(payload)?,
             esc_id::RM_MAP_MEMORY_DMA => self.handle_map_memory_dma(payload)?,
