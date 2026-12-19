@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 00:09 UTC · Mapping providers and detached directories
+
+Previous main 99af2560d28005a1144b8cee75dcc1cb3ecd149c verified. Both 606 observations matched all nine slots and both flags on stock boot 20261218-131628 with no new alerts. Their automated UTC titles used the December 18 local date after midnight UTC. They were taken on December 19 UTC. 764 distinguishes descriptor references, mapping counts and pooled recycling. Physical reuse remains unproved. No custom driver deployment or game run. Keep the 2472 stop conditions. Next reproduce index reuse while a directory awaits retirement and after incomplete binding, retaining RM cleanup eligibility.
+
+---
+
+## 2026-12-18 00:05:03 UTC · 606b stock mapping providers
+
+Verified main 99af2560d28005a1144b8cee75dcc1cb3ecd149c. Windows gate606 6/6, 259 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. One read-only observation using the existing queue ownership checks for the loaded stock adapter. Require matching timer owner, both cache selectors, known register receiver and two matching readings. Keep only the mapping-provider image offsets, A57/A5F predicates and topology count. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-18 00:04:42 UTC · 606a stock mapping providers
+
+Verified main 99af2560d28005a1144b8cee75dcc1cb3ecd149c. Windows gate606 6/6, 259 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. One read-only observation using the existing queue ownership checks for the loaded stock adapter. Require matching timer owner, both cache selectors, known register receiver and two matching readings. Keep only the mapping-provider image offsets, A57/A5F predicates and topology count. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
 ## 2026-12-19 00:03 UTC · Game evidence and provider audit
 
 Previous main 3e0852dec715555faa1548131ed049c0f8e88570 verified. Recomputed 30 measurements from 84,207 frame intervals for perf/scoreboard.md. Cyberpunk 2471 had 51 intervals over 100 ms, stock zero. Only this pair has a settings-matched historical ratio. The updated table includes both Goose profiles and all three stationary Wobbly Life stock series, with B excluded. Both host and Windows benchmark suites passed 11/11. No new game launch or driver switch. The Windows guest stayed healthy on 621.01 boot 20261218-131628. Keep the 2472 stop conditions.
