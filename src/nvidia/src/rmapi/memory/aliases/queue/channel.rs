@@ -4,6 +4,8 @@ use super::super::userd;
 use super::{free_packet, transition, Access, Directory, NvStatus, Queue, Storage};
 use crate::rmapi::memory::{put, word};
 
+mod cpu;
+
 #[derive(Debug, Default)]
 pub struct Auxiliary {
     pub parent: u32,
@@ -37,6 +39,8 @@ pub struct Channel {
     pub handle: u32,
     pub class_output: u32,
     pub id: u32,
+    userd_cpu: u64,
+    cpu: cpu::Phase,
     started: bool,
     withdrawn: bool,
 }
@@ -77,6 +81,23 @@ pub enum Call<'a> {
         parameters: &'a [u8; 24],
         output: &'a mut u32,
     },
+    CpuMap(&'a mut [u8; 48]),
+    CpuUnmap(&'a mut [u8; 32], bool),
+    /// Synchronous single-client E34740. A mutable result is only
+    /// available during this call. Return the service's final status.
+    Control {
+        packet: &'a mut [u8; 32],
+        context: &'a [u8; 40],
+        parameters: &'a mut [u8],
+    },
+    ControlDiagnostic {
+        status: NvStatus,
+        level: u32,
+    },
+    ControlReport {
+        command: u32,
+        status: NvStatus,
+    },
     Free(&'a mut [u8; 16]),
     Diagnostic,
     ControlFailure(NvStatus),
@@ -104,6 +125,7 @@ pub enum Error {
     Blocked,
     Class(NvStatus),
     Identity,
+    CpuMap(NvStatus),
 }
 
 fn context(object: u64) -> [u8; 40] {
@@ -126,6 +148,8 @@ impl Channel {
             handle: 0,
             class_output: 0,
             id: u32::MAX,
+            userd_cpu: 0,
+            cpu: cpu::Phase::New,
             started: false,
             withdrawn: false,
         }
@@ -341,7 +365,7 @@ impl Channel {
     /// 140E4B535 after channel quiescence, optional CPU withdrawal and
     /// the adapter's synchronized virtual call. Unlinked role 1D only.
     pub fn withdraw(&mut self, p: &mut impl Services, member_index: i32, suppress_missing: bool) {
-        if self.withdrawn {
+        if self.withdrawn || self.cpu == cpu::Phase::Bound {
             return;
         }
         self.withdrawn = true;

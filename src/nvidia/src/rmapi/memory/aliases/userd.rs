@@ -81,6 +81,11 @@ impl Member<'_> {
     fn group(&self, i: u32) -> Option<&Group> {
         self.groups.get((i / 8) as usize)?.as_ref()
     }
+    /// 140E49710. The caller holds an existing reservation in this
+    /// member. This read does not change either reference count.
+    pub fn address(&self, i: u32) -> Option<u64> {
+        self.group(i)?.page.cpu.checked_add(u64::from(i & 7) << 9)
+    }
     fn clear(&mut self, i: u32) {
         update(self.occupied, Operation::Release(i));
     }
@@ -101,7 +106,7 @@ impl Member<'_> {
         }
         let group = self.group(i)?;
         group.references[(i & 7) as usize].fetch_add(1, Ordering::SeqCst);
-        let cpu = group.page.cpu.checked_add(u64::from(i & 7) << 9);
+        let cpu = self.address(i);
         if group.page.cpu == 0
             || cpu.is_none_or(|cpu| p.call(r, Some(self), Call::Zero { cpu }) != NvStatus::OK)
         {

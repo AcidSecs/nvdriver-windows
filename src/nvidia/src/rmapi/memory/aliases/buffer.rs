@@ -590,6 +590,9 @@ mod tests {
         count: usize,
         reject: bool,
         discards: usize,
+        policy_events: u32,
+        unmapped: bool,
+        map_status: u32,
     }
     impl userd::Provider for Port {
         fn state(&self) -> (u8, u8) {
@@ -693,12 +696,125 @@ mod tests {
                     self.count += 1;
                 }
                 physical::Call::ControlFailure(st) => assert_eq!(st, NvStatus(0x51)),
-                physical::Call::Diagnostic => assert!(self.reject),
+                physical::Call::CpuMap(b) => {
+                    assert_eq!(
+                        (word(b, 0), word(b, 4), word(b, 8), word(b, 24), word(b, 44)),
+                        (31, 33, 0xff040000, 0, 0x20000)
+                    );
+                    b[32..40].copy_from_slice(&0x700000u64.to_le_bytes());
+                    return NvStatus(self.map_status);
+                }
+                physical::Call::CpuUnmap(b, active) => {
+                    assert!(!active && !self.unmapped);
+                    assert_eq!(
+                        (word(b, 8), word(b, 16)),
+                        (0xff040000, c.userd_cpu() as u32)
+                    );
+                    self.unmapped = true;
+                    return NvStatus(0x51);
+                }
+                physical::Call::Control {
+                    packet,
+                    context,
+                    parameters,
+                } => {
+                    assert_eq!(self.policy_events, 0);
+                    assert_eq!(
+                        (
+                            word(packet, 0),
+                            word(packet, 4),
+                            word(packet, 8),
+                            word(packet, 24)
+                        ),
+                        (31, 61, 0xa06c0103, 8)
+                    );
+                    assert_eq!((word(context, 0), word(context, 4)), (2, 1));
+                    assert_eq!(parameters, &4000u64.to_le_bytes());
+                    self.policy_events += 1;
+                    return NvStatus::NOT_SUPPORTED;
+                }
+                physical::Call::ControlDiagnostic { level, status } => {
+                    assert_eq!(
+                        (self.policy_events, level, status),
+                        (1, 4, NvStatus::NOT_SUPPORTED)
+                    );
+                    self.policy_events += 1;
+                }
+                physical::Call::ControlReport { command, status } => {
+                    assert_eq!(
+                        (self.policy_events, command, status),
+                        (2, 0xa06c0103, NvStatus::NOT_SUPPORTED)
+                    );
+                    self.policy_events += 1;
+                }
+                physical::Call::Diagnostic => {
+                    if !self.reject {
+                        assert_eq!(self.policy_events, 3);
+                        self.policy_events += 1;
+                    }
+                }
                 _ => panic!(),
             }
             NvStatus::OK
         }
     }
+
+    #[test]
+    fn cpu_policy_rejection_is_diagnostic_and_unmap_precedes_channel_free() {
+        for map_status in [0, 0x51] {
+            let (a, mut d, s) = setup(0);
+            let mut storage = Lab::default();
+            let mut p = Port {
+                map_status,
+                ..Port::default()
+            };
+            let (mut q, ok) = request(s, true).prepare(&mut storage, &a, Route::Private(&mut d));
+            ok.unwrap();
+            let mut indices = Table::empty();
+            q.reserve(&mut indices).unwrap();
+            let mut aux = physical::Auxiliary {
+                parent: 61,
+                notification: 63,
+                ..Default::default()
+            };
+            aux.children[16] = 62;
+            let mut c = physical::Channel::new(q, aux);
+            let cfg = physical::Config {
+                va_space: 71,
+                engine: 13,
+                descriptor: 74,
+                member_mask: true,
+                adapter_client: 11,
+                dma: 51,
+                userd: false,
+                object: 81,
+                kind: 4,
+                version: 0x2500,
+            };
+            assert!(c.bind_cpu(&mut p, None, true, 0).is_err());
+            c.activate(&mut p, None, cfg).unwrap();
+            let result = c.bind_cpu(&mut p, None, true, 0);
+            if map_status == 0 {
+                result.unwrap();
+                assert!(c.cpu_bound());
+                assert_eq!((p.policy_events, c.userd_cpu()), (4, 0x700000));
+                assert!(c.bind_cpu(&mut p, None, true, 0).is_err());
+                c.withdraw(&mut p, 0, false);
+                assert_eq!(p.count, 0);
+            } else {
+                assert_eq!(result, Err(physical::Error::CpuMap(NvStatus(map_status))));
+                assert_eq!((p.policy_events, c.userd_cpu()), (0, 0));
+            }
+            c.withdraw_cpu(&mut p, None, true);
+            c.withdraw_cpu(&mut p, None, true);
+            assert_eq!(p.unmapped, map_status == 0);
+            assert!(!c.cpu_bound());
+            assert_eq!(c.userd_cpu(), 0);
+            c.withdraw(&mut p, 0, false);
+            assert!(c.finish(&mut p, None, &mut storage, Some(&mut d), &mut indices));
+        }
+    }
+
     #[test]
     fn failed_channel_lookup_keeps_handle_until_withdrawal_then_releases_storage() {
         for reject in [false, true] {

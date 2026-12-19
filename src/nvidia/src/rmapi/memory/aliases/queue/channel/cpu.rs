@@ -1,0 +1,149 @@
+//! 140E4A7C0 and 140E4B3E0. The CPU PUT view is a separate stage
+//! from USERD registration. A fallback maps the channel object itself.
+use super::{context, put, transition, userd, Call, Channel, Error, NvStatus, Services};
+use crate::rmapi::memory::mapping;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    New,
+    Bound,
+    Retired,
+}
+
+impl Channel {
+    pub fn userd_cpu(&self) -> u64 {
+        self.userd_cpu
+    }
+
+    /// Admission requires a usable view even when the configuration
+    /// helper returned success after a diagnostic.
+    pub fn cpu_bound(&self) -> bool {
+        self.cpu == Phase::Bound && self.userd_cpu != 0 && self.identified() && !self.withdrawn
+    }
+
+    /// 140E341C0, internal non-whitelisted commands on a single client.
+    /// The request and parameter buffer stay pinned through dispatch.
+    #[inline(never)]
+    pub(super) fn control(
+        &self,
+        p: &mut impl Services,
+        target: u32,
+        command: u32,
+        params: &mut [u8],
+    ) -> bool {
+        if transition(p.state()) {
+            return false;
+        }
+        let mut b = [0; 32];
+        put(&mut b, 0, self.queue.source.channel.client);
+        put(&mut b, 4, target);
+        put(&mut b, 8, command);
+        b[16..24].copy_from_slice(&(params.as_ptr() as usize as u64).to_le_bytes());
+        put(&mut b, 24, params.len() as u32);
+        put(&mut b, 28, NvStatus::NOT_SUPPORTED.0);
+        let status = p.channel(
+            self,
+            Call::Control {
+                packet: &mut b,
+                context: &context(0),
+                parameters: params,
+            },
+        );
+        if status == NvStatus::OK {
+            return true;
+        }
+        let level = if status == NvStatus::NOT_SUPPORTED {
+            4
+        } else {
+            1
+        };
+        p.channel(self, Call::ControlDiagnostic { status, level });
+        p.channel(self, Call::ControlReport { command, status });
+        false
+    }
+
+    /// The caller pins the selected owner and member. The group index
+    /// is H.12C, independent of both H.C and H.990. Only the ordinary
+    /// role 1D case without the special descriptor bits is covered here.
+    #[inline(never)]
+    pub fn bind_cpu(
+        &mut self,
+        p: &mut impl Services,
+        member: Option<&userd::Member<'_>>,
+        cap64: bool,
+        group_index: i32,
+    ) -> Result<(), Error> {
+        if self.withdrawn
+            || self.cpu != Phase::New
+            || !self.identified()
+            || self.queue.requested_handle() != Some(self.handle)
+            || self.queue.role != 0x1d
+            || self.queue.class != 0xca6f
+        {
+            return Err(Error::Ownership);
+        }
+        let slot = self.registration.slot;
+        if slot.is_some() && !cap64 {
+            p.channel(self, Call::Diagnostic);
+        }
+        if let (Some(i), Some(m)) = (slot, member) {
+            if !cap64 {
+                p.channel(self, Call::Diagnostic);
+            }
+            self.userd_cpu = match m.address(i) {
+                Some(cpu) => cpu,
+                None => {
+                    p.channel(self, Call::Diagnostic);
+                    0
+                }
+            };
+        } else {
+            if transition(p.state()) {
+                return Err(Error::Blocked);
+            }
+            let mut b = mapping::cpu_packet(self.queue.source.channel, self.handle, 0);
+            put(&mut b, 44, 0x20000);
+            let status = p.channel(self, Call::CpuMap(&mut b));
+            self.userd_cpu = mapping::address(&b, 32, status);
+            if status != NvStatus::OK {
+                return Err(Error::CpuMap(status));
+            }
+        }
+        self.cpu = Phase::Bound;
+        // 14197F760. A failed policy request produces a diagnostic
+        // but does not undo the CPU view or fail the enclosing stage.
+        let parent = self.auxiliary.parent;
+        if group_index >= 0
+            && (parent == 0 || !self.control(p, parent, 0xa06c0103, &mut 4000u64.to_le_bytes()))
+        {
+            p.channel(self, Call::Diagnostic);
+        }
+        Ok(())
+    }
+
+    /// Reevaluate availability after worker quiescence, before the
+    /// adapter synchronization callback and channel withdrawal. A
+    /// managed view survives here and is retired with the reservation.
+    #[inline(never)]
+    pub fn withdraw_cpu(
+        &mut self,
+        p: &mut impl Services,
+        member: Option<&userd::Member<'_>>,
+        cap64: bool,
+    ) {
+        if self.cpu == Phase::Retired || self.withdrawn {
+            return;
+        }
+        if self.registration.slot.is_some() && !cap64 {
+            p.channel(self, Call::Diagnostic);
+        }
+        if (self.registration.slot.is_none() || member.is_none()) && self.userd_cpu != 0 {
+            let mut b =
+                mapping::cpu_unmap_packet(self.queue.source.channel, self.handle, self.userd_cpu);
+            let active = p.state().0 != 0;
+            p.channel(self, Call::CpuUnmap(&mut b, active));
+            self.userd_cpu = 0;
+        }
+        self.cpu = Phase::Retired;
+    }
+}
