@@ -1,6 +1,7 @@
 //! DCFCC0 and DCF2E0. A stored controller key and a key constructed
 //! from a matching pair are distinct. Validate both at their use sites.
 use super::super::emission::Routing;
+pub mod registry;
 
 pub trait Keys {
     fn validate(&mut self, key: &mut u32) -> bool;
@@ -9,12 +10,10 @@ pub trait Keys {
 
 /// Registry and table owners pin their current objects through each
 /// access. An active bitmap bit must have a corresponding table entry.
-pub trait Directory: Routing {
-    type Adapter: Copy;
+pub trait Directory: Routing + registry::Locator {
     type Controller: Copy;
     type Entry: Copy;
     fn current(&self) -> Self::Controller;
-    fn locate(&mut self, id: u32) -> Option<Self::Adapter>;
     fn parent(&self, controller: Self::Controller) -> Self::Adapter;
     fn substitute(&self, adapter: Self::Adapter) -> Option<Self::Adapter>;
     fn controller(&mut self, adapter: Self::Adapter) -> Self::Controller;
@@ -162,15 +161,17 @@ mod tests {
             self.diagnosed += 1;
         }
     }
-    impl Directory for Table {
+    impl registry::Locator for Table {
         type Adapter = u8;
-        type Controller = ();
-        type Entry = u16;
-        fn current(&self) {}
         fn locate(&mut self, id: u32) -> Option<u8> {
             self.resolutions += 1;
             (id != 0 && !(self.missing_second && self.resolutions == 2)).then_some(0)
         }
+    }
+    impl Directory for Table {
+        type Controller = ();
+        type Entry = u16;
+        fn current(&self) {}
         fn parent(&self, _: ()) -> u8 {
             0
         }
