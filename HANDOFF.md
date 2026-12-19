@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 09:05:01 UTC · 639b stock occupied child rejection and independent GB202 responder
+
+Verified main c0e0b9144fcdf4353b99d67f0f99082a15b5878f. Windows gate639 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe f0316d116afa0322a638c2c44c6205cfc7ab82112ac992cfa8f33d357f029dd5. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 09:04:51 UTC · 639a stock occupied child rejection and independent GB202 responder
+
+Verified main c0e0b9144fcdf4353b99d67f0f99082a15b5878f. Windows gate639 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe f0316d116afa0322a638c2c44c6205cfc7ab82112ac992cfa8f33d357f029dd5. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 2026-12-19 08:55:56 UTC · 638b stock occupied child rejection and independent GB202 responder
 
 Verified main c2bea1bb50487a1dc685063dbc06c7bc453957a2. Windows gate638 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe e45085fdc09d1ed083b8c7ff045442c600d4d91531a626abb8b335f0c0d75231. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.

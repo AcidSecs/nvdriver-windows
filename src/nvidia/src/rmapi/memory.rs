@@ -7,6 +7,7 @@ use nv_win_abi::NvStatus;
 pub mod local;
 pub mod mapping;
 pub mod objects;
+pub mod padding;
 
 pub type Packet = [u8; 184];
 

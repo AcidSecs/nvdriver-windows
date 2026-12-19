@@ -6,6 +6,8 @@ use nv_win_core::rmapi::guard::{slots, Backend, Control};
 mod guard;
 #[path = "adapter_memory/mapping.rs"]
 mod mapping;
+#[path = "adapter_memory/padding.rs"]
+mod padding;
 use nv_win_core::rmapi::memory::local::adjustment::{Adjustment, Config};
 use nv_win_core::rmapi::memory::local::attachment::{self, Provider};
 use nv_win_core::rmapi::memory::local::constructor::{Ordinary, Service as Constructor};

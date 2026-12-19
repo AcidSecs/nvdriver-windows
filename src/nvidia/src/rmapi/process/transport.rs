@@ -53,7 +53,7 @@ const OK: Option<NvStatus> = Some(NvStatus::OK);
 
 // 140E334A0, 140E33530, 140E34B30. Failure of any free must not
 // suppress subsequent attempts. Keep the first error for the caller.
-fn free(
+pub(in crate::rmapi) fn free(
     p: &mut impl Transport,
     rows: impl Iterator<Item = Handles>,
     handle: u32,
@@ -81,6 +81,10 @@ fn auxiliary(
     flags: u32,
     extent: &mut u64,
 ) -> Option<NvStatus> {
+    // 14195E404. The system-memory class has its own allocator.
+    if class == 0x3e {
+        return None;
+    }
     let mut secondary = 0;
     for (i, row) in rows.iter().enumerate() {
         let status = if blocked(p) {
@@ -237,7 +241,11 @@ fn acquire(p: &mut impl Transport, rows: &[Handles], b: &mut [u8; 184]) -> Optio
     OK
 }
 
-fn memory(p: &mut impl Transport, rows: &[Handles], b: &mut [u8; 184]) -> Option<NvStatus> {
+pub(in crate::rmapi) fn memory(
+    p: &mut impl Transport,
+    rows: &[Handles],
+    b: &mut [u8; 184],
+) -> Option<NvStatus> {
     let flags = get(b, 52);
     if rows.is_empty()
         || !matches!(get(b, 8), 2 | 14)

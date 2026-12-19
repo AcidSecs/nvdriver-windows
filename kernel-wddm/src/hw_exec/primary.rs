@@ -514,7 +514,7 @@ fn check_surface(
         .offsets(c.node, c.member, c.member, c.mapped_bytes)
         .ok_or(Failure::Mapping)
 }
-const PAD_BYTES: usize = 0x2000;
+const PAD_BYTES: usize = nv_win_core::rmapi::memory::padding::BYTES;
 
 /// The adapter owns one allocation independently of its private VA
 /// aliases. Only the single-member production path is admitted here.
@@ -539,13 +539,9 @@ impl Padding {
         for offset in 0..PAD_BYTES {
             unsafe { cpu.as_ptr().add(offset).write_volatile(0) };
         }
-        for offset in (0x1f60..PAD_BYTES).step_by(8) {
-            unsafe {
-                let pair = cpu.as_ptr().add(offset).cast::<u32>();
-                pair.write_volatile(0x2001_0002);
-                pair.add(1).write_volatile(0);
-            }
-        }
+        nv_win_core::rmapi::memory::padding::write_tail(|offset, word| unsafe {
+            cpu.as_ptr().add(offset).cast::<u32>().write_volatile(word);
+        });
         Ok(Self { cpu })
     }
 
