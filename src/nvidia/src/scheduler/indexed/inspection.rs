@@ -1,6 +1,7 @@
 //! E523D0 and its consumers in E576B0 and E58BD0. Cache the manager
 //! decision for one submission. Resolve the endpoint afresh for each use.
 pub mod emission;
+pub mod processing;
 pub mod resources;
 use super::{
     dispatch::{Coordinates, Private},
@@ -12,6 +13,8 @@ pub trait Inspection {
     fn inspect(&mut self, private: Option<&Private>) -> bool;
     fn notify(&mut self, private: &mut Private, member: u32, channel: u64)
         -> Result<(), RingError>;
+    /// Continue a Pending notification on the same pinned controller.
+    fn resume_notification(&mut self, private: &mut Private) -> Result<(), RingError>;
 }
 
 /// The manager pins an initialized type 1 or type 4 adapter. Each
@@ -28,7 +31,8 @@ pub trait Provider: Policy + Selectors {
         private: &mut Private,
         member: u32,
         channel: u64,
-    );
+    ) -> Result<(), RingError>;
+    fn resume(&mut self, private: &mut Private) -> Result<(), RingError>;
 }
 
 pub trait Eligibility: Provider {
@@ -59,12 +63,16 @@ impl<T: Eligibility> Inspection for T {
         // The caller requires a valid endpoint here, even for versions
         // that bypassed the eligibility call.
         let controller = self.controller().ok_or(RingError::InvalidCursor)?;
-        self.observe(controller, private, member, channel);
-        Ok(())
+        self.observe(controller, private, member, channel)
+    }
+    fn resume_notification(&mut self, private: &mut Private) -> Result<(), RingError> {
+        self.resume(private)
     }
 }
 
 /// E57E8D. The ordinary channel has no member mask or count gate.
+/// On Pending call Inspection::resume_notification with the same private
+/// object. Never restart admission or reselect the controller.
 pub fn ordinary(
     p: &mut impl Inspection,
     private: Option<&mut Private>,
@@ -160,10 +168,14 @@ mod tests {
             self.gets += 1;
             self.available.then_some(self.gets)
         }
-        fn observe(&mut self, c: u32, f: &mut Private, m: u32, h: u64) {
+        fn observe(&mut self, c: u32, f: &mut Private, m: u32, h: u64) -> Result<(), RingError> {
             assert_eq!(m, 1);
             self.events.push(h * 10 + c as u64);
             f.inspection_mask ^= 6;
+            Ok(())
+        }
+        fn resume(&mut self, _: &mut Private) -> Result<(), RingError> {
+            panic!()
         }
     }
 

@@ -486,6 +486,10 @@ mod tests {
         fn notify(&mut self, _: &mut Private, m: u32, h: u64) -> Result<(), RingError> {
             assert_eq!((m, h), (0, 10));
             self.steps.push(2);
+            Err(RingError::Pending)
+        }
+        fn resume_notification(&mut self, _: &mut Private) -> Result<(), RingError> {
+            self.steps.push(4);
             Ok(())
         }
     }
@@ -622,6 +626,9 @@ mod tests {
             else {
                 panic!()
             };
+            if count != 0 {
+                assert_eq!(d.advance(&mut b, &mut r, &mut bus), Err(RingError::Pending));
+            }
             assert_eq!(d.advance(&mut b, &mut r, &mut bus), Err(RingError::Pending));
             assert_eq!(d.advance(&mut b, &mut r, &mut bus), Ok(0));
             assert_eq!(d.advance(&mut b, &mut r, &mut bus), Ok(0));
@@ -629,7 +636,7 @@ mod tests {
             if count == 0 {
                 assert_eq!(bus.steps, [1, 3, 3]);
             } else {
-                assert_eq!(bus.steps, [1, 2, 3, 3]);
+                assert_eq!(bus.steps, [1, 2, 4, 3, 3]);
             }
         }
     }

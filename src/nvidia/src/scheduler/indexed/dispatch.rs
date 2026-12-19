@@ -38,6 +38,7 @@ pub struct Private {
     pub member_count: u32,
     pub inspection_mask: u32,
     pub resource_keys: [u32; 4],
+    pub key_source: Option<u64>,
 }
 
 /// Handles are opaque identities in the same pinned object graph.
@@ -132,6 +133,7 @@ enum Phase {
     Members,
     Select,
     StartAuxiliary(u64),
+    ResumeNotification(u64),
     Auxiliary(u64),
     BeforeFinish,
     Finish,
@@ -312,7 +314,16 @@ impl Dispatch<'_> {
                 }
                 StartAuxiliary(primary) => {
                     p.start_auxiliary(c, primary, self.record)?;
-                    c.inspect_primary(p, self.private, primary)?;
+                    if let Err(e) = c.inspect_primary(p, self.private, primary) {
+                        if e == RingError::Pending {
+                            self.phase = ResumeNotification(primary);
+                        }
+                        return Err(e);
+                    }
+                    Auxiliary(primary)
+                }
+                ResumeNotification(primary) => {
+                    p.resume_notification(self.private)?;
                     Auxiliary(primary)
                 }
                 Auxiliary(primary) => {

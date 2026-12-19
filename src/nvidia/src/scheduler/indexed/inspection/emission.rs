@@ -33,6 +33,7 @@ pub trait Access: Routing + Writer {
 
 /// The channel owner holds both VA mappings and the controller
 /// exclusively through the last commit, including a stalled resume.
+#[derive(Clone, Copy)]
 pub struct Targets<'a> {
     pub channel: &'a Channel,
     pub layout: &'a Layout,
