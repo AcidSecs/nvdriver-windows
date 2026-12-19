@@ -480,18 +480,9 @@ mod tests {
             self.primary_calls += 1;
             0
         }
-        fn node(&self) -> u32 {
-            12
-        }
-        fn member(&mut self) -> u32 {
-            0
-        }
         fn descriptor_flags(&mut self, n: u32) -> u32 {
             assert_eq!(n, 12);
             0
-        }
-        fn diagnostic(&mut self) {
-            self.diagnostics += 1;
         }
         fn report(&mut self, id: u32, reason: u32, seq: u32) {
             assert_eq!((reason, seq), (0x65e1000, 99));
@@ -544,7 +535,23 @@ mod tests {
             self.finishes += 1;
             b.append(r, self, 2, &[7, 8])
         }
-        fn mismatch(&mut self, n: u32, m: u32, h: u64) -> bool {
+    }
+    use crate::rmapi::runlist::continuation::{Continuation, Selection, Selectors};
+    impl Selectors for Bus {
+        fn node(&self) -> u32 {
+            12
+        }
+        fn member(&mut self) -> u32 {
+            0
+        }
+        fn diagnostic(&mut self) {
+            self.diagnostics += 1;
+        }
+        fn load_fence(&mut self) {}
+    }
+    impl Continuation for Bus {
+        fn mismatch(&mut self, s: Selection) -> bool {
+            let (n, m, h) = (s.node, s.member, s.channel);
             assert_eq!((n, m, h), (12, 0, 9));
             true
         }

@@ -1,5 +1,7 @@
 //! RealTimeRunlist on the R620 software scheduler. The failure latch
 //! belongs to the driver, even when a single physical member fails.
+pub mod continuation;
+
 use super::memory::control;
 use crate::{scheduler::schedule::Dispatch, settings::Runlist};
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};

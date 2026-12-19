@@ -2,7 +2,10 @@
 //! and original submission object pinned through the final flush.
 //! Builder status is distinct from a controller credit stall.
 use super::{Binding, Buffer, Cache, Prefix, Preparation, Request, Ring, RingError};
-use crate::scheduler::SubmissionRecord;
+use crate::{
+    rmapi::runlist::continuation::{self, Continuation},
+    scheduler::SubmissionRecord,
+};
 
 pub const INVALID_HANDLE: u32 = 0xc000_0008;
 pub const UNSUPPORTED: u32 = 0xc000_00bb;
@@ -65,12 +68,9 @@ pub struct Coordinates {
 
 /// Members and the primary can each use Prefix::consumer on a different
 /// controller. Providers retain their progress when returning Pending.
-pub trait Service: Preparation {
+pub trait Service: Preparation + Continuation {
     fn primary(&mut self) -> u64;
-    fn node(&self) -> u32;
-    fn member(&mut self) -> u32;
     fn descriptor_flags(&mut self, node: u32) -> u32;
-    fn diagnostic(&mut self);
     fn report(&mut self, id: u32, reason: u32, sequence: u32);
     /// M.v120 on the original private object.
     fn inspect(&mut self, private: &Private) -> bool;
@@ -105,8 +105,6 @@ pub trait Service: Preparation {
         buffer: &mut Buffer,
         ring: &mut Ring,
     ) -> Result<(), RingError>;
-    fn mismatch(&mut self, node: u32, member: u32, selected: u64) -> bool;
-    fn timing(&mut self);
 }
 
 #[must_use]
@@ -316,13 +314,7 @@ impl Dispatch<'_> {
                 }
                 Publish => {
                     buffer.publish(ring, p)?;
-                    if self.status as i32 >= 0 {
-                        let node = p.node();
-                        let member = p.member();
-                        if p.mismatch(node, member, c.selected) {
-                            p.timing();
-                        }
-                    }
+                    continuation::indexed(p, self.private.flags, c.selected, self.status);
                     Done
                 }
                 Done => return Ok(self.status),
