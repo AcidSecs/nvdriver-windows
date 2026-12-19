@@ -1,6 +1,7 @@
 //! Local framebuffer preallocation for the ordinary class 40h path.
 //! The caller establishes eligibility, supplies a selected heap and
 //! retains the reservation until attachment or constructor rollback.
+pub mod physical;
 use super::{put, word};
 use crate::surface::layout::{Attributes, Geometry, Policy, Request};
 use nv_win_abi::NvStatus;
@@ -135,9 +136,33 @@ impl Owner {
     pub fn reserve<B: AsRef<[u8]> + AsMut<[u8]>>(
         &self,
         p: &mut [u8; 128],
-        mut pool: impl FnMut(usize) -> Option<B>,
+        pool: impl FnMut(usize) -> Option<B>,
         mut allocate: impl FnMut(Placement, &mut [[u8; 8]]) -> NvStatus,
     ) -> Result<Reservation<B>, NvStatus> {
+        self.reserve_with(p, pool, |request, words| Ok(allocate(request, words)))
+    }
+
+    /// Feed the class 40h transaction directly into the physical allocator.
+    /// A missing owner capability must escape the entire transaction before
+    /// the ordinary RM retry logic can consume it as a placement failure.
+    pub fn reserve_local<B: AsRef<[u8]> + AsMut<[u8]>>(
+        &self,
+        p: &mut [u8; 128],
+        pool: impl FnMut(usize) -> Option<B>,
+        owner: &mut impl physical::LocalHeap,
+    ) -> Result<Reservation<B>, physical::Error> {
+        self.reserve_with(p, pool, |plan, entries| {
+            physical::place(owner, plan, entries, &mut physical::Reply::default())
+                .map_err(physical::Error::Boundary)
+        })
+    }
+
+    fn reserve_with<B: AsRef<[u8]> + AsMut<[u8]>, E: From<NvStatus>>(
+        &self,
+        p: &mut [u8; 128],
+        mut pool: impl FnMut(usize) -> Option<B>,
+        mut allocate: impl FnMut(Placement, &mut [[u8; 8]]) -> Result<NvStatus, E>,
+    ) -> Result<Reservation<B>, E> {
         let mut request = self.plan(p)?;
         let original = word(p, 24);
         let mode = original & PLACEMENT;
@@ -156,7 +181,7 @@ impl Owner {
             let mut record = pool(bytes as usize).ok_or(NO_MEMORY)?;
             let b = record.as_mut();
             if b.len() != bytes as usize {
-                return Err(NO_MEMORY);
+                return Err(NO_MEMORY.into());
             }
             b.fill(0);
             b[0] = u8::from(contiguous);
@@ -166,7 +191,7 @@ impl Owner {
             let extent = request.page_bytes.wrapping_mul(u64::from(request.pages));
             b[24..32].copy_from_slice(&extent.to_le_bytes());
             put(b, 32, request.flags);
-            let status = allocate(request, b[40..].as_chunks_mut::<8>().0);
+            let status = allocate(request, b[40..].as_chunks_mut::<8>().0)?;
             if status == NvStatus::OK {
                 put(
                     p,
@@ -177,7 +202,7 @@ impl Owner {
             }
             drop(record);
             if !contiguous || !fallback {
-                return Err(status);
+                return Err(status.into());
             }
             request.flags &= !0x40;
         }

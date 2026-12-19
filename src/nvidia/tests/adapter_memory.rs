@@ -1,6 +1,7 @@
 //! 621.01 adapter memory (synthetic RM boundaries, no device I/O).
 use nv_win_abi::NvStatus;
-use nv_win_core::rmapi::framebuffer::{Candidate, Heap, Search};
+use nv_win_core::rmapi::framebuffer::Heap;
+use nv_win_core::rmapi::memory::local::physical::{self, Boundary, LocalHeap, Notification};
 use nv_win_core::rmapi::memory::{self, Failure, Policy, Resource};
 use nv_win_core::{
     mmu::activation::{Handles, Request},
@@ -270,8 +271,60 @@ fn physical_owner() -> memory::local::Owner {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Lock,
+    Publish(u64),
+    Unlock,
+}
+#[derive(Default)]
+struct Trace(Vec<Action>);
+impl Notification for Trace {
+    fn publish(&mut self, pages: u64) {
+        self.0.push(Action::Publish(pages));
+    }
+}
+struct Adapter {
+    heap: Heap<Vec<u8>, 1>,
+    trace: Trace,
+    eligible: bool,
+}
+impl Adapter {
+    fn new(pages: u32) -> Self {
+        let mut heap = Heap::EMPTY;
+        heap.register(0, pages, false, |n| Some(vec![0; n]))
+            .unwrap();
+        Self {
+            heap,
+            trace: Trace::default(),
+            eligible: true,
+        }
+    }
+}
+impl LocalHeap for Adapter {
+    type Buffer = Vec<u8>;
+    type Sink = Trace;
+    fn eligible(&self) -> bool {
+        self.eligible
+    }
+    fn with_primary<R>(
+        &mut self,
+        f: impl FnOnce(&mut Heap<Self::Buffer, 1>, &mut Self::Sink) -> R,
+    ) -> R {
+        self.trace.0.push(Action::Lock);
+        let v = f(&mut self.heap, &mut self.trace);
+        self.trace.0.push(Action::Unlock);
+        v
+    }
+}
+
 #[test]
 fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
+    use Action::*;
+    let mut adapter = Adapter::new(64);
+    adapter.heap.update(0, 0..6, 2, 127).unwrap();
+    let original = *adapter.heap.counters();
+    let mut records = Vec::new();
     for (flags, size) in [(0x14004, 65536), (0x1400c, 8192)] {
         let mut packet = [0; 184];
         for (k, x) in [
@@ -287,66 +340,52 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
         }
         let result = memory::allocate(&mut packet, |call| {
             assert_eq!((call.client, call.device, call.class), (11, 21, 0x40));
-            let mut heap = Heap::<Vec<u8>, 1>::EMPTY;
-            heap.register(0, 64, false, |n| Some(vec![0; n])).unwrap();
-            heap.update(0, 0..6, 2, 127).unwrap();
             let r = physical_owner()
-                .reserve(
+                .reserve_local(
                     call.parameters,
                     |n| {
                         assert_eq!(n, 48);
                         Some(vec![0xaa; n])
                     },
-                    |plan, addresses| {
-                        assert_eq!(
-                            plan,
-                            memory::local::Placement {
-                                pages: 1,
-                                page_bytes: 65536,
-                                flags: 0x2c2,
-                                minimum: 0,
-                                maximum: 0,
-                                alignment: 65536
-                            }
-                        );
-                        assert_eq!(addresses, &[[0; 8]]);
-                        // Inject only the outer admission and commit boundary.
-                        let mut found = Candidate::default();
-                        let status = heap
-                            .contiguous(
-                                0,
-                                Search {
-                                    minimum: plan.minimum,
-                                    maximum: plan.maximum,
-                                    count: u64::from(plan.pages),
-                                    page_bytes: plan.page_bytes,
-                                    alignment: plan.alignment,
-                                    upper_half: None,
-                                    reverse: false,
-                                    suppress_fallback: false,
-                                },
-                                &mut found,
-                            )
-                            .unwrap();
-                        assert_eq!(found.completed, 1);
-                        addresses[0] = found.address.to_le_bytes();
-                        status
-                    },
+                    &mut adapter,
                 )
                 .unwrap();
             assert!(r.contiguous());
             assert_eq!(r.extent(), 65536);
-            // Emulate a failure later in construction. No parent is attached.
-            r.rollback(|a, bytes, special| {
-                assert_eq!(a, &[0x60000u64.to_le_bytes()]);
-                assert_eq!((bytes, special), (65536, false));
-            });
-            NvStatus::INVALID_DATA
+            records.push(r);
+            NvStatus::OK
         });
-        assert_eq!(result, NvStatus::INVALID_DATA);
+        assert_eq!(result, NvStatus::OK);
         assert_eq!(&packet[56..60], &0x10800000u32.to_le_bytes());
         assert_eq!(&packet[88..92], &size.to_le_bytes());
     }
+    assert_eq!(adapter.heap.page_state(0, 6, true), Some(0x12));
+    assert_eq!(adapter.heap.page_state(0, 7, true), Some(0x12));
+    for (r, page) in records.into_iter().rev().zip([7u64, 6]) {
+        r.rollback(|a, bytes, special| {
+            assert_eq!(a, &[(page << 16).to_le_bytes()]);
+            assert_eq!((bytes, special), (65536, false));
+            physical::release(&mut adapter, a, bytes, special).unwrap();
+        });
+    }
+    assert_eq!(adapter.heap.counters(), &original);
+    assert_eq!(
+        adapter.trace.0,
+        [
+            Lock,
+            Publish(57),
+            Unlock,
+            Lock,
+            Publish(56),
+            Unlock,
+            Lock,
+            Publish(57),
+            Unlock,
+            Lock,
+            Publish(58),
+            Unlock
+        ]
+    );
 }
 
 #[test]
@@ -397,4 +436,107 @@ fn placement_retries_only_when_allowed_and_rebuilds_the_record() {
             });
         }
     }
+}
+
+#[test]
+fn scattered_retry_commits_only_a_complete_vector() {
+    use Action::*;
+    let mut a = Adapter::new(4);
+    for i in [1, 3] {
+        a.heap.update(0, i..i + 1, 2, 127).unwrap();
+    }
+    let before = *a.heap.counters();
+    let mut p = [0; 128];
+    put(&mut p, 8, 0x14004);
+    put(&mut p, 24, 0x800000);
+    put(&mut p, 64, 2 * 65536);
+    let r = physical_owner()
+        .reserve_local(&mut p, |n| Some(vec![0xa5; n]), &mut a)
+        .unwrap();
+    assert!(!r.contiguous());
+    assert_eq!(
+        r.addresses(),
+        &[0u64.to_le_bytes(), (2u64 << 16).to_le_bytes()]
+    );
+    assert_eq!(a.trace.0, [Lock, Unlock, Lock, Publish(0), Unlock]);
+    r.rollback(|v, n, b| physical::release(&mut a, v, n, b).unwrap());
+    assert_eq!(a.heap.counters(), &before);
+    assert_eq!(&a.trace.0[5..], [Lock, Publish(2), Unlock]);
+
+    let mut vector = [[0xaa; 8]; 3];
+    let plan = memory::local::Placement {
+        pages: 3,
+        page_bytes: 65536,
+        flags: 0x282,
+        minimum: 0,
+        maximum: 0,
+        alignment: 65536,
+    };
+    let mut reply = physical::Reply {
+        committed: 41,
+        managed: 45,
+    };
+    assert_eq!(
+        physical::place(&mut a, plan, &mut vector, &mut reply),
+        Ok(NvStatus(0x51))
+    );
+    assert_eq!(
+        vector,
+        [0u64.to_le_bytes(), (2u64 << 16).to_le_bytes(), [0xaa; 8]]
+    );
+    assert_eq!((reply.committed, reply.managed), (41, 0));
+    assert_eq!(&a.trace.0[8..], [Lock, Unlock]);
+    assert_eq!(*a.heap.counters(), before);
+}
+
+#[test]
+fn unsupported_recovery_does_not_retry_or_commit() {
+    let mut a = Adapter::new(4);
+    a.heap.update(0, 0..4, 0x11, 127).unwrap();
+    let before = *a.heap.counters();
+    let mut p = [0; 128];
+    put(&mut p, 8, 0x14004);
+    put(&mut p, 24, 0x800000);
+    put(&mut p, 64, 65536);
+    let original = p;
+    let r = physical_owner().reserve_local(&mut p, |n| Some(vec![0; n]), &mut a);
+    assert_eq!(
+        r.err(),
+        Some(physical::Error::Boundary(Boundary::NeedsRecovery))
+    );
+    assert_eq!(p, original);
+    assert_eq!(a.trace.0, [Action::Lock, Action::Unlock]);
+    assert_eq!(*a.heap.counters(), before);
+    assert_eq!(a.heap.page_state(0, 0, true), Some(0x11));
+}
+
+#[test]
+fn release_checks_the_full_list_before_clearing_units_and_group_flags() {
+    let mut a = Adapter::new(1024);
+    a.heap.set_group_flags(0, 0, 1, 1).unwrap();
+    a.heap.update(0, 0..2, 0x56, 127).unwrap();
+    let words = [0u64.to_le_bytes(), (1024u64 << 16).to_le_bytes()];
+    assert_eq!(
+        physical::release(&mut a, &words, 65536, false),
+        Err(Boundary::Geometry)
+    );
+    assert_eq!(a.heap.page_state(0, 0, true), Some(0x56));
+    assert_eq!(a.heap.group_state(0, 0), Some(0x20001));
+    let words = [0u64.to_le_bytes(), 65536u64.to_le_bytes()];
+    physical::release(&mut a, &words, 65536, true).unwrap();
+    for i in 0..2 {
+        assert_eq!(a.heap.page_state(0, i, true), Some(0x44));
+    }
+    assert_eq!(a.heap.group_state(0, 0), Some(0));
+    assert_eq!(a.heap.counters()[1], 1024);
+    assert_eq!(
+        a.trace.0,
+        [
+            Action::Lock,
+            Action::Unlock,
+            Action::Lock,
+            Action::Publish(1024),
+            Action::Unlock
+        ]
+    );
 }
