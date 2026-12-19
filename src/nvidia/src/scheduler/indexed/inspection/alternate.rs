@@ -1,5 +1,6 @@
 //! DCB020. Returning false, selecting an absent resource and retaining
 //! the existing resource are three distinct results at DA41D8.
+pub mod keys;
 use super::{emission::Routing, resources::View};
 
 pub trait Groups: View + Routing {
@@ -24,9 +25,8 @@ pub struct Target {
 
 /// The controller holds the source tables, membership ranges and
 /// group objects throughout lookup. Only expose enabled ranges.
-pub trait Provider: Groups {
+pub trait Provider: Groups + keys::Keys {
     fn mapping_key(&self, source: u32, ordinal: u32) -> u32;
-    fn validate(&mut self, key: &mut u32) -> bool;
     fn enabled(&self) -> bool;
     fn key_count(&self) -> u32;
     fn key_at(&self, ordinal: u32) -> u32;
@@ -35,7 +35,6 @@ pub trait Provider: Groups {
     fn identifier(&self, set: u32, index: u32) -> u32;
     fn target(&mut self, id: u32) -> Option<Target>;
     fn owner_id(&self, member: Option<u32>) -> u32;
-    fn resolve(&mut self, identity: [u32; 3]) -> u32;
     fn group_count(&self, destination: u32) -> u32;
 }
 
@@ -240,13 +239,19 @@ mod tests {
             1
         }
     }
-    impl Provider for Maps {
-        fn mapping_key(&self, i: u32, j: u32) -> u32 {
-            [5, 9, 9, 11][(2 * i + j) as usize]
-        }
+    impl keys::Keys for Maps {
         fn validate(&mut self, k: &mut u32) -> bool {
             self.validate += 1;
             *k != 5
+        }
+        fn resolve(&mut self, id: [u32; 3]) -> u32 {
+            assert_eq!(id, [12, 0, 45]);
+            self.normalized.unwrap()
+        }
+    }
+    impl Provider for Maps {
+        fn mapping_key(&self, i: u32, j: u32) -> u32 {
+            [5, 9, 9, 11][(2 * i + j) as usize]
         }
         fn enabled(&self) -> bool {
             self.enabled
@@ -274,10 +279,6 @@ mod tests {
         fn owner_id(&self, m: Option<u32>) -> u32 {
             assert_eq!(m, Some(0));
             12
-        }
-        fn resolve(&mut self, id: [u32; 3]) -> u32 {
-            assert_eq!(id, [12, 0, 45]);
-            self.normalized.unwrap()
         }
         fn group_count(&self, h: u32) -> u32 {
             assert_eq!(h, 1);
