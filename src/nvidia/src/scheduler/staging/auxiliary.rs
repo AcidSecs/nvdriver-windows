@@ -1,6 +1,7 @@
 //! E38120 primary admission. Selection persists across calls even
 //! when a later validation failure prevents the submission.
 pub mod primary;
+pub mod secondary;
 
 use super::{Failure, Range, Report};
 
