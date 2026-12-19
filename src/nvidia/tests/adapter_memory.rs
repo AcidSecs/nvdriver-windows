@@ -248,3 +248,130 @@ fn info_preserves_partial_control_values_and_releases_only_its_temporary() {
         assert_eq!(b[40..48], [0xa5; 8]);
     }
 }
+
+fn physical_owner() -> memory::local::Owner {
+    use nv_win_core::surface::layout::{Mmu, Policy};
+    memory::local::Owner {
+        layout: Policy {
+            mmu: Some(Mmu {
+                big_page: 65536,
+                large: [true; 3],
+            }),
+            force_small: false,
+            prefer_2m: true,
+            compression_quantum: 65536,
+            compression_floor: false,
+            round_small_compressed: false,
+        },
+        client_value: 0,
+        alternate: false,
+        allow_fallback: true,
+    }
+}
+
+#[test]
+fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
+    for (flags, size) in [(0x14004, 65536), (0x1400c, 8192)] {
+        let mut packet = [0; 184];
+        for (k, x) in [
+            (0, 11),
+            (4, 21),
+            (8, 2),
+            (52, flags),
+            (56, 0x800000),
+            (88, size),
+            (144, 8),
+        ] {
+            put(&mut packet, k, x);
+        }
+        let result = memory::allocate(&mut packet, |call| {
+            assert_eq!((call.client, call.device, call.class), (11, 21, 0x40));
+            let r = physical_owner()
+                .reserve(
+                    call.parameters,
+                    |n| {
+                        assert_eq!(n, 48);
+                        Some(vec![0xaa; n])
+                    },
+                    |plan, addresses| {
+                        assert_eq!(
+                            plan,
+                            memory::local::Placement {
+                                pages: 1,
+                                page_bytes: 65536,
+                                flags: 0x2c2,
+                                minimum: 0,
+                                maximum: 0,
+                                alignment: 65536
+                            }
+                        );
+                        assert_eq!(addresses, &[[0; 8]]);
+                        addresses[0] = 0x60000u64.to_le_bytes();
+                        NvStatus::OK
+                    },
+                )
+                .unwrap();
+            assert!(r.contiguous());
+            assert_eq!(r.extent(), 65536);
+            // Emulate a failure later in construction. No parent is attached.
+            r.rollback(|a, bytes, special| {
+                assert_eq!(a, &[0x60000u64.to_le_bytes()]);
+                assert_eq!((bytes, special), (65536, false));
+            });
+            NvStatus::INVALID_DATA
+        });
+        assert_eq!(result, NvStatus::INVALID_DATA);
+        assert_eq!(&packet[56..60], &0x10800000u32.to_le_bytes());
+        assert_eq!(&packet[88..92], &size.to_le_bytes());
+    }
+}
+
+#[test]
+fn placement_retries_only_when_allowed_and_rebuilds_the_record() {
+    for (mode, alternate, allow, choices) in [
+        (0, false, true, &[true, false][..]),
+        (0, false, false, &[true]),
+        (0x08000000, false, true, &[false]),
+        (0x10000000, false, true, &[true]),
+        (0x18000000, false, false, &[true, false]),
+        (0x18000000, true, false, &[false]),
+    ] {
+        let mut owner = physical_owner();
+        owner.alternate = alternate;
+        owner.allow_fallback = allow;
+        let mut p = [0; 128];
+        put(&mut p, 24, mode | 0x800000);
+        put(&mut p, 64, 3 * 65536);
+        put(&mut p, 112, 4);
+        let original = p;
+        let mut calls = Vec::new();
+        let result = owner.reserve(
+            &mut p,
+            |n| Some(vec![0xa5; n]),
+            |plan, a| {
+                assert!(a.iter().all(|v| v == &[0; 8]));
+                calls.push(plan.flags & 64 != 0);
+                assert_eq!(a.len(), if plan.flags & 64 != 0 { 1 } else { 3 });
+                for (i, v) in a.iter_mut().enumerate() {
+                    *v = (0x80000 + i as u64 * 65536).to_le_bytes();
+                }
+                if plan.flags & 64 != 0 {
+                    NvStatus(0x51)
+                } else {
+                    NvStatus::OK
+                }
+            },
+        );
+        assert_eq!(calls, choices);
+        if *choices.last().unwrap() {
+            assert_eq!(result.err(), Some(NvStatus(0x51)));
+            assert_eq!(p, original);
+        } else {
+            assert_eq!(&p[24..28], &0x08800000u32.to_le_bytes());
+            result.unwrap().rollback(|a, n, extra| {
+                assert_eq!((a.len(), n, extra), (3, 65536, true));
+                assert_eq!(a[2], 0xa0000u64.to_le_bytes());
+            });
+        }
+    }
+}

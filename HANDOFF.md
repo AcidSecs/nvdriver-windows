@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 01:23:15 UTC · 618a stock heap INFO and independent GB202 responder
+
+Verified main e20438710662b0215ddcd1e7e1299f262e326bbe. Windows gate618 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe a98b2bb7e75ffde09d24cbe3c4fd00f0ca7b2d9fb94d4f8020a015cfc2ca4002. Temporary private client hierarchy with automatic FREE. Sample six 20801303 counters before and after operation 5 against Device and Subdevice and compare against an independent CPU responder. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 2026-12-19 01:19:41 UTC · 617c stock physical allocator group invariants
 
 Verified main 895cfcbc9cab76c410f1c3f2a9b10bd7ed9aa54a. Windows gate617 6/6, 264 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Verify shared accounting pointer, all 17 callbacks as module offsets, aligned interior dimensions, counters and aggregate seven-plane popcounts, overlap, prefix predicate, 32 page units and metadata consistency (max 512 records) over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
