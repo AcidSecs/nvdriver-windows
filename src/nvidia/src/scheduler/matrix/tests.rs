@@ -1,0 +1,186 @@
+use super::*;
+use crate::{rmapi::memory::control::Event, settings::Runlist};
+use nv_win_abi::NvStatus;
+
+struct Owner(Slot);
+type Table<'a> = Matrix<'a, Owner>;
+
+#[derive(Default)]
+struct Adapter {
+    flags: [Fields; 4],
+    constructed: usize,
+    pending: Option<Slot>,
+    failure: Option<Slot>,
+    reuse: bool,
+    mutex: bool,
+    locked: Option<usize>,
+    destroyed: usize,
+    stops: usize,
+    count: usize,
+    sequence: u32,
+    policy_checks: usize,
+}
+
+fn index(slot: Slot) -> usize {
+    2 * slot.node + slot.member
+}
+
+impl Setup for Adapter {
+    fn graphics_flags(&mut self) -> u32 {
+        self.policy_checks += 1;
+        1 << 19
+    }
+    fn adapter_flags(&self) -> u32 {
+        0
+    }
+    fn state(&self) -> (u8, u8) {
+        (u8::from(self.reuse), 0)
+    }
+    fn diagnostic(&mut self) {}
+    fn control(&mut self, _: Event<'_>) -> NvStatus {
+        panic!()
+    }
+    fn report(&mut self, _: u32, _: u32) {
+        panic!()
+    }
+}
+
+impl Service for Adapter {
+    type Handle = Owner;
+    fn nodes(&mut self) -> usize {
+        2
+    }
+    fn members(&self) -> usize {
+        2
+    }
+    fn filtered(&self) -> bool {
+        true
+    }
+    fn descriptor(&mut self, node: usize) -> Descriptor {
+        Descriptor {
+            role: if node == 0 { 0x1d } else { 0xb },
+            flags: 8,
+        }
+    }
+    fn base(&self) -> u32 {
+        0
+    }
+    fn fault(&mut self, _: u32, r: u32) {
+        assert_eq!(r, 0x1b630000);
+    }
+    fn construct(&mut self, s: Slot, a: Allocation) -> Option<Owner> {
+        assert_eq!(a.bytes, 0xa80);
+        self.flags[index(s)] = Fields {
+            flags: 32,
+            flags_360: 0,
+            group_index: 0xffff,
+        };
+        self.constructed += 1;
+        Some(Owner(s))
+    }
+    fn fields(&mut self, h: &Owner) -> &mut Fields {
+        &mut self.flags[index(h.0)]
+    }
+    fn prepare(&mut self, m: &Table, h: &Owner, seed: u32) -> bool {
+        assert_eq!(m.get(h.0).is_some(), self.reuse);
+        assert_eq!(seed, 0xff020000);
+        assert_eq!(self.fields(h).group_index, 0);
+        assert_eq!(self.fields(h).flags_360 & 1, 1);
+        true
+    }
+    fn activate(&mut self, _: &Table, h: &Owner) -> bool {
+        self.fields(h).flags |= 0x40;
+        self.fields(h).flags_360 |= 16;
+        self.count += 1;
+        Some(h.0) != self.failure
+    }
+    fn dispatch(&mut self, h: &Owner, mode: u32) {
+        assert_eq!(mode, 6);
+        self.sequence = self.sequence * 10 + 1 + index(h.0) as u32;
+    }
+    fn wait(&mut self) {
+        assert!(self.locked.is_none() && !self.mutex);
+        self.mutex = true;
+    }
+    fn current(&self, h: &Owner) -> bool {
+        assert!(self.mutex);
+        self.pending == Some(h.0)
+    }
+    fn clear_current(&mut self) {
+        assert!(self.mutex);
+        self.pending = None;
+    }
+    fn release(&mut self) {
+        assert!(self.mutex);
+        self.mutex = false;
+    }
+    fn acquire_node(&mut self, node: usize) -> u8 {
+        assert!(!self.mutex && self.locked.replace(node).is_none());
+        1
+    }
+    fn decrement_active(&mut self) {
+        assert!(self.locked.is_some());
+        self.count -= 1;
+    }
+    fn release_node(&mut self, n: usize, old: u8) {
+        assert_eq!((self.locked.take(), old), (Some(n), 1));
+    }
+    fn stop(&mut self, m: &Table, h: &Owner) {
+        assert!(self.locked.is_none() && !self.mutex);
+        assert_eq!(m.get(h.0).is_some(), self.failure != Some(h.0));
+        assert_eq!(self.fields(h).flags & 2, 0);
+        self.stops += 1;
+    }
+    fn cleanup(&mut self, _: &Table, _: &Owner) {}
+    fn destroy(&mut self, m: &Table, h: Owner) {
+        assert!(m.get(h.0).is_none());
+        self.destroyed += 1;
+    }
+}
+
+fn exercise(reuse: bool) {
+    let mut rows = [const { [const { None }; MEMBERS] }; 2];
+    let mut m = Matrix::new(&mut rows);
+    let mut p = Adapter::default();
+    let policy = Policy::new(Runlist {
+        enabled: 1,
+        limit_ms: 5,
+    });
+    let slot = Slot { node: 1, member: 0 };
+    if reuse {
+        m.initialize(&mut p, &policy, &[], &[]).unwrap();
+        m.initialize(&mut p, &policy, &[], &[]).unwrap();
+        assert_eq!(p.constructed, 4);
+        assert_eq!(p.flags[2].flags, 0x1063);
+        m.dispatch(&mut p);
+        assert_eq!(p.sequence, 1324);
+        p.reuse = true;
+        m.shutdown(&mut p);
+        assert_eq!((p.count, p.destroyed, p.stops), (0, 0, 4));
+        assert!(m.get(slot).is_some());
+    }
+    let checks = p.policy_checks;
+    p.pending = Some(slot);
+    p.failure = Some(slot);
+    assert_eq!(
+        m.initialize(&mut p, &policy, &[], &[]),
+        Err(Failure::Initialization(slot))
+    );
+    assert_eq!(p.policy_checks, checks);
+    assert_eq!((p.pending, p.destroyed, p.count), (None, 1, 2));
+    assert!(m.get(slot).is_none());
+    assert!(m.get(Slot { node: 0, member: 1 }).is_some());
+    p.reuse = false;
+    m.shutdown(&mut p);
+    m.shutdown(&mut p);
+    assert_eq!((p.count, p.destroyed), (0, p.constructed));
+}
+
+#[test]
+fn fresh_failure_preserves_prior_children() {
+    exercise(false);
+}
+#[test]
+fn retained_failure_unpublishes_before_detach_and_skips_policy() {
+    exercise(true);
+}

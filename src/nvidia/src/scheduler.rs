@@ -7,6 +7,7 @@ pub mod copy;
 pub mod dpc;
 pub mod geometry;
 pub mod indices;
+pub mod matrix;
 pub mod push;
 pub mod query;
 pub mod reset;
