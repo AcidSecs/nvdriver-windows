@@ -469,3 +469,62 @@ fn primary_defers_dispatch_and_unpublishes_before_reporting_failure() {
         (2, 0x2000080f, 0, 0)
     );
 }
+
+#[test]
+fn membership_order_duplicate_diagnostic_and_last_departure() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use membership::{Change, Link, Members};
+    let mut links: [Link; 4] = core::array::from_fn(Link::detached);
+    let count = AtomicU32::new(0);
+    let mut errors = 0;
+    let mut diag = || errors += 1;
+    let mut list = Members {
+        head: 0,
+        node: 1,
+        links: &mut links,
+        count: &count,
+    };
+    for node in [2, 3, 1] {
+        list.node = node;
+        assert_eq!(list.insert(&mut diag), Ok(Change::Changed));
+    }
+    list.node = 3;
+    assert_eq!(list.insert(&mut diag), Ok(Change::Unchanged));
+    assert_eq!(list.remove(&mut diag), Ok(Change::Changed));
+    assert_eq!(list.remove(&mut diag), Ok(Change::Unchanged));
+    assert_eq!(
+        list.links[0],
+        Link {
+            next: 2,
+            previous: 1
+        }
+    );
+    assert_eq!(list.links[2].next, 1);
+    assert_eq!(list.links[1].previous, 2);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    for node in [2, 1] {
+        list.node = node;
+        list.remove(&mut diag).unwrap();
+    }
+    assert_eq!(errors, 2);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(links, core::array::from_fn(Link::detached));
+}
+
+#[test]
+fn inconsistent_neighbors_leave_both_links_and_count_intact() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use membership::{Error, Link, Members};
+    let mut links = [Link::detached(0), Link::detached(0)];
+    let original = links;
+    let count = AtomicU32::new(1);
+    let mut list = Members {
+        head: 0,
+        node: 1,
+        links: &mut links,
+        count: &count,
+    };
+    assert_eq!(list.remove(&mut || panic!()), Err(Error::Inconsistent));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(links, original);
+}
