@@ -1,6 +1,7 @@
 //! 1405B42A0. Single-member context DMA construction after the memory
 //! class conversion. Resource values are provider-owned opaque tokens.
 use super::{NvStatus, State};
+pub mod mapping;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Backing {
@@ -18,6 +19,9 @@ pub struct Policy {
     pub f81: bool,
     pub flag_5475: bool,
     pub flag_547f: bool,
+    pub a57: bool,
+    pub aperture: u64,
+    pub allow_zero_aperture: bool,
 }
 
 impl Policy {
@@ -67,19 +71,14 @@ pub enum Request<'a> {
         base: &'a mut u64,
         secondary: &'a mut u64,
     },
-    Local {
-        base: &'a mut u64,
-        secondary: &'a mut u64,
-        mask: &'a mut u64,
-        bytes: &'a mut u64,
-    },
+    Map(mapping::Action<'a>),
+    UnmapSystem,
     Interface(&'a mut bool),
     Direct {
         memory: u32,
     },
     Packed(&'a [u8; 32]),
     Release,
-    Unmap,
     Unwind,
 }
 
@@ -157,7 +156,7 @@ pub fn run(
         call(p, Request::Release);
         p.state.descriptor = 0;
         if kind == 2 {
-            call(p, Request::Unmap);
+            mapping::release(p, &policy, &mut call);
         }
         call(p, Request::Unwind);
     }
@@ -203,22 +202,7 @@ fn child(
         }
     }
     if p.state.kind == 2 && (p.state.flags & 0xf00000) == 0x100000 {
-        let mut mask = p.state.mask;
-        let mut length = bytes;
-        p.state.allocation = bytes;
-        let st = call(
-            p,
-            Request::Local {
-                base: &mut base,
-                secondary: &mut secondary,
-                mask: &mut mask,
-                bytes: &mut length,
-            },
-        );
-        p.state.base = base;
-        p.state.secondary = secondary;
-        p.state.mask = mask;
-        p.state.allocation = length;
+        let st = mapping::acquire(p, policy, bytes, call);
         if st != NvStatus::OK {
             return st;
         }
@@ -243,6 +227,24 @@ fn child(
     b[16..24].copy_from_slice(&p.state.offset.to_le_bytes());
     b[24..32].copy_from_slice(&p.state.limit.to_le_bytes());
     call(p, Request::Packed(&b))
+}
+
+/// 1405B4D9B. Common final phase after the owner handles association,
+/// adapter and remote teardown. Cleanup statuses do not replace the
+/// remote result. Construction rollback has already released its child.
+pub fn finish(
+    p: &mut Progress,
+    policy: &Policy,
+    mut call: impl FnMut(&Progress, Request<'_>) -> NvStatus,
+) {
+    if p.state.kind == 1 && p.state.base != 0 {
+        call(p, Request::UnmapSystem);
+        p.state.base = 0;
+        p.state.secondary = 0;
+    }
+    mapping::release(p, policy, &mut call);
+    call(p, Request::Release);
+    p.state.descriptor = 0;
 }
 
 #[cfg(test)]
@@ -321,10 +323,6 @@ mod tests {
                         assert_eq!(s.state.descriptor, 42);
                         7
                     }
-                    Request::Unmap => {
-                        assert_eq!(s.state.descriptor, 0);
-                        8
-                    }
                     Request::Unwind => {
                         assert_eq!(s.state.descriptor, 0);
                         9
@@ -340,7 +338,7 @@ mod tests {
                 }
             });
             assert_eq!(actual, NvStatus(if partial { 0x51 } else { 0x36 }));
-            assert_eq!(order, if partial { 1234789 } else { 123456789 });
+            assert_eq!(order, if partial { 123479 } else { 12345679 });
             assert_eq!(p.state.descriptor, 0);
         }
     }
