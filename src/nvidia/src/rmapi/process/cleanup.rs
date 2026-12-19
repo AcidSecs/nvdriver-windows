@@ -47,11 +47,8 @@ pub enum Event<'a> {
     Diagnostic,
 }
 
-pub trait Dispatch {
+pub trait Dispatch: super::selection::Policy {
     fn adapter(&self) -> Option<(u32, u8)>;
-    fn configured(&self) -> bool;
-    /// Capability 53 and the corresponding global setting.
-    fn suppress_child(&self) -> bool;
     fn observe(&mut self, objects: &Objects, event: Event<'_>);
     /// 1400E8F60 selects interface zero and method +20, with flags
     /// zero. The parent is present only in the surrounding traces.

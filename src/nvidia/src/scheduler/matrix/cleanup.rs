@@ -2,6 +2,7 @@
 //! The owner pins the binding and list for the duration of the wait.
 use super::membership::{Error, Link};
 pub use crate::rmapi::process::cleanup::{Dispatch, Event, Objects};
+pub use crate::rmapi::process::selection::Policy as Selection;
 
 pub struct Association<'a> {
     links: &'a mut [Link],

@@ -226,6 +226,18 @@ impl Objects {
         Ok(())
     }
 
+    pub(super) fn check_client(&self, p: &mut impl Storage) {
+        if self.counts().0 == 0 {
+            p.diagnostic(self, None);
+        }
+        if self.rows[0].client == 0 {
+            p.diagnostic(self, None);
+        }
+        if self.counts().0 == 0 {
+            p.diagnostic(self, None);
+        }
+    }
+
     fn handle(&self, p: &mut impl Provider, member: usize, device: bool) -> Result<u32, Error> {
         let mut read = |check: bool| {
             let n = p.adapter(member).ok_or(Error::Bounds)?.devices;
@@ -264,15 +276,7 @@ impl Objects {
             _ => 0,
         };
         self.clients(p, (flags >> 10) & 1, backing)?;
-        if self.counts().0 == 0 {
-            p.diagnostic(self, None);
-        }
-        if self.rows[0].client == 0 {
-            p.diagnostic(self, None);
-        }
-        if self.counts().0 == 0 {
-            p.diagnostic(self, None);
-        }
+        self.check_client(p);
         if *p.cached(slot.node, member) == self.rows[0].client {
             *p.cached(slot.node, member) = 0;
         }
@@ -314,6 +318,10 @@ mod tests {
         fail: usize,
         stop: usize,
         diagnostics: usize,
+        reports: usize,
+        query_error: bool,
+        skip: bool,
+        controls: usize,
     }
     impl Storage for Setup {
         fn initialize_mutex(&mut self, o: &Objects) {
@@ -372,6 +380,20 @@ mod tests {
                 Parameters::Client(i) => {
                     assert_eq!((i, word(c.packet, 12)), (0, 1));
                     o.rows[i].client = 101;
+                }
+                Parameters::Bytes(b) if b.len() == 16 => {
+                    assert_eq!(word(c.packet, 0), 101);
+                    if self.calls == 4 {
+                        assert_eq!(word(c.packet, 4), 0xff03_0000);
+                        assert_eq!(word(c.packet, 12), 0xc637);
+                        assert_eq!(word(b, 8), 19);
+                    } else {
+                        assert_eq!(self.calls, 5);
+                        assert_eq!(word(c.packet, 4), 0xff1f_0000);
+                        assert_eq!(word(c.packet, 12), 0xc638);
+                        assert_eq!(word(b, 8), 88);
+                    }
+                    put(b, 8, 444);
                 }
                 Parameters::Bytes(b) if b.len() == 56 => {
                     assert_eq!(word(c.packet, 8), 0xff02_0000);
@@ -480,5 +502,102 @@ mod tests {
         dst.set_counts(1, 0).unwrap();
         dst.transfer(&mut p, &mut src);
         assert_eq!((dst.flags, src.flags), (0x1234_8000, 0x1234_8001));
+    }
+
+    use crate::rmapi::{memory::control, process::selection};
+
+    impl selection::Policy for Setup {
+        fn configured(&self) -> bool {
+            true
+        }
+        fn suppress_child(&self) -> bool {
+            self.skip
+        }
+    }
+    impl selection::Provider for Setup {
+        fn selector(&self) -> u32 {
+            19
+        }
+        fn control(&mut self, o: &Objects, event: control::Event<'_>) -> NvStatus {
+            assert_eq!(o.markers, [19, 37]);
+            match event {
+                control::Event::Request {
+                    packet,
+                    parameters,
+                    context: execution,
+                } => {
+                    self.controls += 1;
+                    assert_eq!(parameters, &[0; 364]);
+                    assert_eq!(execution, &context(0));
+                    assert_eq!(
+                        (word(packet, 0), word(packet, 4), word(packet, 8)),
+                        (101, 0xff1f_0000, 0xc6370104)
+                    );
+                    put(parameters, 4, 88);
+                    if self.query_error {
+                        return NvStatus::NOT_SUPPORTED;
+                    }
+                }
+                control::Event::Diagnostic { level, .. } => assert_eq!(level, 4),
+                control::Event::Report { command, .. } => assert_eq!(command, 0xc6370104),
+            }
+            NvStatus::OK
+        }
+        fn report(&mut self, _: &Objects, category: u32, reason: u32) {
+            assert_eq!(reason, 0xb00000);
+            assert_eq!(category, [0x40f54821, 0x38f54821][self.reports]);
+            self.reports += 1;
+        }
+    }
+    #[test]
+    fn early_primary_commit_controls_query_failure_and_retry() {
+        for (fail, query_error, skip, expected) in [
+            (4, false, false, [u32::MAX, 37]),
+            (0, true, false, [19, 37]),
+            (5, false, false, [19, u32::MAX]),
+            (0, false, true, [19, 37]),
+            (0, false, false, [19, 88]),
+        ] {
+            let mut p = Setup {
+                fail,
+                query_error,
+                skip,
+                ..Default::default()
+            };
+            p.rows[0] = Handles {
+                client: 11,
+                device: 12,
+                subdevice: 0,
+            };
+            let mut o = Objects::default();
+            o.initialize(&mut p, 1).unwrap();
+            let f = Fields {
+                flags: 0x400,
+                client: 13,
+                ..Default::default()
+            };
+            f.open_namespace(
+                Slot {
+                    node: 12,
+                    member: 2,
+                },
+                0xff02_0000,
+                &mut o,
+                &mut p,
+            )
+            .unwrap();
+            o.markers[1] = 37;
+            let failed = fail != 0 || query_error;
+            assert_eq!(o.select(&mut p).is_err(), failed);
+            assert_eq!(o.markers, expected);
+            assert_eq!(p.controls, usize::from(!skip && fail != 4));
+            assert_eq!(p.reports, if failed { 2 } else { 0 });
+            if expected[0] != u32::MAX {
+                let snapshot = (p.calls, p.controls, p.diagnostics);
+                o.select(&mut p).unwrap();
+                assert_eq!((p.calls, p.controls, p.diagnostics), snapshot);
+                assert_eq!(o.markers, expected);
+            }
+        }
     }
 }

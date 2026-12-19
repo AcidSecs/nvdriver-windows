@@ -837,15 +837,17 @@ struct Reaper {
     diagnostics: usize,
     retained: bool,
 }
-impl cleanup::Dispatch for Reaper {
-    fn adapter(&self) -> Option<(u32, u8)> {
-        self.retained.then_some((4, 2))
-    }
+impl cleanup::Selection for Reaper {
     fn configured(&self) -> bool {
         true
     }
     fn suppress_child(&self) -> bool {
         false
+    }
+}
+impl cleanup::Dispatch for Reaper {
+    fn adapter(&self) -> Option<(u32, u8)> {
+        self.retained.then_some((4, 2))
     }
     fn observe(&mut self, _: &Objects, e: FreeEvent<'_>) {
         match e {

@@ -3,6 +3,7 @@
 pub mod cleanup;
 pub mod heap;
 pub mod provision;
+pub mod selection;
 pub mod transport;
 use super::{rm_class, va, RmServer};
 use crate::mmu::activation::{Handles, Request, ASSOCIATE, QUERY, RESERVE};
