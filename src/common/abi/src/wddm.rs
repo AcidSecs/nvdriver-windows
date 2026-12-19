@@ -326,8 +326,8 @@ pub mod esc_id {
     pub const COMMON_GET_PROCESS_ADAPTER_INFO: u32 = 0x0200_0026;
     /// `NVOS21_PARAMETERS` `NvRmAlloc` (`0x50` bytes = `0x30` hdr + 32B payload, `0x1804136e1`).
     pub const RM_ALLOC_NVOS21: u32 = 0x0500_0003;
-    /// `NvRmConfigGet` / 20B payload (`0x44` bytes, `0x1804132f9`).
-    pub const RM_CONFIG_GET: u32 = 0x0500_000B;
+    /// `NvRmAllocObject` with no parameter block (621.01 14015C480).
+    pub const RM_ALLOC_OBJECT: u32 = 0x0500_000B;
     /// `NVOS00_PARAMETERS` `NvRmFree` (`0x40` bytes = `0x30` hdr + 16B payload, `0x1802853a9`).
     pub const RM_FREE: u32 = 0x0500_000C;
     /// `NvRmVidHeapControl` (`0xe8` bytes, `0x180413876`).
@@ -627,27 +627,27 @@ impl Wire for NvAdminEnumAdapters {
     }
 }
 
-/// 20-byte `NVOS13_PARAMETERS` (`RM_CONFIG_GET = 0x0500000B`, total `0x44` B).
+/// 20-byte `NVOS05_PARAMETERS` (`RM_ALLOC_OBJECT = 0x0500000B`, total `0x44` B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub struct RmConfigGet {
+pub struct RmAllocObject {
     pub h_client: u32,
-    pub h_device: u32,
-    pub index: u32,
-    pub value: u32,
+    pub h_parent: u32,
+    pub h_new: u32,
+    pub class: u32,
     pub status: u32,
 }
 
-impl Wire for RmConfigGet {
+impl Wire for RmAllocObject {
     const SIZE: usize = 20;
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
             h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_device: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            index: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            value: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            h_parent: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            h_new: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            class: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
             status: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
         })
     }
@@ -655,9 +655,9 @@ impl Wire for RmConfigGet {
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
         bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.index.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.value.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_new.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.class.to_le_bytes());
         bytes[16..20].copy_from_slice(&self.status.to_le_bytes());
         Ok(())
     }
@@ -1017,7 +1017,7 @@ impl Wire for RmUnmapMemoryDma {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct RmAllocContextDma2 {
-    pub h_object_parent: u32,
+    pub h_client: u32,
     pub h_sub_device: u32,
     pub h_object_new: u32,
     pub h_class: u32,
@@ -1037,7 +1037,7 @@ impl Wire for RmAllocContextDma2 {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_object_parent: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
             h_sub_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
             h_object_new: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
             h_class: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
@@ -1054,7 +1054,7 @@ impl Wire for RmAllocContextDma2 {
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_object_parent.to_le_bytes());
+        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
         bytes[0x04..0x08].copy_from_slice(&self.h_sub_device.to_le_bytes());
         bytes[0x08..0x0c].copy_from_slice(&self.h_object_new.to_le_bytes());
         bytes[0x0c..0x10].copy_from_slice(&self.h_class.to_le_bytes());
@@ -1572,9 +1572,9 @@ mod tests {
         assert_eq!(offset_of!(NvAdminEnumAdapters, adapter_count), 0x04);
         assert_eq!(offset_of!(NvAdminEnumAdapters, adapter_ids), 0x08);
 
-        assert_eq!(size_of::<RmConfigGet>(), 20);
-        assert_eq!(offset_of!(RmConfigGet, value), 0x0c);
-        assert_eq!(offset_of!(RmConfigGet, status), 0x10);
+        assert_eq!(size_of::<RmAllocObject>(), 20);
+        assert_eq!(offset_of!(RmAllocObject, class), 0x0c);
+        assert_eq!(offset_of!(RmAllocObject, status), 0x10);
 
         assert_eq!(size_of::<RmVidHeapControl>(), 0xb8);
         assert_eq!(offset_of!(RmVidHeapControl, status), 0x14);

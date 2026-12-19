@@ -1072,3 +1072,175 @@ fn idle_conversion_cleans_up_the_failed_array_in_forward_order() {
     );
     assert_eq!(p.status, 0x57);
 }
+
+// 644a,b. The memory-parent query must precede collision detection.
+#[test]
+fn legacy_memory_admission_preserves_class_and_resolves_parent_first() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 0x1001, 0x80).unwrap();
+    let sub = s.alloc_object(c, d, 0x2001, 0x2080).unwrap();
+    let mut statuses = [0; 3];
+    let mut classes = [0; 2];
+    for (i, (id, n, off)) in [(11, 20, 16), (29, 56, 48), (30, 16, 12)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut b = packet(0x0500_0000 + id, 48 + n);
+        let mut set = |at: usize, x: u32| b[48 + at..52 + at].copy_from_slice(&x.to_le_bytes());
+        set(0, c);
+        set(4, if i == 2 { 0x3002 } else { d });
+        set(8, if i == 2 { 0x3001 } else { sub });
+        if i == 0 {
+            set(12, 0x2080);
+        }
+        if i == 1 {
+            set(12, 2);
+            set(24, 0x3001);
+            set(40, 4095);
+        }
+        set(off, 0x56);
+        let mut expected = b[48..].to_vec();
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(n + 48));
+        let p = &b[48..];
+        statuses[i] = u32::from_le_bytes(p[off..off + 4].try_into().unwrap());
+        if i < 2 {
+            classes[i] = u32::from_le_bytes(p[12..16].try_into().unwrap());
+            expected[12..16].copy_from_slice(&classes[i].to_le_bytes());
+        }
+        expected[off..off + 4].copy_from_slice(&statuses[i].to_le_bytes());
+        assert_eq!(p, expected);
+    }
+    assert_eq!((statuses, classes), ([0x19, 0x57, 0x57], [0x2080, 2]));
+    assert_eq!(s.objects.iter().filter(|o| o.in_use).count(), 2);
+}
+
+#[test]
+fn parameterless_allocation_checks_the_descriptor_and_returns_late_handles() {
+    use nv_win_abi::wddm::RmAllocObject;
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 31, 0x80).unwrap();
+    let mut allocate = |client: u32, class: u32| {
+        let mut b = packet(esc_id::RM_ALLOC_OBJECT, 68);
+        RmAllocObject {
+            h_client: client,
+            h_parent: d,
+            h_new: 0,
+            class,
+            status: 0x56,
+        }
+        .encode(&mut b[48..])
+        .unwrap();
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(68));
+        let p = RmAllocObject::decode(&b[48..]).unwrap();
+        assert_eq!(p.class, class);
+        (p.status, p.h_new)
+    };
+    assert_eq!(allocate(31, 2), (0x1f, 0));
+    assert_eq!(allocate(31, 0xfedcba), (0x22, 0));
+    assert_eq!(allocate(31, 0x2080), (0x33, 0));
+    assert_eq!(allocate(c, 0x2080), (0, 0xcaf0_0000));
+    assert_eq!(allocate(c, 0x2080), (0x1a, 0xcaf0_0001));
+    assert!(s.has_object(c, 0xcaf0_0000));
+    assert!(!s.has_object(c, 0xcaf0_0001));
+}
+
+#[test]
+fn context_dma_uses_actual_parent_and_pins_construction_until_free() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use memory::legacy::{Provider, BIND};
+    use nv_win_abi::wddm::{RmAllocContextDma2, RmBindContextDma};
+    static RELEASE: AtomicUsize = AtomicUsize::new(0);
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 21, 0x80).unwrap();
+    s.alloc_reference(c, d, 31, 0x40).unwrap();
+    s.alloc_reference(c, d, 32, 0x70).unwrap();
+    s.alloc_reference(c, d, 33, 0xca6f).unwrap();
+    let mut provider = Provider {
+        construct: |p| {
+            assert_eq!((p.gpu, p.parent), (0x100, 21));
+            assert_eq!(p.initial.is_some(), p.class == 2);
+            let mut expected = [0u8; 32];
+            let (at, len) = match p.class {
+                2 => {
+                    expected[..4].copy_from_slice(&81u32.to_le_bytes());
+                    expected[4..8].copy_from_slice(&0x2000_0011u32.to_le_bytes());
+                    expected[8..12].copy_from_slice(&31u32.to_le_bytes());
+                    (16, 32)
+                }
+                0x70 => (0, 24),
+                _ => panic!(),
+            };
+            expected[at..at + 8].copy_from_slice(&0x1234_5678_0000u64.to_le_bytes());
+            expected[at + 8..at + 16].copy_from_slice(&0x4321_0000_0000u64.to_le_bytes());
+            assert_eq!(p.parameters, &expected[..len]);
+            if p.handle >= 0xcaf0_0000 {
+                return Err(NvStatus(0x51));
+            }
+            Ok(memory::objects::Owner::new(p.handle as usize, 0, |id| {
+                assert!(matches!(id, 41 | 42));
+                RELEASE.fetch_add(1, Ordering::Relaxed);
+            }))
+        },
+        link: |_, memory, context| {
+            assert_eq!((memory, context), (31, 41));
+            NvStatus(0x51)
+        },
+        irql: || 1,
+        bind: |p| {
+            assert_eq!(
+                (p.context.token(), p.target, p.target_class),
+                (41, 33, Some(0xca6f))
+            );
+            NvStatus(0x11)
+        },
+    };
+    s.set_context_dma_provider(Some(provider));
+    for (mem, requested, selected, st) in
+        [(31, 0, 0xcaf0_0000, 0x51), (31, 41, 41, 0), (32, 42, 42, 0)]
+    {
+        let mut p = RmAllocContextDma2::decode(&[0xa5; 56]).unwrap();
+        p.h_client = c;
+        p.h_sub_device = 81;
+        p.h_object_new = requested;
+        p.h_class = 2;
+        p.h_memory = mem;
+        p.offset = 0x1234_5678_0000;
+        p.limit = 0x4321_0000_0000;
+        p.flags = 0x2000_0011;
+        let mut b = packet(esc_id::RM_ALLOC_CONTEXT_DMA2, 104);
+        p.encode(&mut b[48..]).unwrap();
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(104));
+        p.h_object_new = selected;
+        p.status = st;
+        assert_eq!(RmAllocContextDma2::decode(&b[48..]).unwrap(), p);
+        assert_eq!(s.has_object(c, selected), st == 0);
+    }
+    for (handle, channel) in [(41, 33), (42, 0x999)] {
+        let mut b = packet(esc_id::RM_BIND_CONTEXT_DMA, 64);
+        let mut p = RmBindContextDma {
+            h_client: c,
+            h_ctx_dma: handle,
+            h_channel: channel,
+            status: 0x56,
+        };
+        p.encode(&mut b[48..]).unwrap();
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(64));
+        p.status = 0;
+        assert_eq!(RmBindContextDma::decode(&b[48..]).unwrap(), p);
+    }
+    provider.irql = || 2;
+    s.set_context_dma_provider(Some(provider));
+    assert_eq!(
+        s.dispatch_control_params(None, c, 41, BIND, &mut 33u32.to_le_bytes()),
+        NvStatus(0x11)
+    );
+    assert_eq!(RELEASE.load(Ordering::Relaxed), 0);
+    assert_eq!(s.free_object(c, 41), NvStatus::OK);
+    assert_eq!(RELEASE.load(Ordering::Relaxed), 1);
+    s.unregister_gpu();
+    assert_eq!(RELEASE.load(Ordering::Relaxed), 2);
+    assert!(s.registration.context_dma.is_none());
+}

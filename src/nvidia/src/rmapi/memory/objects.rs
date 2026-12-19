@@ -75,24 +75,15 @@ impl RmServer {
     fn construct_memory(
         &mut self,
         index: usize,
-        parameters: &mut [u8; 128],
-        source: Option<(u32, Constructor)>,
+        create: impl FnOnce(&Self, u32) -> Result<Owner, NvStatus>,
     ) -> Result<(), NvStatus> {
-        let (gpu, constructor) = source.ok_or(NvStatus::NOT_SUPPORTED)?;
         let slot = self
             .heap_owners
             .iter()
             .position(Option::is_none)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let owner = create(self, self.objects[index].h_object)?;
         let object = &mut self.objects[index];
-        let owner = constructor(Construction {
-            gpu,
-            client: object.h_client,
-            parent: object.h_parent,
-            handle: object.h_object,
-            class: object.class_id,
-            parameters,
-        })?;
         self.vram_used = self
             .vram_used
             .checked_add(owner.resident)
@@ -120,6 +111,27 @@ impl RmServer {
             class,
             parameters,
         } = request;
+        self.owned_allocation(client, device, handle, class, |_, selected| {
+            let (gpu, constructor) = source.ok_or(NvStatus::NOT_SUPPORTED)?;
+            constructor(Construction {
+                gpu,
+                client,
+                parent: device,
+                handle: selected,
+                class,
+                parameters,
+            })
+        })
+    }
+
+    pub(super) fn owned_allocation(
+        &mut self,
+        client: u32,
+        device: u32,
+        handle: &mut u32,
+        class: u32,
+        create: impl FnOnce(&Self, u32) -> Result<Owner, NvStatus>,
+    ) -> NvStatus {
         if !self.has_client(client) {
             return NvStatus::INVALID_OBJECT_HANDLE;
         }
@@ -131,7 +143,7 @@ impl RmServer {
             Err(status) => return status,
         };
         *handle = self.objects[index].h_object;
-        if let Err(status) = self.construct_memory(index, parameters, source) {
+        if let Err(status) = self.construct_memory(index, create) {
             self.release_object(index);
             return status;
         }

@@ -45,12 +45,11 @@ use nv_win_abi::wddm::{
     esc_id, CommonProcessAdapterInfo, EscapeCategory, EscapeHeader, KmdAdapterInfo, KmdCudaP2pCaps,
     KmdCudaSyncObj, KmdNvmlTelemetry, KmdNvmlUtilization, KmdVramMemoryInfo, NativeEscapeOp,
     NvAdminEnumAdapters, NvAdminIoctlHeader, NvlEscapeHeader, QueryGpuMmuCaps, RmAlloc21,
-    RmAllocContextDma2, RmAllocInlineHeader, RmBindContextDma, RmConfigGet, RmControlInlineHeader,
-    RmDupObject, RmI2cAccess, RmShare, RmVidHeapControl, NVL_ESC_HEADER_BYTES,
-    NVL_ESC_KMD_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC,
-    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_ARCH_ID,
-    UMDRIVERPRIVATE_OFF_BOARD_ID_A, UMDRIVERPRIVATE_OFF_BOARD_ID_B,
-    UMDRIVERPRIVATE_OFF_DRV_VER_621, UMDRIVERPRIVATE_OFF_GPU_COUNT,
+    RmAllocInlineHeader, RmControlInlineHeader, RmDupObject, RmI2cAccess, RmShare,
+    RmVidHeapControl, NVL_ESC_HEADER_BYTES, NVL_ESC_KMD_SIGNATURE, NVL_ESC_SIGNATURE,
+    NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC, UMDRIVERPRIVATE_COMPACT_SIZE,
+    UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_ARCH_ID, UMDRIVERPRIVATE_OFF_BOARD_ID_A,
+    UMDRIVERPRIVATE_OFF_BOARD_ID_B, UMDRIVERPRIVATE_OFF_DRV_VER_621, UMDRIVERPRIVATE_OFF_GPU_COUNT,
     UMDRIVERPRIVATE_OFF_GPU_COUNT_621, UMDRIVERPRIVATE_OFF_GPU_IDS, UMDRIVERPRIVATE_OFF_PCI_DEV_ID,
     UMDRIVERPRIVATE_OFF_PCI_REV_ID, UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID,
     UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID, UMDRIVERPRIVATE_OFF_STATUS, UMDRIVERPRIVATE_SIZE_582,
@@ -348,7 +347,18 @@ impl RmServer {
         &mut self,
         h_root: u32,
         h_parent: u32,
-        h_new: u32,
+        mut h_new: u32,
+        class_id: u32,
+        input: Option<&[u8]>,
+    ) -> Result<u32, NvStatus> {
+        self.allocate_selected(h_root, h_parent, &mut h_new, class_id, input)
+    }
+
+    fn allocate_selected(
+        &mut self,
+        h_root: u32,
+        h_parent: u32,
+        h_new: &mut u32,
         class_id: u32,
         input: Option<&[u8]>,
     ) -> Result<u32, NvStatus> {
@@ -356,10 +366,21 @@ impl RmServer {
             class_id,
             rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
         ) {
-            return self.alloc_root(h_new);
+            *h_new = self.alloc_root(*h_new)?;
+            return Ok(*h_new);
         }
-        self.check_class(h_root, h_parent, h_new, class_id)?;
-        let index = self.insert_object(h_root, h_parent, h_new, class_id)?;
+        if matches!(class_id, 2 | 0x70) {
+            let params = input.ok_or(NvStatus::INVALID_ARGUMENT)?;
+            let status = self.context_allocation(h_root, h_parent, h_new, class_id, params);
+            return if status == NvStatus::OK {
+                Ok(*h_new)
+            } else {
+                Err(status)
+            };
+        }
+        self.check_class(h_root, h_parent, *h_new, class_id)?;
+        let index = self.insert_object(h_root, h_parent, *h_new, class_id)?;
+        *h_new = self.objects[index].h_object;
         if class_id == rm_class::NV20_SUBDEVICE_0 {
             // 1402D7AB0. On the single-member path 1401842A0 takes
             // the first member, retaining the caller's ordinal. Handle
@@ -388,6 +409,7 @@ impl RmServer {
         self.finish_object(index)
     }
 
+    #[cfg(test)]
     fn alloc_reference(
         &mut self,
         client: u32,
@@ -622,27 +644,6 @@ impl RmServer {
         Ok(())
     }
 
-    #[inline(never)]
-    fn handle_config_get(
-        &self,
-        identity: Option<ProbedIdentity>,
-        payload: &mut [u8],
-    ) -> Result<(), NvStatus> {
-        let mut req = RmConfigGet::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        if !self.has_client(req.h_client) {
-            req.status = NvStatus::INVALID_CLIENT.0;
-        } else {
-            req.value = match req.index {
-                0x0000_0001 => identity.map_or(0x1b2, |id| id.boot_id.chip_id),
-                _ => 0,
-            };
-            req.status = NvStatus::OK.0;
-        }
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
     // The wire-only server has no Windows pool. The miniport uses
     // rm_pool::initialize on zeroed storage and installs its own provider.
     #[inline(never)]
@@ -791,42 +792,6 @@ impl RmServer {
     }
 
     #[inline(never)]
-    fn handle_alloc_context_dma2(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        let mut req =
-            RmAllocContextDma2::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        req.status = match self.alloc_reference(
-            req.h_object_parent,
-            req.h_object_parent,
-            req.h_object_new,
-            req.h_class,
-        ) {
-            Ok(h) => {
-                req.h_object_new = h;
-                NvStatus::OK.0
-            }
-            Err(st) => st.0,
-        };
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn handle_bind_context_dma(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        let mut req = RmBindContextDma::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        req.status = if !self.has_client(req.h_client) {
-            NvStatus::INVALID_CLIENT.0
-        } else if !self.has_object(req.h_client, req.h_ctx_dma) {
-            NvStatus::OBJECT_NOT_FOUND.0
-        } else {
-            NvStatus::OK.0
-        };
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
-    #[inline(never)]
     fn handle_alloc_inline(
         &mut self,
         identity: Option<ProbedIdentity>,
@@ -900,6 +865,13 @@ impl RmServer {
         }
         if h_client != 0 && capabilities::gb202(identity) {
             match (cmd, params.len()) {
+                (memory::legacy::BIND, 4) => {
+                    return self.bind_context(
+                        h_client,
+                        h_object,
+                        u32::from_le_bytes(params[..4].try_into().unwrap()),
+                    )
+                }
                 (0xd02, 16) if h_object == h_client => {
                     return self.object_property(h_client, params)
                 }
@@ -1430,7 +1402,6 @@ impl RmServer {
                         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 }
             }
-            esc_id::RM_CONFIG_GET => self.handle_config_get(identity, payload)?,
             esc_id::RM_FREE => {
                 let mut req = RmFree::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 req.status = self.free_object(req.h_root, req.h_object).0;
@@ -1468,8 +1439,15 @@ impl RmServer {
                 }
                 self.memory_escape(id, payload)?;
             }
-            esc_id::RM_ALLOC_CONTEXT_DMA2 => self.handle_alloc_context_dma2(payload)?,
-            esc_id::RM_BIND_CONTEXT_DMA => self.handle_bind_context_dma(payload)?,
+            id @ (esc_id::RM_ALLOC_OBJECT
+            | esc_id::RM_ALLOC_CONTEXT_DMA2
+            | esc_id::RM_BIND_CONTEXT_DMA) => {
+                if hdr.client_signature == 0x4e56_474c && id != esc_id::RM_ALLOC_CONTEXT_DMA2 {
+                    packet::reply(buf, -10);
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.legacy_escape(identity, id, payload)?;
+            }
             esc_id::RM_CONTROL => {
                 let mut req = RmControl::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 req.status = self.handle_control(&req).0;
@@ -3180,24 +3158,23 @@ mod tests {
         let h_client = u32::from_le_bytes(alloc_inline[0x48..0x4c].try_into().unwrap());
         assert_ne!(h_client, 0);
 
-        // 3. 0x0500000b RM_CONFIG_GET (0x44 B)
-        let mut cfg_buf = [0u8; 0x44];
-        make_nvl_hdr(esc_id::RM_CONFIG_GET, 0x44)
-            .encode(&mut cfg_buf[..0x30])
+        // 3. Parameterless Device allocation.
+        use nv_win_abi::wddm::{RmAllocContextDma2, RmAllocObject, RmBindContextDma};
+        let mut object = [0u8; 0x44];
+        make_nvl_hdr(esc_id::RM_ALLOC_OBJECT, 0x44)
+            .encode(&mut object[..0x30])
             .unwrap();
-        RmConfigGet {
+        let create = RmAllocObject {
             h_client,
-            h_device: 0x1001,
-            index: 1,
-            value: 0,
+            h_parent: h_client,
+            h_new: 0x1001,
+            class: rm_class::NV01_DEVICE_0,
             status: 0,
-        }
-        .encode(&mut cfg_buf[0x30..0x44])
-        .unwrap();
-        srv.dispatch_nvl_escape(Some(gb202), &mut cfg_buf).unwrap();
-        let cfg_resp = RmConfigGet::decode(&cfg_buf[0x30..0x44]).unwrap();
-        assert_eq!(cfg_resp.status, NvStatus::OK.0);
-        assert_eq!(cfg_resp.value, 0x1b2);
+        };
+        create.encode(&mut object[0x30..]).unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut object).unwrap();
+        assert_eq!(RmAllocObject::decode(&object[0x30..]).unwrap(), create);
+        assert!(srv.has_object(h_client, 0x1001));
 
         // 4. 0x05000010 RM_VID_HEAP_CONTROL (0xe8 B)
         let mut heap_buf = [0u8; 0xe8];
@@ -3235,8 +3212,6 @@ mod tests {
         assert_eq!(RmMapMemoryDma::decode(&map_buf[0x30..]).unwrap(), request);
         assert!(!srv.has_object(h_client, 0x3001));
         // Independent input for the following context and share fixtures.
-        srv.alloc_object(h_client, h_client, 0x1001, rm_class::NV01_DEVICE_0)
-            .unwrap();
         srv.alloc_reference(h_client, 0x1001, 0x3001, 0x40).unwrap();
 
         // 6. 0x0500001d ALLOC_CONTEXT_DMA2 + 0x0500001e BIND_CONTEXT_DMA + 0x0500002c SHARE
@@ -3245,7 +3220,7 @@ mod tests {
             .encode(&mut ctx_buf[..0x30])
             .unwrap();
         RmAllocContextDma2 {
-            h_object_parent: h_client,
+            h_client,
             h_sub_device: 0,
             h_object_new: 0x5001,
             h_class: 0x0002,
@@ -3265,9 +3240,10 @@ mod tests {
             RmAllocContextDma2::decode(&ctx_buf[0x30..0x68])
                 .unwrap()
                 .status,
-            NvStatus::OK.0
+            0x29
         );
 
+        assert!(!srv.has_object(h_client, 0x5001));
         let mut bind_buf = [0u8; 0x40];
         make_nvl_hdr(esc_id::RM_BIND_CONTEXT_DMA, 0x40)
             .encode(&mut bind_buf[..0x30])
@@ -3285,7 +3261,7 @@ mod tests {
             RmBindContextDma::decode(&bind_buf[0x30..0x40])
                 .unwrap()
                 .status,
-            NvStatus::OK.0
+            NvStatus::OBJECT_NOT_FOUND.0
         );
 
         let mut share_buf = [0u8; 0x48];
