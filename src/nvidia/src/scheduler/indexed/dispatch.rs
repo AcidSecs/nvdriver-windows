@@ -1,6 +1,7 @@
 //! E576B0 and the indexed worker E58BD0. Keep the selected channel
 //! and original submission object pinned through the final flush.
 //! Builder status is distinct from a controller credit stall.
+use super::inspection::Inspection;
 use super::{Binding, Buffer, Cache, Prefix, Preparation, Request, Ring, RingError};
 use crate::{
     rmapi::runlist::continuation::{self, Continuation},
@@ -35,6 +36,7 @@ pub struct Private {
     pub skip: [u8; 8],
     pub count: u32,
     pub member_count: u32,
+    pub inspection_mask: u32,
 }
 
 /// Handles are opaque identities in the same pinned object graph.
@@ -68,22 +70,31 @@ pub struct Coordinates {
 
 /// Members and the primary can each use Prefix::consumer on a different
 /// controller. Providers retain their progress when returning Pending.
-pub trait Service: Preparation + Continuation {
+pub trait Service: Preparation + Continuation + Inspection {
     fn primary(&mut self) -> u64;
     fn descriptor_flags(&mut self, node: u32) -> u32;
     fn report(&mut self, id: u32, reason: u32, sequence: u32);
-    /// M.v120 on the original private object.
-    fn inspect(&mut self, private: &Private) -> bool;
     /// The current Q.F8 can differ from the original after inspection.
     fn skip(&self, private: &Private, member: usize) -> bool;
+    /// Invoke Coordinates::inspect_member after each successful lookup.
     fn members(
         &mut self,
+        private: &mut Private,
         coords: Coordinates,
         prefix: &Prefix<'_>,
         record: &mut SubmissionRecord,
     ) -> Result<Result<(), u32>, RingError>;
+    /// E595DD through E59626. Flush flagged primary work and
+    /// capture its cursor before testing the primary count.
+    fn start_auxiliary(
+        &mut self,
+        coords: Coordinates,
+        primary: u64,
+        record: &mut SubmissionRecord,
+    ) -> Result<(), RingError>;
     fn auxiliary(
         &mut self,
+        private: &mut Private,
         coords: Coordinates,
         primary: u64,
         prefix: &Prefix<'_>,
@@ -119,6 +130,7 @@ enum Phase {
     Prefix,
     Members,
     Select,
+    StartAuxiliary(u64),
     Auxiliary(u64),
     BeforeFinish,
     Finish,
@@ -207,7 +219,7 @@ impl<'a> Input<'a> {
             p.diagnostic();
             return Ok(Route::Rejected(UNSUPPORTED));
         }
-        let inspect = p.inspect(private);
+        let inspect = p.inspect(Some(private));
         if binding.tracking_base == 0
             || self.rows <= 1
             || binding.tracking_base.wrapping_add(0x20) == 0
@@ -273,7 +285,7 @@ impl Dispatch<'_> {
                     }
                 }
                 Members => {
-                    if let Err(status) = p.members(c, &self.prefix, self.record)? {
+                    if let Err(status) = p.members(self.private, c, &self.prefix, self.record)? {
                         self.phase = Done;
                         self.status = status;
                         return Ok(status);
@@ -294,11 +306,17 @@ impl Dispatch<'_> {
                     } else if self.prefix.request.processed {
                         BeforeFinish
                     } else {
-                        Auxiliary(primary)
+                        StartAuxiliary(primary)
                     }
                 }
+                StartAuxiliary(primary) => {
+                    p.start_auxiliary(c, primary, self.record)?;
+                    c.inspect_primary(p, self.private, primary)?;
+                    Auxiliary(primary)
+                }
                 Auxiliary(primary) => {
-                    self.status = p.auxiliary(c, primary, &self.prefix, self.record)?;
+                    self.status =
+                        p.auxiliary(self.private, c, primary, &self.prefix, self.record)?;
                     BeforeFinish
                 }
                 BeforeFinish => {

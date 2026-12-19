@@ -2,6 +2,7 @@
 //! methods before staging the inline list. Eligible destinations wait on
 //! that producer using their own controllers and independent cursors.
 pub mod dispatch;
+pub mod inspection;
 
 use super::{
     publication::{Cache, Source},
@@ -317,6 +318,8 @@ mod tests {
         finishes: usize,
         diagnostics: usize,
         inspections: usize,
+        auxiliary: bool,
+        steps: Vec<u32>,
         timed: usize,
     }
 
@@ -475,10 +478,25 @@ mod tests {
     use super::dispatch::*;
     use crate::scheduler::SubmissionRecord;
 
+    impl inspection::Inspection for Bus {
+        fn inspect(&mut self, _: Option<&Private>) -> bool {
+            self.inspections += 1;
+            true
+        }
+        fn notify(&mut self, _: &mut Private, m: u32, h: u64) -> Result<(), RingError> {
+            assert_eq!((m, h), (0, 10));
+            self.steps.push(2);
+            Ok(())
+        }
+    }
     impl Service for Bus {
         fn primary(&mut self) -> u64 {
             self.primary_calls += 1;
-            0
+            if self.auxiliary && self.primary_calls > 1 {
+                10
+            } else {
+                0
+            }
         }
         fn descriptor_flags(&mut self, n: u32) -> u32 {
             assert_eq!(n, 12);
@@ -488,29 +506,42 @@ mod tests {
             assert_eq!((reason, seq), (0x65e1000, 99));
             self.reports.push(id);
         }
-        fn inspect(&mut self, _: &Private) -> bool {
-            self.inspections += 1;
-            true
-        }
         fn skip(&self, p: &Private, m: usize) -> bool {
             p.skip[m] != 0
         }
         fn members(
             &mut self,
+            _: &mut Private,
             _: Coordinates,
             _: &Prefix<'_>,
             _: &mut SubmissionRecord,
         ) -> Result<Result<(), u32>, RingError> {
             panic!()
         }
+        fn start_auxiliary(
+            &mut self,
+            _: Coordinates,
+            h: u64,
+            _: &mut SubmissionRecord,
+        ) -> Result<(), RingError> {
+            assert_eq!(h, 10);
+            self.steps.push(1);
+            Ok(())
+        }
         fn auxiliary(
             &mut self,
+            _: &mut Private,
             _: Coordinates,
             _: u64,
             _: &Prefix<'_>,
             _: &mut SubmissionRecord,
         ) -> Result<u32, RingError> {
-            panic!()
+            self.steps.push(3);
+            if self.steps.iter().filter(|n| **n == 3).count() == 1 {
+                Err(RingError::Pending)
+            } else {
+                Ok(0)
+            }
         }
         fn before_finish(
             &mut self,
@@ -557,6 +588,49 @@ mod tests {
         }
         fn timing(&mut self) {
             self.timed += 1;
+        }
+    }
+
+    #[test]
+    fn primary_notification_survives_an_auxiliary_stall_without_repetition() {
+        let map = layout();
+        for count in [0, 1] {
+            let mut bus = Bus {
+                sample: 6,
+                auxiliary: true,
+                ..Default::default()
+            };
+            let mut r = Ring::new(4, 8, 0, 0, 3, false).unwrap();
+            let mut b = Buffer::new(0x400000, 120, 0, 0, 0).unwrap();
+            let mut record = SubmissionRecord::new(99, 5, 2, true);
+            let mut f = Private {
+                kind: 1,
+                flags: 64,
+                count,
+                ..Default::default()
+            };
+            let mut s = Cursors::default();
+            let setup = Initial {
+                binding: binding(&map),
+                cache: &Cache::default(),
+                buffer: &b,
+                ring: &r,
+            };
+            let Route::Indexed(mut d) = input(true)
+                .route(&mut bus, setup, &mut record, Some(&mut f), &mut s)
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(d.advance(&mut b, &mut r, &mut bus), Err(RingError::Pending));
+            assert_eq!(d.advance(&mut b, &mut r, &mut bus), Ok(0));
+            assert_eq!(d.advance(&mut b, &mut r, &mut bus), Ok(0));
+            assert_eq!((bus.primary_calls, bus.inspections), (2, 1));
+            if count == 0 {
+                assert_eq!(bus.steps, [1, 3, 3]);
+            } else {
+                assert_eq!(bus.steps, [1, 2, 3, 3]);
+            }
         }
     }
 
