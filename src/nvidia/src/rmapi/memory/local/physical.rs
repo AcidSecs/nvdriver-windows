@@ -1,6 +1,7 @@
 //! Physical placement for the ordinary, unmanaged, single-child allocator.
 //! The registration must exclude redirection, waits, auxiliary release
 //! records and forced marking. Recovery requires a separate provider.
+pub mod publication;
 use super::{Placement, NO_MEMORY};
 use crate::rmapi::framebuffer::{Candidate, Heap, Layout, Search};
 use core::ops::Range;
