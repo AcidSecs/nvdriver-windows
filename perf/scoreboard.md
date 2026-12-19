@@ -4,21 +4,37 @@
 
 ### Stock refresh and four-game status, 2026-12-18
 
-The fresh controls used 621.01 on the same 5090 with Windows hardware scheduling enabled. All three passed the 10% spread test. Each row summarizes three measurements. The 1% low is derived from p99 frame time. The two 2471 rows reuse the December 17 reports below. Neither is a run on current main.
+The table covers 30 runs and 84,207 frame records, including one rejected three-run series. We recomputed each row from its frame logs. Each 1% low is the median of the three p99-derived FPS values. The [measurement log](optimization_status.md) separately lists slowest-percent averages for some series.
+
+The December 18 stock runs cover Cyberpunk, Togges and Goose. Only Goose used a temporary VSync override. These used the RTX 5090 with hardware scheduling enabled. The default Goose profile, the Wobbly Life runs and both custom builds are historical. The current source has no game measurements.
 
 | Workload and driver | Averages (FPS) | Median average | Median frame FPS | 1% low | Spread |
 |---|---|---:|---:|---:|---:|
-| Cyberpunk 621.01 | 69.611, 70.037, 69.750 | 69.750 | 70.274 | 57.438 | 0.61% |
-| Cyberpunk 2471 | 20.454, 20.598, 20.200 | 20.454 | 21.978 | 9.471 | 1.95% |
-| Togges 621.01 | 743.162, 752.192, 744.710 | 744.710 | 763.242 | 557.880 | 1.21% |
-| Togges 2471 | 59.86, 60.12, 60.13 | 60.123 | 60.457 | 54.566 | 0.45% |
-| Goose 621.01, VSync override | 109.763, 109.747, 109.646 | 109.747 | 109.397 | 65.198 | 0.11% |
+| Cyberpunk 621.01 | 69.611, 70.037, 69.750 | 69.750 | 70.274 | 57.438 | 0.611% |
+| Cyberpunk 2471 | 20.454, 20.598, 20.200 | 20.454 | 21.978 | 9.471 | 1.946% |
+| Togges 621.01 | 743.162, 752.192, 744.710 | 744.710 | 763.242 | 557.880 | 1.213% |
+| Togges 2471 | 59.858, 60.123, 60.131 | 60.123 | 60.457 | 54.566 | 0.453% |
+| Goose 621.01, VSync override | 109.763, 109.747, 109.646 | 109.747 | 109.397 | 65.198 | 0.107% |
+| Goose 621.01, default | 60.001, 59.994, 59.991 | 59.994 | 60.347 | 51.811 | 0.015% |
+| Goose 2458, default | 19.998, 19.999, 20.003 | 19.999 | 19.981 | 18.952 | 0.023% |
+| Wobbly Life 621.01, sidewalk A | 161.416, 166.142, 161.386 | 161.416 | 165.160 | 110.552 | 2.946% |
+| Wobbly Life 621.01, sidewalk B (excluded) | 144.930, 157.930, 161.182 | 157.930 | 160.031 | 115.312 | 10.291% |
+| Wobbly Life 621.01, sidewalk C | 167.794, 172.749, 160.808 | 167.794 | 169.653 | 120.975 | 7.117% |
 
-**Cyberpunk** reached 0.293× stock on 2471. All 58 comparable fields agreed. The game wrote 4,473, 4,499 and 4,481 stock frame intervals. We excluded a separate visual and telemetry run.
+**Cyberpunk** reached 0.293× stock on 2471. All 58 comparable fields agreed. The separate visual and telemetry pass is excluded. The typical frame took more than three times as long on 2471. All three custom runs also had frames over 100 ms.
+
+| Cyberpunk driver | p50 ms | p95 ms | p99 ms | Longest ms | Frames over 100 ms |
+|---|---:|---:|---:|---:|---:|
+| 621.01 | 14.23 | 16.63 | 17.41 | 23.49 | 0 of 13,453 |
+| 2471 | 45.50 | 79.43 | 105.58 | 193.69 | 51 of 4,111 |
+
+Each percentile is the median of three per-run values. The longest interval and counts cover all three runs together. The timing records do not establish the cause of the stalls.
 
 **Togges** produced 33,615 interval-zero presents on a single DXGI swap chain. The longest interval was 3.09 ms. Matching Walk prompts bracketed the three windows. The near-refresh behavior on 2471 precludes a claim about uncapped throughput. Application presents can exceed the MTT display refresh rate.
 
-**Untitled Goose Game** requested interval one on all 4,931 new presents. The driver override lifted the 60 Hz plateau. Replaying the earlier traces gave 59.994 FPS stock by default, 109.235 after forcing VSync off, and 19.999 on 2458. The effective profiles differ. **Wobbly Life** has stock-only sidewalk medians of 161.416 and 167.794 FPS. The intervening 157.930 series exceeded 10% spread. See the [measurement log](optimization_status.md). There is no eligible four-game score.
+**Untitled Goose Game** requested interval one on all 4,931 new presents. The driver override lifted the 60 Hz plateau. Both default-profile series are paced. The 109.747 FPS result therefore has no matching uncapped custom run.
+
+**Wobbly Life** has two usable stock sidewalk series. Series B exceeded the 10% spread limit. The custom capture ended at loading. There is no eligible four-game score.
 
 ### Cyberpunk 2077 2.51, 2026-12-17
 
@@ -30,7 +46,7 @@ The fresh controls used 621.01 on the same 5090 with Windows hardware scheduling
 | 2457 (Dec 16) | 20.727, 20.792, 20.698 | 20.727 | 8.870 | 0.45% |
 | 2471 (Dec 17) | 20.454, 20.598, 20.200 | 20.454 | 9.471 | 1.95% |
 
-The 2471 runs produced 1,369, 1,380 and 1,362 frames. All 58 comparable game report fields agreed, including High textures, FSR 2, 1920×1080, VSync off and no FPS clamp. The settings file SHA-256 was `80c95f0ddd581e75897242a4d3a8fa8cf84e17591a01d53ff60c4d725f5d7498`. We excluded the separate [visual pass](../assets/cyberpunk-2471.png). The game still reported 30,720 MiB and an unknown driver version. A fresh stock run, visual equivalence and reliable under-load GPU telemetry remain open.
+The 2471 runs produced 1,369, 1,380 and 1,362 frames. All 58 comparable game report fields agreed, including High textures, FSR 2, 1920×1080, VSync off and no FPS clamp. The settings file SHA-256 was `80c95f0ddd581e75897242a4d3a8fa8cf84e17591a01d53ff60c4d725f5d7498`. We excluded the separate [visual pass](../assets/cyberpunk-2471.png). The game still reported 30,720 MiB and an unknown driver version. The December 18 run above refreshed the stock result. Matching visual quality and custom under-load telemetry remain open.
 
 Use the game's own `summary.json` and adjacent `frames.csv` from each result directory, or export them as `NAME.json` and `NAME-frames.csv`. From the repository root run the following command with your six paths.
 

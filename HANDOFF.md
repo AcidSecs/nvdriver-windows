@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 00:03 UTC · Game evidence and provider audit
+
+Previous main 3e0852dec715555faa1548131ed049c0f8e88570 verified. Recomputed 30 measurements from 84,207 frame intervals for perf/scoreboard.md. Cyberpunk 2471 had 51 intervals over 100 ms, stock zero. Only this pair has a settings-matched historical ratio. The updated table includes both Goose profiles and all three stationary Wobbly Life stock series, with B excluded. Both host and Windows benchmark suites passed 11/11. No new game launch or driver switch. The Windows guest stayed healthy on 621.01 boot 20261218-131628. Keep the 2472 stop conditions.
+
+Read 763 in parity.md. A pooled descriptor can bypass the ordinary reference decrement. Staging and descriptor results can hide transfer failure. Next resolve 1401C83D0 and the selected 1401C0760 / 1401C1800 / 1401C27F0 path before introducing any release or reuse. The current physical paging surface still lacks the verified boot-time owner needed for a new custom deployment.
+
+---
+
 ## 2026-12-18 · Initial directory admission
 
 Previous main 3cee9dae51f80f6e4bd19a205ab522539c0203f3, verified by ls-remote. 604 reproduces an unowned 90F1 command over the real bind method with a mock BAR. The new guard rejects either missing session owner before reclamation, page allocation or publication. Both successful and unresolved replies still use the original owner path. Windows passed 6/6 with 249 core and 259 miniport tests. No custom switch or rebind. The stock observations on 621.01 left all settings intact. The 2472 root cause is still open. Continue backing access and release analysis in 763.

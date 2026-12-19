@@ -83,14 +83,14 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 
 ### RTX 5090 gaming verification on MTT at 1920×1080
 
-The December 18 stock controls used the same RTX 5090, MTT desktop and game settings as the earlier custom builds. Each FPS figure is the median of three run averages. [Frame times, 1% lows and exclusions](perf/scoreboard.md) are recorded separately. A four-game score and a comparison against current main are still pending.
+The December 18 stock controls for Cyberpunk, Togges and Goose used the same RTX 5090 and MTT desktop as the earlier custom builds. Wobbly Life and the default Goose profile use archived stock results. Each FPS figure is the median of three run averages. [Frame times, 1% lows and exclusions](perf/scoreboard.md) are recorded separately. A four-game score and a comparison against current main are still pending.
 
 | Workload | NVIDIA 621.01 FPS | nvdriver FPS (build) | Comparison |
 |---|---:|---:|---|
 | Cyberpunk 2077 2.51 High, built-in benchmark | 69.75 | 20.45 (2471) | 0.293× stock, 58 matched report fields |
 | Togges D3D12, Walk tutorial | 744.71 | 60.12 (2471) | Diagnostic. Both requested interval zero. The custom run clustered near 60 Hz. |
 | Untitled Goose Game, garden path | 59.99 default, 109.75 with VSync forced off | 20.00 (2458) | Both requested interval one. A matched uncapped run is pending. |
-| Wobbly Life, sidewalk A | 161.42 | Pending | Stock only. The earlier custom capture stopped at loading. |
+| Wobbly Life, sidewalk A and C | 161.42 and 167.79 | Pending | Stock only. Series B exceeded the spread limit. The custom capture stopped at loading. |
 
 #### In-world captures on MTT
 
