@@ -686,3 +686,146 @@ fn subdevice_admission_follows_member_and_visible_ordinal() {
     assert_eq!(s.alloc_object(b, b, d, 0x80), Ok(d));
     assert_eq!(s.alloc_object(b, d, 0x2200, 0x2080), Ok(0x2200));
 }
+
+#[test]
+fn heap_admission_checks_parent_before_collision_and_preserves_input() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 0x1001, 0x80).unwrap();
+    let child = s.alloc_object(c, d, 0x2001, 0x2080).unwrap();
+    for (client, parent, requested, status) in [
+        (c, d, child, 0x19u32),
+        (c, child, d, 0x19),
+        (c, c, d, 0x36),
+        (c, 0, child, 0x57),
+        (c, d, c, 0x36),
+        (c, 0, c, 0x36),
+        (0x3333, d, child, 0x33),
+    ] {
+        let mut b = packet(esc_id::RM_VID_HEAP_CONTROL, 0xe8);
+        let p = &mut b[48..];
+        for (i, v) in [
+            (0, client),
+            (4, parent),
+            (8, 2),
+            (0x18, 0x1234),
+            (0x20, 0x5678),
+            (0x2c, requested),
+            (0x34, 0x1400c),
+            (0x38, 0x800000),
+            (0x58, 8192),
+            (0x90, 8),
+        ] {
+            p[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut expected = b.clone();
+        expected[20..24].copy_from_slice(&1u32.to_le_bytes());
+        expected[44..48].copy_from_slice(&1u32.to_le_bytes());
+        let p = &mut expected[48..];
+        p[20..24].copy_from_slice(&status.to_le_bytes());
+        p[24..40].fill(0);
+        p[0x48..0x4c].copy_from_slice(&0x100u32.to_le_bytes());
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(0xe8));
+        assert_eq!(b, expected);
+        assert_eq!(s.vram_used, 0);
+        assert_eq!(s.objects.iter().filter(|o| o.in_use).count(), 2);
+    }
+}
+
+fn heap_request(s: &mut RmServer, c: u32, d: u32, requested: u32, flags: u32) -> [u8; 184] {
+    let mut b = packet(esc_id::RM_VID_HEAP_CONTROL, 0xe8);
+    for (off, value) in [
+        (0, c),
+        (4, d),
+        (8, 2),
+        (40, 0xff08000b),
+        (44, requested),
+        (52, flags),
+        (56, 0x800000),
+        (88, 8192),
+        (144, 8),
+    ] {
+        b[48 + off..52 + off].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(232));
+    b[48..].try_into().unwrap()
+}
+
+#[test]
+fn heap_constructor_failure_retains_handle_and_copyback_without_a_reference() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 21, 0x80).unwrap();
+    let first = heap_request(&mut s, c, d, 55, 0x1000c);
+    assert_eq!(&first[20..24], &NvStatus::NOT_SUPPORTED.0.to_le_bytes());
+    assert_eq!(&first[44..48], &0xcaf00000u32.to_le_bytes());
+    assert!(!s.has_object(c, 0xcaf00000));
+    s.set_heap_constructor(Some(|call| {
+        assert_eq!(
+            (call.gpu, call.parent, call.class, call.handle),
+            (0x100, 21, 0x40, 0xcaf0_0001)
+        );
+        assert_eq!(&call.parameters[64..72], &8192u64.to_le_bytes());
+        call.parameters[24..28].copy_from_slice(&0x10800000u32.to_le_bytes());
+        call.parameters[72..80].fill(0xb);
+        call.parameters[80..88].fill(0x5c);
+        Err(NvStatus(0x51))
+    }));
+    let b = heap_request(&mut s, c, d, 55, 0x1000c);
+    assert_eq!(&b[20..24], &0x51u32.to_le_bytes());
+    assert_eq!(&b[44..48], &0xcaf00001u32.to_le_bytes());
+    assert_eq!(&b[56..60], &0x10800000u32.to_le_bytes());
+    assert_eq!(&b[96..104], &[0; 8]);
+    assert_eq!(&b[104..112], &[0x5c; 8]);
+    assert!(!s.has_object(c, 0xcaf00001));
+    assert_eq!(s.vram_used, 0);
+    s.detach_gpu();
+    assert!(s.registration.heap_constructor.is_none());
+}
+
+#[test]
+fn heap_references_pin_the_owner_across_client_and_handle_reuse() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 21, 0x80).unwrap();
+    let next = s.alloc_root(0).unwrap();
+    let parent = s.alloc_object(next, next, 22, 0x80).unwrap();
+    s.set_heap_constructor(Some(|call| {
+        assert_eq!((call.parent, call.class), (21, 0x40));
+        Ok(memory::objects::Owner::new(
+            call.handle as usize,
+            65536,
+            |token| {
+                assert_eq!(token, 80);
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            },
+        ))
+    }));
+    assert_eq!(&heap_request(&mut s, c, d, 80, 0x1400c)[20..24], &[0; 4]);
+    let mut dup = RmDupObject {
+        h_client: next,
+        h_parent: parent,
+        h_object: 81,
+        h_client_src: c,
+        h_object_src: 80,
+        flags: 0,
+        status: 0,
+    };
+    assert_eq!(s.dup_object(&mut dup), NvStatus::OK);
+    assert_eq!(s.free_object(c, 80), NvStatus::OK);
+    assert_eq!(s.vram_used, 65536);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 0);
+    assert_eq!(&heap_request(&mut s, c, d, 80, 0x1400c)[20..24], &[0; 4]);
+    assert_eq!(s.vram_used, 131072);
+    assert_eq!(s.free_object(next, next), NvStatus::OK);
+    assert_eq!(s.vram_used, 65536);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 1);
+    s.unregister_gpu();
+    assert!(!s.has_object(c, 80));
+    assert_eq!(s.vram_used, 0);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
+    drop(s);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
+}

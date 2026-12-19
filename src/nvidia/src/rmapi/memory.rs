@@ -5,6 +5,7 @@ use crate::mmu::activation::Handles;
 use nv_win_abi::NvStatus;
 
 pub mod local;
+pub mod objects;
 
 pub type Packet = [u8; 184];
 

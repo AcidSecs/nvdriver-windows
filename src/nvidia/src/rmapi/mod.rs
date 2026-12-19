@@ -125,6 +125,7 @@ struct RmObjectEntry {
     class_id: u32,
     device: va::Device,
     va: Option<va::Reference>,
+    memory: Option<memory::objects::Reference>,
 }
 
 impl RmObjectEntry {
@@ -142,6 +143,7 @@ impl RmObjectEntry {
             class_id: 0,
             device: va::Device::EMPTY,
             va: None,
+            memory: None,
         }
     }
 }
@@ -160,6 +162,7 @@ pub struct RmServer {
     control_storage: Option<ControlStorage>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
+    heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
     spaces: va::Spaces,
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
 }
@@ -190,6 +193,7 @@ impl RmServer {
             control_storage: Some(Self::standalone_storage),
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
+            heap_owners: [const { None }; MAX_OBJECTS],
             spaces: va::Spaces::new(),
             dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
         }
@@ -278,6 +282,7 @@ impl RmServer {
     }
 
     pub fn unregister_gpu(&mut self) {
+        self.drain_heap();
         self.registration.remove();
     }
 
@@ -500,6 +505,7 @@ impl RmServer {
     }
 
     fn release_object(&mut self, index: usize) {
+        self.release_memory(index);
         if let Some(r) = self.objects[index].va {
             // Device +1A8 remains populated through release (1408491B0).
             self.spaces.release(r);
@@ -594,6 +600,7 @@ impl RmServer {
                 }
             }
         }
+        self.objects[dst].memory = self.objects[src].memory;
         self.objects[dst].device = self.objects[src].device;
         match self.finish_object(dst) {
             Ok(h) => {
@@ -782,52 +789,14 @@ impl RmServer {
         }
         let request: &mut memory::Packet =
             payload.try_into().map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let function = match memory::operation(request) {
-            Err(status) => {
-                request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
-                return Ok(());
-            }
-            Ok(3) => {
-                let status =
-                    memory::free(request, |client, handle| self.free_object(client, handle));
-                request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
-                return Ok(());
-            }
-            Ok(5) => {
-                let status = self.heap_info(identity, request);
-                request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
-                return Ok(());
-            }
-            Ok(op) => op,
+        let status = match memory::operation(request) {
+            Err(status) => status,
+            Ok(2) => memory::allocate(request, |allocation| self.heap_allocation(allocation)),
+            Ok(3) => memory::free(request, |client, handle| self.free_object(client, handle)),
+            Ok(5) => self.heap_info(identity, request),
+            Ok(_) => NvStatus::NOT_SUPPORTED,
         };
-        let h_root = u32::from_le_bytes(payload[0x00..0x04].try_into().unwrap());
-        let status = if !self.has_client(h_root) {
-            NvStatus::INVALID_CLIENT
-        } else {
-            match function {
-                // Legacy accounting for ALLOC_SIZE.
-                2 => {
-                    let size = u64::from_le_bytes(payload[0x38..0x40].try_into().unwrap());
-                    let align_sz = (size.saturating_add(0xfff)) & !0xfff;
-                    if self.vram_used.saturating_add(align_sz) <= self.vram_total {
-                        let off = self.vram_used;
-                        self.vram_used = self.vram_used.saturating_add(align_sz);
-                        payload[0x30..0x38].copy_from_slice(&off.to_le_bytes());
-                        NvStatus::OK
-                    } else {
-                        NvStatus::INSUFFICIENT_RESOURCES
-                    }
-                }
-                _ => {
-                    payload[0x14..0x18].copy_from_slice(&NvStatus::NOT_SUPPORTED.0.to_le_bytes());
-                    return Ok(());
-                }
-            }
-        };
-        let free = self.vram_total.saturating_sub(self.vram_used);
-        payload[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
-        payload[0x18..0x20].copy_from_slice(&self.vram_total.to_le_bytes());
-        payload[0x20..0x28].copy_from_slice(&free.to_le_bytes());
+        request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
         Ok(())
     }
 
@@ -3383,9 +3352,10 @@ mod tests {
         heap_buf[0x68..0x70].copy_from_slice(&(0x10_0000u64).to_le_bytes());
         srv.dispatch_nvl_escape(Some(gb202), &mut heap_buf).unwrap();
         let heap_resp = RmVidHeapControl::decode(&heap_buf[0x30..0xe8]).unwrap();
-        assert_eq!(heap_resp.status, NvStatus::OK.0);
-        assert_eq!(heap_resp.total, 32u64 << 30);
-        assert_eq!(heap_resp.free, (32u64 << 30) - 0x10_0000);
+        // The parent is zero. The attribute word at +38 is not a size.
+        assert_eq!(heap_resp.status, NvStatus::OBJECT_NOT_FOUND.0);
+        assert_eq!((heap_resp.total, heap_resp.free), (0, 0));
+        assert_eq!(srv.vram_used, 0);
 
         // 5. 0x05000020 RM_ALLOC_MEMORY64 + 0x05000018 RM_MAP_MEMORY + 0x0500001b/1c DMA map/unmap
         let mut mem_buf = [0u8; 0x70];

@@ -787,6 +787,8 @@ pub unsafe fn destroy_admin_device() {
     }
     let srv_ptr = ADMIN_RM_SERVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !srv_ptr.is_null() {
+        // The last adapter is quiescent and the server is unpublished.
+        unsafe { (*srv_ptr).unregister_gpu() };
         unsafe { ExFreePoolWithTag(srv_ptr.cast(), NVWIN_POOL_TAG) };
     }
 }

@@ -1,0 +1,147 @@
+//! Ownership of a single heap allocation across RM references. The
+//! allocating provider pins the backing until the last reference leaves.
+use super::Allocation;
+use crate::rmapi::{RmServer, MAX_OBJECTS};
+use core::num::NonZeroU16;
+use nv_win_abi::NvStatus;
+
+/// Inputs after selecting the new handle and resolving the parent.
+pub struct Construction<'a> {
+    pub gpu: u32,
+    pub client: u32,
+    pub parent: u32,
+    pub handle: u32,
+    pub class: u32,
+    pub parameters: &'a mut [u8; 128],
+}
+
+/// Return an owner only after successful construction. On failure the
+/// constructor owns its rollback and leaves any parameter mutations intact.
+pub type Constructor = fn(Construction<'_>) -> Result<Owner, NvStatus>;
+
+/// The token names a retained provider object, independent of a client
+/// handle. Resident bytes exclude virtual reservations and shared aliases.
+#[must_use]
+pub struct Owner {
+    token: usize,
+    resident: u64,
+    release: fn(usize),
+}
+
+impl Owner {
+    pub fn new(token: usize, resident: u64, release: fn(usize)) -> Self {
+        Self {
+            token,
+            resident,
+            release,
+        }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        (self.release)(self.token);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reference(NonZeroU16);
+
+impl RmServer {
+    /// As with the counter reader, the constructor belongs to this GPU
+    /// registration. Outstanding owners keep their own release callback.
+    pub fn set_heap_constructor(&mut self, constructor: Option<Constructor>) {
+        if self.registration.attached() {
+            self.registration.heap_constructor = constructor;
+        }
+    }
+
+    fn construct_memory(
+        &mut self,
+        index: usize,
+        parameters: &mut [u8; 128],
+    ) -> Result<(), NvStatus> {
+        let constructor = self
+            .registration
+            .heap_constructor
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let slot = self
+            .heap_owners
+            .iter()
+            .position(Option::is_none)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let object = &mut self.objects[index];
+        let owner = constructor(Construction {
+            gpu: self.registration.id,
+            client: object.h_client,
+            parent: object.h_parent,
+            handle: object.h_object,
+            class: object.class_id,
+            parameters,
+        })?;
+        self.vram_used = self
+            .vram_used
+            .checked_add(owner.resident)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        const {
+            assert!(MAX_OBJECTS <= u16::MAX as usize);
+        }
+        object.memory = NonZeroU16::new((slot + 1) as u16).map(Reference);
+        self.heap_owners[slot] = Some(owner);
+        Ok(())
+    }
+
+    /// 1402C5BC0 selects the handle before 1402798E0 calls the constructor.
+    /// Keep that handle visible on later failure, including a depth failure.
+    #[inline(never)]
+    pub(crate) fn heap_allocation(&mut self, request: Allocation<'_>) -> NvStatus {
+        let Allocation {
+            client,
+            device,
+            handle,
+            class,
+            parameters,
+        } = request;
+        if !self.has_client(client) {
+            return NvStatus::INVALID_OBJECT_HANDLE;
+        }
+        if let Err(status) = self.check_class(client, device, *handle, class) {
+            return status;
+        }
+        let index = match self.insert_object(client, device, *handle, class) {
+            Ok(index) => index,
+            Err(status) => return status,
+        };
+        *handle = self.objects[index].h_object;
+        if let Err(status) = self.construct_memory(index, parameters) {
+            self.release_object(index);
+            return status;
+        }
+        match self.finish_object(index) {
+            Ok(_) => NvStatus::OK,
+            Err(status) => status,
+        }
+    }
+
+    pub(crate) fn release_memory(&mut self, index: usize) {
+        let Some(key) = self.objects[index].memory.take() else {
+            return;
+        };
+        if self.objects.iter().any(|o| o.memory == Some(key)) {
+            return;
+        }
+        if let Some(owner) = self.heap_owners[usize::from(key.0.get()) - 1].take() {
+            self.vram_used -= owner.resident;
+        }
+    }
+
+    /// The device owner must quiesce DMA before unregistering the GPU.
+    pub(crate) fn drain_heap(&mut self) {
+        for i in 0..MAX_OBJECTS {
+            let o = &self.objects[i];
+            if o.memory.is_some() {
+                self.free_object(o.h_client, o.h_object);
+            }
+        }
+    }
+}
