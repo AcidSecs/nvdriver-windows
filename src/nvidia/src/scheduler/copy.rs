@@ -176,11 +176,8 @@ impl Channel {
             emit(&[0x2004_000a, 0, 0, 1, 0x2800_0000]);
         }
         generic(&mut emit, gate, 0xfeed, acquire);
-        if self.flags & 0x40 != 0 {
-            emit(&[0x2001_801e, 1, 0x2001_800d, 0x2800_0000]);
-        } else {
-            emit(&[0x2001_8014, 0]);
-        }
+        let (words, n) = super::push::release(self.flags & 0x40 != 0, 0x8000);
+        emit(&words[..n]);
 
         // 140e548dd..54ac3. CE consumes high then low address words.
         emit(&[

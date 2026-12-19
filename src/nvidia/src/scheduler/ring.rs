@@ -180,6 +180,53 @@ impl Ring {
         Ok(())
     }
 
+    /// E30BF0 after the caller's initial free-space check.
+    pub(super) fn ensure(&mut self, io: &mut impl Controller, need: u32) -> Result<(), RingError> {
+        if need > self.capacity {
+            return Err(RingError::InvalidCount);
+        }
+        if self.free < need {
+            self.refresh(io, need)?;
+        }
+        Ok(())
+    }
+
+    /// E303B0. Account for device-written slots without touching the
+    /// entries. Equality forces a sample, then permits an exact fit.
+    pub(super) fn advance_device(
+        &mut self,
+        io: &mut impl Controller,
+        count: u32,
+    ) -> Result<(), RingError> {
+        if count > self.capacity {
+            return Err(RingError::InvalidCount);
+        }
+        if self.free <= count {
+            self.refresh(io, count)?;
+        }
+        self.free -= count;
+        self.staged = self.staged.wrapping_add(count) % self.capacity;
+        Ok(())
+    }
+
+    /// E30840 at the staged cursor followed by the caller's accounting.
+    /// Unlike ordinary GP insertion, padding is unconditional.
+    pub(super) fn pad(
+        &mut self,
+        io: &mut impl Controller,
+        target: u64,
+        count: u32,
+    ) -> Result<(), RingError> {
+        if count > self.free {
+            return Err(RingError::InvalidCount);
+        }
+        let entry = pack(target, 4);
+        for _ in 0..count {
+            self.insert(io, entry);
+        }
+        Ok(())
+    }
+
     /// 140e4bbc6 refreshes even for zero entries. No spare slot is
     /// required by this bulk operation and bit 1 does not suppress it.
     pub fn reserve(
@@ -192,11 +239,7 @@ impl Ring {
             return Err(RingError::InvalidCount);
         }
         self.refresh(io, count)?;
-        let entry = pack(target, 4);
-        for _ in 0..count {
-            self.insert(io, entry);
-        }
-        Ok(())
+        self.pad(io, target, count)
     }
 
     /// One E2FE60 publication boundary. A changed PUT may expose

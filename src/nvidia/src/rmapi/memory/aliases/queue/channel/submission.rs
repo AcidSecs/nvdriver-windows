@@ -66,6 +66,34 @@ impl Controller<'_> {
         self.resume(io)
     }
 
+    /// E4D120 for the ordinary independent channel. The GP ring,
+    /// descriptor and reserve belong to this channel. The process
+    /// owner supplies the matching padding alias and source mapping.
+    pub fn address<'a>(
+        &'a mut self,
+        aliases: &'a crate::rmapi::memory::aliases::Channel,
+        source: u64,
+        ranges: &'a [crate::scheduler::staging::Range],
+    ) -> Result<producer::Transfer<'a>, Error> {
+        use crate::scheduler::staging::{Request, Route};
+        let c = self.channel;
+        if c.auxiliary.group.shared()
+            || Route::select(c.flags(), self.windows.profile().flags_3b6c, None, 0)
+                != Route::Address
+        {
+            return Err(Error::Ownership);
+        }
+        self.producer
+            .address(Request {
+                source,
+                ranges,
+                padding: aliases.padding[0],
+                reserve: c.queue.slots,
+                descriptor_flags: c.queue.descriptor_flags,
+            })
+            .map_err(Error::Submission)
+    }
+
     pub fn pending(&self) -> bool {
         self.producer.pending()
     }

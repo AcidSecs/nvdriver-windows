@@ -27,6 +27,15 @@ pub(crate) fn semaphore(
     }
 }
 
+/// Short E30C80 release for a subchannel already shifted into place.
+pub(super) fn release(tracked: bool, sub: u32) -> ([u32; 4], usize) {
+    if tracked {
+        ([0x2001_001e | sub, 1, 0x2001_000d | sub, 0x2800_0000], 4)
+    } else {
+        ([0x2001_0014 | sub, 0, 0, 0], 2)
+    }
+}
+
 pub struct Buffer {
     gpu: u64,
     usable: u32,
@@ -142,7 +151,7 @@ impl Buffer {
     /// per GP slot before a changed PUT. Keep progress if credits run
     /// out between chunks. An empty interval has no side effects.
     pub fn flush(&mut self, ring: &mut Ring, io: &mut impl Controller) -> Result<(), RingError> {
-        self.publish_interval(ring, io, true)
+        self.publish_interval(ring, io, true, true)
     }
 
     /// 140E30130 with its second argument set goes straight to
@@ -152,7 +161,18 @@ impl Buffer {
         ring: &mut Ring,
         io: &mut impl Controller,
     ) -> Result<(), RingError> {
-        self.publish_interval(ring, io, false)
+        self.stage(ring, io, true)
+    }
+
+    /// E30130. A deferred interval advances the GP producer without
+    /// publishing PUT. Both routes consume the same pending bytes.
+    pub(super) fn stage(
+        &mut self,
+        ring: &mut Ring,
+        io: &mut impl Controller,
+        publish: bool,
+    ) -> Result<(), RingError> {
+        self.publish_interval(ring, io, false, publish)
     }
 
     fn publish_interval(
@@ -160,6 +180,7 @@ impl Buffer {
         ring: &mut Ring,
         io: &mut impl Controller,
         initial_fence: bool,
+        publish: bool,
     ) -> Result<(), RingError> {
         if self.pending == self.cursor {
             return Ok(());
@@ -172,7 +193,9 @@ impl Buffer {
             let bytes = (4 * (self.cursor - self.pending)).min(Interval::CHUNK);
             let addr = self.gpu + 4 * u64::from(self.pending);
             ring.append(io, pack(addr, bytes))?;
-            ring.publish(io);
+            if publish {
+                ring.publish(io);
+            }
             self.pending += bytes / 4;
         }
         self.flushing = false;

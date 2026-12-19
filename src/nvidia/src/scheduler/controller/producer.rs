@@ -5,6 +5,7 @@ use crate::scheduler::{
     bind::Program,
     push::{Buffer, Writer},
     ring::{Controller, Event, Get, Ring, RingError},
+    staging::{self, Report},
 };
 
 /// The mapping owner supplies synchronous volatile accesses to its
@@ -25,9 +26,13 @@ pub enum Error {
     Ring(RingError),
 }
 
-struct Active {
+struct Cursors {
     buffer: Buffer,
     ring: Ring,
+}
+
+struct Active {
+    cursors: Cursors,
     program: Program,
 }
 
@@ -35,6 +40,7 @@ struct Active {
 pub struct Producer {
     state: State,
     active: Option<Active>,
+    transferring: bool,
 }
 
 impl Producer {
@@ -42,6 +48,7 @@ impl Producer {
         Self {
             state,
             active: None,
+            transferring: false,
         }
     }
 
@@ -50,14 +57,14 @@ impl Producer {
     }
 
     pub fn pending(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.transferring
     }
 
     /// The owner must pin the complete GP, PB, tracking and USERD
     /// extents. Validate the corresponding address arithmetic before
     /// issuing any operation, including the first method store.
     #[inline(never)]
-    pub fn begin(&mut self, program: Program) -> Result<(), Error> {
+    fn cursors(&self) -> Result<Cursors, Error> {
         if self.pending() {
             return Err(Error::Busy);
         }
@@ -106,12 +113,37 @@ impl Producer {
             s.doorbell != 0,
         )
         .map_err(Error::Ring)?;
+        Ok(Cursors { buffer, ring })
+    }
+
+    pub fn begin(&mut self, program: Program) -> Result<(), Error> {
         self.active = Some(Active {
-            buffer,
-            ring,
+            cursors: self.cursors()?,
             program,
         });
         Ok(())
+    }
+
+    /// Transfer through the same mapped queue as the binding program.
+    /// The source and padding allocations must remain pinned by the
+    /// caller. Dropping a partially issued transfer leaves the producer
+    /// busy until channel teardown.
+    #[inline(never)]
+    pub fn address<'a>(&'a mut self, request: staging::Request<'a>) -> Result<Transfer<'a>, Error> {
+        let cursors = self.cursors()?;
+        let s = &self.state;
+        if s.gp_gpu == 0
+            || s.gp_gpu.checked_add(8 * u64::from(s.capacity)).is_none()
+            || (request.reserve != 0 && request.padding == 0)
+        {
+            return Err(Error::Layout);
+        }
+        let operation = request.address(s.gp_gpu).map_err(Error::Ring)?;
+        Ok(Transfer {
+            producer: self,
+            cursors,
+            operation,
+        })
     }
 
     /// On Pending, retry this call with the same pinned views. The
@@ -120,23 +152,82 @@ impl Producer {
     #[inline(never)]
     pub fn issue(&mut self, io: &mut impl Access) -> Result<(), Error> {
         let active = self.active.as_mut().ok_or(Error::Idle)?;
-        let s = &mut self.state;
+        let mut mapped = Mapped::new(&self.state, io)?;
+        let result = active.program.issue(
+            &mut active.cursors.buffer,
+            &mut active.cursors.ring,
+            &mut mapped,
+        );
+        active.cursors.update(&mut self.state);
+        result.map_err(Error::Ring)?;
+        self.active = None;
+        Ok(())
+    }
+}
+
+#[must_use]
+pub struct Transfer<'a> {
+    producer: &'a mut Producer,
+    cursors: Cursors,
+    operation: staging::Address<'a>,
+}
+
+impl Transfer<'_> {
+    pub fn state(&self) -> &State {
+        self.producer.state()
+    }
+
+    #[inline(never)]
+    pub fn advance(&mut self, io: &mut (impl Access + Report)) -> Result<Option<u32>, Error> {
+        use crate::paging::table::Tracking;
+        let s = &mut self.producer.state;
+        let mut tracking = Tracking {
+            base: s.tracking,
+            rows: s.rows,
+            next: s.sequence,
+        };
+        let mut mapped = Mapped::new(s, io)?;
+        let result = self.operation.advance(
+            &mut self.cursors.buffer,
+            &mut self.cursors.ring,
+            &mut tracking,
+            &mut mapped,
+        );
+        self.cursors.update(s);
+        s.sequence = tracking.next;
+        self.producer.transferring = result.is_err();
+        result.map_err(Error::Ring)
+    }
+}
+
+impl<'a, I> Mapped<'a, I> {
+    fn new(s: &'a State, io: &'a mut I) -> Result<Self, Error> {
         let track = if s.flags & 0x40 != 0 {
             tracking(s).ok_or(Error::Layout)?
         } else {
             0
         };
-        let buffer = &mut active.buffer;
-        let ring = &mut active.ring;
-        let result = active.program.issue(
-            buffer,
-            ring,
-            &mut Mapped {
-                state: s,
-                io,
-                track,
-            },
-        );
+        Ok(Self {
+            state: s,
+            track,
+            io,
+        })
+    }
+}
+
+impl<I: Report> Report for Mapped<'_, I> {
+    fn invalid(&mut self, reason: staging::Failure) {
+        self.io.invalid(reason)
+    }
+    fn diagnostic(&mut self) {
+        self.io.diagnostic()
+    }
+}
+
+impl Cursors {
+    fn update(&self, s: &mut State) {
+        let buffer = &self.buffer;
+        let ring = &self.ring;
         s.cursor = s.pb_cpu + 4 * u64::from(buffer.cursor());
         s.start = s.pb_cpu + 4 * u64::from(buffer.pending());
         s.remaining = buffer.credit();
@@ -146,9 +237,6 @@ impl Producer {
         if let Some(get) = ring.sampled() {
             s.get = get;
         }
-        result.map_err(Error::Ring)?;
-        self.active = None;
-        Ok(())
     }
 }
 
@@ -349,5 +437,140 @@ mod tests {
             assert_eq!(p.begin(program()), Err(Error::Layout));
             assert!(!p.pending());
         }
+    }
+    impl Report for Bus {
+        fn invalid(&mut self, why: staging::Failure) {
+            let staging::Failure::Capacity {
+                available,
+                required,
+            } = why
+            else {
+                panic!()
+            };
+            self.ops.push((
+                u64::MAX - 1,
+                (u64::from(available) << 32) | u64::from(required),
+            ));
+        }
+        fn diagnostic(&mut self) {
+            self.ops.push((u64::MAX, 0));
+        }
+    }
+
+    fn address_request() -> staging::Request<'static> {
+        staging::Request {
+            source: 0x20_ffff_fff0,
+            ranges: &[staging::Range { first: 0, count: 4 }],
+            padding: 0x22_0000_1000,
+            reserve: 4,
+            descriptor_flags: 0x1020e,
+        }
+    }
+
+    #[test]
+    fn wrap_splits_copy_and_leaves_device_slots_unwritten() {
+        let mut p = Producer::new(State {
+            gp_gpu: 0x23_ffff_ffc0,
+            put: 24,
+            published: 24,
+            free: 32,
+            ..initial()
+        });
+        let mut bus = Bus::default();
+        let mut a = p.address(address_request()).unwrap();
+        assert_eq!(a.advance(&mut bus), Ok(Some(1)));
+        let n = bus.ops.len();
+        assert_eq!(a.advance(&mut bus), Ok(Some(1)));
+        assert_eq!(bus.ops.len(), n);
+        let s = a.state();
+        assert_eq!((s.put, s.published, s.free), (2, 2, 22));
+        let words: Vec<_> = bus
+            .ops
+            .iter()
+            .filter_map(|&(address, v)| (0x8080..0x8380).contains(&address).then_some(v))
+            .collect();
+        assert_eq!(
+            &words[13..23],
+            &[
+                0x20018106, 2, 0x20028100, 0x20, 0xfffffff0, 0x20028102, 0x24, 0xb0, 0x200180c0,
+                0x586
+            ]
+        );
+        assert_eq!(
+            &words[23..33],
+            &[0x20018106, 2, 0x20028100, 0x21, 0, 0x20028102, 0x23, 0xffffffc0, 0x200180c0, 0x586]
+        );
+        let slots: Vec<_> = bus
+            .ops
+            .iter()
+            .filter(|&&(address, _)| (0x4000..0x4100).contains(&address))
+            .map(|&(address, _)| (address - 0x4000) / 8)
+            .collect();
+        assert_eq!(slots, [24, 25, 26, 27, 28, 29]);
+    }
+
+    #[test]
+    fn capacity_rejection_keeps_setup_and_reports_before_diagnostic() {
+        let mut p = Producer::new(State {
+            gp_gpu: 0x1700_0000,
+            ..initial()
+        });
+        let mut bus = Bus::default();
+        let mut request = address_request();
+        request.reserve = 27;
+        let mut a = p.address(request).unwrap();
+        assert_eq!(a.advance(&mut bus), Ok(None));
+        assert_eq!(a.state().cursor, 0x8080 + 13 * 4);
+        assert_eq!(
+            &bus.ops[13..],
+            &[(u64::MAX - 1, (32 << 32) | 33), (u64::MAX, 0)]
+        );
+        assert_eq!(a.state().published, 0);
+    }
+
+    #[test]
+    fn insufficient_credit_after_pb_wrap_resumes_at_the_sample() {
+        let mut p = Producer::new(State {
+            gp_gpu: 0x1700_0000,
+            free: 10,
+            cursor: 0x8380 - 22 * 4,
+            start: 0x8380 - 22 * 4,
+            ..initial()
+        });
+        let mut bus = Bus {
+            get: 2,
+            ..Bus::default()
+        };
+        let mut a = p.address(address_request()).unwrap();
+        assert_eq!(a.advance(&mut bus), Err(Error::Ring(RingError::Pending)));
+        let s = a.state();
+        assert_eq!(
+            (s.cursor, s.start, s.put, s.published, s.free, s.remaining),
+            (0x8080, 0x8080, 1, 1, 1, 36)
+        );
+        let n = bus.ops.len();
+        bus.get = u32::MAX;
+        assert_eq!(a.advance(&mut bus), Ok(Some(10)));
+        assert_eq!(bus.ops[n], (0x8040, u64::from(u32::MAX)));
+        assert_eq!(bus.ops.iter().filter(|&&(_, v)| v == 0x20018104).count(), 1);
+        assert!(!p.pending());
+    }
+
+    #[test]
+    fn abandoned_pending_transfer_cannot_be_replaced_by_binding() {
+        let mut p = Producer::new(State {
+            gp_gpu: 0x1700_0000,
+            ..initial()
+        });
+        let mut bus = Bus {
+            get: 1,
+            ..Bus::default()
+        };
+        assert_eq!(
+            p.address(address_request()).unwrap().advance(&mut bus),
+            Err(Error::Ring(RingError::Pending))
+        );
+        assert!(p.pending());
+        assert_eq!(p.begin(program()), Err(Error::Busy));
     }
 }

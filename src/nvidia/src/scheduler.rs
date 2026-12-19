@@ -17,6 +17,7 @@ pub mod ring;
 pub mod schedule;
 pub mod semaphore;
 pub mod service;
+pub mod staging;
 pub mod topology;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};

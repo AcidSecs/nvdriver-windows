@@ -142,16 +142,8 @@ impl Issue {
                     Wait(i)
                 }
                 Before(i) => {
-                    if flags & 0x40 != 0 {
-                        buffer.append(
-                            ring,
-                            io,
-                            4,
-                            &[0x2001_001e | sub, 1, 0x2001_000d | sub, 0x2800_0000],
-                        )?;
-                    } else {
-                        buffer.append(ring, io, 2, &[0x2001_0014 | sub, 0])?;
-                    }
+                    let (w, n) = super::push::release(flags & 0x40 != 0, sub);
+                    buffer.append(ring, io, n as u32, &w[..n])?;
                     Token(i)
                 }
                 Wait(i) => {
