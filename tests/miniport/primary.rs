@@ -130,6 +130,114 @@ fn inject(d: &mut DmaAllocation, byte: usize, value: u32) {
     }
 }
 
+// Keep channel creation, scheduler table, actual WDDM callbacks and
+// release on the same test thread and the same physical-provider mock.
+impl WddmAdapterContext {
+    pub(crate) fn with_test_adapter(f: impl FnOnce(&mut Self) + Send) {
+        with_adapter(f);
+    }
+
+    pub(crate) fn check_registered_fill(
+        &mut self,
+        hw: &mut HwExecManager,
+        bar: &mut MappedBar0,
+        table: &mut DmaAllocation,
+        device: u32,
+    ) {
+        self.preemption_caps.update_architecture(0x1b0, 2);
+        let mut c = context(self);
+        c.device = device as usize;
+        c.handle = self.wddm_state.system_context().unwrap();
+        c.node_ordinal = NODE;
+        c.policy.class = 0;
+        let root = hw.vaspaces[0].root_pd2_pa;
+        self.wddm_state
+            .publish_context_root(c.handle, root, 0x50004)
+            .unwrap();
+        let system = hw.installed_directory(0).unwrap();
+        assert!(self.wddm_state.publish_installed(c.handle, system));
+        assert_eq!(hw.find_channel(c.handle), Some(0));
+        let lane = gp_lane(NODE, 0).unwrap();
+        self.lanes[lane].submitted.store(48, Ordering::Release);
+        self.lanes[lane].completed.store(48, Ordering::Release);
+        let mut trace = InterruptTrace::default();
+        set_trace(self, &mut trace);
+        assert!(self.hw_exec.is_null());
+        self.hw_exec = from_mut(hw);
+        core::mem::swap(&mut self.bar0_map, bar);
+
+        // A distinct canary detects a missing kick after the initial bind.
+        self.bar0_map.write32(BELL, 0);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(self, &mut c, &mut private, 49), 0);
+        assert_eq!(self.d3d_q[0].sequence, 1);
+        unsafe { service_deferred_submissions(self) };
+        assert_eq!(self.d3d_q_head.load(Ordering::Acquire), 1);
+        assert_eq!(self.bar0_map.read32(BELL), 0x400d0007);
+        {
+            let manager = unsafe { &*self.hw_exec };
+            let ch = &manager.channels[0];
+            let mapping = manager.queue_mapping(0).unwrap();
+            let gp = unsafe { core::slice::from_raw_parts(mapping.as_ptr().cast::<u64>(), 102) };
+            // 140e4c840 initial bind occupies entry zero and the first
+            // four PB words. The cold group must preserve both.
+            let pb = ch.fence_pb_va + 128;
+            assert_eq!(gp[0], (16u64 << 40) | pb);
+            assert_eq!(gp[1], (88u64 << 40) | (pb + 16));
+            assert_eq!(gp[2], 1 << 63);
+            assert_eq!(gp[3..99], [0x40015000000; 96]);
+            assert_eq!(gp[99], 0x540000400000);
+            assert_eq!(gp[100], (24u64 << 40) | (pb + 104));
+            assert_eq!(gp[101], 0);
+            assert_eq!(ch.gp_put, 101);
+            assert_eq!(
+                sample(ch.userd_dma.as_ref().unwrap(), USERD_GP_PUT as usize),
+                101
+            );
+            let stream = unsafe {
+                core::slice::from_raw_parts(mapping.as_ptr().add(0x20080).cast::<u32>(), 32)
+            };
+            assert_eq!(
+                stream,
+                &[
+                    0x20018000, 0xcab5, 0x2001a000, 1, 0x20050017, 0x30000200, 0, 0, 0, 0x1003,
+                    0x20050017, 0x30000640, 0, 1, 0, 1, 0x20050017, 0x300004f0, 0, 0xfeed, 0,
+                    0x1000, 0x2001801e, 1, 0x2001800d, 0x28000000, 0x20038090, 0, 0x30000200, 1,
+                    0x200180c0, 0x4c
+                ]
+            );
+        }
+        assert_eq!(sample(table, 0x4f0), 0xfeed);
+        assert_eq!(sample(table, 0x200), 0);
+        assert!(trace.packets.is_empty());
+        // Synthetic device observations. Gate, early progress, a stale
+        // receipt, and the OS fence must never retire this submission.
+        for (offset, value) in [(0x640, 1), (0x200, u32::MAX), (0x200, 49)] {
+            inject(table, offset, value);
+            unsafe { service_deferred_submissions(self) };
+            assert!(trace.packets.is_empty());
+            assert_eq!(self.lanes[lane].completed.load(Ordering::Acquire), 48);
+        }
+        inject(table, 0x200, 1);
+        unsafe {
+            service_deferred_submissions(self);
+            service_deferred_submissions(self);
+        }
+        assert_eq!(trace.packets.len(), 1);
+        assert_eq!(&trace.packets[0][..4], &[1, 49, NODE, 0]);
+        assert_eq!(self.lanes[lane].completed.load(Ordering::Acquire), 49);
+        assert_eq!(self.tracking[lane].outstanding(), 0);
+        assert_eq!(
+            retained_directories(&self.paging_batches, &self.tracking),
+            0
+        );
+        self.hw_exec = null_mut();
+        core::mem::swap(&mut self.bar0_map, bar);
+        self.dxgk_interface = DxgkInterface::empty();
+        self.wddm_state.withdraw_context_root(c.handle);
+    }
+}
+
 #[test]
 fn fill_group_and_measured_receipt() {
     with_primary(|ctx, c, table, lane| {

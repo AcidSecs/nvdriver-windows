@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 00:25 UTC · First registered work
+
+Previous main 78db1d3d7aa223399831bcf259e88ebcc273b912 verified. 609 adds the first joined regression from a created system context, the registered queue's initial bind, and the final coherent readback through BuildPagingBuffer, SubmitCommandVirtual, the worker and receipt, then through RM and backing release. The test injects the reply. Host and Windows passed all 262 miniport cases, pre609 6/6. The stock emitter replay covered 32 PB words and the first 99 slots, with the synthetic input descriptor and final slot separately checked. No change to deployed hardware, HAGS or Steam. Keep the 2472 stop conditions. Next check live scheduler dimensions and gate evidence against the layout and preserve the distinction between the ordinary cold path and restore. Never infer safe reuse from scheduler progress alone.
+
+---
+
 ## 2026-12-19 00:22 UTC · Cold scheduler initialization
 
 Previous main 928cf9058161acfb5c809589531933a90dc95499 verified. 766 and 767 distinguish initial admission from restore and single-gate transitions. 608 and 608b now match 1,248 stable synthetic layouts and 63,000 stores in order. Admission rejects a capability mismatch. The registered fixture sees FEED in the correct gate before work, with no artificial completion in the scheduler table. Windows pre608 6/6, 261 miniport. The three readback and callback comparisons still match. No activation on hardware. 621.01 remains installed, default HAGS. No Steam sign-in on the active test desktop. Continue construction through the first queued 84-byte fill and receipt processing under the two synthetic providers, then address physical acquisition and teardown before scheduling a new deployment. Keep 2472 stop conditions.

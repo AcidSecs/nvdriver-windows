@@ -1386,8 +1386,9 @@ fn verify_copy_directory(hw: &mut crate::hw_exec::HwExecManager, service: bool, 
     if flush {
         hw.check_copy_flush(0);
     }
-    hw.vaspaces[0].pd4_dma.take();
+    let pd4 = hw.vaspaces[0].pd4_dma.take();
     assert_eq!(hw.installed_directory(0), None);
+    hw.vaspaces[0].pd4_dma = pd4;
 }
 
 #[test]
@@ -1411,6 +1412,53 @@ fn copy_attempt(
     enabled: bool,
     release: Option<ReleaseCase>,
     mdl: bool,
+) {
+    run_copy_attempt(
+        (token_status, token),
+        service,
+        fail,
+        enabled,
+        release,
+        mdl,
+        None,
+    );
+}
+
+#[test]
+fn registered_start_fill_receipt_and_release() {
+    for mdl in [false, true] {
+        crate::dxgk::WddmAdapterContext::with_test_adapter(move |ctx| {
+            let before = crate::host::pool_balance();
+            let device = ctx.wddm_state.create_device(0).unwrap();
+            let handle = ctx
+                .wddm_state
+                .create_context(device, nv_win_core::wddm_state::PAGING_NODE, 1)
+                .unwrap();
+            assert!(ctx.wddm_state.publish_system_context(handle));
+            run_copy_attempt(
+                (0, 0x400d0007),
+                true,
+                0,
+                true,
+                Some(ReleaseCase::Clean),
+                mdl,
+                Some((ctx, device)),
+            );
+            assert_eq!(ctx.wddm_state.destroy_context(handle), NvStatus::OK);
+            assert_eq!(ctx.wddm_state.destroy_device(device), NvStatus::OK);
+            assert_eq!(crate::host::pool_balance(), before);
+        });
+    }
+}
+
+fn run_copy_attempt(
+    (token_status, token): (u32, u32),
+    service: bool,
+    fail: usize,
+    enabled: bool,
+    release: Option<ReleaseCase>,
+    mdl: bool,
+    adapter: Option<(&mut crate::dxgk::WddmAdapterContext, u32)>,
 ) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL, USERD_GP_PUT};
@@ -1491,18 +1539,21 @@ fn copy_attempt(
         let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(true, false);
         install_surface(hw, s, &mut owner, &mut table, mdl, kind);
     }
+    let context = adapter
+        .as_ref()
+        .map_or(11, |(ctx, _)| ctx.wddm_state.system_context().unwrap());
     let result = unsafe {
         hw.ensure_channel_live(
             s,
             &mut f.bar,
-            11,
+            context,
             nv_win_core::wddm_state::PAGING_NODE,
             0,
             0,
         )
     };
     assert_eq!(result, enabled.then_some(0));
-    assert_eq!(hw.find_channel(11), enabled.then_some(0));
+    assert_eq!(hw.find_channel(context), enabled.then_some(0));
     if enabled {
         verify_copy_directory(hw, service, release.is_none());
         let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
@@ -1511,7 +1562,7 @@ fn copy_attempt(
         let node = nv_win_core::wddm_state::PAGING_NODE;
         hw.vaspaces[0].pd_bound = false;
         assert_eq!(
-            unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) },
+            unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 0) },
             None
         );
         hw.vaspaces[0].pd_bound = true;
@@ -1519,11 +1570,13 @@ fn copy_attempt(
         for (client, device) in [(456, 234), (123, 567), (0, 234), (123, 0), (123, 234)] {
             s.static_info.internal_client = client;
             s.static_info.internal_device = device;
-            let found = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
+            let found = unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 0) };
             assert_eq!(found, ((client, device) == (123, 234)).then_some(0));
         }
         if service {
-            assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 1) }.is_none());
+            assert!(
+                unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 1) }.is_none()
+            );
         }
         assert_eq!(hw.next_rm_handle, next);
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
@@ -1578,6 +1631,11 @@ fn copy_attempt(
             assert_eq!(word(0x640), 0);
             assert_eq!(ch.primary_receipt(), Some(0));
         }
+    }
+    if let Some((ctx, device)) = adapter {
+        ctx.check_registered_fill(hw, &mut f.bar, &mut table, device);
+        check_queue_frames(hw);
+        check_provider(mdl, false);
     }
     let sent = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
     let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
@@ -1674,6 +1732,7 @@ fn retire_copy(
 ) {
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
     use ReleaseCase::*;
+    let context = hw.channels[0].context_handle;
     let channel = owner.parent;
     let group = channel - 1;
     let mut expected = std::vec::Vec::new();
@@ -1743,7 +1802,7 @@ fn retire_copy(
             (case != NoSession).then_some(&mut *s),
             &mut f.bar,
             if shared { 0 } else { u64::MAX },
-            11,
+            context,
         );
     }
     crate::host::script_reply_tail(None);
@@ -1760,7 +1819,7 @@ fn retire_copy(
     }
     let ch = &hw.channels[0];
     assert!(
-        !ch.ready && hw.find_channel(11).is_none(),
+        !ch.ready && hw.find_channel(context).is_none(),
         "admission after {case:?}"
     );
     assert!(!ch.primary_bound(), "producer after {case:?}");
@@ -1797,7 +1856,7 @@ fn retire_copy(
     if matches!(case, Stop | Copy | Software | Channel | Group | Clean) {
         // An ambiguous failure cannot be retried against a recycled handle.
         unsafe {
-            hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11);
+            hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, context);
         }
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
         assert_eq!(
