@@ -1,6 +1,8 @@
 //! 140E58BD0. The selected indexed producer publishes its semaphore
 //! methods before staging the inline list. Eligible destinations wait on
 //! that producer using their own controllers and independent cursors.
+pub mod dispatch;
+
 use super::{
     publication::{Cache, Source},
     push::{semaphore, Buffer, Writer},
@@ -155,6 +157,16 @@ impl Prefix<'_> {
         ring: &mut Ring,
         io: &mut impl Preparation,
     ) -> Result<(), RingError> {
+        self.advance_with(buffer, ring, io, |_| {})
+    }
+
+    fn advance_with(
+        &mut self,
+        buffer: &mut Buffer,
+        ring: &mut Ring,
+        io: &mut impl Preparation,
+        mut capture: impl FnMut(u32),
+    ) -> Result<(), RingError> {
         use Phase::*;
         let wide = ring.flags() & 4 != 0;
         let cap = self.request.cap66;
@@ -216,6 +228,7 @@ impl Prefix<'_> {
                 }
                 Capture => {
                     self.start = Some(ring.staged());
+                    capture(ring.staged());
                     Entry(0)
                 }
                 Entry(i) => {
@@ -299,6 +312,12 @@ mod tests {
         slots: Vec<u64>,
         fences: usize,
         preparation: usize,
+        primary_calls: usize,
+        reports: Vec<u32>,
+        finishes: usize,
+        diagnostics: usize,
+        inspections: usize,
+        timed: usize,
     }
 
     impl Controller for Bus {
@@ -452,5 +471,194 @@ mod tests {
                 assert_eq!((bus.fences, ring.published()), (1, 1));
             }
         }
+    }
+    use super::dispatch::*;
+    use crate::scheduler::SubmissionRecord;
+
+    impl Service for Bus {
+        fn primary(&mut self) -> u64 {
+            self.primary_calls += 1;
+            0
+        }
+        fn node(&self) -> u32 {
+            12
+        }
+        fn member(&mut self) -> u32 {
+            0
+        }
+        fn descriptor_flags(&mut self, n: u32) -> u32 {
+            assert_eq!(n, 12);
+            0
+        }
+        fn diagnostic(&mut self) {
+            self.diagnostics += 1;
+        }
+        fn report(&mut self, id: u32, reason: u32, seq: u32) {
+            assert_eq!((reason, seq), (0x65e1000, 99));
+            self.reports.push(id);
+        }
+        fn inspect(&mut self, _: &Private) -> bool {
+            self.inspections += 1;
+            true
+        }
+        fn skip(&self, p: &Private, m: usize) -> bool {
+            p.skip[m] != 0
+        }
+        fn members(
+            &mut self,
+            _: Coordinates,
+            _: &Prefix<'_>,
+            _: &mut SubmissionRecord,
+        ) -> Result<Result<(), u32>, RingError> {
+            panic!()
+        }
+        fn auxiliary(
+            &mut self,
+            _: Coordinates,
+            _: u64,
+            _: &Prefix<'_>,
+            _: &mut SubmissionRecord,
+        ) -> Result<u32, RingError> {
+            panic!()
+        }
+        fn before_finish(
+            &mut self,
+            c: Coordinates,
+            _: &mut SubmissionRecord,
+            _: &mut Buffer,
+            _: &mut Ring,
+        ) -> Result<(), RingError> {
+            assert!(c.inspect);
+            Ok(())
+        }
+        fn finish(
+            &mut self,
+            c: Coordinates,
+            p: &Private,
+            s: &Cursors,
+            b: &mut Buffer,
+            r: &mut Ring,
+        ) -> Result<(), RingError> {
+            assert_eq!(p.processed[c.member as usize], 1);
+            assert_eq!((s.first, s.first_copy), (1, 1));
+            self.finishes += 1;
+            b.append(r, self, 2, &[7, 8])
+        }
+        fn mismatch(&mut self, n: u32, m: u32, h: u64) -> bool {
+            assert_eq!((n, m, h), (12, 0, 9));
+            true
+        }
+        fn timing(&mut self) {
+            self.timed += 1;
+        }
+    }
+
+    #[test]
+    fn late_missing_primary_retains_the_prefix_and_final_put_but_suppresses_timing() {
+        let map = layout();
+        for count in [0, 1] {
+            let mut bus = Bus {
+                sample: 3,
+                ..Default::default()
+            };
+            let mut r = Ring::new(4, 8, 0, 0, 3, false).unwrap();
+            let mut b = Buffer::new(0x400000, 120, 0, 0, 0).unwrap();
+            let mut record = SubmissionRecord::new(99, 5, 2, true);
+            let mut f = Private {
+                kind: 1,
+                flags: 64,
+                count,
+                ..Default::default()
+            };
+            let mut s = Cursors::default();
+            let setup = Initial {
+                binding: binding(&map),
+                cache: &Cache::default(),
+                buffer: &b,
+                ring: &r,
+            };
+            let Route::Indexed(mut d) = input(true)
+                .route(&mut bus, setup, &mut record, Some(&mut f), &mut s)
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(d.advance(&mut b, &mut r, &mut bus), Err(RingError::Pending));
+            assert_eq!((r.staged(), r.published(), bus.finishes), (2, 1, 1));
+            bus.sample = 6;
+            let status = d.advance(&mut b, &mut r, &mut bus).unwrap();
+            assert_eq!(d.advance(&mut b, &mut r, &mut bus), Ok(status));
+            assert_eq!(
+                (bus.primary_calls, bus.finishes, bus.inspections),
+                (2, 1, 1)
+            );
+            assert_eq!(
+                status,
+                if count == 0 {
+                    0
+                } else {
+                    INSUFFICIENT_RESOURCES
+                }
+            );
+            assert_eq!(bus.timed, usize::from(count == 0));
+            assert_eq!(bus.diagnostics, count as usize);
+            if count != 0 {
+                assert_eq!(bus.reports, [0x407df502, 0x387df502]);
+            }
+            assert_eq!((s.before, s.after), (0x500000, 0x500030));
+            assert_eq!((s.last, s.last_copy, r.published()), (2, 2, 3));
+            assert_eq!(f.processed[0], 1);
+        }
+    }
+
+    fn input(cap49: bool) -> Input<'static> {
+        Input {
+            context: Some(Context {
+                mode: 1,
+                direct: 10,
+                indexed: 9,
+                pool: true,
+            }),
+            selected: 9,
+            submit_flags: 0,
+            cap49,
+            cap66: true,
+            flags_3b6c: 0,
+            entries: &[77],
+            rows: 4,
+            pb_cpu: 0x500000,
+        }
+    }
+
+    #[test]
+    fn unsupported_replay_diagnoses_before_any_controller_mutation() {
+        let map = layout();
+        let r = Ring::new(4, 8, 0, 0, 8, false).unwrap();
+        let b = Buffer::new(0x400000, 120, 0, 0, 0).unwrap();
+        let setup = Initial {
+            binding: binding(&map),
+            cache: &Cache::default(),
+            buffer: &b,
+            ring: &r,
+        };
+        let mut record = SubmissionRecord::new(99, 5, 2, true);
+        let mut f = Private {
+            kind: 1,
+            flags: 64,
+            ..Default::default()
+        };
+        f.processed[0] = 1;
+        let mut s = Cursors::default();
+        let mut bus = Bus::default();
+        assert!(matches!(
+            input(false).route(&mut bus, setup, &mut record, Some(&mut f), &mut s),
+            Ok(Route::Rejected(UNSUPPORTED))
+        ));
+        assert_eq!(
+            (bus.diagnostics, bus.inspections, bus.primary_calls),
+            (2, 0, 1)
+        );
+        assert_eq!(s, Cursors::default());
+        assert_eq!(record.flags, 0);
     }
 }
