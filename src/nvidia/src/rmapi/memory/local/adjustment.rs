@@ -182,17 +182,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Adjustment<B> {
         };
         p[24..44].copy_from_slice(&d[0x44..0x58]);
         if !prepared {
-            // 1403075E0 still requests its own shallow copy. With
-            // property zero and no compressible kind there is no
-            // reference to decrement. Preserve the first failure.
-            if let Some(mut tmp) = scratch() {
-                tmp.as_mut().copy_from_slice(d);
-                if req.flags & QUERY == 0 && (8..=14).contains(&word(d, 0x4c)) {
-                    return Err(Boundary::NeedsRecovery);
-                }
-            } else {
-                diagnostic(0x780);
-            }
+            self.cancel(pool, diagnostic)?;
             return Ok(NO_MEMORY);
         }
         set(d, 0x80, geom.size);
@@ -224,6 +214,25 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Adjustment<B> {
         set(d, 32, align.wrapping_sub(1));
         self.prepared = true;
         Ok(NvStatus::OK)
+    }
+
+    /// 1403075E0 takes a shallow copy even on an earlier pool failure.
+    /// The ordinary uncompressed path owns no compression reference.
+    pub(super) fn cancel(
+        &mut self,
+        mut pool: impl FnMut(usize) -> Option<B>,
+        mut diagnostic: impl FnMut(u32),
+    ) -> Result<(), Boundary> {
+        self.prepared = false;
+        if let Some(mut tmp) = pool(WORK).filter(|b| b.as_ref().len() == WORK) {
+            tmp.as_mut().copy_from_slice(self.data());
+            if word(self.sidecar(), 8) & QUERY == 0 && (8..=14).contains(&word(self.data(), 0x4c)) {
+                return Err(Boundary::NeedsRecovery);
+            }
+        } else {
+            diagnostic(0x780);
+        }
+        Ok(())
     }
 
     /// 14054C380, ordinary preallocated contiguous case. Only a

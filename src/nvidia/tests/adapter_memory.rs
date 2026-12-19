@@ -2,6 +2,7 @@
 use nv_win_abi::NvStatus;
 use nv_win_core::rmapi::framebuffer::Heap;
 use nv_win_core::rmapi::memory::local::adjustment::{Adjustment, Config};
+use nv_win_core::rmapi::memory::local::attachment::{self, Provider};
 use nv_win_core::rmapi::memory::local::descriptor::{Contiguous, Storage};
 use nv_win_core::rmapi::memory::local::physical::{self, Boundary, LocalHeap, Notification};
 use nv_win_core::rmapi::memory::local::validation::{self, Context, Report};
@@ -11,6 +12,7 @@ use nv_win_core::{
     mmu::activation::{Handles, Request},
     rmapi::process::transport::{dispatch, Message, Transport},
 };
+use std::cell::{Cell, RefCell};
 
 const OWNER: Handles = Handles {
     client: 11,
@@ -345,12 +347,50 @@ impl Context for Execution {
     }
 }
 
+struct Local {
+    adapter: RefCell<Adapter>,
+    reports: RefCell<Vec<(u32, Report)>>,
+    unlink_count: Cell<usize>,
+}
+impl Local {
+    fn new(pages: u32) -> Self {
+        Self {
+            adapter: RefCell::new(Adapter::new(pages)),
+            reports: RefCell::default(),
+            unlink_count: Cell::new(0),
+        }
+    }
+}
+impl Provider for &Local {
+    type Buffer = Vec<u8>;
+    fn pool(&self, n: usize) -> Option<Self::Buffer> {
+        Some(vec![0xaa; n])
+    }
+    fn diagnostic(&self, site: u32, action: Report) {
+        self.reports.borrow_mut().push((site, action));
+    }
+    fn unlink(&self, b: &[u8]) {
+        assert_eq!(&b[0x8c..0x94], &1u64.to_le_bytes());
+        assert_eq!(&b[0x6c..0x70], &[0; 4]);
+        self.unlink_count.set(self.unlink_count.get() + 1);
+    }
+    fn release(&self, a: &[[u8; 8]], n: u64, special: bool) {
+        assert_eq!((a.len(), n, special), (1, 65536, false));
+        physical::release(&mut *self.adapter.borrow_mut(), a, n, special).unwrap();
+    }
+}
+
 #[test]
 fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
     use Action::*;
-    let mut adapter = Adapter::new(64);
-    adapter.heap.update(0, 0..6, 2, 127).unwrap();
-    let original = *adapter.heap.counters();
+    let local = Local::new(64);
+    local
+        .adapter
+        .borrow_mut()
+        .heap
+        .update(0, 0..6, 2, 127)
+        .unwrap();
+    let original = *local.adapter.borrow().heap.counters();
     let mut records = Vec::new();
     // Observed 623a policy with an injected execution context and ancestor.
     let mut context = Execution {
@@ -389,44 +429,35 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
                         assert_eq!(n, 48);
                         Some(vec![0xaa; n])
                     },
-                    &mut adapter,
+                    &mut *local.adapter.borrow_mut(),
                 )
                 .unwrap();
             assert!(r.contiguous());
             assert_eq!(r.extent(), 65536);
-            let mut work =
-                Adjustment::begin(call.parameters, owner.client_value, *call.handle, |n| {
-                    Some(vec![0xaa; n])
-                })
-                .unwrap();
             let config = Config {
                 layout: owner.layout,
                 kinds: Kinds::default(),
                 preserve_kind: true,
                 global_alignment: 4096,
             };
-            assert_eq!(
-                work.adjust(
-                    call.parameters,
-                    &config,
-                    |n| Some(vec![0xcc; n]),
-                    |_| panic!()
-                ),
-                Ok(NvStatus::OK)
-            );
+            let memory = attachment::attach(
+                &local,
+                &config,
+                owner.client_value,
+                *call.handle,
+                call.parameters,
+                r,
+            )
+            .unwrap();
             assert_eq!(&call.parameters[72..80], &4096u64.to_le_bytes());
-            let mut descriptor = work
-                .bind(r, |n| {
-                    assert_eq!(n, 400);
-                    Some(vec![0xa5; n])
-                })
-                .unwrap_or_else(|(s, _)| panic!("descriptor failed {s:?}"));
-            assert_eq!(descriptor.select_granularity(|_| panic!()), NvStatus::OK);
-            assert_eq!(descriptor.pages(), u64::from(size) / 4096);
-            assert_eq!(descriptor.kind(), 0);
-            assert_eq!(descriptor.size(), u64::from(size));
-            assert_eq!(descriptor.page_address(size / 4096), None);
-            records.push(descriptor);
+            assert_eq!(&memory.scalars()[16..20], &tag.to_le_bytes());
+            assert_eq!(
+                &memory.scalars()[0x68..0x6c],
+                &(flags | 0x8000).to_le_bytes()
+            );
+            assert_eq!(memory.size(), u64::from(size));
+            assert_eq!(memory.page_address(size / 4096), None);
+            records.push(memory);
             NvStatus::OK
         });
         assert_eq!(result, NvStatus::OK);
@@ -434,21 +465,33 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
         assert_eq!(&packet[56..60], &0x10800000u32.to_le_bytes());
         assert_eq!(&packet[144..148], &9u32.to_le_bytes());
         assert_eq!(&packet[88..92], &size.to_le_bytes());
+        let addr = records.last().unwrap().page_address(0).unwrap();
+        assert_eq!(&packet[104..112], &addr.to_le_bytes());
+        assert_eq!(&packet[112..120], &(u64::from(size) - 1).to_le_bytes());
     }
-    assert_eq!(adapter.heap.page_state(0, 6, true), Some(0x12));
-    assert_eq!(adapter.heap.page_state(0, 7, true), Some(0x12));
+    assert_eq!(
+        local.adapter.borrow().heap.page_state(0, 6, true),
+        Some(0x12)
+    );
+    assert_eq!(
+        local.adapter.borrow().heap.page_state(0, 7, true),
+        Some(0x12)
+    );
     for (d, page) in records.into_iter().rev().zip([7u64, 6]) {
         assert_eq!(d.page_address(0), Some(page << 16));
         assert_eq!(
-            d.page_address((d.pages() - 1) as u32),
+            d.page_address((d.size() / 4096 - 1) as u32),
             Some((page << 16) + d.size() - 4096)
         );
-        d.into_reservation().rollback(|a, bytes, special| {
-            assert_eq!(a, &[(page << 16).to_le_bytes()]);
-            assert_eq!((bytes, special), (65536, false));
-            physical::release(&mut adapter, a, bytes, special).unwrap();
-        });
+        drop(d);
+        assert_eq!(
+            local.adapter.borrow().heap.page_state(0, page as u32, true),
+            Some(0)
+        );
     }
+    assert_eq!(local.unlink_count.get(), 2);
+    assert!(local.reports.borrow().is_empty());
+    let adapter = local.adapter.borrow();
     assert_eq!(adapter.heap.counters(), &original);
     assert_eq!(
         adapter.trace.0,
@@ -826,4 +869,180 @@ fn adjustment_preserves_early_geometry_and_temporary_allocation_failures() {
     );
     assert_eq!(&p[72..80], &12288u64.to_le_bytes());
     assert_eq!(&work.data()[32..40], &[0; 8]);
+}
+
+#[test]
+fn selector_rejection_keeps_limit_without_publishing_size_or_address() {
+    for (flag, secondary, mode, status, site) in [
+        (0x400, 0x48, 1, 0x1f, 0x4e9),
+        (0, 0x48, 1, 0x1f, 0x4fe),
+        (0, 8, 1, 0x1f, 0x505),
+        (0, 0x208, 0, 0x56, 0x37f),
+    ] {
+        let (mut p, config) = adjust_input();
+        put(&mut p, 0, 23);
+        put(&mut p, 8, 0x1c00c | flag);
+        put(&mut p, 28, secondary);
+        put(&mut p, 64, 4097);
+        put(&mut p, 108, mode);
+        let local = Local::new(2);
+        local
+            .adapter
+            .borrow_mut()
+            .heap
+            .update(0, 0..1, 2, 127)
+            .unwrap();
+        let r = physical_owner()
+            .reserve_local(
+                &mut p,
+                |n| Some(vec![0; n]),
+                &mut *local.adapter.borrow_mut(),
+            )
+            .unwrap();
+        assert_eq!(r.addresses(), &[65536u64.to_le_bytes()]);
+        let err = attachment::attach(&local, &config, 5, 11, &mut p, r)
+            .err()
+            .unwrap();
+        assert_eq!(err, physical::Error::Status(NvStatus(status)));
+        assert_eq!(&p[28..32], &(secondary | 1).to_le_bytes());
+        assert_eq!(&p[64..72], &4097u64.to_le_bytes());
+        assert_eq!(&p[80..88], &[0; 8]);
+        let late = site == 0x37f;
+        assert_eq!(&p[88..96], &(if late { 8191u64 } else { 0 }).to_le_bytes());
+        assert_eq!(
+            *local.reports.borrow(),
+            [(site, if late { Report::Check } else { Report::Log })]
+        );
+        assert_eq!(local.adapter.borrow().heap.counters()[1], 1);
+        assert_eq!(local.unlink_count.get(), 0);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Take(usize),
+    Free(usize),
+    Diagnostic(u32, Report),
+    Unlink,
+    Release,
+}
+struct Faults {
+    events: RefCell<Vec<Event>>,
+    requests: Cell<u32>,
+    fail: u32,
+}
+struct Record<'a>(Vec<u8>, &'a Faults);
+impl AsRef<[u8]> for Record<'_> {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl AsMut<[u8]> for Record<'_> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+impl Drop for Record<'_> {
+    fn drop(&mut self) {
+        if self.0.len() == 400 {
+            assert_eq!(&self.0[140..144], &[0; 4]);
+        }
+        if self.0.len() == 48 {
+            assert_eq!(&self.0[16..20], &[0; 4]);
+        }
+        self.1.events.borrow_mut().push(Event::Free(self.0.len()));
+    }
+}
+impl<'a> Provider for &'a Faults {
+    type Buffer = Record<'a>;
+    fn pool(&self, n: usize) -> Option<Self::Buffer> {
+        self.events.borrow_mut().push(Event::Take(n));
+        let bit = 1 << self.requests.get();
+        self.requests.set(self.requests.get() + 1);
+        (self.fail & bit == 0).then(|| Record(vec![0xaa; n], self))
+    }
+    fn diagnostic(&self, site: u32, action: Report) {
+        self.events
+            .borrow_mut()
+            .push(Event::Diagnostic(site, action));
+    }
+    fn unlink(&self, b: &[u8]) {
+        assert_eq!(&b[140..148], &1u64.to_le_bytes());
+        self.events.borrow_mut().push(Event::Unlink);
+    }
+    fn release(&self, a: &[[u8; 8]], n: u64, special: bool) {
+        assert_eq!(a, &[[0; 8]]);
+        assert_eq!((n, special), (65536, false));
+        self.events.borrow_mut().push(Event::Release);
+    }
+}
+
+#[test]
+fn single_reference_faults_preserve_first_error_and_physical_release_order() {
+    use Event::*;
+    let no_memory = NvStatus(0x51);
+    for fail in [0, 1, 2, 12, 24] {
+        let hooks = Faults {
+            events: RefCell::default(),
+            requests: Cell::new(0),
+            fail,
+        };
+        let (mut p, config) = adjust_input();
+        put(&mut p, 0, 0xff08_000b);
+        put(&mut p, 64, 1);
+        let r = physical_owner()
+            .reserve(
+                &mut p,
+                |n| Some(Record(vec![0; n], &hooks)),
+                |_, a| {
+                    a[0] = 0u64.to_le_bytes();
+                    NvStatus::OK
+                },
+            )
+            .unwrap();
+        let result = attachment::attach(&hooks, &config, 5, 11, &mut p, r);
+        if fail == 0 {
+            let item = result.unwrap();
+            assert_eq!(item.page_address(0), Some(0));
+            assert_eq!(item.page_address(1), None);
+            assert_eq!(item.size(), 4096);
+            assert_eq!(&p[88..96], &4095u64.to_le_bytes());
+            assert_eq!(hooks.events.borrow().last(), Some(&Free(192)));
+            drop(item);
+        } else {
+            assert_eq!(result.err(), Some(physical::Error::Status(no_memory)));
+        }
+        let mut expected = vec![Take(192)];
+        if fail == 1 {
+            expected.push(Diagnostic(0x313, Report::Detail(no_memory)));
+        } else if fail == 2 {
+            expected.extend([
+                Take(20),
+                Diagnostic(0x316, Report::Detail(no_memory)),
+                Free(192),
+            ]);
+        } else {
+            expected.extend([Take(20), Take(192)]);
+            if fail == 12 {
+                expected.push(Diagnostic(0x749, Report::Check));
+            } else {
+                expected.extend([Free(192), Take(400)]);
+                if fail == 24 {
+                    expected.push(Diagnostic(0x56c, Report::Detail(no_memory)));
+                }
+            }
+            if fail != 0 {
+                expected.extend([Take(192), Diagnostic(0x780, Report::Check)]);
+            }
+            expected.extend([Free(20), Free(192)]);
+        }
+        if fail == 0 {
+            expected.push(Unlink);
+        }
+        expected.extend([Release, Free(48)]);
+        if fail == 0 {
+            expected.push(Free(400));
+        }
+        assert_eq!(hooks.events.into_inner(), expected);
+    }
 }

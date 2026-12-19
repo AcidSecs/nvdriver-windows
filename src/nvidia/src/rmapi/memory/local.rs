@@ -2,6 +2,7 @@
 //! The caller establishes eligibility, supplies a selected heap and
 //! retains the reservation until attachment or constructor rollback.
 pub mod adjustment;
+pub mod attachment;
 pub mod descriptor;
 pub mod physical;
 pub mod validation;

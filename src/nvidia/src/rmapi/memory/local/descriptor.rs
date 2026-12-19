@@ -41,6 +41,36 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Storage<B> {
         Ok(Self(storage))
     }
 
+    pub(super) fn bind<R: AsRef<[u8]> + AsMut<[u8]>>(
+        reservation: &Reservation<R>,
+        size: u64,
+        kind: u32,
+        properties: u32,
+        pool: impl FnOnce(usize) -> Option<B>,
+    ) -> Result<Self, NvStatus> {
+        if !reservation.contiguous() || size > reservation.extent() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let mut descriptor = Self::new(size, pool)?;
+        descriptor.populate(
+            u64::from_le_bytes(reservation.addresses()[0]),
+            kind,
+            properties,
+        );
+        Ok(descriptor)
+    }
+
+    // The ordinary attachment and descriptor have separate final releases.
+    pub(super) fn prepare_attachment(&mut self) {
+        put(self.0.as_mut(), 0x6c, 0);
+    }
+    pub(super) fn detach(&mut self) {
+        put(self.0.as_mut(), 0x90, 0);
+    }
+    pub(super) fn retire(&mut self) {
+        put(self.0.as_mut(), 0x8c, 0);
+    }
+
     /// Read-only comparison of the scalar representation. The owner,
     /// heap and embedded list methods have no address fields in Rust.
     pub fn scalars(&self) -> &[u8] {
@@ -105,15 +135,10 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>, B: AsRef<[u8]> + AsMut<[u8]>> Contiguous<D, B
         properties: u32,
         pool: impl FnOnce(usize) -> Option<D>,
     ) -> Result<Self, (NvStatus, Reservation<B>)> {
-        if !reservation.contiguous() || size > reservation.extent() {
-            return Err((NvStatus::INVALID_ARGUMENT, reservation));
-        }
-        let mut descriptor = match Storage::new(size, pool) {
+        let descriptor = match Storage::bind(&reservation, size, kind, properties, pool) {
             Ok(d) => d,
             Err(e) => return Err((e, reservation)),
         };
-        let address = u64::from_le_bytes(reservation.addresses()[0]);
-        descriptor.populate(address, kind, properties);
         Ok(Self {
             descriptor,
             reservation,
@@ -135,7 +160,8 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>, B: AsRef<[u8]> + AsMut<[u8]>> Contiguous<D, B
         (u64::from(page) < self.pages()).then(|| self.descriptor.address(page))
     }
     /// Unattached or already detached single-reference case only.
-    pub fn into_reservation(self) -> Reservation<B> {
+    pub fn into_reservation(mut self) -> Reservation<B> {
+        self.descriptor.retire();
         drop(self.descriptor);
         self.reservation
     }
