@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 struct Boot {
     reads: VecDeque<(u32, u32)>,
     recovery: usize,
+    refreshes: usize,
     bad: Vec<(u32, u32)>,
     count: u32,
     checks: u32,
@@ -84,6 +85,27 @@ impl Validation for Boot {
     }
 }
 
+impl WindowAccess for Boot {
+    fn window_enabled(&self) -> bool {
+        false
+    }
+    fn discover(&mut self) -> Option<Window> {
+        panic!()
+    }
+    fn extended(&self) -> bool {
+        panic!()
+    }
+    fn mapped(&self) -> bool {
+        panic!()
+    }
+    fn redirect_18(&self) -> bool {
+        panic!()
+    }
+    fn above_dispatch(&mut self) -> bool {
+        panic!()
+    }
+}
+
 impl Aperture for Boot {
     fn redirect(&mut self, _: u32) -> Option<u32> {
         None
@@ -95,7 +117,14 @@ impl Aperture for Boot {
     fn observe(&mut self, _: u32) -> Option<u32> {
         None
     }
-    fn direct(&mut self, offset: u32) -> u32 {
+    fn refresh(&mut self) {
+        self.refreshes += 1
+    }
+    fn read_window(&mut self, _: u32) -> u32 {
+        panic!()
+    }
+    fn load(&mut self, index: u32) -> u32 {
+        let offset = index << 2;
         let (want, value) = self.reads.pop_front().unwrap();
         assert_eq!(offset, want);
         self.events.push("read");
@@ -260,6 +289,7 @@ fn all_ones_needs_an_independent_check() {
         ]);
         assert_eq!(is_wpr2_up(&mut b), expected);
         assert_eq!(b.recovery, usize::from(!expected));
+        assert_eq!(b.refreshes, 1 + usize::from(!expected));
         assert_eq!(b.count, 1);
         assert_eq!(b.reads.len(), usize::from(expected));
     }

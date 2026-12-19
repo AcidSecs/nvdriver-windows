@@ -1,6 +1,6 @@
 //! 621.01 singleton device, aperture zero and instance zero.
 //! Window accesses and direct aperture accesses are mutually exclusive.
-use super::{rejection, walk, List, Validation};
+use super::{rejection, route, walk, List, Route, Validation, WindowAccess};
 
 /// The platform owns the registration list, including the head, detached
 /// list and active walker count. A walker pins its nodes across callbacks.
@@ -74,32 +74,7 @@ pub fn observe_write(list: &mut impl WriteObservers, offset: u32, value: u32) ->
     flags & 2 != 0
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Window {
-    pub base: u32,
-    pub length: u32,
-}
-
-impl Window {
-    /// Installed discovery method 1409B5880.
-    pub const GB202: Self = Self {
-        base: 0x92000,
-        length: 0x1000,
-    };
-
-    /// 140170A80 and 140170BD0 use a wrapping 32-bit end and a
-    /// widened offset + 4. No partial DWORD can be claimed.
-    pub fn relative(self, offset: u32, extended: bool) -> Option<u32> {
-        let length = if extended { self.length } else { 0x30 };
-        let end = self.base.wrapping_add(length);
-        if offset < self.base || u64::from(offset) + 4 > u64::from(end) {
-            return None;
-        }
-        Some(offset - self.base)
-    }
-}
-
-pub trait WriteAperture: Validation + WriteObservers {
+pub trait WriteAperture: Validation + WriteObservers + WindowAccess {
     /// The provider retains its adapter and descriptor through this scope.
     fn scope(&mut self, enter: bool);
     fn redirect_write(&mut self, offset: u32, value: u32) -> bool;
@@ -107,38 +82,10 @@ pub trait WriteAperture: Validation + WriteObservers {
     fn begin_write(&mut self);
     /// Bit 3 of the supplied thread context, false for a null context.
     fn observers_disabled(&self) -> bool;
-    /// The +21F0 object exists and either F80 or both global bytes are set.
-    fn window_enabled(&self) -> bool;
-    fn discover(&mut self) -> Option<Window>;
-    fn extended(&self) -> bool;
-    fn mapped(&self) -> bool;
-    /// 5473 set, 5469 and 5468 clear.
-    fn redirect_18(&self) -> bool;
-    fn above_dispatch(&mut self) -> bool;
     fn write_window(&mut self, relative: u32, value: u32);
     /// Reload the descriptor mapping and perform the DWORD store.
     fn store(&mut self, dword_index: u32, value: u32);
     fn barrier(&mut self);
-}
-
-fn window(io: &mut impl WriteAperture, offset: u32, value: u32) -> bool {
-    if !io.window_enabled() {
-        return false;
-    }
-    let Some(w) = io.discover() else { return false };
-    let extended = io.extended();
-    let Some(relative) = w.relative(offset, extended) else {
-        return false;
-    };
-    if !io.mapped() {
-        return false;
-    }
-    if relative == 0x18 && io.redirect_18() {
-        io.write_window(0x1c, value);
-    } else if !extended || !io.above_dispatch() {
-        io.write_window(relative, value);
-    }
-    true
 }
 
 fn checked(io: &mut impl WriteAperture, offset: u32, value: u32) {
@@ -152,9 +99,13 @@ fn checked(io: &mut impl WriteAperture, offset: u32, value: u32) {
     if io.first().is_some() && !io.observers_disabled() && observe_write(io, offset, value) {
         return;
     }
-    if !window(io, offset, value) {
-        io.store(offset >> 2, value);
-        io.barrier();
+    match route(io, offset) {
+        Route::Aperture(index) => {
+            io.store(index, value);
+            io.barrier();
+        }
+        Route::Window(relative) => io.write_window(relative, value),
+        Route::Consumed => {}
     }
 }
 

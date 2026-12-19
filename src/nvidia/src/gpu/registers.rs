@@ -86,16 +86,86 @@ pub fn observe(list: &mut impl Traversal, offset: u32) -> Option<u32> {
     (flags & 1 != 0).then_some(value)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub base: u32,
+    pub length: u32,
+}
+
+impl Window {
+    /// Installed discovery method 1409B5880.
+    pub const GB202: Self = Self {
+        base: 0x92000,
+        length: 0x1000,
+    };
+
+    /// 140170A80 and 140170BD0 use a wrapping 32-bit end and a
+    /// widened offset + 4. No partial DWORD can be claimed.
+    pub fn relative(self, offset: u32, extended: bool) -> Option<u32> {
+        let length = if extended { self.length } else { 0x30 };
+        let end = self.base.wrapping_add(length);
+        if offset < self.base || u64::from(offset) + 4 > u64::from(end) {
+            return None;
+        }
+        Some(offset - self.base)
+    }
+}
+
+/// Shared eligibility and address translation for 140170A80 and 140170BD0.
+pub trait WindowAccess {
+    /// The +21F0 object exists and either F80 or both global bytes are set.
+    fn window_enabled(&self) -> bool;
+    fn discover(&mut self) -> Option<Window>;
+    fn extended(&self) -> bool;
+    fn mapped(&self) -> bool;
+    /// 5473 set, 5469 and 5468 clear.
+    fn redirect_18(&self) -> bool;
+    fn above_dispatch(&mut self) -> bool;
+}
+
+enum Route {
+    Aperture(u32),
+    Window(u32),
+    Consumed,
+}
+
+fn route(io: &mut impl WindowAccess, offset: u32) -> Route {
+    let direct = Route::Aperture(offset >> 2);
+    if !io.window_enabled() {
+        return direct;
+    }
+    let Some(w) = io.discover() else {
+        return direct;
+    };
+    let extended = io.extended();
+    let Some(relative) = w.relative(offset, extended) else {
+        return direct;
+    };
+    if !io.mapped() {
+        return direct;
+    }
+    if relative == 0x18 && io.redirect_18() {
+        Route::Window(0x1c)
+    } else if extended && io.above_dispatch() {
+        Route::Consumed
+    } else {
+        Route::Window(relative)
+    }
+}
+
 /// Operations on a live, retained GPU and its aperture-zero descriptor.
 /// Direct reads include 140170A80 window handling. Observers run only in
 /// the outer dispatcher. Recovery and diagnostics do not supply a value.
-pub trait Aperture: Validation {
+pub trait Aperture: Validation + WindowAccess {
     /// G+A5E and the optional G+22B8 object chain.
     fn redirect(&mut self, offset: u32) -> Option<u32>;
     /// Count one read, acquire/cache descriptor zero and return G+A66.
     fn begin_read(&mut self) -> bool;
     fn observe(&mut self, offset: u32) -> Option<u32>;
-    fn direct(&mut self, offset: u32) -> u32;
+    /// Resolve descriptor zero again before a 1401706A0 access.
+    fn refresh(&mut self);
+    fn load(&mut self, dword_index: u32) -> u32;
+    fn read_window(&mut self, relative: u32) -> u32;
     fn recover(&mut self);
     fn report_bad(&mut self, offset: u32, value: u32);
 }
@@ -129,6 +199,26 @@ pub fn rejection(io: &mut impl Validation, offset: u32) -> Option<(NvStatus, u32
     Some((NvStatus(0x11), u32::MAX))
 }
 
+// 1400EF7E0 uses the supplied descriptor. A handled window failure
+// remains handled even if the window returns all ones.
+fn direct(io: &mut impl Aperture, offset: u32) -> u32 {
+    match route(io, offset) {
+        Route::Aperture(index) => io.load(index),
+        Route::Window(relative) => io.read_window(relative),
+        Route::Consumed => 0,
+    }
+}
+
+fn refreshed(io: &mut impl Aperture, offset: u32) -> u32 {
+    io.refresh();
+    direct(io, offset)
+}
+
+/// 14012E61A. A null wrapper returns 3Dh without counting an attempt.
+pub fn read_optional_gb202(io: Option<&mut impl Aperture>, offset: u32) -> u32 {
+    io.map_or(0x3d, |io| read_gb202(io, offset))
+}
+
 /// 14012E5F0. GB202 selector 41h, role 1, slot +698 returns offset zero.
 /// A failed precheck and a redirected or direct read bypass postprocessing.
 pub fn read_gb202(io: &mut impl Aperture, offset: u32) -> u32 {
@@ -136,15 +226,15 @@ pub fn read_gb202(io: &mut impl Aperture, offset: u32) -> u32 {
         return v;
     }
     if io.begin_read() {
-        return io.direct(offset);
+        return direct(io, offset);
     }
     if let Some((_, v)) = rejection(io, offset) {
         return v;
     }
-    let mut value = io.observe(offset).unwrap_or_else(|| io.direct(offset));
-    if value == u32::MAX && io.direct(0) == u32::MAX {
+    let mut value = io.observe(offset).unwrap_or_else(|| direct(io, offset));
+    if value == u32::MAX && refreshed(io, 0) == u32::MAX {
         io.recover();
-        value = io.direct(offset);
+        value = refreshed(io, offset);
     }
     if value & 0xfff0_0000 == 0xbad0_0000 {
         io.report_bad(offset, value);

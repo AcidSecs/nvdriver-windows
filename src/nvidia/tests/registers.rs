@@ -23,6 +23,11 @@ struct Bus {
     stores: Vec<(u32, u32)>,
     window: Vec<(u32, u32)>,
     barriers: u32,
+    refreshes: u32,
+    recoveries: u32,
+    bad: Vec<(u32, u32)>,
+    loads: Vec<u32>,
+    relative: Vec<u32>,
     extended: bool,
     elevated: bool,
     redirect_18: bool,
@@ -130,21 +135,7 @@ impl WriteObservers for Bus {
     }
 }
 
-impl WriteAperture for Bus {
-    fn scope(&mut self, start: bool) {
-        assert_ne!(start, self.active);
-        self.active = start
-    }
-    fn redirect_write(&mut self, _: u32, _: u32) -> bool {
-        self.redirected
-    }
-    fn begin_write(&mut self) {
-        assert!(self.active);
-        self.attempts += 1
-    }
-    fn observers_disabled(&self) -> bool {
-        false
-    }
+impl WindowAccess for Bus {
     fn window_enabled(&self) -> bool {
         true
     }
@@ -162,6 +153,22 @@ impl WriteAperture for Bus {
     }
     fn above_dispatch(&mut self) -> bool {
         self.elevated
+    }
+}
+impl WriteAperture for Bus {
+    fn scope(&mut self, start: bool) {
+        assert_ne!(start, self.active);
+        self.active = start
+    }
+    fn redirect_write(&mut self, _: u32, _: u32) -> bool {
+        self.redirected
+    }
+    fn begin_write(&mut self) {
+        assert!(self.active);
+        self.attempts += 1
+    }
+    fn observers_disabled(&self) -> bool {
+        false
     }
     fn write_window(&mut self, r: u32, v: u32) {
         self.window.push((r, v))
@@ -235,4 +242,90 @@ fn window_requires_a_complete_dword_and_redirect_precedes_irql() {
         length: 0x200,
     };
     assert_eq!(wrapped.relative(0xffff_ff00, true), None);
+}
+
+impl Traversal for Bus {
+    fn invoke(&mut self, key: usize, _: u32, width: u32, prior: u32) -> Option<u32> {
+        assert_eq!(width, 32);
+        assert!(!self.locked && self.walkers > 0);
+        self.calls.push((key, prior));
+        Some(u32::MAX)
+    }
+}
+
+impl Aperture for Bus {
+    fn redirect(&mut self, _: u32) -> Option<u32> {
+        self.redirected.then_some(u32::MAX)
+    }
+    fn begin_read(&mut self) -> bool {
+        self.attempts += 1;
+        false
+    }
+    fn observe(&mut self, offset: u32) -> Option<u32> {
+        if self.first().is_some() && !self.observers_disabled() {
+            observe_read(self, offset)
+        } else {
+            None
+        }
+    }
+    fn refresh(&mut self) {
+        self.refreshes += 1
+    }
+    fn load(&mut self, index: u32) -> u32 {
+        self.loads.push(index);
+        if self.recoveries == 0 {
+            u32::MAX
+        } else {
+            0xbad0_5678
+        }
+    }
+    fn read_window(&mut self, r: u32) -> u32 {
+        self.relative.push(r);
+        r
+    }
+    fn recover(&mut self) {
+        self.recoveries += 1
+    }
+    fn report_bad(&mut self, o: u32, v: u32) {
+        self.bad.push((o, v))
+    }
+}
+
+#[test]
+fn observer_supplied_all_ones_refreshes_twice_without_reentering_the_list() {
+    assert_eq!(read_optional_gb202(None::<&mut Bus>, 8), 0x3d);
+    let mut b = Bus {
+        first: Some(0),
+        flags: [1, 0, 0, 0],
+        pci_change: true,
+        ..Default::default()
+    };
+    assert_eq!(read_optional_gb202(Some(&mut b), 8), 0xbad0_5678);
+    assert_eq!(
+        (b.attempts, b.checks, b.refreshes, b.recoveries),
+        (1, 1, 2, 1)
+    );
+    assert_eq!(b.calls, [(0, 0)]);
+    assert_eq!(b.loads, [0, 2]);
+    assert_eq!(b.bad, [(8, 0xbad0_5678)]);
+    assert_eq!(b.walkers, 0);
+    b.redirected = true;
+    assert_eq!(read_gb202(&mut b, 8), u32::MAX);
+    assert_eq!((b.attempts, b.refreshes, b.recoveries), (1, 2, 1));
+}
+
+#[test]
+fn read_and_write_share_window_range_remapping_and_consumption() {
+    let mut b = Bus {
+        pci_change: true,
+        ..Default::default()
+    };
+    assert_eq!(read_gb202(&mut b, 0x92018), 0x18);
+    b.extended = true;
+    b.elevated = true;
+    b.redirect_18 = true;
+    assert_eq!(read_gb202(&mut b, 0x92018), 0x1c);
+    assert_eq!(read_gb202(&mut b, 0x92040), 0);
+    assert_eq!(b.relative, [0x18, 0x1c]);
+    assert!(b.loads.is_empty());
 }
