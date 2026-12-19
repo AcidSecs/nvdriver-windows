@@ -8,6 +8,7 @@ pub mod dpc;
 pub mod geometry;
 pub mod indices;
 pub mod matrix;
+pub mod publication;
 pub mod push;
 pub mod query;
 pub mod reset;

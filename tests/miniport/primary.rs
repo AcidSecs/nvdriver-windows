@@ -374,6 +374,95 @@ fn fill_group_and_measured_receipt() {
 }
 
 #[test]
+fn legacy_dispatch_replaces_indexed_identity_on_the_physical_lane_only() {
+    use nv_win_core::{scheduler::publication::Cache, wddm_state::GP_PRODUCER};
+    for (defer, work, present) in [
+        (false, true, true),
+        (true, true, true),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        with_adapter(move |ctx| {
+            let bar = PciResourceBar {
+                physical_address: 0x10000,
+                size: 0x1000000,
+                ..Default::default()
+            };
+            ctx.bar0_map = unsafe { MappedBar0::map(bar) }.unwrap();
+            ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+            assert!(!ctx.hw_exec.is_null());
+            let mut c = context(ctx);
+            c.physical_adapter = 2;
+            let lane = gp_lane(c.node_ordinal, c.physical_adapter).unwrap();
+            let hw = unsafe { &mut *ctx.hw_exec };
+            let ch = &mut hw.channels[0];
+            ch.in_use = present;
+            ch.ready = true;
+            ch.context_handle = c.handle;
+            ch.test_client(5);
+            ch.chan_handle = 7;
+            ch.siblings[GP_PRODUCER].chan_handle = 11;
+            ch.work_submit_token = 13;
+            ch.gpfifo_dma = Some(dma(0x2b000));
+            ch.userd_dma = Some(dma(0x1000));
+            ch.fence_pb_va = 0x20000000;
+            ch.fence_pb_dma = Some(dma(0x10000));
+            ch.sem_va = 0x21000000;
+            let mut sem = dma(4096);
+            ch.sem_cpu_va
+                .store(sem.as_mut_ptr() as u64, Ordering::Release);
+            ch.sem_dma = Some(sem);
+            hw.publish_channel(lane, 0, true, 17, 33);
+            let prior = Cache {
+                owner: 17,
+                context: 33,
+                client: 5,
+                channel: 11,
+            };
+            assert_eq!(hw.cached_pair(lane), prior);
+            let mut a: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+            a.h_context = from_mut(&mut c).cast();
+            a.dma_buffer_virtual_address = 0x400000;
+            a.dma_buffer_size = if work { 84 } else { 0 };
+            a.dma_buffer_submission_end_offset = a.dma_buffer_size;
+            a.submission_fence_id = 1;
+            ctx.gsp_lock.store(u32::from(defer), Ordering::Release);
+            assert_eq!(
+                unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &a) },
+                0
+            );
+            if defer {
+                assert_eq!(unsafe { (*ctx.hw_exec).cached_pair(lane) }, prior);
+                ctx.gsp_lock.store(0, Ordering::Release);
+                unsafe {
+                    service_deferred_submissions(ctx);
+                }
+            }
+            let hw = unsafe { &*ctx.hw_exec };
+            let expected = if work && present {
+                assert_eq!(hw.channels[0].gp_put, 2);
+                Cache {
+                    owner: c.device,
+                    context: c.handle,
+                    client: 5,
+                    channel: 7,
+                }
+            } else {
+                prior
+            };
+            assert_eq!(hw.cached_pair(lane), expected);
+            assert_eq!(hw.cached_pair(0), Cache::default());
+            unsafe {
+                core::ptr::drop_in_place(ctx.hw_exec);
+                ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG);
+                ctx.bar0_map.unmap();
+            }
+            ctx.hw_exec = null_mut();
+        });
+    }
+}
+
+#[test]
 fn a_partial_publication_is_pinned_and_resumes_once() {
     with_primary(|ctx, c, table, lane| {
         let mut trace = InterruptTrace::default();
@@ -393,6 +482,8 @@ fn a_partial_publication_is_pinned_and_resumes_once() {
         let first = ctx.tracking[lane].front().unwrap();
         assert!(!first.issued && !first.finished && first.channel == 7);
         let time = first.issue_ticks;
+        let pair = |ctx: &WddmAdapterContext| unsafe { (*ctx.hw_exec).cached_pair(lane) };
+        assert_eq!(pair(ctx), Default::default());
         inject(table, 0x180, 1);
         unsafe {
             service_deferred_submissions(ctx);
@@ -411,12 +502,20 @@ fn a_partial_publication_is_pinned_and_resumes_once() {
         let first = ctx.tracking[lane].front().unwrap();
         assert!(first.issued && !first.finished);
         assert_eq!(first.issue_ticks, time);
+        let accepted = nv_win_core::scheduler::publication::Cache {
+            owner: c.device,
+            context: c.handle,
+            client: 5,
+            channel: 7,
+        };
+        assert_eq!(pair(ctx), accepted);
         assert!(trace.packets.is_empty());
         inject(table, 0x180, 1);
         unsafe {
             service_deferred_submissions(ctx);
         }
         assert_eq!(trace.packets, [[1, 49, NODE, 0, 0, 0]]);
+        assert_eq!(pair(ctx), accepted);
     });
 }
 

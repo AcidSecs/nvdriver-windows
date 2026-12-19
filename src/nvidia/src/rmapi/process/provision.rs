@@ -9,6 +9,7 @@ use crate::rmapi::memory::{
     aliases::queue::channel::{group, Auxiliary},
     allocation_object, class_packet, context, put, word,
 };
+use crate::scheduler::publication::{Cache, Source};
 
 /// C.18 belongs to the destination, including after a borrowed copy.
 pub trait Storage {
@@ -61,7 +62,7 @@ pub trait Provider: Storage {
     fn process(&mut self) -> Option<Process>;
     fn supports_backing(&mut self) -> bool;
     /// A.v188() and the selected row of the cached client matrix.
-    fn cached(&mut self, node: usize, member: usize) -> &mut u32;
+    fn cached(&mut self, node: usize, member: usize) -> &mut Cache;
     /// Return the requested A.6628 entry and the pinned adapter rows.
     fn adapter(&self, member: usize) -> Option<Adapter<'_>>;
     /// 141960C60. Write the resulting status to the request at +28h.
@@ -227,15 +228,12 @@ impl Objects {
     }
 
     pub(super) fn check_client(&self, p: &mut impl Storage) {
-        if self.counts().0 == 0 {
-            p.diagnostic(self, None);
+        Source {
+            has_clients: self.counts().0 != 0,
+            client: self.rows[0].client,
+            channel: 0,
         }
-        if self.rows[0].client == 0 {
-            p.diagnostic(self, None);
-        }
-        if self.counts().0 == 0 {
-            p.diagnostic(self, None);
-        }
+        .first_client(|| p.diagnostic(self, None));
     }
 
     fn handle(&self, p: &mut impl Provider, member: usize, device: bool) -> Result<u32, Error> {
@@ -277,8 +275,8 @@ impl Objects {
         };
         self.clients(p, (flags >> 10) & 1, backing)?;
         self.check_client(p);
-        if *p.cached(slot.node, member) == self.rows[0].client {
-            *p.cached(slot.node, member) = 0;
+        if p.cached(slot.node, member).client == self.rows[0].client {
+            p.cached(slot.node, member).invalidate();
         }
         let Some(a) = p.adapter(member) else {
             p.diagnostic(self, None);
@@ -313,7 +311,7 @@ mod tests {
     #[derive(Default)]
     struct Setup {
         rows: [Handles; 8],
-        cache: u32,
+        cache: Cache,
         calls: usize,
         fail: usize,
         stop: usize,
@@ -358,7 +356,7 @@ mod tests {
         fn supports_backing(&mut self) -> bool {
             true
         }
-        fn cached(&mut self, node: usize, member: usize) -> &mut u32 {
+        fn cached(&mut self, node: usize, member: usize) -> &mut Cache {
             assert_eq!((node, member), (12, 2));
             &mut self.cache
         }
@@ -418,7 +416,11 @@ mod tests {
     fn partial_creation_preserves_client_and_published_children() {
         for (fail, stop) in [(1, 0), (2, 0), (3, 0), (0, 3), (0, 0)] {
             let mut p = Setup {
-                cache: 101,
+                cache: Cache {
+                    client: 101,
+                    channel: 47,
+                    ..Default::default()
+                },
                 fail,
                 stop,
                 ..Default::default()
@@ -447,7 +449,8 @@ mod tests {
             );
             assert_eq!(o.rows[0].client, 101);
             assert_eq!(o.backing, 91);
-            assert_eq!(p.cache, if fail == 1 { 101 } else { 0 });
+            assert_eq!(p.cache.channel, 47);
+            assert_eq!(p.cache.client, if fail == 1 { 101 } else { 0 });
             assert_eq!(
                 o.rows[0].device,
                 if matches!(fail, 1 | 2) {

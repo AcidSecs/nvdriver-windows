@@ -32,11 +32,11 @@ use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{encode_dual_pde0_v3, encode_pde_v3, Aperture, K4, V3_PDE_INVALID};
+use nv_win_core::scheduler::publication::{Cache, Source};
 use nv_win_core::wddm_state::{
-    descriptor_route, gp_completion_offset, gp_fits, gp_identity, gp_progress, gp_slot_retired,
-    gp_sync_offset, gr_page_entry, split_gp_prefix, user_channel_flags, GpRoute, GpSync,
-    GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES, GP_PRODUCER,
-    GR_GLOBAL_COUNT,
+    descriptor_route, gp_completion_offset, gp_fits, gp_progress, gp_slot_retired, gp_sync_offset,
+    gr_page_entry, split_gp_prefix, user_channel_flags, GpRoute, GpSync, GrBufferSpec, GrObjects,
+    GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT,
 };
 use private::Span;
 
@@ -327,7 +327,7 @@ pub struct HwExecManager {
     pub(crate) physical: crate::dma::physical::Callbacks,
     gr_partners: GrPartners,
     pub next_rm_handle: u32,
-    last_producer: [u64; GP_LANES],
+    last_producer: [Cache; GP_LANES],
     pub gr_global: GrGlobalCtx,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
     pub channels: [HwChannel; MAX_HW_CHANNELS],
@@ -462,7 +462,48 @@ fn sleep_100us() {
     }
 }
 
+impl HwChannel {
+    fn producer(&self, indexed: bool) -> Source {
+        Source {
+            has_clients: self.rm_client != 0,
+            client: self.rm_client,
+            channel: if indexed {
+                self.siblings[GP_PRODUCER].chan_handle
+            } else {
+                self.chan_handle
+            },
+        }
+    }
+}
+
 impl HwExecManager {
+    /// Called once under the channel lifetime guard and submission lock.
+    /// Only the historical IDs survive. The owner is never dereferenced.
+    pub(crate) fn publish_channel(
+        &mut self,
+        lane: usize,
+        index: usize,
+        indexed: bool,
+        owner: usize,
+        context: u32,
+    ) {
+        let source = self.channels[index].producer(indexed);
+        self.last_producer[lane].publish(owner, context, source, |_| {
+            klog::record(
+                b"PubClient",
+                lane as u64,
+                u64::from(context),
+                u64::from(source.channel),
+                0,
+            );
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_pair(&self, lane: usize) -> Cache {
+        self.last_producer[lane]
+    }
+
     /// Allocates and zero-initializes `HwExecManager` in NonPagedPool.
     #[inline(never)]
     pub unsafe fn alloc_uninit() -> *mut Self {
@@ -2836,20 +2877,12 @@ impl HwExecManager {
         let (prefix, setup) = split_gp_prefix(pre_gp, indexed);
         let lim = sub_n.min(GP_CHANNELS);
         let ch = &self.channels[ch_idx];
-        let current = gp_identity(
-            ch.rm_client,
-            if indexed {
-                ch.siblings[GP_PRODUCER].chan_handle
-            } else {
-                ch.chan_handle
-            },
-        );
         let sync = if indexed {
             GpSync::producer(
                 ch.siblings[GP_PRODUCER].fence_pb_va,
                 sequence,
-                self.last_producer[lane],
-                current,
+                self.last_producer[lane].identity(),
+                ch.producer(true).identity(),
             )
         } else {
             None
@@ -3009,9 +3042,6 @@ impl HwExecManager {
                 self.ring_sibling_slice(bar0, ch_idx, GP_PRODUCER, prefix, fence_id, None, 0)
             };
         }
-        // The selected channel may also be an ordinary primary. Preserve
-        // its RM pair across submissions on this lane (0x140e3b37d).
-        self.last_producer[lane] = current;
         if any_sib_rang && prim_done {
             self.channels[ch_idx]
                 .notified_fence

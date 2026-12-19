@@ -273,6 +273,8 @@ impl DxgkInterface {
 #[derive(Copy, Clone)]
 pub struct PendingD3dSub {
     preempt_ticket: u64,
+    // Original device identity before any effective context redirect.
+    original_device: usize,
     preempt_flags: u32,
     ticket: u32,
     pub sequence: u32,
@@ -5454,16 +5456,23 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
     let fence_id = arg.submission_fence_id;
-    let (ch, node_ord, physical, policy) = if arg.h_context.is_null() {
+    let (ch, node_ord, physical, policy, original_device) = if arg.h_context.is_null() {
         (
             0u32,
             arg.node_ordinal,
             arg.engine_ordinal,
             Default::default(),
+            0,
         )
     } else {
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
-        (cw.handle, cw.node_ordinal, cw.physical_adapter, cw.policy)
+        (
+            cw.handle,
+            cw.node_ordinal,
+            cw.physical_adapter,
+            cw.policy,
+            cw.device,
+        )
     };
     let eng_ord = arg.engine_ordinal;
     let start = arg.dma_buffer_submission_start_offset;
@@ -5548,6 +5557,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             slot.sequence = seq;
             slot.lane = lane as u8;
             slot.indexed = false;
+            slot.original_device = original_device;
             slot.ch = ch;
             slot.node_ord = node_ord;
             slot.eng_ord = eng_ord;
@@ -5564,8 +5574,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         }
     }
     let hw = unsafe { &mut *hw };
+    let selected = entry.and_then(|_| hw.find_channel(ch));
     let done = if let Some(gp) = entry {
-        if let Some(ch_idx) = hw.find_channel(ch) {
+        if let Some(ch_idx) = selected {
             if !issue_record(
                 &ctx.state_lock,
                 &mut ctx.tracking[i],
@@ -5588,7 +5599,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let records = &mut ctx.tracking[i];
         if let Some(finished) = done {
-            records.end_issue(ticket, finished);
+            if records.end_issue(ticket, finished) {
+                if let Some(index) = selected {
+                    hw.publish_channel(lane, index, false, original_device, ch);
+                }
+            }
         } else if let Some(r) = records.record(ticket) {
             r.check_channel(false, true);
         }
@@ -5635,11 +5650,23 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let (mut ch, node_ord, physical, mut policy) = if arg.h_context.is_null() {
-        (0, arg.node_ordinal, arg.engine_ordinal, Default::default())
+    let (mut ch, node_ord, physical, mut policy, original_device) = if arg.h_context.is_null() {
+        (
+            0,
+            arg.node_ordinal,
+            arg.engine_ordinal,
+            Default::default(),
+            0,
+        )
     } else {
         let w = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
-        (w.handle, w.node_ordinal, w.physical_adapter, w.policy)
+        (
+            w.handle,
+            w.node_ordinal,
+            w.physical_adapter,
+            w.policy,
+            w.device,
+        )
     };
     let Some(lane) = gp_lane(node_ord, physical) else {
         return NtStatus::INVALID_PARAMETER.raw();
@@ -5954,6 +5981,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.sequence = sequence;
             slot.lane = lane as u8;
             slot.indexed = indexed;
+            slot.original_device = original_device;
             slot.ch = ch;
             slot.node_ord = node_ord;
             slot.eng_ord = eng_ord;
@@ -6325,10 +6353,15 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                     let inline = &item.pre_gp[..item.pre_n as usize];
                     let need_channel =
                         nv_win_core::wddm_state::needs_channel(item.gp_count, inline.len(), counts);
+                    let selected = if need_channel && !withdrawn {
+                        hw.find_channel(item.ch)
+                    } else {
+                        None
+                    };
                     let done = if !need_channel {
                         issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
                             .then_some(true)
-                    } else if let Some(ch_idx) = hw.find_channel(item.ch).filter(|_| !withdrawn) {
+                    } else if let Some(ch_idx) = selected {
                         if hw.channels[ch_idx].primary_bound() {
                             if !primary
                                 || item.legacy
@@ -6448,6 +6481,15 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                         if let Some(finished) = done {
                             if !records.end_issue(item.ticket, finished) {
                                 break;
+                            }
+                            if let Some(index) = selected {
+                                hw.publish_channel(
+                                    item.lane as usize,
+                                    index,
+                                    item.indexed,
+                                    item.original_device,
+                                    item.ch,
+                                );
                             }
                         } else if let Some(record) = records.record(item.ticket) {
                             record.check_channel(false, !withdrawn);
