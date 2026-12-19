@@ -12,6 +12,7 @@ use crate::scheduler::{
 /// pinned views, including the token and the member-specific window.
 /// `fence` orders the preceding stores before subsequent publication.
 pub trait Access {
+    fn reservation_warning(&mut self);
     fn read(&mut self, address: u64) -> u32;
     fn write(&mut self, address: u64, value: u32);
     fn descriptor(&mut self, address: u64, value: u64);
@@ -282,6 +283,9 @@ impl<I: Access> Controller for Mapped<'_, I> {
     }
 }
 impl<I: Access> Writer for Mapped<'_, I> {
+    fn reservation_warning(&mut self) {
+        self.io.reservation_warning();
+    }
     fn write(&mut self, offset: u32, words: &[u32]) {
         let start = self.state.pb_cpu + 4 * u64::from(offset);
         for (i, &value) in words.iter().enumerate() {
@@ -303,6 +307,9 @@ mod tests {
         ops: Vec<(u64, u64)>,
     }
     impl Access for Bus {
+        fn reservation_warning(&mut self) {
+            self.ops.push((u64::MAX - 2, 0));
+        }
         fn read(&mut self, address: u64) -> u32 {
             let value = match address {
                 0x8040 => self.get,

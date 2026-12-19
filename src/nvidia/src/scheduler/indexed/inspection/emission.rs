@@ -180,6 +180,9 @@ mod tests {
         }
     }
     impl Writer for Bus {
+        fn reservation_warning(&mut self) {
+            panic!("unexpected reservation warning");
+        }
         fn write(&mut self, at: u32, data: &[u32]) {
             self.writes.push((at, data.to_vec()));
         }

@@ -203,6 +203,9 @@ mod tests {
         }
     }
     impl Writer for TestIo {
+        fn reservation_warning(&mut self) {
+            panic!("unexpected reservation warning");
+        }
         fn write(&mut self, at: u32, data: &[u32]) {
             self.offsets.push(at);
             self.words.extend_from_slice(data);

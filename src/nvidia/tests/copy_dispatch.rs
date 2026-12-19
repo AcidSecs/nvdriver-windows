@@ -191,6 +191,7 @@ mod primary {
         sink: Sink,
         pb: Vec<(u32, Vec<u32>, usize)>,
         loads: Vec<u64>,
+        warnings: Vec<usize>,
     }
     impl Controller for Memory {
         fn sample(&mut self, g: Get) -> u32 {
@@ -201,6 +202,9 @@ mod primary {
         }
     }
     impl Writer for Memory {
+        fn reservation_warning(&mut self) {
+            self.warnings.push(self.sink.operations.len());
+        }
         fn write(&mut self, offset: u32, words: &[u32]) {
             self.pb
                 .push((offset, words.to_vec(), self.sink.operations.len()));
@@ -231,6 +235,67 @@ mod primary {
         sequence: 1,
         descriptors: &WORK,
     };
+    #[test]
+    fn physical_fit_and_reservation_warning_are_independent() {
+        for usable in [119, 120, 121, 295, 296] {
+            let (mut b, l) = bind();
+            b.usable = usable;
+            let mut io = Memory::default();
+            let result = Producer::new(b, 0, 16384, 0);
+            if usable < 120 {
+                assert!(matches!(result, Err(Failure::Mapping)));
+                continue;
+            }
+            let mut q = result.unwrap();
+            assert!(q.submit(&l, REQ, &mut io, || true).is_ok());
+            assert_eq!(io.warnings.len(), usize::from(usable < 296));
+        }
+    }
+
+    #[test]
+    fn warning_precedes_cached_credit_and_preserves_the_backing_limit() {
+        use nv_win_core::scheduler::{push::Buffer, ring::Ring};
+        let mut io = Memory::default();
+        let mut ring = Ring::new(0x40, 8, 0, 0, 8, false).unwrap();
+        let mut b = Buffer::new(0x2000, 120, 0, 0, 120).unwrap();
+        b.append(&mut ring, &mut io, 120, &[1, 2]).unwrap();
+        assert_eq!((b.cursor(), b.credit()), (2, 118));
+        assert_eq!(io.warnings, [0]);
+        assert_eq!(
+            b.append(&mut ring, &mut io, 121, &[3]),
+            Err(RingError::InvalidCount)
+        );
+        assert_eq!(io.warnings, [0, 0]);
+        assert_eq!((b.cursor(), b.credit()), (2, 118));
+        assert_eq!(io.pb.len(), 1);
+    }
+
+    #[test]
+    fn wrap_retry_does_not_repeat_the_warning_or_initial_fence() {
+        use nv_win_core::scheduler::{push::Buffer, ring::Ring};
+        let mut io = Memory::default();
+        let mut ring = Ring::new(0x40, 8, 0, 0, 0, false).unwrap();
+        let mut b = Buffer::new(0x2000, 120, 4, 0, 0).unwrap();
+        io.sink.polls = vec![1, 1];
+        assert_eq!(
+            b.append(&mut ring, &mut io, 120, &[3]),
+            Err(RingError::Pending)
+        );
+        assert_eq!(io.warnings, [0]);
+        b.append(&mut ring, &mut io, 120, &[3]).unwrap();
+        assert_eq!(io.warnings, [0]);
+        assert_eq!(
+            io.sink
+                .operations
+                .iter()
+                .filter(|e| **e == Event::Fence)
+                .count(),
+            2
+        );
+        assert_eq!((b.cursor(), b.credit(), b.pending()), (1, 119, 0));
+        assert_eq!(io.pb.len(), 1);
+    }
+
     #[test]
     fn publication_order_and_both_wraps() {
         use Event::*;

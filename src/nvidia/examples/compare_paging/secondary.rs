@@ -16,6 +16,9 @@ use nv_win_core::{
 };
 
 impl Writer for Mock {
+    fn reservation_warning(&mut self) {
+        self.reservation_warnings += 1;
+    }
     fn write(&mut self, _: u32, words: &[u32]) {
         self.payload.extend_from_slice(words);
     }
@@ -121,7 +124,7 @@ impl Secondary {
             return None;
         }
         let observed: Vec<_> = (0..count).map(|_| Some(word!())).collect::<Option<_>>()?;
-        if fields.next().is_some() {
+        if mock.reservation_warnings != 0 || fields.next().is_some() {
             return None;
         }
         self.compared += 1;

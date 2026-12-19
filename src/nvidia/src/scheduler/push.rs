@@ -7,6 +7,8 @@ use super::ring::{pack, Controller, Event, Interval, Ring, RingError};
 /// The caller validates the mapped extent before constructing Buffer.
 /// The word offset is relative to the payload, excluding tracking rows.
 pub trait Writer: Controller {
+    /// E306C0 diagnoses a large request before inspecting cached credit.
+    fn reservation_warning(&mut self);
     fn write(&mut self, offset: u32, words: &[u32]);
 }
 
@@ -130,10 +132,15 @@ impl Buffer {
     pub(super) fn reserve(
         &mut self,
         ring: &mut Ring,
-        io: &mut impl Controller,
+        io: &mut impl Writer,
         reserve: u32,
     ) -> Result<(), RingError> {
-        if reserve == 0 || reserve >= self.usable || reserve > (self.usable + 64) / 3 {
+        // A pending wrap resumes inside this reservation, after the
+        // warning. A returning diagnostic still allows an exact fit.
+        if !self.flushing && reserve > (self.usable + 64) / 3 {
+            io.reservation_warning();
+        }
+        if reserve == 0 || reserve > self.usable {
             return Err(RingError::InvalidCount);
         }
         if reserve > self.credit {

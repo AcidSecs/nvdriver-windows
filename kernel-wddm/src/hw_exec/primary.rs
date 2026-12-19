@@ -435,7 +435,12 @@ impl Controller for Io<'_> {
         }
     }
 }
+static RESERVATION_WARNINGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 impl Writer for Io<'_> {
+    fn reservation_warning(&mut self) {
+        RESERVATION_WARNINGS.fetch_add(1, Ordering::Relaxed);
+    }
     fn write(&mut self, offset: u32, words: &[u32]) {
         let s = &mut self.storage;
         let at = s.header + 4 * offset as usize;

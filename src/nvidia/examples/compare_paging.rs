@@ -19,6 +19,7 @@ use std::io::{self, BufRead};
 
 #[derive(Default)]
 struct Mock {
+    reservation_warnings: usize,
     gp: Vec<u64>,
     payload: Vec<u32>,
     publications: Vec<u32>,

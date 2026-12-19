@@ -99,7 +99,7 @@ impl Producer {
             .reserved_count
             .checked_add(4)
             .ok_or(Failure::Mapping)?;
-        if b.capacity < minimum || b.usable < 3 * RESERVE - 64 {
+        if b.capacity < minimum || b.usable < RESERVE {
             return Err(Failure::Mapping);
         }
         Ok(Self {

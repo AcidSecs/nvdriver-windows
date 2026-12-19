@@ -25,6 +25,9 @@ impl Controller for Io {
 }
 
 impl Writer for Io {
+    fn reservation_warning(&mut self) {
+        panic!("unexpected reservation warning");
+    }
     fn write(&mut self, at: u32, words: &[u32]) {
         self.data.push((at, words.to_vec()));
     }

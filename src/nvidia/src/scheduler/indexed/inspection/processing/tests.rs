@@ -31,6 +31,9 @@ impl Controller for Port {
     fn issue(&mut self, _: Event) {}
 }
 impl Writer for Port {
+    fn reservation_warning(&mut self) {
+        panic!("unexpected reservation warning");
+    }
     fn write(&mut self, _: u32, w: &[u32]) {
         self.words.extend_from_slice(w);
     }
