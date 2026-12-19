@@ -317,7 +317,10 @@ mod tests {
     use super::super::{queue, Allocation, Cache, Request, Sources};
     use super::*;
     use crate::rmapi::memory::{word, Policy};
-    use crate::scheduler::geometry::Ordinary;
+    use crate::scheduler::{
+        geometry::Ordinary,
+        indices::{Access, Bank, Operation, Table},
+    };
 
     #[derive(Default)]
     struct Lab {
@@ -539,8 +542,17 @@ mod tests {
                 assert_eq!(status, Err(queue::Error::MissingCpu));
                 assert_eq!(o.geometry, None);
             }
-            o.retire(&mut p, Some(&mut d));
-            o.retire(&mut p, Some(&mut d));
+            let mut t = Table::empty();
+            assert_eq!(t.change(Bank::Channel, Operation::Reserve), Some(0));
+            assert_eq!(o.reserve(&mut t), (missing == 0).then_some(1));
+            assert_eq!(o.requested_handle(), (missing == 0).then_some(0xff04_0001));
+            assert_eq!(o.reserve(&mut t), None);
+            o.retire(&mut p, Some(&mut d), &mut t);
+            assert_eq!(o.index(), None);
+            assert_eq!(o.reserve(&mut t), None);
+            assert_eq!(t.change(Bank::Channel, Operation::Reserve), Some(1));
+            o.retire(&mut p, Some(&mut d), &mut t);
+            assert_eq!(t.change(Bank::Channel, Operation::Reserve), Some(2));
             assert_eq!(
                 (o.handle(), p.releases, d.occupied(), p.diag_bits),
                 (0, 1, 7, 7)
@@ -567,7 +579,7 @@ mod tests {
         assert_eq!(p.calls, 2);
         assert_eq!(o.geometry.unwrap().entries, 8192);
         assert_eq!((o.buffer.cpu, o.buffer.gpu), (0x810000, 0x410000));
-        o.retire(&mut p, None);
+        o.retire(&mut p, None, &mut Table::empty());
         assert_eq!((p.unmap, p.releases), (0, 1));
     }
 }

@@ -1,10 +1,12 @@
-//! 140E49D70 to 140E4A2C7. Ordinary class-backed queues. The
+//! 140E49D70 through 140E4A2E2. Ordinary class-backed queues. The
 //! application-visible channel and index have separate lifetimes.
 use super::{
     buffer::{Buffer, Call, Directory, Provider, Retirement, Route, Source},
     free_packet, transition, Adapter, Failure, Handles, NvStatus,
 };
 use crate::scheduler::geometry::{Geometry, Ordinary, ROWS};
+
+use crate::scheduler::indices::{Access, Bank, Operation};
 
 const HANDLE: u32 = 0xff00_000d;
 
@@ -36,6 +38,7 @@ pub struct Queue {
     pub geometry: Option<Geometry>,
     source: Source,
     active: bool,
+    index: Option<u32>,
 }
 
 pub struct Request {
@@ -69,6 +72,7 @@ impl Request {
                 flags: self.sizing.channel_flags,
             },
             active: self.sizing.active,
+            index: None,
         };
         let result = q.prepare(p, adapter, route, self.sizing);
         (q, result)
@@ -150,11 +154,40 @@ impl Queue {
         }
     }
 
-    /// 140E4B91C. After channel quiescence, child teardown and index
-    /// return. Release the original even if the unmap reported an error.
+    pub fn index(&self) -> Option<u32> {
+        self.index
+    }
+
+    /// 140E4A2C7. Reserve after both mappings and partition. Failure
+    /// retains the previous work for the enclosing destructor. The
+    /// following role gate and class request are separate operations.
+    pub fn reserve(&mut self, indices: &mut impl Access) -> Option<u32> {
+        if self.geometry.is_none() || self.handle() == 0 || self.index.is_some() {
+            return None;
+        }
+        self.index = indices.change(Bank::Channel, Operation::Reserve);
+        self.index
+    }
+
+    pub fn requested_handle(&self) -> Option<u32> {
+        self.index.map(|i| i.wrapping_sub(0xfc0000))
+    }
+
+    /// 140E4B8FD. After channel quiescence and child teardown, return
+    /// the index even when the class request failed.
+    /// Release the original even if the unmap reported an error.
     /// A private directory may already be unavailable at this stage.
     #[inline(never)]
-    pub fn retire(&mut self, p: &mut impl Storage, mut directory: Option<&mut Directory>) {
+    pub fn retire(
+        &mut self,
+        p: &mut impl Storage,
+        mut directory: Option<&mut Directory>,
+        indices: &mut impl Access,
+    ) {
+        if let Some(i) = self.index {
+            indices.change(Bank::Channel, Operation::Release(i));
+            self.index = None;
+        }
         let route = if self.active {
             Retirement::Private(directory.as_deref_mut())
         } else {

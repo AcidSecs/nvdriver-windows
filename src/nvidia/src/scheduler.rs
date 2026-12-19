@@ -5,6 +5,7 @@ pub mod capabilities;
 pub mod copy;
 pub mod dpc;
 pub mod geometry;
+pub mod indices;
 pub mod push;
 pub mod query;
 pub mod reset;

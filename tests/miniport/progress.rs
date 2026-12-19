@@ -68,3 +68,42 @@ fn pending_distance_wraps_in_the_low_31_bits() {
     check(0x8000_0000, &[0xffff_ff73]);
     check(0, &[0x7fff_ffff]);
 }
+
+#[test]
+fn adapter_indices_use_one_queued_lock_and_restore_irql() {
+    use crate::{host, nt};
+    use nv_win_core::scheduler::indices::{Access, Bank, Operation};
+    let m = unsafe { super::HwExecManager::alloc_uninit() };
+    assert!(!m.is_null());
+    let indices = unsafe { &mut (*m).indices };
+    host::set_irql(1);
+    host::trace_begin();
+    for i in 0..128 {
+        assert_eq!(indices.change(Bank::Secondary, Operation::Reserve), Some(i));
+    }
+    assert_eq!(indices.change(Bank::Secondary, Operation::Reserve), None);
+    assert_eq!(indices.change(Bank::Channel, Operation::Reserve), Some(0));
+    assert_eq!(
+        indices.change(Bank::Secondary, Operation::Release(44)),
+        Some(44)
+    );
+    assert_eq!(
+        indices.change(Bank::Secondary, Operation::Reserve),
+        Some(44)
+    );
+    let events = host::trace_end();
+    assert_eq!(unsafe { nt::KeGetCurrentIrql() }, 1);
+    host::set_irql(0);
+    assert_eq!(events.len(), 132 * 2);
+    let addr = events[0].1;
+    for pair in events.chunks_exact(2) {
+        assert_eq!(
+            pair,
+            [(3, addr, nt::DISPATCH_LEVEL), (4, addr, nt::DISPATCH_LEVEL)]
+        );
+    }
+    unsafe {
+        core::ptr::drop_in_place(m);
+        nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG);
+    }
+}

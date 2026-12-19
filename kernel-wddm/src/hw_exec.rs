@@ -8,6 +8,7 @@
 //!
 //! Allocated exclusively in NonPagedPool to maintain `largest_stack <= 1024` and `simd_instructions == 0`.
 
+pub mod indices;
 pub mod primary;
 mod private;
 #[cfg(test)]
@@ -322,6 +323,7 @@ pub struct HwChannel {
 
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
 pub struct HwExecManager {
+    pub indices: indices::Indices,
     pub(crate) physical: crate::dma::physical::Callbacks,
     gr_partners: GrPartners,
     pub next_rm_handle: u32,
@@ -473,6 +475,7 @@ impl HwExecManager {
         unsafe {
             ptr::write_bytes(p, 0, 1);
             (*p).next_rm_handle = 0x7700_0001;
+            (*p).indices.initialize();
         }
         p
     }
