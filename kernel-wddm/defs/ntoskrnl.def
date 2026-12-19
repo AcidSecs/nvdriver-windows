@@ -6,6 +6,8 @@ EXPORTS
     IoBuildDeviceIoControlRequest
     IoBuildSynchronousFsdRequest
     IoGetAttachedDeviceReference
+    IoEnumerateDeviceObjectList
+    IoGetDeviceAttachmentBaseRef
     IoGetDeviceProperty
     IoCreateDevice
     IoCreateSymbolicLink

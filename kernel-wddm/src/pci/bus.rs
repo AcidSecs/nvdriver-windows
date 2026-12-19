@@ -14,6 +14,8 @@ use core::{
 };
 use nv_win_abi::NtStatus;
 
+pub(crate) mod inventory;
+
 const TAG: u32 = u32::from_le_bytes(*b"NvLH");
 const BUS_NUMBER: u32 = 14;
 const ADDRESS: u32 = 16;

@@ -129,6 +129,7 @@ pub struct RmServer {
     pub recovery: recovery::RecoveryCounters,
     pub engines: engines::EngineInventory,
     pub system_memory_bytes: u64,
+    pub host_bridge: crate::gpu::pci_inventory::Bridge,
     cpu: cpu::CpuInfo,
     next_client_handle: u32,
     next_gpu_va: u64,
@@ -159,6 +160,7 @@ impl RmServer {
             recovery: recovery::RecoveryCounters::new(),
             engines: engines::EngineInventory::EMPTY,
             system_memory_bytes: 0,
+            host_bridge: crate::gpu::pci_inventory::Bridge::EMPTY,
             cpu: cpu::CpuInfo::EMPTY,
             next_client_handle: 0xC1D0_0001,
             next_gpu_va: GPU_VA_BASE,
@@ -178,6 +180,7 @@ impl RmServer {
         self.recovery.clear();
         self.engines = engines::EngineInventory::EMPTY;
         self.system_memory_bytes = 0;
+        self.host_bridge = crate::gpu::pci_inventory::Bridge::EMPTY;
         self.cpu = cpu::CpuInfo::EMPTY;
         self.next_client_handle = 0xC1D0_0001;
         self.next_gpu_va = GPU_VA_BASE;
@@ -276,6 +279,7 @@ impl RmServer {
             self.system_memory_bytes,
             out,
         )?;
+        self.host_bridge.write_private(out);
         // 621.01 VFIO. 275h and 2080014ah raw bytes occur exactly once
         // at this offset in the full 621.01 private reply.
         if out.len() == UMDRIVERPRIVATE_SIZE_621 {

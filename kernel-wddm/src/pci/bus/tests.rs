@@ -17,6 +17,7 @@ struct TestBus {
     operations: Vec<&'static str>,
 }
 std::thread_local! {
+    static SURVEY:core::cell::Cell<*mut DeviceObject>=const{core::cell::Cell::new(null_mut())};
     static DEVICE:RefCell<TestBus>=RefCell::new(TestBus::default());
 }
 
@@ -40,7 +41,12 @@ fn operations() -> Vec<&'static str> {
     DEVICE.with_borrow(|d| d.operations.clone())
 }
 fn pdo() -> *mut DeviceObject {
-    core::ptr::dangling_mut()
+    let device = SURVEY.get();
+    if device.is_null() {
+        core::ptr::dangling_mut()
+    } else {
+        device
+    }
 }
 fn top() -> *mut DeviceObject {
     core::ptr::without_provenance_mut(0x17000)
@@ -154,6 +160,11 @@ unsafe extern "system" fn read(c: Pvoid, space: u32, out: Pvoid, off: u32, n: u3
         for i in 0..n.min(d.count) {
             unsafe { *out.cast::<u8>().add(i as usize) = i as u8 };
         }
+        if !SURVEY.get().is_null() && n == 256 && d.count == 256 {
+            unsafe {
+                *out.cast::<u8>().add(11) = 6;
+            }
+        }
         d.count
     })
 }
@@ -209,6 +220,16 @@ unsafe extern "system" fn IofCallDriver(dev: *mut DeviceObject, irp: *mut Irp) -
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ObfDereferenceObject(p: Pvoid) {
+    if !SURVEY.get().is_null() && p != top().cast() {
+        let op = if p as usize == 0x17100 {
+            "file"
+        } else {
+            assert_eq!(p, pdo().cast());
+            "object"
+        };
+        DEVICE.with_borrow_mut(|d| d.operations.push(op));
+        return;
+    }
     assert_eq!(p, top().cast());
     DEVICE.with_borrow_mut(|d| {
         if d.fault != 4 {
@@ -334,4 +355,156 @@ fn retained_interface_uses_pci_space_and_native_request_widths() {
     assert_eq!(bus.config_word(0), None);
     drop(bus);
     assert_eq!(pool_balance(), 0);
+}
+
+use crate::nt::{DriverObject, FileObject, UnicodeString};
+use nv_win_core::gpu::pci_inventory::Inventory;
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn IoGetDeviceObjectPointer(
+    path: *const UnicodeString,
+    access: u32,
+    file: *mut *mut FileObject,
+    device: *mut *mut DeviceObject,
+) -> i32 {
+    let path = unsafe { &*path };
+    assert_eq!(
+        (path.length, path.maximum_length, access),
+        (42, 42, 0x80000000)
+    );
+    let text = unsafe { core::slice::from_raw_parts(path.buffer, 21) };
+    assert!(text[..17]
+        .iter()
+        .copied()
+        .eq(r"\Device\NTPNP_PCI".encode_utf16()));
+    let i = text[17..]
+        .iter()
+        .fold(0, |v, k| v * 10 + usize::from(*k - 48));
+    DEVICE.with_borrow_mut(|d| {
+        assert_eq!(i, d.operations.len());
+        d.operations.push("open");
+        if i < 2 || d.fault == 13 {
+            return -1;
+        }
+        unsafe {
+            *file = core::ptr::without_provenance_mut(0x17100);
+            *device = pdo();
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn IoGetDeviceAttachmentBaseRef(
+    device: *mut DeviceObject,
+) -> *mut DeviceObject {
+    assert_eq!(device, pdo());
+    DEVICE.with_borrow_mut(|d| d.operations.push("base"));
+    device
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn IoEnumerateDeviceObjectList(
+    driver: *mut DriverObject,
+    devices: *mut *mut DeviceObject,
+    bytes: u32,
+    actual: *mut u32,
+) -> i32 {
+    assert_eq!(driver as usize, 0x17200);
+    DEVICE.with_borrow_mut(|d| {
+        const SMALL: i32 = 0xc0000023u32 as i32;
+        if devices.is_null() {
+            assert_eq!(bytes, 0);
+            d.operations.push("size");
+            unsafe {
+                *actual = 1;
+            }
+            return if d.fault == 11 { -1 } else { SMALL };
+        }
+        assert_eq!(bytes, 8);
+        d.operations.push("enumerate");
+        unsafe {
+            *devices = pdo();
+            *actual = if d.fault == 12 { 2 } else { 1 };
+        }
+        if d.fault == 12 {
+            SMALL
+        } else {
+            0
+        }
+    })
+}
+
+fn scan(fault: u32, bytes: u32, callbacks: u32) -> (NtStatus, Inventory) {
+    start(fault, 0, callbacks, bytes, 0, 7);
+    let mut device: Box<DeviceObject> = Box::new(unsafe { core::mem::zeroed() });
+    device.flags = 0x1000;
+    device.driver_object = core::ptr::without_provenance_mut(0x17200);
+    SURVEY.set(from_mut(&mut *device));
+    let mut result = Inventory::EMPTY;
+    let status = result.scan(&mut inventory::Pci::default());
+    SURVEY.set(null_mut());
+    assert_eq!(pool_balance(), 0);
+    (status, result)
+}
+
+#[test]
+fn startup_holds_the_bottom_device_and_reads_config_before_properties() {
+    let (status, scan) = scan(0, 256, 7);
+    assert_eq!(status, NtStatus::SUCCESS);
+    assert_eq!((scan.bridge.vendor, scan.bridge.device), (0x100, 0x302));
+    assert_eq!(
+        operations(),
+        [
+            "open",
+            "open",
+            "open",
+            "base",
+            "file",
+            "size",
+            "enumerate",
+            "object",
+            "event",
+            "top",
+            "build",
+            "dispatch",
+            "drop",
+            "read",
+            "bus",
+            "address",
+            "unref",
+            "object"
+        ]
+    );
+}
+
+#[test]
+fn short_reads_and_property_errors_skip_only_the_current_entry() {
+    for (fault, bytes, callbacks, steps) in [
+        (0, 255, 7, 1),
+        (0, 256, 5, 0),
+        (1, 256, 7, 2),
+        (2, 256, 7, 3),
+    ] {
+        let (status, s) = scan(fault, bytes, callbacks);
+        assert_eq!(status, NtStatus::SUCCESS);
+        assert_eq!(s.bridge, nv_win_core::gpu::pci_inventory::Bridge::EMPTY);
+        let ops = operations();
+        assert_eq!(&ops[13..13 + steps], &["read", "bus", "address"][..steps]);
+        assert_eq!(&ops[13 + steps..], ["unref", "object"]);
+    }
+}
+
+#[test]
+fn list_growth_releases_every_partial_reference_and_does_not_reopen() {
+    for (fault, expected) in [(3, 1), (11, 1), (12, 2), (13, 0)] {
+        let (status, _) = scan(fault, 256, 7);
+        assert_eq!(status, NtStatus::INSUFFICIENT_RESOURCES);
+        let ops = operations();
+        assert_eq!(ops.iter().filter(|&&v| v == "object").count(), expected);
+        assert_eq!(
+            ops.iter().filter(|&&v| v == "open").count(),
+            if fault == 13 { 10000 } else { 3 }
+        );
+    }
 }

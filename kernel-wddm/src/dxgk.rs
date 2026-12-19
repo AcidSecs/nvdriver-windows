@@ -1828,6 +1828,12 @@ pub unsafe fn initialize_miniport_driver(
     unsafe { klog::init() };
     if !driver_object.is_null() && !registry_path.is_null() {
         unsafe {
+            // 1461E250E. A failed PCI survey precedes registry and WDDM
+            // setup. It has no published device or driver handles.
+            let status = crate::pci::bus::inventory::initialize();
+            if status.raw() < 0 {
+                return status;
+            }
             driver_settings::init(driver_object, &*registry_path);
             if let Err(status) = boot_registry::publish(driver_object, &*registry_path) {
                 return status;

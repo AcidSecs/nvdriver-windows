@@ -179,7 +179,9 @@ pub const DO_DEVICE_INITIALIZING: u32 = 0x0000_0080;
 
 #[repr(C)]
 pub struct DeviceObject {
-    pub _header_00_30: [u8; 0x30],
+    pub _header_00_08: [u8; 8],
+    pub driver_object: *mut DriverObject,
+    pub _mid_10_30: [u8; 0x20],
     pub flags: u32,
     pub _mid_34_48: [u8; 0x14],
     pub device_type: u32,
@@ -371,6 +373,13 @@ unsafe extern "system" {
         size: u32,
         buffer: Pvoid,
         used: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn IoGetDeviceAttachmentBaseRef(device: *mut DeviceObject) -> *mut DeviceObject;
+    pub fn IoEnumerateDeviceObjectList(
+        driver: *mut DriverObject,
+        devices: *mut *mut DeviceObject,
+        bytes: u32,
+        actual: *mut u32,
     ) -> NtStatusRaw;
     pub fn IoGetAttachedDeviceReference(pdo: *mut DeviceObject) -> *mut DeviceObject;
     pub fn IoBuildSynchronousFsdRequest(

@@ -67,6 +67,7 @@ fn control_storage(bytes: usize, visit: &mut dyn FnMut(&mut [u8]) -> NvStatus) -
 
 pub(crate) fn initialize(server: &mut RmServer) {
     server.init_zeroed();
+    server.host_bridge = crate::pci::bus::inventory::bridge();
     server.set_control_storage(control_storage);
 }
 
