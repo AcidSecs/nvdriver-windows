@@ -102,6 +102,15 @@ impl Buffer {
         }
         self.reserve(ring, io, reserve)?;
         before();
+        self.commit(io, words)
+    }
+
+    /// E30B90 after a successful reservation. Some commands sample
+    /// their encoding after reserve has published the prior interval.
+    pub(super) fn commit(&mut self, io: &mut impl Writer, words: &[u32]) -> Result<(), RingError> {
+        if words.is_empty() || words.len() > self.credit as usize {
+            return Err(RingError::InvalidCount);
+        }
         io.write(self.cursor, words);
         self.cursor += words.len() as u32;
         self.credit -= words.len() as u32;

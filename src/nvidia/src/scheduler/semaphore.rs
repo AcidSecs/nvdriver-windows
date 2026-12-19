@@ -259,6 +259,22 @@ impl Layout {
         view.checked_add(offset)
     }
 
+    /// DA8440 uses a member as the engine column of DFB7D0. Check
+    /// both domains before granting an address from the mapping.
+    pub(super) fn member_completion(
+        &self,
+        node: u16,
+        member: u32,
+        slot: u32,
+        mapped_bytes: u64,
+    ) -> Option<u64> {
+        if slot >= self.shape.members {
+            return None;
+        }
+        self.offsets(u32::from(node), slot, member, mapped_bytes)
+            .map(|o| o.completion)
+    }
+
     /// 140dfb7d0 uses the engine dimension. The other three selectors
     /// use members. Guard each coordinate before flattening so an invalid
     /// column cannot alias a valid row on the next node.

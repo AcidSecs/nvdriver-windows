@@ -1,5 +1,6 @@
 //! E523D0 and its consumers in E576B0 and E58BD0. Cache the manager
 //! decision for one submission. Resolve the endpoint afresh for each use.
+pub mod emission;
 pub mod resources;
 use super::{
     dispatch::{Coordinates, Private},
