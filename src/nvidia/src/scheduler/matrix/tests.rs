@@ -25,6 +25,8 @@ struct Adapter {
     count: usize,
     sequence: u32,
     policy_checks: usize,
+    applied: Option<(Slot, u32)>,
+    queries: u64,
 }
 
 fn index(slot: Slot) -> usize {
@@ -354,4 +356,116 @@ fn failed_factory_rechecks_fallback_after_destruction() {
         );
         assert_eq!(m.get(slot).is_some(), populated);
     }
+}
+
+impl primary::Provider for Adapter {
+    fn token(&mut self) -> u64 {
+        17
+    }
+    fn report_missing(
+        &mut self,
+        slot: &mut primary::Primary<'_, Owner>,
+        code: u32,
+        level: u32,
+        status: u32,
+        token: u64,
+    ) {
+        assert!(slot.current.is_none());
+        assert_eq!(
+            (code, level, status, token),
+            (0x2000080f, 1, 0xc000000d, 17)
+        );
+        self.last_report = code;
+    }
+    fn owner_context(&mut self) -> Option<u64> {
+        self.queries += 1;
+        Some(self.queries)
+    }
+    fn suppress(&mut self, owner: u64) -> bool {
+        assert_eq!(owner, 2);
+        true
+    }
+    fn review(&mut self) {
+        self.policy_checks += 1;
+    }
+    fn dispatch_primary(&mut self, slot: &mut primary::Primary<'_, Owner>) {
+        static REPLACEMENT: Owner = Owner(Slot { node: 1, member: 1 });
+        let old = slot.current.replace(primary::Source::Member(&REPLACEMENT));
+        assert!(matches!(
+            old,
+            Some(primary::Source::Selected(selector::Choice::Cached { .. }))
+        ));
+        self.sequence += 1;
+    }
+    fn extra(&self) -> u32 {
+        77
+    }
+    fn apply(&mut self, h: &Owner, value: u32) {
+        self.applied = Some((h.0, value));
+    }
+}
+
+#[test]
+fn primary_reloads_identity_after_dispatch_and_direct_borrow_skips_it() {
+    let s = Slot { node: 0, member: 0 };
+    let mut rows = [const { [const { None }; MEMBERS] }; 2];
+    rows[0][0] = Some(Owner(s));
+    let m = Matrix::new(&mut rows);
+    let mut first = [const { None }; MEMBERS];
+    first[0] = Some(Owner(s));
+    let second = [const { None }; MEMBERS];
+    let tables = || primary::Tables {
+        first: &first,
+        second: &second,
+        version: 0x2100,
+        alternate: false,
+    };
+    let mut p = Adapter {
+        selector_flags: Some(1),
+        ..Default::default()
+    };
+    p.selector.flags_2d0 = 2;
+    let mut slot = primary::Primary { current: None };
+    let result = slot.publish(&m, &mut p, &[], tables());
+    assert!(result.error.is_none() && result.displaced.is_none());
+    assert_eq!(p.applied.take(), Some((Slot { node: 1, member: 1 }, 77)));
+    p.selector.flags_2d0 = 4;
+    let result = slot.publish(&m, &mut p, &[], tables());
+    assert_eq!(result.displaced.unwrap().handle().0.node, 1);
+    assert_eq!(slot.current.as_ref().unwrap().handle().0, s);
+    assert_eq!((p.sequence, p.applied), (1, None));
+}
+
+#[test]
+fn primary_defers_dispatch_and_unpublishes_before_reporting_failure() {
+    let s = Slot { node: 0, member: 0 };
+    let mut rows = [const { [const { None }; MEMBERS] }; 2];
+    rows[0][0] = Some(Owner(s));
+    let m = Matrix::new(&mut rows);
+    let empty = [const { None }; MEMBERS];
+    let tables = || primary::Tables {
+        first: &empty,
+        second: &empty,
+        version: 0,
+        alternate: false,
+    };
+    let mut p = Adapter {
+        selector_flags: Some(1),
+        ..Default::default()
+    };
+    p.flags[0].flags = 0x1826 | 0x80;
+    p.selector.flags_2d0 = 2;
+    let mut slot = primary::Primary { current: None };
+    let result = slot.publish(&m, &mut p, &[], tables());
+    assert!(result.error.is_none());
+    assert_eq!(p.flags[0].flags, 0x18b6);
+    assert_eq!(p.applied, Some((s, 77)));
+    p.selector.node = 1;
+    let result = slot.publish(&m, &mut p, &[], tables());
+    assert!(result.error.is_some() && result.displaced.is_some());
+    assert!(slot.current.is_none());
+    assert_eq!(
+        (p.queries, p.last_report, p.policy_checks, p.sequence),
+        (2, 0x2000080f, 0, 0)
+    );
 }

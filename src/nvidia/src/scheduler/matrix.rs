@@ -5,6 +5,7 @@
 use crate::rmapi::runlist::{Policy, Setup, SetupOutcome};
 
 pub mod context;
+pub mod primary;
 pub mod selector;
 
 pub const MEMBERS: usize = 8;
