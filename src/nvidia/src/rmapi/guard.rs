@@ -2,6 +2,7 @@
 //! device membership, active adapters and published held set are four
 //! different lookups. They can change across a blocking acquisition.
 use nv_win_abi::NvStatus;
+pub mod slots;
 
 const UNAVAILABLE: NvStatus = NvStatus(0x26);
 const SLOTS: u32 = 32;

@@ -1,7 +1,9 @@
 //! 621.01 adapter memory (synthetic RM boundaries, no device I/O).
 use nv_win_abi::NvStatus;
 use nv_win_core::rmapi::framebuffer::Heap;
-use nv_win_core::rmapi::guard::{Backend, Control};
+use nv_win_core::rmapi::guard::{slots, Backend, Control};
+#[path = "adapter_memory/guard.rs"]
+mod guard;
 use nv_win_core::rmapi::memory::local::adjustment::{Adjustment, Config};
 use nv_win_core::rmapi::memory::local::attachment::{self, Provider};
 use nv_win_core::rmapi::memory::local::constructor::{Ordinary, Service as Constructor};
@@ -362,7 +364,8 @@ struct Local {
     checks: Cell<usize>,
     fail_record: bool,
     group: Cell<u32>,
-    reported: u32,
+    injected_mask: Option<u32>,
+    locks: guard::Driver,
     drift: Option<u32>,
     flags: Cell<u32>,
     global: bool,
@@ -384,7 +387,8 @@ impl Local {
             checks: Cell::new(0),
             fail_record: false,
             group: Cell::new(1),
-            reported: 1,
+            injected_mask: None,
+            locks: guard::Driver::new(1),
             drift: None,
             flags: Cell::new(0x80),
             global: false,
@@ -458,7 +462,8 @@ impl Backend for &Local {
         Some(self.group.get())
     }
     fn held_mask(&self) -> u32 {
-        self.reported
+        self.injected_mask
+            .unwrap_or_else(|| self.locks.registry.borrow().held)
     }
     fn target(&self) -> u32 {
         37
@@ -488,24 +493,32 @@ impl Backend for &Local {
         if self.acquire != NvStatus::OK {
             return Err(self.acquire);
         }
+        let taken = match self.injected_mask {
+            Some(m) => m,
+            None => slots::acquire(&self.locks, mask, 1)?,
+        };
         assert!(!self.owned.replace(true));
         if let Some(next) = self.drift {
             self.group.set(next);
         }
-        Ok(self.reported)
+        Ok(taken)
     }
     fn first(&self, i: u32) -> Option<u32> {
         Some(100 + i)
     }
     fn prepare_unlock(&self, mask: u32) {
         assert!(self.owned.get());
-        assert_eq!(mask, self.reported);
+        assert_eq!(mask, self.held_mask());
     }
     fn release(&self, mask: u32, target: Option<u32>) -> NvStatus {
         assert!(self.owned.replace(false));
         self.release_args.set(Some((mask, target)));
         self.unlocked.set(self.unlocked.get() + 1);
-        NvStatus(0x40)
+        if self.injected_mask.is_some() {
+            NvStatus(0x40)
+        } else {
+            slots::release(&self.locks, mask, target, 2)
+        }
     }
     fn with_context(&self, change: impl FnOnce(Option<&mut u32>)) {
         let mut f = self.flags.get();
@@ -1220,6 +1233,10 @@ fn constructor_guard_ownership_and_capability_precede_work() {
             let result = ordinary().construct(&local, &mut caller, 11, &mut p);
             let paired = usize::from(borrowed == (false, false));
             assert_eq!((local.locked.get(), local.unlocked.get()), (paired, paired));
+            let registry = local.locks.registry.borrow();
+            assert_eq!(registry.cursor as usize, paired * 2);
+            assert_eq!(registry.held, 0);
+            assert_eq!(registry.entries[0].count, 1);
             assert_eq!(local.checks.get(), 1);
             assert_eq!(
                 local.reports.borrow().contains(&(0x2ec, Report::Check)),
@@ -1283,16 +1300,16 @@ fn constructor_does_not_unlock_a_failed_acquisition() {
 #[test]
 fn adapter_guard_rechecks_membership_and_unwinds_the_actual_mask() {
     let mut local = Local::new(1);
-    local.reported = 3;
+    local.injected_mask = Some(3);
     local.drift = Some(2);
     assert_eq!((&local).acquire(0x2000), NvStatus(0x26));
     assert_eq!(local.release_args.get(), Some((3, Some(37))));
     assert_eq!(local.flags.get(), 0x80);
     local.global = true;
-    local.reported = 8;
+    local.injected_mask = Some(8);
     assert_eq!((&local).acquire(0x2000), NvStatus(0x26));
     assert_eq!(local.release_args.get(), Some((8, Some(103))));
-    local.reported = 10;
+    local.injected_mask = Some(10);
     local.registered.set(false);
     assert_eq!((&local).acquire(0x2000), NvStatus(0x26));
     assert_eq!(local.release_args.get(), Some((10, None)));
