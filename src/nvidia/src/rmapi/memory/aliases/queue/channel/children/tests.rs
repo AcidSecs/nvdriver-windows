@@ -1,4 +1,4 @@
-use super::super::{userd, Auxiliary, Queue, Scratch};
+use super::super::{submission, userd, Auxiliary, Queue, Scratch};
 use super::*;
 use crate::{
     mmu::activation::Handles,
@@ -20,6 +20,7 @@ const SETUP: Setup = Setup {
 
 #[derive(Default)]
 struct Fixture {
+    credits: Vec<(u64, u32)>,
     records: [[u8; 24]; 6],
     reject_record: Option<notify::Slot>,
     clears: Vec<(usize, u64)>,
@@ -85,6 +86,7 @@ impl Services for Fixture {
                         }
                     }
                     0xa06c0101 => {
+                        assert_eq!(self.credits, [(0x120040, u32::MAX)]);
                         assert_eq!((word(packet, 4), &parameters[..]), (119, &[1, 0, 0][..]));
                         if self.fail == command {
                             return NvStatus::NOT_SUPPORTED;
@@ -174,7 +176,13 @@ fn start(p: &mut Fixture) -> Channel {
     };
     let geometry = sizing.geometry().unwrap();
     let q = Queue {
-        buffer: Buffer::default(),
+        buffer: Buffer {
+            ring_cpu: 0x100000,
+            ring_gpu: 0x400000,
+            cpu: 0x120000,
+            gpu: 0x420000,
+            ..Default::default()
+        },
         class: 0xca6f,
         slots: sizing.slots,
         rows: 4,
@@ -296,7 +304,31 @@ fn failed_group_enable_preserves_ownership_and_reports_the_channel() {
     let mut c = start(&mut p);
     assert_eq!(c.request_schedule(&mut p, 0, false), None);
     c.bind_primary_views(&mut p, SETUP, None, false).unwrap();
-    let result = c.request_schedule(&mut p, 0, false).unwrap();
+    assert_eq!(c.request_schedule(&mut p, 0, false), None);
+    let windows = windows();
+    assert!(matches!(
+        c.start_controller(&mut p, &windows, 0, false),
+        Err(submission::Error::Window)
+    ));
+    assert!(p.credits.is_empty());
+    let mut windows = windows;
+    windows.initialize(&mut Mapping(0x600000)).unwrap();
+    let expected = c.children().token_address().unwrap();
+    let ctrl = c.start_controller(&mut p, &windows, 0, false).unwrap();
+    assert!(ctrl.doorbell_mapped());
+    assert_eq!(ctrl.state().token, expected);
+    assert_eq!(ctrl.state().doorbell, 0x600090);
+    assert_eq!(ctrl.state().pb_cpu, 0x120080);
+    assert_eq!(ctrl.state().pb_gpu, 0x420080);
+    assert_eq!(ctrl.state().threshold, 0x129f80);
+    assert_eq!(ctrl.state().userd, 0x20000);
+    assert_eq!(p.credits, [(0x120040, u32::MAX)]);
+    let result = ctrl.outcome();
+    assert!(matches!(
+        c.start_controller(&mut p, &windows, 0, false),
+        Err(submission::Error::Ownership)
+    ));
+    assert_eq!(p.credits.len(), 1);
     assert_eq!(
         result,
         Outcome {
@@ -427,4 +459,63 @@ fn notification_failure_retains_records_until_channel_withdrawal() {
         );
         assert_eq!(&records.inline[1][8..], &0x92400u64.to_le_bytes());
     }
+}
+
+use crate::{rmapi::memory::windows, scheduler::controller::Profile};
+impl submission::Tracking for Fixture {
+    fn store_credit(&mut self, address: u64, value: u32) {
+        assert_eq!(self.calls.last(), Some(&0xa06c0103));
+        self.credits.push((address, value));
+    }
+}
+struct Mapping(u64);
+impl windows::Services for Mapping {
+    fn state(&self) -> (u8, u8) {
+        (0, 0)
+    }
+    fn call(&mut self, _: &windows::Owner<'_>, op: windows::Call<'_>) -> NvStatus {
+        match op {
+            windows::Call::Allocate { .. } => {}
+            windows::Call::Map(packet) => {
+                packet[32..40].copy_from_slice(&self.0.to_le_bytes());
+                self.0 = 0x900000;
+            }
+            _ => panic!(),
+        }
+        NvStatus::OK
+    }
+}
+fn windows() -> windows::Owner<'static> {
+    windows::Owner::new(windows::Config {
+        profile: Profile {
+            bits: 1 << 43,
+            architecture: 0x1b0,
+            ..Default::default()
+        },
+        clients: &[211],
+        subdevices: &[231],
+        architectures: &[0x1b0],
+        object: 51,
+        version: 0x2500,
+    })
+    .unwrap()
+}
+
+#[test]
+fn absent_submission_mapping_preserves_credit_and_control_without_a_doorbell() {
+    let mut w = windows();
+    w.initialize(&mut Mapping(0)).unwrap();
+    let mut p = Fixture::default();
+    let mut c = start(&mut p);
+    c.bind_primary_views(&mut p, SETUP, None, false).unwrap();
+    let ctrl = c.start_controller(&mut p, &w, 0, false).unwrap();
+    assert!(!ctrl.doorbell_mapped());
+    assert_eq!(ctrl.state().doorbell, 0);
+    assert!(ctrl.outcome().enable.unwrap().accepted());
+    assert_eq!(ctrl.channel().children().token(), Some(41));
+    c.withdraw_children(&mut p);
+    assert!(matches!(
+        c.start_controller(&mut p, &w, 0, false),
+        Err(submission::Error::Ownership)
+    ));
 }

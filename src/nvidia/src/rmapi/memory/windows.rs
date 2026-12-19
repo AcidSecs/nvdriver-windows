@@ -98,6 +98,17 @@ impl<'a> Owner<'a> {
         self.cfg.profile
     }
 
+    /// E30480 permits a null primary and still initializes the PB.
+    /// Do not substitute the timer window or expose a partial setup.
+    pub(super) fn controller_base(&self, i: usize) -> Option<u64> {
+        let base = self.member(i)?.primary;
+        if !self.ready || base & 3 != 0 {
+            return None;
+        }
+        base.checked_add(BYTES)?;
+        Some(base)
+    }
+
     /// A successful service status alone does not establish a usable
     /// address. Never expose a partial, retired or overflowing window.
     pub fn submission_window(&self, i: usize) -> Option<u64> {

@@ -62,6 +62,9 @@ impl Children {
     pub fn token(&self) -> Option<u32> {
         self.token
     }
+    pub(super) fn token_address(&self) -> Option<u64> {
+        self.token.as_ref().map(|v| core::ptr::from_ref(v) as u64)
+    }
     pub fn bindings(&self) -> Option<Bindings> {
         if !self.attached {
             return None;

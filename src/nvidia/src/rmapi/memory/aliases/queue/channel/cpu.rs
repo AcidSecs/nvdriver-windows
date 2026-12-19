@@ -52,13 +52,16 @@ impl Channel {
     /// means there is no live CPU binding. Retain the provider's replies
     /// independently of channel ownership and scheduler progress.
     #[inline(never)]
-    pub fn request_schedule(
+    pub(super) fn request_schedule(
         &self,
         p: &mut impl Services,
         options: u32,
         real_time: bool,
     ) -> Option<Outcome> {
-        if !self.cpu_bound() || self.queue.requested_handle() != Some(self.handle) {
+        if !self.initialized
+            || !self.cpu_bound()
+            || self.queue.requested_handle() != Some(self.handle)
+        {
             return None;
         }
         let request = Schedule {

@@ -7,6 +7,7 @@ use crate::rmapi::memory::{class_packet, context, put, word};
 pub mod children;
 mod cpu;
 pub mod notifications;
+pub mod submission;
 pub mod token;
 
 #[derive(Debug, Default)]
@@ -48,6 +49,7 @@ pub struct Channel {
     userd_cpu: u64,
     cpu: cpu::Phase,
     started: bool,
+    initialized: bool,
     withdrawn: bool,
 }
 
@@ -169,6 +171,7 @@ impl Channel {
             userd_cpu: 0,
             cpu: cpu::Phase::New,
             started: false,
+            initialized: false,
             withdrawn: false,
         }
     }
