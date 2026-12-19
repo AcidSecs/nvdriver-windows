@@ -14,6 +14,8 @@ use core::{
 };
 use nv_win_core::settings::{self, DriverKey, DriverRegistry, Value};
 
+static REAL_TIME_RUNLIST: AtomicU8 = AtomicU8::new(0);
+static REAL_TIME_LIMIT: AtomicU32 = AtomicU32::new(5);
 static EMULATOR_CLOCK: AtomicU32 = AtomicU32::new(0);
 static EMULATOR: AtomicU32 = AtomicU32::new(0);
 static MAJOR: AtomicU32 = AtomicU32::new(0);
@@ -251,6 +253,8 @@ pub(super) unsafe fn init(driver: *mut DriverObject, path: &UnicodeString) {
     ISOLATION.store(bits, Ordering::Release);
     VPR_SETTING.store(config.vpr, Ordering::Release);
     PREEMPTION.store(config.preemption.packed(), Ordering::Release);
+    REAL_TIME_LIMIT.store(config.runlist.limit_ms, Ordering::Release);
+    REAL_TIME_RUNLIST.store(config.runlist.enabled, Ordering::Release);
     EMULATOR.store(config.emulator, Ordering::Release);
     EMULATOR_CLOCK.store(config.emulator_clock, Ordering::Release);
 }
@@ -415,7 +419,11 @@ mod tests {
             .chain(settings::PREEMPTION_NAMES)
             .chain(["Emulator", settings::DRIVER_MODEL])
             .chain(settings::IOMMU)
-            .chain(["EmuCalibrateGPUClock"]);
+            .chain([
+                "EmuCalibrateGPUClock",
+                settings::REAL_TIME_RUNLIST,
+                settings::REAL_TIME_LIMIT,
+            ]);
         let Some(which) = names
             .into_iter()
             .position(|s| text.iter().copied().eq(s.encode_utf16()))
@@ -427,7 +435,7 @@ mod tests {
         p.kind = if key as usize == 1 { 3 } else { 5 };
         p.len = if key as usize == 1 { 3 } else { 4 };
         let value = [
-            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101, 5,
+            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101, 5, 0x102, 0x10001,
         ][which];
         p.data[..4].copy_from_slice(&value.to_le_bytes());
         unsafe {
@@ -474,6 +482,8 @@ mod tests {
         let cfg = preemption();
         assert!(emulator());
         assert!(emulator_clock());
+        assert_eq!(REAL_TIME_RUNLIST.swap(0, Ordering::AcqRel), 2);
+        assert_eq!(REAL_TIME_LIMIT.swap(5, Ordering::AcqRel), 0x10001);
         EMULATOR_CLOCK.store(0, Ordering::Release);
         EMULATOR.store(0, Ordering::Release);
         let platform = platform();
@@ -512,7 +522,7 @@ mod tests {
         EVENTS.with(|s| {
             let mut expected = std::vec![(5, 284)];
             // Descriptor order, independent of the test's value indices.
-            for i in [7, 12, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0] {
+            for i in [13, 14, 7, 12, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0] {
                 expected.extend([
                     (1, 0x20019),
                     (3, 1),

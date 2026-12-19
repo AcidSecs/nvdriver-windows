@@ -22,6 +22,7 @@ const SETUP: Setup = Setup {
 struct Fixture {
     calls: Vec<u32>,
     fail: u32,
+    reports: Vec<(u32, u32, Option<u32>)>,
     released: Vec<(u32, u32, bool)>,
     locks: Vec<(bool, bool)>,
     returned: Vec<u32>,
@@ -78,6 +79,12 @@ impl Services for Fixture {
                             return NvStatus::NOT_SUPPORTED;
                         }
                     }
+                    0xa06c0101 => {
+                        assert_eq!((word(packet, 4), &parameters[..]), (119, &[1, 0, 0][..]));
+                        if self.fail == command {
+                            return NvStatus::NOT_SUPPORTED;
+                        }
+                    }
                     0xa06c0103 => assert_eq!(parameters, &4000u64.to_le_bytes()),
                     _ => panic!(),
                 }
@@ -88,8 +95,12 @@ impl Services for Fixture {
             }
             ChannelCall::Diagnostic
             | ChannelCall::ControlReport { .. }
-            | ChannelCall::ControlDiagnostic { .. }
-            | ChannelCall::Report { .. } => {}
+            | ChannelCall::ControlDiagnostic { .. } => {}
+            ChannelCall::Report {
+                category,
+                reason,
+                argument,
+            } => self.reports.push((category, reason, argument)),
             _ => panic!(),
         }
         NvStatus::OK
@@ -268,4 +279,29 @@ fn rejected_binding_and_rejected_token_own_different_records() {
         assert_eq!(p.returned, [CE, SW]);
         assert_eq!(c.children().published(), 0);
     }
+}
+
+#[test]
+fn failed_group_enable_preserves_ownership_and_reports_the_channel() {
+    use crate::scheduler::schedule::{Dispatch, Outcome};
+    let mut p = Fixture {
+        fail: 0xa06c0101,
+        ..Default::default()
+    };
+    let mut c = start(&mut p);
+    assert_eq!(c.request_schedule(&mut p, 0, false), None);
+    c.bind_primary_views(&mut p, SETUP, None, false).unwrap();
+    let result = c.request_schedule(&mut p, 0, false).unwrap();
+    assert_eq!(
+        result,
+        Outcome {
+            policy: None,
+            enable: Some(Dispatch::Returned(NvStatus::NOT_SUPPORTED))
+        }
+    );
+    assert_eq!(p.reports, [(0x3897115a, 0x2491000, Some(71))]);
+    assert_eq!(p.calls.last(), Some(&0xa06c0101));
+    assert!(!p.calls.contains(&0xa06f0103));
+    assert!(c.cpu_bound() && c.children().published() == 3 && p.released.is_empty());
+    c.withdraw_children(&mut p);
 }

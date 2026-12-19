@@ -3,6 +3,33 @@
 use super::{context, put, transition, userd, Call, Channel, Error, NvStatus, Services};
 use crate::rmapi::memory::mapping;
 
+use crate::scheduler::schedule::{Context, Dispatch, Observer, Outcome, Schedule};
+
+struct Private<'a, P> {
+    channel: &'a Channel,
+    provider: &'a mut P,
+}
+
+impl<P: Services> Observer for Private<'_, P> {
+    fn diagnostic(&mut self) {
+        self.provider.channel(self.channel, Call::Diagnostic);
+    }
+    fn report(&mut self, category: u32, reason: u32, argument: Option<u32>) {
+        self.provider.channel(
+            self.channel,
+            Call::Report {
+                category,
+                reason,
+                argument,
+            },
+        );
+    }
+    fn request(&mut self, target: u32, command: u32, params: &mut [u8]) -> Dispatch {
+        self.channel
+            .dispatch(self.provider, target, command, params)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     New,
@@ -21,9 +48,40 @@ impl Channel {
         self.cpu == Phase::Bound && self.userd_cpu != 0 && self.identified() && !self.withdrawn
     }
 
-    /// 140E341C0, internal non-whitelisted commands on a single client.
-    /// The request and parameter buffer stay pinned through dispatch.
+    /// 141982310, after controller initialization. An absent result
+    /// means there is no live CPU binding. Retain the provider's replies
+    /// independently of channel ownership and scheduler progress.
     #[inline(never)]
+    pub fn request_schedule(
+        &self,
+        p: &mut impl Services,
+        options: u32,
+        real_time: bool,
+    ) -> Option<Outcome> {
+        if !self.cpu_bound() || self.queue.requested_handle() != Some(self.handle) {
+            return None;
+        }
+        let request = Schedule {
+            channel: self.handle,
+            group: self.auxiliary.parent,
+            flags: self.flags(),
+            descriptor: self.queue.descriptor_flags,
+            options,
+        };
+        let context = Context {
+            role: self.queue.role,
+            id: self.id,
+            real_time,
+        };
+        Some(request.observe(
+            context,
+            &mut Private {
+                channel: self,
+                provider: p,
+            },
+        ))
+    }
+
     pub(super) fn control(
         &self,
         p: &mut impl Services,
@@ -31,8 +89,21 @@ impl Channel {
         command: u32,
         params: &mut [u8],
     ) -> bool {
+        self.dispatch(p, target, command, params).accepted()
+    }
+
+    /// 140E341C0, internal non-whitelisted commands on a single client.
+    /// The request and parameter buffer stay pinned through dispatch.
+    #[inline(never)]
+    fn dispatch(
+        &self,
+        p: &mut impl Services,
+        target: u32,
+        command: u32,
+        params: &mut [u8],
+    ) -> Dispatch {
         if transition(p.state()) {
-            return false;
+            return Dispatch::Blocked;
         }
         let mut b = [0; 32];
         put(&mut b, 0, self.queue.source.channel.client);
@@ -50,7 +121,7 @@ impl Channel {
             },
         );
         if status == NvStatus::OK {
-            return true;
+            return Dispatch::Returned(status);
         }
         let level = if status == NvStatus::NOT_SUPPORTED {
             4
@@ -59,7 +130,7 @@ impl Channel {
         };
         p.channel(self, Call::ControlDiagnostic { status, level });
         p.channel(self, Call::ControlReport { command, status });
-        false
+        Dispatch::Returned(status)
     }
 
     /// The caller pins the selected owner and member. The group index

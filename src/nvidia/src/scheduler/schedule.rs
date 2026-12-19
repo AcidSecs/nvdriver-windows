@@ -1,6 +1,92 @@
 //! 621.01 V10 scheduling controls at 141982310. These are RM requests,
 //! independent of whether a provider handles them locally or via RPC.
 
+use nv_win_abi::NvStatus;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Context {
+    pub role: u32,
+    pub id: u32,
+    pub real_time: bool,
+}
+
+/// An adapter transition can prevent the RM request altogether.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    Blocked,
+    Returned(NvStatus),
+}
+
+impl Dispatch {
+    pub fn accepted(self) -> bool {
+        self == Self::Returned(NvStatus::OK)
+    }
+}
+
+/// No command, a blocked request and an RM rejection have different
+/// meanings. None of these fields establishes hardware completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub policy: Option<Dispatch>,
+    pub enable: Option<Dispatch>,
+}
+
+pub trait Observer {
+    fn diagnostic(&mut self);
+    fn report(&mut self, category: u32, reason: u32, id: Option<u32>);
+    fn request(&mut self, target: u32, command: u32, params: &mut [u8]) -> Dispatch;
+}
+
+impl Schedule {
+    /// At 141982310 preserve both results even though the outer
+    /// constructor ignores diagnostic control failures. The provider
+    /// handles E341C0-level diagnostics before these reports.
+    pub fn observe(&self, ctx: Context, p: &mut impl Observer) -> Outcome {
+        if self.flags & 8 != 0 {
+            if !ctx.real_time {
+                p.diagnostic();
+            }
+            if ctx.role != 0x16 {
+                p.diagnostic();
+            }
+        }
+        let mut policy = None;
+        let enable = self.issue(|target, command, params| {
+            let result = p.request(target, command, params);
+            let grouped = self.group != 0;
+            if matches!(command, 0xa06c_0107 | 0xa06f_0109) {
+                policy = Some(result);
+                if !result.accepted() {
+                    p.report(
+                        0x3897115a,
+                        if grouped { 0x2080000 } else { 0x2110000 },
+                        None,
+                    );
+                }
+            } else if !result.accepted() {
+                let categories: &[u32] = if grouped {
+                    &[0x3897115a]
+                } else {
+                    p.diagnostic();
+                    &[0x4097115a, 0x3897115a]
+                };
+                for &category in categories {
+                    if self.flags & 2 != 0 && ctx.id == u32::MAX && ctx.role != 2 {
+                        p.diagnostic();
+                    }
+                    p.report(
+                        category,
+                        if grouped { 0x2491000 } else { 0x22d1000 },
+                        Some(ctx.id),
+                    );
+                }
+            }
+            result
+        });
+        Outcome { policy, enable }
+    }
+}
+
 /// The caller supplies the channel flags and the descriptor's +04/+08
 /// words. The ordinary software profile has a group and bit 12 set.
 pub struct Schedule {

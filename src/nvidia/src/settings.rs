@@ -198,6 +198,25 @@ pub fn preemption_settings<R: DriverRegistry>(
     .0
 }
 
+pub const REAL_TIME_RUNLIST: &str = "RealTimeRunlist";
+pub const REAL_TIME_LIMIT: &str = "RealTimeRunlistLimitMs";
+
+/// 1461E59BF..59D0, before reading the two driver overrides. Keep
+/// the whole byte for the adapter query, even for a noncanonical value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Runlist {
+    pub enabled: u8,
+    pub limit_ms: u32,
+}
+
+impl Default for Runlist {
+    fn default() -> Self {
+        Self {
+            enabled: 0,
+            limit_ms: 5,
+        }
+    }
+}
 pub const DRIVER_MODEL: &str = "DriverModel";
 pub const IOMMU: [&str; 3] = [
     "EnableIoMmu",
@@ -209,6 +228,7 @@ pub const IOMMU: [&str; 3] = [
 /// The model and isolation defaults depend on the provider and OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Startup {
+    pub runlist: Runlist,
     pub emulator: u32,
     pub emulator_clock: u32,
     pub model: Option<u32>,
@@ -220,12 +240,18 @@ pub struct Startup {
 impl Startup {
     pub fn read<R: DriverRegistry>(registry: &R, major: u32, build: u32) -> Self {
         let read = |name: &str| narrow(registry, major, build, name);
+        let defaults = Runlist::default();
+        let runlist = Runlist {
+            enabled: read(REAL_TIME_RUNLIST).map_or(defaults.enabled, |v| v as u8),
+            limit_ms: read(REAL_TIME_LIMIT).unwrap_or(defaults.limit_ms),
+        };
         let emulator = read("Emulator").unwrap_or(0); // 16
         let emulator_clock = read("EmuCalibrateGPUClock").unwrap_or(0); // 17
         let model = read(DRIVER_MODEL); // 23
         let (preemption, isolation) = read_preemption(major, build, read, || IOMMU.map(read)); // 53..55
         let vpr = read(VPR_PAGING_CONTEXT).unwrap_or(0) as u8; // 91
         Self {
+            runlist,
             emulator,
             emulator_clock,
             model,
@@ -357,7 +383,14 @@ mod tests {
         }
         let absent = Absent(Cell::new(0));
         let startup = Startup::read(&absent, 10, 26300);
-        assert_eq!(absent.0.get(), 26);
+        assert_eq!(absent.0.get(), 30);
+        assert_eq!(
+            startup.runlist,
+            Runlist {
+                enabled: 0,
+                limit_ms: 5
+            }
+        );
         assert_eq!(startup.emulator, 0);
         assert_eq!(startup.emulator_clock, 0);
         assert_eq!(startup.model, None);
