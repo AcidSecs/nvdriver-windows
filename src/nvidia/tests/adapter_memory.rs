@@ -1,10 +1,12 @@
 //! 621.01 adapter memory (synthetic RM boundaries, no device I/O).
 use nv_win_abi::NvStatus;
 use nv_win_core::rmapi::framebuffer::Heap;
+use nv_win_core::rmapi::memory::local::adjustment::{Adjustment, Config};
 use nv_win_core::rmapi::memory::local::descriptor::{Contiguous, Storage};
 use nv_win_core::rmapi::memory::local::physical::{self, Boundary, LocalHeap, Notification};
 use nv_win_core::rmapi::memory::local::validation::{self, Context, Report};
 use nv_win_core::rmapi::memory::{self, Failure, Policy, Resource};
+use nv_win_core::surface::layout::Kinds;
 use nv_win_core::{
     mmu::activation::{Handles, Request},
     rmapi::process::transport::{dispatch, Message, Transport},
@@ -392,12 +394,33 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
                 .unwrap();
             assert!(r.contiguous());
             assert_eq!(r.extent(), 65536);
-            // Inject the independently measured adjustment outputs.
-            let mut descriptor = Contiguous::bind(r, u64::from(size), 0, 0, |n| {
-                assert_eq!(n, 400);
-                Some(vec![0xa5; n])
-            })
-            .unwrap_or_else(|(s, _)| panic!("descriptor failed {s:?}"));
+            let mut work =
+                Adjustment::begin(call.parameters, owner.client_value, *call.handle, |n| {
+                    Some(vec![0xaa; n])
+                })
+                .unwrap();
+            let config = Config {
+                layout: owner.layout,
+                kinds: Kinds::default(),
+                preserve_kind: true,
+                global_alignment: 4096,
+            };
+            assert_eq!(
+                work.adjust(
+                    call.parameters,
+                    &config,
+                    |n| Some(vec![0xcc; n]),
+                    |_| panic!()
+                ),
+                Ok(NvStatus::OK)
+            );
+            assert_eq!(&call.parameters[72..80], &4096u64.to_le_bytes());
+            let mut descriptor = work
+                .bind(r, |n| {
+                    assert_eq!(n, 400);
+                    Some(vec![0xa5; n])
+                })
+                .unwrap_or_else(|(s, _)| panic!("descriptor failed {s:?}"));
             assert_eq!(descriptor.select_granularity(|_| panic!()), NvStatus::OK);
             assert_eq!(descriptor.pages(), u64::from(size) / 4096);
             assert_eq!(descriptor.kind(), 0);
@@ -409,6 +432,7 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
         assert_eq!(result, NvStatus::OK);
         assert_eq!(&packet[52..56], &flags.to_le_bytes());
         assert_eq!(&packet[56..60], &0x10800000u32.to_le_bytes());
+        assert_eq!(&packet[144..148], &9u32.to_le_bytes());
         assert_eq!(&packet[88..92], &size.to_le_bytes());
     }
     assert_eq!(adapter.heap.page_state(0, 6, true), Some(0x12));
@@ -684,4 +708,122 @@ fn descriptor_pool_failure_returns_intact_page_zero_for_rollback() {
     assert_eq!(a.heap.counters()[1], 0);
     r.rollback(|v, n, b| physical::release(&mut a, v, n, b).unwrap());
     assert_eq!(a.heap.counters()[1], 1);
+}
+
+fn adjust_input() -> ([u8; 128], Config) {
+    let mut p = [0u8; 128];
+    for (k, x) in [(8, 0x1c00c), (24, 0x10800000), (28, 8), (64, 8192)] {
+        put(&mut p, k, x);
+    }
+    let mut layout = physical_owner().layout;
+    layout.mmu.as_mut().unwrap().large = [true, true, false];
+    layout.prefer_2m = false;
+    (
+        p,
+        Config {
+            layout,
+            kinds: Kinds::default(),
+            preserve_kind: true,
+            global_alignment: 4096,
+        },
+    )
+}
+
+#[test]
+fn adjustment_selects_kind_and_combines_nondividing_units() {
+    for (preserve, unit, alignment, kind) in [
+        (false, 3000, 1536000u64, 6u32),
+        (true, 3000, 1536000, 0),
+        (true, u64::MAX, u64::MAX, 0),
+    ] {
+        let (mut p, mut config) = adjust_input();
+        config.preserve_kind = preserve;
+        config.global_alignment = unit;
+        let mut work = Adjustment::begin(&p, 1, 1, |n| Some(vec![0xaa; n])).unwrap();
+        let mut reports = Vec::new();
+        assert_eq!(
+            work.adjust(
+                &mut p,
+                &config,
+                |n| Some(vec![0xff; n]),
+                |s| reports.push(s)
+            ),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            reports,
+            if unit == u64::MAX {
+                vec![0x3d9]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(&p[72..80], &alignment.to_le_bytes());
+        assert_eq!(&work.data()[32..40], &(alignment - 1).to_le_bytes());
+        assert_eq!(&p[32..36], &kind.to_le_bytes());
+        assert_eq!(&work.sidecar()[12..16], &kind.to_le_bytes());
+        assert_eq!(&p[28..32], &9u32.to_le_bytes());
+    }
+}
+
+#[test]
+fn adjustment_preserves_early_geometry_and_temporary_allocation_failures() {
+    let (mut p, config) = adjust_input();
+    for failed in [192, 20] {
+        let mut requests = Vec::new();
+        assert!(matches!(
+            Adjustment::begin(&p, 1, 1, |n| {
+                requests.push(n);
+                (n != failed).then(|| vec![0; n])
+            }),
+            Err(NvStatus(0x51))
+        ));
+        assert_eq!(
+            requests,
+            if failed == 192 {
+                vec![192]
+            } else {
+                vec![192, 20]
+            }
+        );
+    }
+    for second in [true, false] {
+        let mut work = Adjustment::begin(&p, 1, 1, |n| Some(vec![0; n])).unwrap();
+        let mut count = 0;
+        let mut reports = Vec::new();
+        assert_eq!(
+            work.adjust(
+                &mut p,
+                &config,
+                |n| {
+                    assert_eq!(n, 192);
+                    count += 1;
+                    (count == 2 && second).then(|| vec![0; n])
+                },
+                |s| reports.push(s)
+            ),
+            Ok(NvStatus(0x51))
+        );
+        assert_eq!(count, 2);
+        assert_eq!(
+            reports,
+            if second {
+                vec![0x749]
+            } else {
+                vec![0x749, 0x780]
+            }
+        );
+        assert_eq!(&p[28..32], &8u32.to_le_bytes());
+        assert_eq!(&work.data()[32..40], &4095u64.to_le_bytes());
+    }
+    for (k, x) in [(8, 0x8108), (24, 0x10000000), (64, 1), (72, 12288)] {
+        put(&mut p, k, x);
+    }
+    let mut work = Adjustment::begin(&p, 1, 1, |n| Some(vec![0; n])).unwrap();
+    assert_eq!(
+        work.adjust(&mut p, &config, |_| panic!(), |_| panic!()),
+        Ok(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(&p[72..80], &12288u64.to_le_bytes());
+    assert_eq!(&work.data()[32..40], &[0; 8]);
 }

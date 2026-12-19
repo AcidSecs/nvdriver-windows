@@ -321,7 +321,7 @@ fn restricted(flags: u32, attrs: Attributes) -> bool {
 impl Kinds {
     /// 1403d8d40, with the 18-entry type table at 1403d8ebc and
     /// X+1b0/+1b8 selected by 1417b2800 for architecture index 41h.
-    fn select(self, ty: u32, compression: u32) -> u32 {
+    pub(crate) fn select(self, ty: u32, compression: u32) -> u32 {
         if self.force_pte_kind == 5 {
             return 6;
         }
