@@ -17,12 +17,32 @@ fn put64(b: &mut [u8], i: usize, value: u64) {
     b[i..i + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn address(b: &[u8], i: usize, status: NvStatus) -> u64 {
+pub(super) fn address(b: &[u8], i: usize, status: NvStatus) -> u64 {
     if status == NvStatus::OK {
         u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
     } else {
         0
     }
+}
+
+pub(super) fn gpu_packet(
+    owner: Handles,
+    dma: u32,
+    handle: u32,
+    length: u64,
+    flags: u32,
+    gpu: u64,
+) -> [u8; 64] {
+    let mut b = [0; 64];
+    put(&mut b, 0, owner.client);
+    put(&mut b, 4, owner.device);
+    put(&mut b, 8, dma);
+    put(&mut b, 12, handle);
+    put64(&mut b, 24, length);
+    put(&mut b, 32, flags);
+    put64(&mut b, 48, gpu);
+    put(&mut b, 56, NvStatus::NOT_SUPPORTED.0);
+    b
 }
 
 impl Backing {
@@ -39,15 +59,7 @@ impl Backing {
             *gpu = 0;
             return None;
         }
-        let mut b = [0; 64];
-        put(&mut b, 0, self.owner.client);
-        put(&mut b, 4, self.owner.device);
-        put(&mut b, 8, dma);
-        put(&mut b, 12, self.handle);
-        put64(&mut b, 24, length);
-        put(&mut b, 32, flags);
-        put64(&mut b, 48, *gpu);
-        put(&mut b, 56, NvStatus::NOT_SUPPORTED.0);
+        let mut b = gpu_packet(self.owner, dma, self.handle, length, flags, *gpu);
         let status = p.gpu_map(&mut b);
         *gpu = address(&b, 48, status);
         Some(status)

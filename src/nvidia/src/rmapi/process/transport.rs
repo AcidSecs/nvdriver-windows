@@ -43,7 +43,11 @@ impl<T: Transport> Single for T {
 }
 
 pub(in crate::rmapi) fn blocked(p: &impl Single) -> bool {
-    matches!(p.state(), (2 | 3, 1 | 3) | (1 | 2, 2))
+    transition(p.state())
+}
+
+pub(in crate::rmapi) fn transition(state: (u8, u8)) -> bool {
+    matches!(state, (2 | 3, 1 | 3) | (1 | 2, 2))
 }
 
 fn get(b: &[u8], i: usize) -> u32 {
@@ -71,6 +75,27 @@ fn prefix(b: &mut [u8], words: &[u32]) {
 const PENDING: u32 = NvStatus::NOT_SUPPORTED.0;
 const OK: Option<NvStatus> = Some(NvStatus::OK);
 
+pub(in crate::rmapi) fn free_packet(client: u32, parent: u32, handle: u32) -> [u8; 16] {
+    let mut b = [0; 16];
+    prefix(&mut b, &[client, parent, handle, PENDING]);
+    b
+}
+
+pub(in crate::rmapi) fn duplicate_packet(
+    client: u32,
+    parent: u32,
+    handle: u32,
+    source: u32,
+    original: u32,
+) -> [u8; 28] {
+    let mut b = [0; 28];
+    prefix(
+        &mut b,
+        &[client, parent, handle, source, original, 0, PENDING],
+    );
+    b
+}
+
 // 140E334A0, 140E33530, 140E34B30. Failure of any free must not
 // suppress subsequent attempts. Keep the first error for the caller.
 pub(in crate::rmapi) fn free(
@@ -82,8 +107,7 @@ pub(in crate::rmapi) fn free(
     let mut result = NvStatus::OK;
     for row in rows {
         let parent = if alias { row.client } else { row.device };
-        let mut b = [0; 16];
-        prefix(&mut b, &[row.client, parent, handle, PENDING]);
+        let mut b = free_packet(row.client, parent, handle);
         let status = p.free_packet(&mut b);
         if result == NvStatus::OK {
             result = status;
@@ -206,11 +230,7 @@ fn duplicate(p: &mut impl Transport, rows: &[Handles], owner: u32, h: u32) -> Op
         let status = if blocked(p) {
             None
         } else {
-            let mut b = [0; 28];
-            prefix(
-                &mut b,
-                &[row.client, row.device, h, rows[0].client, h, 0, PENDING],
-            );
+            let mut b = duplicate_packet(row.client, row.device, h, rows[0].client, h);
             Some(p.send(Message::Duplicate(&mut b)))
         };
         if status != OK {
