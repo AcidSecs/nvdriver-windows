@@ -14,6 +14,7 @@ use core::{
 };
 use nv_win_core::settings::{self, DriverKey, DriverRegistry, Value};
 
+static EMULATOR_CLOCK: AtomicU32 = AtomicU32::new(0);
 static EMULATOR: AtomicU32 = AtomicU32::new(0);
 static MAJOR: AtomicU32 = AtomicU32::new(0);
 static MINOR: AtomicU32 = AtomicU32::new(0);
@@ -251,6 +252,11 @@ pub(super) unsafe fn init(driver: *mut DriverObject, path: &UnicodeString) {
     VPR_SETTING.store(config.vpr, Ordering::Release);
     PREEMPTION.store(config.preemption.packed(), Ordering::Release);
     EMULATOR.store(config.emulator, Ordering::Release);
+    EMULATOR_CLOCK.store(config.emulator_clock, Ordering::Release);
+}
+
+pub(super) fn emulator_clock() -> bool {
+    EMULATOR_CLOCK.load(Ordering::Acquire) != 0
 }
 
 pub(super) fn emulator() -> bool {
@@ -408,7 +414,8 @@ mod tests {
         let names = core::iter::once(settings::VPR_PAGING_CONTEXT)
             .chain(settings::PREEMPTION_NAMES)
             .chain(["Emulator", settings::DRIVER_MODEL])
-            .chain(settings::IOMMU);
+            .chain(settings::IOMMU)
+            .chain(["EmuCalibrateGPUClock"]);
         let Some(which) = names
             .into_iter()
             .position(|s| text.iter().copied().eq(s.encode_utf16()))
@@ -420,7 +427,7 @@ mod tests {
         p.kind = if key as usize == 1 { 3 } else { 5 };
         p.len = if key as usize == 1 { 3 } else { 4 };
         let value = [
-            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101,
+            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101, 5,
         ][which];
         p.data[..4].copy_from_slice(&value.to_le_bytes());
         unsafe {
@@ -466,6 +473,8 @@ mod tests {
         VPR_SETTING.store(0, Ordering::Release);
         let cfg = preemption();
         assert!(emulator());
+        assert!(emulator_clock());
+        EMULATOR_CLOCK.store(0, Ordering::Release);
         EMULATOR.store(0, Ordering::Release);
         let platform = platform();
         assert_eq!(
@@ -503,7 +512,7 @@ mod tests {
         EVENTS.with(|s| {
             let mut expected = std::vec![(5, 284)];
             // Descriptor order, independent of the test's value indices.
-            for i in [7, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0] {
+            for i in [7, 12, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0] {
                 expected.extend([
                     (1, 0x20019),
                     (3, 1),

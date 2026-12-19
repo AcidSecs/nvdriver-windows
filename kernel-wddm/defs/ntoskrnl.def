@@ -20,6 +20,8 @@ EXPORTS
     KeBugCheckEx
     KeDelayExecutionThread
     KeGetCurrentIrql
+    KfRaiseIrql
+    KeLowerIrql
     KeInitializeMutex
     KeReleaseMutex
     KeInitializeEvent

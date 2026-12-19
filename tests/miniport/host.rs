@@ -210,6 +210,16 @@ extern "system" fn MmGetPhysicalAddress(_: crate::nt::Pvoid) -> u64 {
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn KfRaiseIrql(level: Kirql) -> Kirql {
+    assert!(level >= TEST_IRQL.get());
+    TEST_IRQL.replace(level)
+}
+#[unsafe(no_mangle)]
+extern "system" fn KeLowerIrql(previous: Kirql) {
+    assert!(previous <= TEST_IRQL.get());
+    TEST_IRQL.set(previous);
+}
+#[unsafe(no_mangle)]
 extern "system" fn KeGetCurrentIrql() -> Kirql {
     TEST_IRQL.get()
 }

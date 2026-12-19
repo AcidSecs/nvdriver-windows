@@ -438,6 +438,8 @@ unsafe extern "system" {
     pub fn KeAcquireSpinLockAtDpcLevel(spin_lock: *mut KSpinLock);
     pub fn KeReleaseSpinLockFromDpcLevel(spin_lock: *mut KSpinLock);
     pub fn KeGetCurrentIrql() -> Kirql;
+    pub fn KfRaiseIrql(new_irql: Kirql) -> Kirql;
+    pub fn KeLowerIrql(previous: Kirql);
     pub fn PsGetCurrentProcessId() -> Handle;
 
     pub fn KeInitializeMutex(mutex: Pvoid, level: u32);

@@ -5,6 +5,8 @@
 
 #[path = "dxgk/allocation.rs"]
 mod allocation;
+#[path = "dxgk/clock.rs"]
+mod clock;
 #[path = "dxgk/page_table.rs"]
 mod page_table;
 #[path = "dxgk/paging_sync.rs"]
@@ -311,6 +313,9 @@ pub struct WddmAdapterContext {
     pci_snapshot: crate::pci::bus::Snapshot,
     pub adapter_luid: u64,
     emulator: bool,
+    emulator_clock: bool,
+    clock_cache: nv_win_core::gpu::clock::Cache,
+    clock_diagnostics: clock::Diagnostics,
     platform: crate::dma::policy::Platform,
     model: driver_settings::DeviceModel,
     vpr_setting: u8,
@@ -1909,6 +1914,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.physical_device_object = physical_device_object;
         c.pci_bus = Some(bus);
         c.emulator = driver_settings::emulator();
+        c.emulator_clock = driver_settings::emulator_clock();
         c.platform = driver_settings::platform();
         c.model = driver_settings::DeviceModel::default();
         c.vpr_setting = driver_settings::vpr_setting();
@@ -7357,27 +7363,15 @@ unsafe extern "system" fn dxgk_ddi_exchange_pre_start_info(
 
 unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
     adapter: Pvoid,
-    _node_ordinal: u32,
-    _engine_ordinal: u32,
+    node_ordinal: u32,
+    engine_ordinal: u32,
     clock_calibration: Pvoid,
 ) -> NtStatusRaw {
     if adapter.is_null() || clock_calibration.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    use nv_win_core::gpu::MmioAccess;
     let ctx = unsafe { &*adapter.cast::<WddmAdapterContext>() };
-    // Read real 64-bit GPU PTIMER nanosecond counter (NV_PTIMER_TIME_1 0x9410 / TIME_0 0x9400).
-    let hi = u64::from(ctx.bar0_map.read32(0x9410));
-    let lo = u64::from(ctx.bar0_map.read32(0x9400));
-    let gpu_ns = (hi << 32) | lo;
-    let cpu_qpc = unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) } as u64;
-    let out = unsafe { core::slice::from_raw_parts_mut(clock_calibration.cast::<u8>(), 28) };
-    // DXGK_GPUCLOCKDATA (d3dkmdt.h): +0x00 GpuFrequency, +0x08 GpuClockCounter, +0x10 CpuClockCounter, +0x18 Flags
-    out[0..8].copy_from_slice(&1_000_000_000u64.to_le_bytes());
-    out[8..16].copy_from_slice(&gpu_ns.to_le_bytes());
-    out[16..24].copy_from_slice(&cpu_qpc.to_le_bytes());
-    out[24..28].copy_from_slice(&0u32.to_le_bytes());
-    NtStatus::SUCCESS.raw()
+    unsafe { clock::calibrate(ctx, node_ordinal, engine_ordinal, clock_calibration.cast()) }
 }
 
 unsafe extern "system" fn dxgk_ddi_set_stable_power_state(_adapter: Pvoid, _args: Pvoid) {}

@@ -5806,3 +5806,58 @@ fn destroy_context_without_a_handle_is_a_noop() {
     assert_eq!(unsafe { dxgk_ddi_destroy_context(null_mut()) }, 0);
     assert_eq!(crate::host::pool_balance(), before);
 }
+
+#[test]
+fn calibration_uses_the_inclusive_bound_and_preserves_flags() {
+    use nv_win_abi::wddm::PciResourceBar;
+    use nv_win_core::{gpu::MmioAccess, wddm_state::SCHEDULER_NODES};
+    with_adapter(|ctx| {
+        let sample = |ctx: &mut WddmAdapterContext, node: u32, tick: u64, gpu: u64, hz: u64| {
+            crate::host::set_ticks(tick as i64);
+            let mut data = [0xa5u8; 40];
+            let st = unsafe {
+                dxgk_ddi_calibrate_gpu_clock(
+                    from_mut(ctx).cast(),
+                    node,
+                    0,
+                    data.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!(st, NtStatus::SUCCESS.raw());
+            assert_eq!(&data[24..], &[0xa5; 16]);
+            assert_eq!(&data[..8], &hz.to_le_bytes());
+            assert_eq!(&data[8..16], &gpu.to_le_bytes());
+            assert_eq!(&data[16..24], &tick.to_le_bytes());
+            assert_eq!(unsafe { crate::nt::KeGetCurrentIrql() }, 2);
+        };
+        let hz = 1_000_000_000;
+        let bar = PciResourceBar {
+            physical_address: 0x10000,
+            size: 0x10000,
+            ..Default::default()
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.unwrap();
+        ctx.bar0_map.write32(0x9410, 1);
+        ctx.bar0_map.write32(0x9400, 7);
+        crate::host::set_irql(2);
+        sample(ctx, SCHEDULER_NODES, 101, 0x100000007, hz);
+        ctx.bar0_map.write32(0x9400, 8);
+        sample(ctx, SCHEDULER_NODES + 1, 102, 0x100000007, hz);
+        ctx.emulator = true;
+        let mut data = [0xa5u8; 32];
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_calibrate_gpu_clock(from_mut(ctx).cast(), 0, 0, data.as_mut_ptr().cast())
+            },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(data, [0xa5; 32]);
+        ctx.emulator_clock = true;
+        sample(ctx, 0, 103, 0x100000008, hz);
+        crate::host::set_irql(0);
+        unsafe { ctx.bar0_map.unmap() };
+        crate::host::set_irql(2);
+        sample(ctx, 0, 104, 0x100000008, hz);
+        crate::host::set_irql(0);
+    });
+}

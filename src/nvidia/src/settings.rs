@@ -210,6 +210,7 @@ pub const IOMMU: [&str; 3] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Startup {
     pub emulator: u32,
+    pub emulator_clock: u32,
     pub model: Option<u32>,
     pub isolation: [Option<u32>; 3],
     pub preemption: PreemptionSettings,
@@ -220,11 +221,13 @@ impl Startup {
     pub fn read<R: DriverRegistry>(registry: &R, major: u32, build: u32) -> Self {
         let read = |name: &str| narrow(registry, major, build, name);
         let emulator = read("Emulator").unwrap_or(0); // 16
+        let emulator_clock = read("EmuCalibrateGPUClock").unwrap_or(0); // 17
         let model = read(DRIVER_MODEL); // 23
         let (preemption, isolation) = read_preemption(major, build, read, || IOMMU.map(read)); // 53..55
         let vpr = read(VPR_PAGING_CONTEXT).unwrap_or(0) as u8; // 91
         Self {
             emulator,
+            emulator_clock,
             model,
             isolation,
             preemption,
@@ -354,8 +357,9 @@ mod tests {
         }
         let absent = Absent(Cell::new(0));
         let startup = Startup::read(&absent, 10, 26300);
-        assert_eq!(absent.0.get(), 24);
+        assert_eq!(absent.0.get(), 26);
         assert_eq!(startup.emulator, 0);
+        assert_eq!(startup.emulator_clock, 0);
         assert_eq!(startup.model, None);
         assert_eq!(startup.isolation, [None; 3]);
         assert_eq!(startup.vpr, 0);
