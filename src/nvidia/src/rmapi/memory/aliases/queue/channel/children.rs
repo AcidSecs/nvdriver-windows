@@ -71,7 +71,7 @@ impl Children {
         }
         Some(Bindings {
             software: self.software().map(|r| r.binding),
-            copy: self.copy()?.binding,
+            copy: Some(self.copy()?.binding),
             ..Default::default()
         })
     }

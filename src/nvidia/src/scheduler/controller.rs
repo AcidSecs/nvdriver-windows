@@ -2,6 +2,7 @@
 //! the channel allocation. Both initialization paths reset the GP
 //! producer, so neither is appropriate for observing a live queue.
 
+pub mod producer;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     pub bits: u64,

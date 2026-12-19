@@ -856,11 +856,11 @@ impl StartObjects {
     pub const NEW: Self = Self {
         software: 0,
         bindings: nv_win_core::scheduler::bind::Bindings {
-            inline: 0,
-            twod: 0,
-            graphics: 0,
-            compute: 0,
-            copy: 0,
+            inline: None,
+            twod: None,
+            graphics: None,
+            compute: None,
+            copy: None,
             software: None,
         },
     };
@@ -892,10 +892,10 @@ impl Source {
         if copy == 0 || copy == objects.software || objects.bindings.software.is_none() {
             return false;
         }
-        let Some(ce) = self.word(parent, copy, 0xcab5).filter(|&w| w != 0) else {
+        let Some(ce) = self.word(parent, copy, 0xcab5) else {
             return false;
         };
-        objects.bindings.copy = ce;
+        objects.bindings.copy = Some(ce);
         true
     }
     fn word(&mut self, parent: u32, handle: u32, class: u32) -> Option<u32> {

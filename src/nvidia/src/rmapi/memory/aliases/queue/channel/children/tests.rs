@@ -251,7 +251,7 @@ fn primary_children_precede_cpu_view_and_unlink_in_reverse() {
     let bindings = c.children().bindings().unwrap();
     assert_eq!(
         (bindings.software, bindings.copy, c.children().token()),
-        (Some(0), COPY, Some(41))
+        (Some(0), Some(COPY), Some(41))
     );
     assert!(c.cpu_bound());
     c.withdraw_children(&mut p);

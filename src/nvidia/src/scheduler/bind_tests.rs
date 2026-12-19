@@ -42,11 +42,11 @@ fn channel(role: u32) -> Channel {
 
 fn objects() -> Bindings {
     Bindings {
-        inline: 0xcd40,
-        twod: 0x902d,
-        copy: 0xcab5,
-        graphics: 0xce97,
-        compute: 0xcec0,
+        inline: Some(0xcd40),
+        twod: Some(0x902d),
+        copy: Some(0xcab5),
+        graphics: Some(0xce97),
+        compute: Some(0xcec0),
         software: Some(1),
     }
 }
@@ -172,7 +172,7 @@ fn disable_only_compute_binding_and_allow_independent_software_suppression() {
         .prepare(
             0,
             Bindings {
-                compute: 73,
+                compute: Some(73),
                 ..Default::default()
             },
             Some(0x1234),
@@ -194,7 +194,7 @@ fn incomplete_bindings_reject_before_writing_and_gates_do_not_flush() {
         c.prepare(
             0,
             Bindings {
-                compute: 0,
+                compute: None,
                 ..objects()
             },
             Some(1)
@@ -204,7 +204,7 @@ fn incomplete_bindings_reject_before_writing_and_gates_do_not_flush() {
     c.role = 0x1d;
     for o in [
         Bindings {
-            copy: 0,
+            copy: None,
             ..objects()
         },
         Bindings {
@@ -246,7 +246,7 @@ fn copy_resumes_between_two_reservations_without_repeating_the_bind() {
         .prepare(
             8,
             Bindings {
-                copy: 71,
+                copy: Some(71),
                 software: Some(311),
                 ..Default::default()
             },
@@ -277,13 +277,13 @@ fn copy_resumes_between_two_reservations_without_repeating_the_bind() {
 #[test]
 fn delegated_walk_orders_wrappers_and_rejects_overfull_sets() {
     let mut slots = Delegated {
-        special: 17,
+        special: Some(17),
         adapter_flags: 1 << 19,
         ..Default::default()
     };
-    slots.timed[8] = 8;
-    slots.plain[1] = 18;
-    slots.fixed[0] = 22;
+    slots.timed[8] = Some(8);
+    slots.plain[1] = Some(18);
+    slots.fixed[0] = Some(22);
     let c = channel(2);
     let mut p = c.prepare_delegated(0, &slots, Some(0xa7)).unwrap();
     let (_, io) = issue(&mut p);
@@ -306,7 +306,7 @@ fn delegated_walk_orders_wrappers_and_rejects_overfull_sets() {
             0x18_6a00
         ]
     );
-    slots.plain[2] = 777;
+    slots.plain[2] = Some(777);
     assert!(matches!(
         c.prepare_delegated(0, &slots, Some(1)),
         Err(Error::ReservationExceeded)
@@ -327,4 +327,24 @@ fn wrapped_software_token_still_has_a_binding() {
         .unwrap();
     let (_, io) = issue(&mut p);
     assert_eq!(io.data[1], (2, [0x2001_a000, 0].to_vec()));
+}
+
+#[test]
+fn present_zero_records_still_emit_methods_and_state() {
+    let mut objects = objects();
+    objects.copy = Some(0);
+    objects.compute = Some(0);
+    objects.twod = Some(0);
+    let (_, io) = issue(&mut channel(1).prepare(0, objects, Some(1)).unwrap());
+    for header in [0x2001_6000, 0x2001_8000, 0x2001_2000] {
+        assert!(io.data[0].1.windows(2).any(|w| w == [header, 0]));
+    }
+    let (_, io) = issue(&mut channel(0x1d).prepare(2, objects, None).unwrap());
+    assert_eq!(io.data[0].1, [0x2001_8000, 0]);
+    let slots = Delegated {
+        special: Some(0),
+        ..Default::default()
+    };
+    let (_, io) = issue(&mut channel(2).prepare_delegated(2, &slots, Some(0)).unwrap());
+    assert_eq!(io.data[0].1, [0x2001_8000, 0, 0x2001_8081, 0x0fff_ffff]);
 }

@@ -4,7 +4,11 @@
 use super::{Channel, Services};
 use crate::{
     rmapi::memory::windows,
-    scheduler::{controller, schedule::Outcome},
+    scheduler::{
+        bind,
+        controller::{self, producer},
+        schedule::Outcome,
+    },
 };
 
 pub trait Tracking: Services {
@@ -17,6 +21,8 @@ pub enum Error {
     Ownership,
     Window,
     Layout(controller::Error),
+    Binding(bind::Error),
+    Submission(producer::Error),
 }
 
 /// The single-member ordinary controller borrows both owners. Quiesce
@@ -25,13 +31,13 @@ pub enum Error {
 pub struct Controller<'a> {
     channel: &'a Channel,
     windows: &'a windows::Owner<'a>,
-    state: controller::State,
+    producer: producer::Producer,
     outcome: Outcome,
 }
 
 impl Controller<'_> {
     pub fn state(&self) -> &controller::State {
-        &self.state
+        self.producer.state()
     }
     pub fn channel(&self) -> &Channel {
         self.channel
@@ -39,14 +45,43 @@ impl Controller<'_> {
     pub fn outcome(&self) -> Outcome {
         self.outcome
     }
+    /// E4C840. Bind the two owned records on this ordinary CA6F
+    /// channel. The provider dispatching the primary supplies mode 2.
+    /// A pending submission keeps its program and both views pinned.
+    #[inline(never)]
+    pub fn bind(&mut self, mode: u32, io: &mut impl producer::Access) -> Result<(), Error> {
+        let c = self.channel;
+        let descriptor = bind::Channel {
+            role: c.queue.role,
+            descriptor_flags: c.queue.descriptor_flags,
+            engine: c.config.ok_or(Error::Ownership)?.engine,
+            flags: c.flags(),
+            skip_compute_bind: false,
+        };
+        let bindings = c.children.bindings().ok_or(Error::Ownership)?;
+        let program = descriptor
+            .prepare(mode, bindings, None)
+            .map_err(Error::Binding)?;
+        self.producer.begin(program).map_err(Error::Submission)?;
+        self.resume(io)
+    }
+
+    pub fn pending(&self) -> bool {
+        self.producer.pending()
+    }
+
+    pub fn resume(&mut self, io: &mut impl producer::Access) -> Result<(), Error> {
+        self.producer.issue(io).map_err(Error::Submission)
+    }
+
     /// Even a successful control cannot supply a missing register.
     pub fn doorbell_mapped(&self) -> bool {
-        self.state.flags & 0x20 != 0
-            && self.state.token != 0
+        self.state().flags & 0x20 != 0
+            && self.state().token != 0
             && self
                 .windows
                 .submission_window(0)
-                .is_some_and(|base| self.state.doorbell == base + 0x90)
+                .is_some_and(|base| self.state().doorbell == base + 0x90)
     }
 }
 
@@ -119,7 +154,7 @@ impl Channel {
         Ok(Controller {
             channel: self,
             windows,
-            state,
+            producer: producer::Producer::new(state),
             outcome,
         })
     }

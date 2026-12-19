@@ -7,15 +7,15 @@ use super::{
     ring::{Ring, RingError},
 };
 
-/// Hardware class zero denotes an absent wrapper. The per-channel
-/// software cursor can wrap to zero, so it needs a presence bit.
+/// A successfully queried record can carry a zero DWORD. Presence
+/// follows the wrapper pointer independently of the binding value.
 #[derive(Clone, Copy, Default)]
 pub struct Bindings {
-    pub inline: u32,
-    pub twod: u32,
-    pub compute: u32,
-    pub copy: u32,
-    pub graphics: u32,
+    pub inline: Option<u32>,
+    pub twod: Option<u32>,
+    pub compute: Option<u32>,
+    pub copy: Option<u32>,
+    pub graphics: Option<u32>,
     pub software: Option<u32>,
 }
 
@@ -24,10 +24,10 @@ pub struct Bindings {
 #[derive(Default)]
 pub struct Delegated {
     pub adapter_flags: u32,
-    pub timed: [u32; 9],
-    pub special: u32,
-    pub plain: [u32; 11],
-    pub fixed: [u32; 2],
+    pub timed: [Option<u32>; 9],
+    pub special: Option<u32>,
+    pub plain: [Option<u32>; 11],
+    pub fixed: [Option<u32>; 2],
 }
 
 pub struct Channel {
@@ -117,11 +117,11 @@ impl Channel {
             1 | 0x16..=0x18 | 0x24 => {
                 p.reserve = 45;
                 let va = notify.filter(|n| *n != 0).ok_or(Error::MissingView)?;
-                if objects.compute == 0 {
+                if objects.compute.is_none() {
                     return Err(Error::MissingBinding);
                 }
                 p.bind(2, objects.inline)?;
-                if objects.twod != 0 {
+                if objects.twod.is_some() {
                     p.bind(3, objects.twod)?;
                     p.extend(&[
                         0x2001_6222,
@@ -152,7 +152,7 @@ impl Channel {
                     ])?;
                 }
                 p.bind(4, objects.copy)?;
-                if objects.graphics != 0 {
+                if objects.graphics.is_some() {
                     p.bind(0, objects.graphics)?;
                     p.address(0, va)?;
                 }
@@ -163,7 +163,7 @@ impl Channel {
             }
             0xb..=0x10 | 0x1d => {
                 p.reserve = 2;
-                if objects.copy == 0 {
+                if objects.copy.is_none() {
                     return Err(Error::MissingBinding);
                 }
                 p.bind(4, objects.copy)?;
@@ -214,15 +214,15 @@ impl Program {
         Ok(())
     }
 
-    fn bind(&mut self, subchannel: u32, word: u32) -> Result<(), Error> {
-        if word != 0 {
+    fn bind(&mut self, subchannel: u32, word: Option<u32>) -> Result<(), Error> {
+        if let Some(word) = word {
             self.extend(&[0x2001_0000 | subchannel << 13, word])?;
         }
         Ok(())
     }
 
-    fn timed(&mut self, word: u32, value: u32) -> Result<(), Error> {
-        if word != 0 {
+    fn timed(&mut self, word: Option<u32>, value: u32) -> Result<(), Error> {
+        if word.is_some() {
             self.bind(4, word)?;
             self.extend(&[0x2001_8081, value])?;
         }
