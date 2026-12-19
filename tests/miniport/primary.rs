@@ -550,6 +550,7 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
             }),
             policy: nv_win_core::wddm_state::context::Policy {
                 class: 0,
+                grants: 0,
                 primary_flags: 4,
                 limit_ms: 2000,
             },

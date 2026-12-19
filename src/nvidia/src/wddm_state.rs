@@ -1249,6 +1249,7 @@ impl WddmContextEntry {
         Self {
             policy: context::Policy {
                 class: 0,
+                grants: 0,
                 primary_flags: 0,
                 limit_ms: 0,
             },

@@ -18,6 +18,7 @@ pub use identity::ControlStorage;
 mod packet;
 pub mod process;
 pub mod recovery;
+pub mod runlist;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
@@ -270,6 +271,22 @@ impl RmServer {
         adapter_id: u32,
         out: &mut [u8],
     ) -> Result<(), NvStatus> {
+        self.write_private_with_runlist(
+            identity,
+            adapter_id,
+            &runlist::Policy::new(crate::settings::Runlist::default()),
+            out,
+        )
+    }
+
+    #[inline(never)]
+    pub fn write_private_with_runlist(
+        &self,
+        identity: Option<ProbedIdentity>,
+        adapter_id: u32,
+        policy: &runlist::Policy,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
         fill_umdriver_private_with_inventory(
             identity,
             adapter_id,
@@ -280,6 +297,7 @@ impl RmServer {
             out,
         )?;
         self.host_bridge.write_private(out);
+        policy.publish(out);
         // 621.01 VFIO. 275h and 2080014ah raw bytes occur exactly once
         // at this offset in the full 621.01 private reply.
         if out.len() == UMDRIVERPRIVATE_SIZE_621 {
@@ -2189,6 +2207,15 @@ pub fn context_descriptor(
     // 141945350 inherits bit 6 from the source. Requests still match
     // the distinct logical role.
     Some((node.id, caps.context_flags(node.physical_role())?))
+}
+
+/// Both virtual selectors use the same logical node table. In
+/// particular, do not substitute a graphics ordinal for a missing role.
+pub fn role_ordinal(role: u32) -> Option<u32> {
+    NODES
+        .iter()
+        .position(|node| node.id == role)
+        .map(|i| i as u32)
 }
 
 /// Physical scheduling consumes the same +04 word exported to the UMD.

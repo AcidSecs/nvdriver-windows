@@ -5,6 +5,7 @@ use crate::mmu::activation::Handles;
 use nv_win_abi::NvStatus;
 
 pub mod aliases;
+pub mod control;
 pub mod legacy;
 pub mod local;
 pub mod mapping;

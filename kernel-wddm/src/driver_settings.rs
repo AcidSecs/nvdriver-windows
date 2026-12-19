@@ -14,8 +14,29 @@ use core::{
 };
 use nv_win_core::settings::{self, DriverKey, DriverRegistry, Value};
 
-static REAL_TIME_RUNLIST: AtomicU8 = AtomicU8::new(0);
-static REAL_TIME_LIMIT: AtomicU32 = AtomicU32::new(5);
+use nv_win_core::rmapi::runlist;
+pub(super) static RUNLIST: runlist::Policy = runlist::Policy::new(settings::Runlist {
+    enabled: 0,
+    limit_ms: 5,
+});
+static DOWNGRADES: AtomicU32 = AtomicU32::new(0);
+
+pub(super) struct Roles;
+impl runlist::Roles for Roles {
+    fn ordinal(&mut self, role: u32) -> Option<u32> {
+        nv_win_core::rmapi::role_ordinal(role)
+    }
+    fn graphics_flags(&mut self) -> u32 {
+        // The compact profile has exactly one graphics descriptor.
+        nv_win_core::rmapi::role_ordinal(1)
+            .and_then(nv_win_core::rmapi::schedule_descriptor)
+            .map_or(u32::MAX, |d| d.0)
+    }
+    fn downgrade(&mut self, _: u32, _: u32, _: u32) {
+        DOWNGRADES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 static EMULATOR_CLOCK: AtomicU32 = AtomicU32::new(0);
 static EMULATOR: AtomicU32 = AtomicU32::new(0);
 static MAJOR: AtomicU32 = AtomicU32::new(0);
@@ -253,8 +274,7 @@ pub(super) unsafe fn init(driver: *mut DriverObject, path: &UnicodeString) {
     ISOLATION.store(bits, Ordering::Release);
     VPR_SETTING.store(config.vpr, Ordering::Release);
     PREEMPTION.store(config.preemption.packed(), Ordering::Release);
-    REAL_TIME_LIMIT.store(config.runlist.limit_ms, Ordering::Release);
-    REAL_TIME_RUNLIST.store(config.runlist.enabled, Ordering::Release);
+    RUNLIST.initialize(config.runlist);
     EMULATOR.store(config.emulator, Ordering::Release);
     EMULATOR_CLOCK.store(config.emulator_clock, Ordering::Release);
 }
@@ -482,8 +502,9 @@ mod tests {
         let cfg = preemption();
         assert!(emulator());
         assert!(emulator_clock());
-        assert_eq!(REAL_TIME_RUNLIST.swap(0, Ordering::AcqRel), 2);
-        assert_eq!(REAL_TIME_LIMIT.swap(5, Ordering::AcqRel), 0x10001);
+        assert_eq!(RUNLIST.enabled(), 2);
+        assert_eq!(RUNLIST.limit_ms(), 0x10001);
+        RUNLIST.initialize(settings::Runlist::default());
         EMULATOR_CLOCK.store(0, Ordering::Release);
         EMULATOR.store(0, Ordering::Release);
         let platform = platform();

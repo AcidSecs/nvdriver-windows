@@ -297,16 +297,8 @@ impl Ordinary {
         ))
     }
 
-    /// 141903954..39f9 requires the mapped ordinal for the selected
-    /// role. The current table has a unique ordinal for every role.
-    /// Neither 16h nor 24h is exposed by the compact subset.
-    pub fn matches_role(self, role: u32) -> bool {
-        match self.role_request {
-            0 => true,
-            8 => role == 0x16,
-            0x10 => role == 0x24 && self.class == 5,
-            _ => false,
-        }
+    pub fn role_request(self) -> u32 {
+        self.role_request
     }
 
     /// 140e0e9c4, 1418a7478..75ac. Only bits 0, 2 and 10 of
@@ -327,6 +319,7 @@ impl Ordinary {
 pub struct Policy {
     pub class: u32,
     pub primary_flags: u16,
+    pub grants: u8,
     pub limit_ms: u32,
 }
 

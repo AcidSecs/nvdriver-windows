@@ -182,6 +182,7 @@ fn context(ctx: &mut WddmAdapterContext) -> WddmContextWrapper {
         factory: nv_win_core::wddm_state::context::Factory::Ordinary,
         policy: nv_win_core::wddm_state::context::Policy {
             class: 1,
+            grants: 0,
             primary_flags: 4,
             limit_ms: 2000,
         },

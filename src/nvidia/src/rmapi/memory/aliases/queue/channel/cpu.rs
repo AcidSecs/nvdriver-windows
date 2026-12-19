@@ -1,6 +1,6 @@
 //! 140E4A7C0 and 140E4B3E0. The CPU PUT view is a separate stage
 //! from USERD registration. A fallback maps the channel object itself.
-use super::{context, put, transition, userd, Call, Channel, Error, NvStatus, Services};
+use super::{put, transition, userd, Call, Channel, Error, NvStatus, Services};
 use crate::rmapi::memory::mapping;
 
 use crate::scheduler::schedule::{Context, Dispatch, Observer, Outcome, Schedule};
@@ -102,35 +102,32 @@ impl Channel {
         command: u32,
         params: &mut [u8],
     ) -> Dispatch {
-        if transition(p.state()) {
-            return Dispatch::Blocked;
-        }
-        let mut b = [0; 32];
-        put(&mut b, 0, self.queue.source.channel.client);
-        put(&mut b, 4, target);
-        put(&mut b, 8, command);
-        b[16..24].copy_from_slice(&(params.as_ptr() as usize as u64).to_le_bytes());
-        put(&mut b, 24, params.len() as u32);
-        put(&mut b, 28, NvStatus::NOT_SUPPORTED.0);
-        let status = p.channel(
-            self,
-            Call::Control {
-                packet: &mut b,
-                context: &context(0),
-                parameters: params,
+        use crate::rmapi::memory::control::{issue, Event};
+        issue(
+            p.state(),
+            self.queue.source.channel.client,
+            target,
+            command,
+            params,
+            |e| {
+                let call = match e {
+                    Event::Request {
+                        packet,
+                        context,
+                        parameters,
+                    } => Call::Control {
+                        packet,
+                        context,
+                        parameters,
+                    },
+                    Event::Diagnostic { status, level } => {
+                        Call::ControlDiagnostic { status, level }
+                    }
+                    Event::Report { command, status } => Call::ControlReport { command, status },
+                };
+                p.channel(self, call)
             },
-        );
-        if status == NvStatus::OK {
-            return Dispatch::Returned(status);
-        }
-        let level = if status == NvStatus::NOT_SUPPORTED {
-            4
-        } else {
-            1
-        };
-        p.channel(self, Call::ControlDiagnostic { status, level });
-        p.channel(self, Call::ControlReport { command, status });
-        Dispatch::Returned(status)
+        )
     }
 
     /// The caller pins the selected owner and member. The group index

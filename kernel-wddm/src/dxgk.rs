@@ -3150,7 +3150,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 // Private data is delivered in the output buffer. The full
                 // writer at 0x1419560f1 expects zero separate input bytes.
-                match ctx.rm_server.write_private(ctx.adapter.identity, 1, out) {
+                match ctx.rm_server.write_private_with_runlist(
+                    ctx.adapter.identity,
+                    1,
+                    &driver_settings::RUNLIST,
+                    out,
+                ) {
                     Ok(()) => {
                         if out.len() == UMDRIVERPRIVATE_SIZE_621
                             && ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started
@@ -4856,7 +4861,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     // 140e0ec03..ee3c checks dispatch before touching hContext. There
     // is one physical member. Out-of-range bits are diagnostic if bit
     // zero is also present. Hardware queues are not advertised.
-    let Some((role, descriptor)) =
+    let Some((_, descriptor)) =
         nv_win_core::rmapi::context_descriptor(arg.node_ordinal, ctx.preemption_caps)
     else {
         return rejected;
@@ -4881,7 +4886,17 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     let Some(request) = Ordinary::decode(arg.flags, descriptor, private.as_deref()) else {
         return rejected;
     };
-    if !request.matches_role(role) {
+    let mut grants = 0;
+    if driver_settings::RUNLIST
+        .admit(
+            &mut driver_settings::Roles,
+            arg.node_ordinal,
+            request.class,
+            request.role_request(),
+            &mut grants,
+        )
+        .is_err()
+    {
         return rejected;
     }
     let Some(limit_ms) = request.timing(ctx.preemption_caps.context_timeout()) else {
@@ -4890,6 +4905,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     let policy = context::Policy {
         class: request.class,
         primary_flags: request.primary_flags(),
+        grants,
         limit_ms,
     };
     let gp = match private.as_deref() {
