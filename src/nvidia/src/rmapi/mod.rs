@@ -9,6 +9,7 @@ mod capabilities;
 pub mod channel;
 mod classes;
 mod dma;
+pub mod framebuffer;
 pub mod groups;
 mod identity;
 pub mod memory;
@@ -248,6 +249,14 @@ impl RmServer {
     pub fn set_virtualization(&mut self, device: virtualization::Device) {
         if self.registration.attached() {
             self.registration.virtualization = Some(device);
+        }
+    }
+
+    /// An allocator is published only for the attached GPU. Its query
+    /// runs separately for each dynamic field and owns its locking.
+    pub fn set_heap_query(&mut self, query: Option<framebuffer::Query>) {
+        if self.registration.attached() {
+            self.registration.heap_query = query;
         }
     }
 
@@ -1019,6 +1028,19 @@ impl RmServer {
         }
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
+        }
+        if cmd == controls::cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2
+            && capabilities::gb202(identity)
+            && self.registration.attached()
+        {
+            if let Some(query) = self.registration.heap_query {
+                return controls::indexed_gb202(
+                    cmd,
+                    self.gpu_id(),
+                    params,
+                    Some((query, h_client, h_object)),
+                );
+            }
         }
         if h_client != 0 && capabilities::gb202(identity) {
             match (cmd, params.len()) {

@@ -801,7 +801,12 @@ pub fn finish_bus_info(status: NvStatus, gpu_id: u32, params: &mut [u8]) -> NvSt
 // V2 descriptors are 0x1a4 (BUS) and 0x404 (FB). The respective RM wrappers
 // at 0x14041d0a0 and 0x1404140bb reject zero and out-of-capacity counts.
 #[inline(never)]
-fn indexed_gb202(cmd_id: u32, gpu_id: u32, params: &mut [u8]) -> NvStatus {
+pub(super) fn indexed_gb202(
+    cmd_id: u32,
+    gpu_id: u32,
+    params: &mut [u8],
+    heap: Option<(super::framebuffer::Query, u32, u32)>,
+) -> NvStatus {
     let bus = cmd_id == cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2;
     let capacity = if bus { 52 } else { 128 };
     if params.len() != 4 + 8 * capacity {
@@ -824,7 +829,16 @@ fn indexed_gb202(cmd_id: u32, gpu_id: u32, params: &mut [u8]) -> NvStatus {
             if index >= 69 {
                 return NvStatus::NOT_SUPPORTED;
             }
-            super::capabilities::fb_entry(index, super::capabilities::GB202_RAM_KIB)
+            if let (Some((query, client, object)), Some(field)) =
+                (heap, super::framebuffer::Field::decode(index))
+            {
+                match query(gpu_id, client, object, field) {
+                    Ok(value) => value,
+                    Err(status) => return status,
+                }
+            } else {
+                super::capabilities::fb_entry(index, super::capabilities::GB202_RAM_KIB)
+            }
         };
         wr32(entry, 4, value);
     }
@@ -984,7 +998,7 @@ pub(super) fn dispatch_registered(
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 | cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2
             if super::capabilities::gb202(identity) =>
         {
-            indexed_gb202(control_cmd, gpu_id, params)
+            indexed_gb202(control_cmd, gpu_id, params, None)
         }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),

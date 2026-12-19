@@ -586,3 +586,65 @@ fn info_uses_the_object_owner_and_the_same_six_framebuffer_counters() {
         assert_eq!(s.objects.iter().filter(|o| o.in_use).count(), 2);
     }
 }
+
+#[test]
+fn heap_info_follows_the_attached_allocator() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 0x1001, 0x80).unwrap();
+    let h = s.alloc_object(c, d, 0x2081, 0x2080).unwrap();
+    // Synthetic 130-page region. Ten pages occupied at the front, one
+    // occupied at 64. Free count 119, largest span 65, offset 65.
+    let info = |s: &mut RmServer| {
+        let mut b = packet(esc_id::RM_VID_HEAP_CONTROL, 0xe8);
+        b[48..52].copy_from_slice(&c.to_le_bytes());
+        b[52..56].copy_from_slice(&d.to_le_bytes());
+        b[56] = 5;
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(0xe8));
+        assert_eq!(&b[68..72], &[0; 4]);
+        [24, 32, 48, 56, 64].map(|i| u64::from_le_bytes(b[48 + i..56 + i].try_into().unwrap()))
+    };
+    let fixture = info(&mut s);
+    s.set_heap_query(Some(|gpu, client, object, field| {
+        assert_eq!((gpu, client, object), (0x100, 0xc1d00001, 0x2081));
+        let r = framebuffer::Region::new(130, 17 << 16, &[0x3ff, 0, 0], &[0, 1, 0]).unwrap();
+        Ok(field.ordinary_kib(&[r], 119))
+    }));
+    assert_eq!(info(&mut s), [130, 119, 65, 65, 17].map(|p| p << 16));
+    s.detach_gpu();
+    s.attach_gpu();
+    assert_eq!(info(&mut s), fixture);
+    assert!(s.has_object(c, h));
+}
+
+#[test]
+fn heap_query_failure_preserves_the_unprocessed_control_suffix() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 0x1001, 0x80).unwrap();
+    let h = s.alloc_object(c, d, 0x2081, 0x2080).unwrap();
+    s.set_heap_query(Some(|_, _, _, field| match field {
+        framebuffer::Field::Capacity => Ok(8192),
+        framebuffer::Field::Length => Err(NvStatus::INVALID_DATA),
+        _ => panic!(),
+    }));
+    let mut p = [0xaa; 0x404];
+    p[..4].copy_from_slice(&3u32.to_le_bytes());
+    for (chunk, field) in p[4..]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip([9u32, 0x12, 0x13])
+    {
+        chunk[..4].copy_from_slice(&field.to_le_bytes());
+    }
+    let mut expected = p;
+    expected[8..12].copy_from_slice(&8192u32.to_le_bytes());
+    assert_eq!(
+        s.dispatch_control_params(None, c, h, 0x20801303, &mut p),
+        NvStatus::INVALID_DATA
+    );
+    assert_eq!(p, expected);
+    s.complete_gpu_init(NvStatus::INVALID_DATA, [0; 16]);
+    assert!(s.registration.heap_query.is_none());
+}

@@ -30,6 +30,7 @@ pub(super) struct Registration {
     pub groups: DeviceGroups,
     pub properties: GpuProperties,
     pub virtualization: Option<super::virtualization::Device>,
+    pub heap_query: Option<super::framebuffer::Query>,
     status: Option<NvStatus>,
     uuid: [u8; UUID_BYTES],
 }
@@ -41,6 +42,7 @@ impl Registration {
         groups: DeviceGroups::EMPTY,
         properties: GpuProperties::single_board(VACANT),
         virtualization: None,
+        heap_query: None,
         status: None,
         uuid: [0; UUID_BYTES],
     };
@@ -64,6 +66,7 @@ impl Registration {
             status: Some(NvStatus::OK),
             groups: DeviceGroups::SINGLE,
             virtualization: None,
+            heap_query: None,
             properties: GpuProperties::single_board(id),
             uuid: [0; UUID_BYTES],
         }
@@ -73,6 +76,9 @@ impl Registration {
     // precedes status availability, 14010BE43 rolls the instance back.
     pub fn attach(&mut self, instance: u32) {
         if self.id != VACANT && instance < NO_DEVICE {
+            if self.groups.instance() != instance {
+                self.heap_query = None;
+            }
             self.groups.publish(instance);
         }
     }
@@ -80,12 +86,16 @@ impl Registration {
     pub fn detach(&mut self) {
         self.groups.publish(NO_DEVICE);
         self.virtualization = None;
+        self.heap_query = None;
         self.uuid = [0; UUID_BYTES];
     }
 
     pub fn complete(&mut self, status: NvStatus, uuid: [u8; UUID_BYTES]) {
         if self.id != VACANT {
             self.status = Some(status);
+            if status != NvStatus::OK {
+                self.heap_query = None;
+            }
             if self.attached() {
                 self.uuid = uuid;
             }

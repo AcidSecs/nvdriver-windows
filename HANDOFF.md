@@ -4,6 +4,36 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 615 · GB202 physical heap measurements
+
+ef32c15 passed gate614 and both live controls and passive aggregate sampling. Single-member INFO now consistent with its own controls. The three remaining stock versus independent responder differences require a physical allocator. New owner callback and two-plane statistics passed differential tests, including mixed-size multiple children. Production registration, class 40h memory backing, private GPU alias lifetime, paging startup and quiescence remain open. Preserve the earlier 2472 crash stop. Stock 621.01 remains installed with no settings changes. Do not report the game comparison complete.
+
+---
+
+## 2026-12-19 01:00:19 UTC · 615b stock single child allocator aggregates
+
+Verified main ef32c15aa9405cb90c6556e3b5221b89f1bf0db9. Windows gate614 6/6, 263 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Aggregate page count, counter, descriptor-zero predicate, occupancy, run length and offset over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 00:59:58 UTC · 615a stock single child allocator aggregates
+
+Verified main ef32c15aa9405cb90c6556e3b5221b89f1bf0db9. Windows gate614 6/6, 263 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Aggregate page count, counter, descriptor-zero predicate, occupancy, run length and offset over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 00:58:47 UTC · 614d stock heap INFO and independent GB202 responder
+
+Verified main ef32c15aa9405cb90c6556e3b5221b89f1bf0db9. Windows gate614 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe 2139f8093f1b307a973f5cba0675f0de82294e2810f3c3989b907747fe2dd20d. Temporary private client hierarchy with automatic FREE. Sample six 20801303 counters before and after operation 5 against Device and Subdevice and compare against an independent CPU responder. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 00:58:30 UTC · 614c stock heap INFO and independent GB202 responder
+
+Verified main ef32c15aa9405cb90c6556e3b5221b89f1bf0db9. Windows gate614 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe 2139f8093f1b307a973f5cba0675f0de82294e2810f3c3989b907747fe2dd20d. Temporary private client hierarchy with automatic FREE. Sample six 20801303 counters before and after operation 5 against Device and Subdevice and compare against an independent CPU responder. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 2026-12-19 00:50:43 UTC · 614b stock heap counter providers
 
 Verified main f9fd80ac7c77d60f04cbe4e4c1f6ba0f925e5422. Windows gate613 6/6, 263 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only check of the current memory and framebuffer provider callbacks, member count, flags and reservation predicate twice. Recheck the attached adapter, owner and scheduler identity before and after. No heap contents, allocations or user memory retained. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
