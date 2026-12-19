@@ -1,8 +1,9 @@
 //! DA3D70. Selection uses a pair of keys. Unlike eligibility, the
 //! newest entry is examined last and diagnosed if it matches.
 use super::{
+    alternate::Alternate,
     emission::{cross_member, Access, Emission, Targets, Update},
-    resources::{resource, View},
+    resources::resource,
     Private, RingError,
 };
 use crate::scheduler::{push::Buffer, ring::Ring};
@@ -22,11 +23,8 @@ pub struct Data {
 
 /// The controller and all returned identities are pinned through resume.
 /// The event provider receives the unscaled payload before DA82F0.
-pub trait Device: Access + View {
+pub trait Device: Access + Alternate {
     fn second_key(&mut self, source: u64) -> u32;
-    fn destinations(&mut self) -> u32;
-    fn load_fence(&mut self);
-    fn members(&self) -> u32;
     fn paired_key(&self, r: Self::Resource, index: u32) -> u32;
     fn member_mask(&self, r: Self::Resource, index: u32) -> u32;
     fn flags(&self, r: Self::Resource, index: u32) -> u32;
@@ -35,8 +33,6 @@ pub trait Device: Access + View {
     fn busy(&mut self, record: Record<Self::Resource>) -> bool;
     fn data(&self, record: Record<Self::Resource>) -> Data;
     fn event(&mut self, record: Record<Self::Resource>, source: Option<u64>, key: u32, value: u32);
-    /// DCB020 can leave the input resource untouched even on success.
-    fn alternate(&mut self, group: u32, r: &mut Option<Self::Resource>, index: &mut u32) -> bool;
     fn fallback_present(&self, index: u32) -> bool;
     fn fallback(&mut self, index: u32, key: u32, pair: u32, slot: u32) -> Option<Data>;
 }

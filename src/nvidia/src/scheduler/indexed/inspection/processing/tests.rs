@@ -1,3 +1,4 @@
+use super::super::{alternate::Groups, resources::View};
 use super::*;
 use crate::{
     rmapi::memory::aliases::Channel,
@@ -100,17 +101,26 @@ impl View for Port {
         8
     }
 }
-impl Device for Port {
-    fn second_key(&mut self, id: u64) -> u32 {
-        assert_eq!(id, 3);
-        9
-    }
+impl Groups for Port {
     fn destinations(&mut self) -> u32 {
         1
     }
     fn load_fence(&mut self) {}
     fn members(&self) -> u32 {
         2
+    }
+}
+impl Alternate for Port {
+    fn alternate(&mut self, g: u32, r: &mut Option<u8>, ix: &mut u32) -> bool {
+        assert_eq!((g, *r, *ix), (0, Some(7), u32::MAX));
+        self.repeats += 1;
+        true
+    }
+}
+impl Device for Port {
+    fn second_key(&mut self, id: u64) -> u32 {
+        assert_eq!(id, 3);
+        9
     }
     fn paired_key(&self, _: u8, _: u32) -> u32 {
         9
@@ -146,11 +156,6 @@ impl Device for Port {
     fn event(&mut self, t: Record<u8>, src: Option<u64>, key: u32, value: u32) {
         assert_eq!((t.resource, src, key, value), (7, Some(3), 11, 17));
         self.events += 1;
-    }
-    fn alternate(&mut self, g: u32, r: &mut Option<u8>, ix: &mut u32) -> bool {
-        assert_eq!((g, *r, *ix), (0, Some(7), u32::MAX));
-        self.repeats += 1;
-        true
     }
     fn fallback_present(&self, _: u32) -> bool {
         panic!()
