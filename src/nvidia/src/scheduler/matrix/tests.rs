@@ -12,6 +12,7 @@ struct Adapter {
     pending: Option<Slot>,
     failure: Option<Slot>,
     reuse: bool,
+    private: bool,
     mutex: bool,
     locked: Option<usize>,
     destroyed: usize,
@@ -74,6 +75,7 @@ impl Service for Adapter {
             flags: 32,
             flags_360: 0,
             group_index: 0xffff,
+            ..Default::default()
         };
         self.constructed += 1;
         Some(Owner(s))
@@ -89,7 +91,9 @@ impl Service for Adapter {
         true
     }
     fn activate(&mut self, _: &Table, h: &Owner) -> bool {
-        self.fields(h).flags |= 0x40;
+        if !self.private {
+            self.fields(h).flags |= 0x40;
+        }
         self.fields(h).flags_360 |= 16;
         self.count += 1;
         Some(h.0) != self.failure
@@ -127,7 +131,10 @@ impl Service for Adapter {
     }
     fn stop(&mut self, m: &Table, h: &Owner) {
         assert!(self.locked.is_none() && !self.mutex);
-        assert_eq!(m.get(h.0).is_some(), self.failure != Some(h.0));
+        assert_eq!(
+            m.get(h.0).is_some(),
+            !self.private && self.failure != Some(h.0)
+        );
         assert_eq!(self.fields(h).flags & 2, 0);
         self.stops += 1;
     }
@@ -183,4 +190,61 @@ fn fresh_failure_preserves_prior_children() {
 #[test]
 fn retained_failure_unpublishes_before_detach_and_skips_policy() {
     exercise(true);
+}
+
+impl context::Factory for Adapter {
+    fn member(&mut self) -> usize {
+        0
+    }
+    fn construct_owned(&mut self, slot: Slot, a: Allocation) -> Option<Owner> {
+        self.private = true;
+        self.construct(slot, a)
+    }
+    fn factory_report(&mut self, c: u32, r: u32) {
+        assert_eq!((c, r), (0x38972b52, 0x1bfe0000));
+    }
+}
+
+#[test]
+fn private_client_selection_activation_and_withdrawal() {
+    use crate::mmu::activation::Handles;
+    let slot = Slot { node: 0, member: 0 };
+    for fail in [false, true] {
+        let mut p = Adapter {
+            failure: fail.then_some(slot),
+            ..Default::default()
+        };
+        let mut rows = [const { [const { None }; MEMBERS] }; 2];
+        let m = Matrix::new(&mut rows);
+        let request = context::Request {
+            node: 0,
+            context_node: 0,
+            kind: 0,
+            flags_234: 8,
+            requested: 99,
+            suppress_descriptor: false,
+            force_group: false,
+        };
+        let out = request.create(
+            &m,
+            &mut p,
+            &[Handles {
+                client: 111,
+                ..Default::default()
+            }],
+        );
+        assert!(m.get(slot).is_none());
+        if fail {
+            assert!(matches!(out, Err(context::Error::Initialization)));
+        } else {
+            let o = out.unwrap();
+            let f = p.fields(o.handle());
+            assert_eq!(
+                (f.flags, f.group_index, f.client, f.requested),
+                (0x1826, 0, 111, 99)
+            );
+            o.retire(&m, &mut p);
+        }
+        assert_eq!((p.destroyed, p.stops, p.count), (1, 1, 0));
+    }
 }

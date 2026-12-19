@@ -4,6 +4,8 @@
 //! owning handles to pinned children and survives a retained shutdown.
 use crate::rmapi::runlist::{Policy, Setup, SetupOutcome};
 
+pub mod context;
+
 pub const MEMBERS: usize = 8;
 pub const NODES: usize = 31;
 pub type Row<H> = [Option<H>; MEMBERS];
@@ -28,6 +30,10 @@ pub struct Fields {
     pub flags: u32,
     pub group_index: u32,
     pub flags_360: u32,
+    /// H.11C is the process client override for class 80.
+    pub client: u32,
+    /// H.228 is the original request before geometry clamping.
+    pub requested: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,12 +166,7 @@ impl<'a, H> Matrix<'a, H> {
         }
         p.fields(h).flags |= 0x1000;
         p.fields(h).group_index = 0;
-        let seed = p.base().wrapping_sub(0xfe0000);
-        // 1418D9E40 updates bit 1 using the post-callback flags.
-        let ready = p.prepare(self, h, seed) && p.activate(self, h);
-        let f = p.fields(h);
-        f.flags = (f.flags & !2) | (u32::from(ready) << 1);
-        if !ready {
+        if !self.start(p, h) {
             fault(p, 0x972b52, 0x1b630000);
             // Failure unpublishes even a reused child before detach.
             if let Some(child) = new.or_else(|| self.rows[node][member].take()) {
@@ -178,6 +179,15 @@ impl<'a, H> Matrix<'a, H> {
             self.rows[node][member] = new;
         }
         Ok(())
+    }
+
+    fn start(&self, p: &mut impl Service<Handle = H>, h: &H) -> bool {
+        let seed = p.base().wrapping_sub(0xfe0000);
+        // 1418D9E40 updates bit 1 using the post-callback flags.
+        let ready = p.prepare(self, h, seed) && p.activate(self, h);
+        let f = p.fields(h);
+        f.flags = (f.flags & !2) | (u32::from(ready) << 1);
+        ready
     }
 
     /// 1418AE500 iterates in member-major order. Virtual +20 takes
@@ -257,6 +267,7 @@ impl<'a, H> Matrix<'a, H> {
             p.diagnostic();
         }
         p.stop(self, h);
+        p.fields(h).clear_client();
         p.cleanup(self, h);
     }
 }
