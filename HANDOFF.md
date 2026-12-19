@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 00:14 UTC · Paging directory publication
+
+Previous main f2e56174ec561a21897ea839d80ffa9220d45f01 verified. 607b fixes the incompatible private-buffer condition that prevented publication after registered channel creation. Both layouts reject displaced tracking aliases. Detached and unbound roots cannot reserve pages or use the cache. Windows pre607 passed all 6 gates. Host and guest 261/261 miniport tests. Three offline comparisons each matched 1,920 update/flush/fill sequences. No real DMA, no device switch. Stock boot 20261218-131628 remains the last verified state. No renewed deployment after the 2472 hang. Next verify the registered channel from actual startup to its first queued command and retirement in the isolated fixture, separating the persistent scheduler owner, local children and the mapped page-table lifecycle. Resolve boot ownership and safe quiescence before deployment.
+
+---
+
 ## 2026-12-19 00:09 UTC · Mapping providers and detached directories
 
 Previous main 99af2560d28005a1144b8cee75dcc1cb3ecd149c verified. Both 606 observations matched all nine slots and both flags on stock boot 20261218-131628 with no new alerts. Their automated UTC titles used the December 18 local date after midnight UTC. They were taken on December 19 UTC. 764 distinguishes descriptor references, mapping counts and pooled recycling. Physical reuse remains unproved. No custom driver deployment or game run. Keep the 2472 stop conditions. Next reproduce index reuse while a directory awaits retirement and after incomplete binding, retaining RM cleanup eligibility.

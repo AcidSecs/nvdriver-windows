@@ -791,6 +791,73 @@ fn install_surface(
     check_provider(mdl, false);
 }
 
+// The mock RM has acknowledged 90F1 and SET_PAGE_DIRECTORY.
+// DMA for the upper levels is needed only by the readback tests.
+fn bound_directory(va: &mut crate::hw_exec::HwVaSpace, handle: u32) {
+    va.in_use = true;
+    va.record_directory(123, 234, handle);
+    va.root_pd2_pa = 0x1234000 + u64::from(handle - 345) * 4096;
+    va.root_ap = nv_win_core::mmu::Aperture::SystemCoherent;
+    va.pd_bound = true;
+}
+
+#[test]
+fn inactive_directories_cannot_supply_an_alias_or_reserve_a_queue() {
+    use crate::dma::physical::tests as backing;
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::rmapi::engines::EngineInventory;
+    use nv_win_core::scheduler::copy::primary::Failure;
+    use nv_win_core::wddm_state::PagingQueueKind;
+    for detached in [false, true] {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.r620_engines = Some(EngineInventory::from_compact_mask([0x6202, 0]).unwrap());
+        s.static_info.internal_client = 123;
+        s.static_info.internal_device = 234;
+        s.ready = true;
+        let mut owner = ServiceChildren::default();
+        let mut table =
+            unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        let hw = unsafe { &mut *manager };
+        let va = &mut hw.vaspaces[0];
+        bound_directory(va, 345);
+        va.kmd_pd1_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+        va.kmd_pd0_dma = Some(private_pd0());
+        assert!(hw.private_pde(0).is_some());
+        if detached {
+            hw.reclaim_directory(0, 1, Some(s), &mut f.bar);
+            assert_eq!(hw.vaspaces[0].root_pd2_pa, 0);
+        } else {
+            hw.vaspaces[0].pd_bound = false;
+        }
+        assert!(hw.vaspaces[0].in_use);
+        hw.physical = backing::provider();
+        let kind = PagingQueueKind::from_policy(true, false);
+        let view = paging_view(s, &mut owner, &mut table);
+        let pde = hw.private_pde(0);
+        let entrance = unsafe { hw.install_paging_surface(0, 123, 234, view, kind) };
+        assert_eq!(
+            (pde, entrance),
+            (None, Err(Failure::Ownership)),
+            "detached={detached}"
+        );
+        backing::expect("");
+        let next = hw.next_rm_handle;
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 0) }.is_none());
+        assert_eq!(hw.next_rm_handle, next);
+        assert_eq!(queue_pages(hw), 0);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 0);
+        // Unavailable for use still means eligible for original-owner FREE.
+        release_directory_replies(hw, &mut f, |_| {});
+        unsafe {
+            core::ptr::drop_in_place(manager);
+            ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+        }
+    }
+}
+
 #[test]
 fn paging_surface_rejects_a_different_directory_owner_before_allocation() {
     use crate::dma::physical::tests as backing;
@@ -806,7 +873,7 @@ fn paging_surface_rejects_a_different_directory_owner_before_allocation() {
     let manager = unsafe { HwExecManager::alloc_uninit() };
     assert!(!manager.is_null());
     let hw = unsafe { &mut *manager };
-    hw.vaspaces[0].in_use = true;
+    bound_directory(&mut hw.vaspaces[0], 345);
     hw.physical = backing::provider();
     let kind = PagingQueueKind::from_policy(true, false);
     for (client, device) in [(456, 234), (123, 0), (123, 567)] {
@@ -1031,8 +1098,7 @@ fn fail_copy_channel(
         assert_eq!(inventory.gr_partners().unwrap().primary, 9);
         s.r620_engines = Some(inventory);
     }
-    hw.vaspaces[0].in_use = true;
-    hw.vaspaces[0].record_directory(123, 234, 345);
+    bound_directory(&mut hw.vaspaces[0], 345);
     hw.vaspaces[0].kmd_pd0_dma = Some(private_pd0());
     assert!(hw.vaspaces[0].kmd_pd0_dma.is_some());
     let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
@@ -1231,6 +1297,72 @@ fn missing_or_reserved_copy_engines_issue_no_requests_or_mappings() {
     }
 }
 
+// Feed a synthetic RAMIN readback through the last step of SetRoot.
+// No command execution, firmware result or hardware completion is implied.
+fn verify_copy_directory(hw: &mut crate::hw_exec::HwExecManager, service: bool, flush: bool) {
+    use nv_win_core::wddm_state::directory::Installed;
+    let pd4 = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let pa = pd4.phys_addr();
+    hw.vaspaces[0].pd4_dma = Some(pd4);
+    let root = hw.vaspaces[0].root_pd2_pa;
+    let ch = &mut hw.channels[0];
+    let tracking = ch.fence_pb_va;
+    let ramin = unsafe {
+        ch.instance_dma
+            .as_mut()
+            .unwrap()
+            .as_mut_ptr()
+            .add(0x200)
+            .cast::<u64>()
+    };
+    for wrong in [0, pa, pa | 0x805, root | 0x806] {
+        unsafe { ramin.write_volatile(wrong) };
+        assert_eq!(hw.installed_directory(0), None);
+    }
+    unsafe { ramin.write_volatile(pa | 0x806) };
+    let expected = Installed::coherent(root, 0, pa, pa | 0x806, tracking).unwrap();
+    assert_eq!(
+        hw.installed_directory(0),
+        Some(expected),
+        "service={service}"
+    );
+    // Aligned aliases can be valid addresses and still name the wrong row.
+    hw.channels[0].fence_pb_va += 4096;
+    assert_eq!(hw.installed_directory(0), None);
+    if service {
+        hw.channels[0].gpfifo_va += 4096;
+        assert_eq!(hw.installed_directory(0), None);
+        hw.channels[0].gpfifo_va -= 4096;
+        hw.channels[0].fence_pb_va = tracking;
+        hw.channels[0].context_handle += 1;
+        assert_eq!(hw.installed_directory(0), None);
+        hw.channels[0].context_handle -= 1;
+        hw.channels[0].fence_pb_dma =
+            unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+        assert_eq!(hw.installed_directory(0), None);
+        hw.channels[0].fence_pb_dma.take();
+    } else {
+        hw.channels[0].fence_pb_va = tracking;
+        let private = hw.channels[0].fence_pb_dma.take();
+        assert_eq!(hw.installed_directory(0), None);
+        hw.channels[0].fence_pb_dma = private;
+    }
+    assert_eq!(hw.installed_directory(0), Some(expected));
+    if flush {
+        hw.check_copy_flush(0);
+    }
+    hw.vaspaces[0].pd4_dma.take();
+    assert_eq!(hw.installed_directory(0), None);
+}
+
+#[test]
+fn directory_readback_accepts_each_tracking_owner() {
+    copy_enable_attempt(0, 0x400d0007, false, 0, true);
+    for mdl in [false, true] {
+        copy_attempt(0, 0x400d0007, true, 0, true, None, mdl);
+    }
+}
+
 // The fixture supplies statuses but never executes or retires GPU work.
 fn copy_enable_attempt(token_status: u32, token: u32, service: bool, fail: usize, enabled: bool) {
     copy_attempt(token_status, token, service, fail, enabled, None, false)
@@ -1312,8 +1444,7 @@ fn copy_attempt(
         Ok(NvStatus::OK)
     });
     s.r620_engines = Some(inventory);
-    hw.vaspaces[0].in_use = true;
-    hw.vaspaces[0].record_directory(123, 234, 345);
+    bound_directory(&mut hw.vaspaces[0], 345);
     hw.vaspaces[0].kmd_pd0_dma = Some(private_pd0());
     let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
     let mut owner = ServiceChildren {
@@ -1338,10 +1469,17 @@ fn copy_attempt(
     assert_eq!(result, enabled.then_some(0));
     assert_eq!(hw.find_channel(11), enabled.then_some(0));
     if enabled {
+        verify_copy_directory(hw, service, release.is_none());
         let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
         let next = hw.next_rm_handle;
         let held = crate::host::pool_balance();
         let node = nv_win_core::wddm_state::PAGING_NODE;
+        hw.vaspaces[0].pd_bound = false;
+        assert_eq!(
+            unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) },
+            None
+        );
+        hw.vaspaces[0].pd_bound = true;
         // A cached context is still in the original RM namespace.
         for (client, device) in [(456, 234), (123, 567), (0, 234), (123, 0), (123, 234)] {
             s.static_info.internal_client = client;
@@ -1870,8 +2008,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         Ok(NvStatus::OK)
     });
     s.r620_engines = Some(inventory);
-    hw.vaspaces[0].in_use = true;
-    hw.vaspaces[0].record_directory(123, 234, 345);
+    bound_directory(&mut hw.vaspaces[0], 345);
     hw.vaspaces[0].kmd_pd0_dma = Some(private_pd0());
     hw.gr_global.queried = true;
     // Cross a table boundary with MAIN and leave a 64 KiB alignment
@@ -2258,8 +2395,7 @@ fn lost_directory_reply_does_not_allow_a_duplicate_free() {
     let before = crate::host::pool_balance();
     let manager = unsafe { HwExecManager::alloc_uninit() };
     let hw = unsafe { &mut *manager };
-    hw.vaspaces[0].in_use = true;
-    hw.vaspaces[0].record_directory(123, 234, 345);
+    bound_directory(&mut hw.vaspaces[0], 345);
     hw.vaspaces[0].kmd_pd0_dma = Some(private_pd0());
     // The command is published, but there is no reply.
     for _ in 0..2 {
@@ -2518,8 +2654,7 @@ fn private_queue_mapping_is_all_or_nothing() {
         assert!(!manager.is_null());
         let hw = unsafe { &mut *manager };
         let va = &mut hw.vaspaces[0];
-        va.in_use = true;
-        va.record_directory(123, 234, 345);
+        bound_directory(va, 345);
         va.kmd_pd0_dma = Some(private_pd0());
         let first = hw.next_rm_handle;
         if fault == Leaf {
@@ -2604,8 +2739,7 @@ fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
     for (vi, slot) in [(0, 0), (0, 1), (1, 0), (0, 2), (0, 0)] {
         let va = &mut hw.vaspaces[vi];
         if !va.in_use {
-            va.in_use = true;
-            va.record_directory(123, 234, 345 + vi as u32);
+            bound_directory(va, 345 + vi as u32);
             va.kmd_pd0_dma = Some(private_pd0());
         }
         refuse_private_group(hw, &mut f, vi);
@@ -2690,8 +2824,7 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
     let hw = unsafe { &mut *manager };
     let empty = crate::host::pool_balance();
     let va = &mut hw.vaspaces[0];
-    va.in_use = true;
-    va.record_directory(123, 234, 345);
+    bound_directory(va, 345);
     va.kmd_pd0_dma = Some(private_pd0());
     let peer = MAX_HW_CHANNELS - 1;
     hw.channels[peer].in_use = true;

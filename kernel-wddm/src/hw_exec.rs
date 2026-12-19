@@ -57,6 +57,15 @@ const KMD_CH_GR_STRIDE: u64 = 0x0040_0000; // 4 MiB per channel (>= 0x377000 + 0
 const KMD_SIB_VA_BASE: u64 = 0x0000_00ff_f400_0000;
 const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000;
 const KMD_PRIM_GP_VA_BASE: u64 = 0x0000_00ff_f800_0000;
+// These helpers take a checked channel index. Use the allocation
+// geometry again when publishing the channel's tracking address.
+fn primary_gp_base(slot: usize) -> u64 {
+    KMD_PRIM_GP_VA_BASE + (slot * GPFIFO_RING_BYTES) as u64
+}
+fn private_pb_base(slot: usize) -> u64 {
+    KMD_VA_BASE + (slot as u64) * 0x2_0000
+}
+
 const GR0_SIBLING_COUNT: usize = GP_PRODUCER + 1;
 const AUX_VA_COUNT: usize =
     ((KMD_PRIM_GP_VA_BASE - KMD_SIB_VA_BASE) / KMD_SIB_SLOT_STRIDE) as usize;
@@ -187,6 +196,18 @@ pub struct HwVaSpace {
     pub global_gr_vas: [u64; GR_GLOBAL_COUNT],
     /// Next free 64 KiB-aligned GPU VA inside `KMD_GR_VA_BASE..KMD_VA_BASE`.
     pub next_gr_va: u64,
+}
+
+impl HwVaSpace {
+    // An RM allocation can outlive its Windows root. Retain the original
+    // owner for FREE, but never use a detached or unbound slot for work.
+    fn attached(&self) -> bool {
+        self.owned_by(self.rm_client, self.rm_device)
+            && self.pd_bound
+            && self.root_pd2_pa != 0
+            && self.root_pd2_pa & 4095 == 0
+            && self.root_ap == Aperture::SystemCoherent
+    }
 }
 
 /// GPU-wide global GR context buffer descriptors & DMA allocations (`GB202` `bClientRmAllocatedCtxBuffer`).
@@ -526,7 +547,7 @@ impl HwExecManager {
     /// The paging callback receives only this encoded value, never DMA.
     pub fn private_pde(&self, idx: usize) -> Option<u64> {
         let va = self.vaspaces.get(idx)?;
-        if !va.in_use || !va.pd_bound || va.root_ap != Aperture::SystemCoherent {
+        if !va.attached() {
             return None;
         }
         encode_pde_v3(
@@ -549,7 +570,7 @@ impl HwExecManager {
         size: usize,
     ) -> Option<()> {
         if channel >= MAX_HW_CHANNELS
-            || start != KMD_PRIM_GP_VA_BASE + (channel * GPFIFO_RING_BYTES) as u64
+            || start != primary_gp_base(channel)
             || size == 0
             || !size.is_multiple_of(4096)
             || size > GPFIFO_RING_BYTES
@@ -1417,11 +1438,8 @@ impl HwExecManager {
         if !ch.in_use
             || !ch.ready
             || ch.work_submit_token == 0
-            || !va.in_use
-            || !va.pd_bound
-            || va.gsp_vaspace_handle == 0
-            || va.root_ap != Aperture::SystemCoherent
-            || ch.fence_pb_dma.as_ref()?.size() < nv_win_core::wddm_state::GP_HEADER_BYTES
+            || !va.attached()
+            || !ch.tracking_backed(va, index)
         {
             return None;
         }
@@ -1616,6 +1634,9 @@ impl HwExecManager {
         let route = nv_win_core::rmapi::channel_engine(node_ordinal, gsp.r620_engines.as_ref())?;
         let engine_type = route.id();
         let va = &self.vaspaces[va_idx];
+        if !va.attached() {
+            return None;
+        }
         for (i, ch) in self.channels.iter().enumerate() {
             if ch.in_use && ch.context_handle == context_handle {
                 let registered = matches!(ch.owner, release::Owner::Registered { .. });
@@ -1668,10 +1689,10 @@ impl HwExecManager {
         let userd_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let mthdbuf_dma = unsafe { DmaAllocation::alloc_coherent(0x1_0000, DEFAULT_DMA_MAX_PHYS)? };
         let err_notif_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-        let ch_va_base = KMD_VA_BASE + (ch_idx as u64) * 0x2_0000;
+        let ch_va_base = private_pb_base(ch_idx);
         // Fixed VA slot stride. The GP capacity and the mapped extent
         // are separate properties, determined before the allocation RPC.
-        let gpfifo_va = KMD_PRIM_GP_VA_BASE + (ch_idx as u64) * (GPFIFO_RING_BYTES as u64);
+        let gpfifo_va = primary_gp_base(ch_idx);
         let (gpfifo_dma, fence_pb_dma, sem_dma, fence_pb_va, sem_va, entries) = if let Some(g) =
             service
         {

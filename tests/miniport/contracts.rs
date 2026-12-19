@@ -5452,6 +5452,17 @@ fn unsupported_physical_table_owners_and_ranges_never_publish_a_descriptor() {
 // device. Its own PDB and tracking header must never become the target.
 fn paging_owners(ctx: &mut WddmAdapterContext, token: usize) -> (WddmContextWrapper, u32) {
     use nv_win_core::wddm_state::directory::Installed;
+    let system = Installed::coherent(0x40000, 3, 0x280000, 0x280806, 0x8755400000).unwrap();
+    paging_owners_with_system(ctx, token, 0x40000, system)
+}
+
+fn paging_owners_with_system(
+    ctx: &mut WddmAdapterContext,
+    token: usize,
+    root: u64,
+    system: nv_win_core::wddm_state::directory::Installed,
+) -> (WddmContextWrapper, u32) {
+    use nv_win_core::wddm_state::directory::Installed;
     ctx.access.bind();
     ctx.preemption_caps.update_architecture(0x1b0, 2);
     let mut c = context(ctx);
@@ -5470,12 +5481,9 @@ fn paging_owners(ctx: &mut WddmAdapterContext, token: usize) -> (WddmContextWrap
     let sys = state
         .create_context(paging_device, nv_win_core::wddm_state::PAGING_NODE, 1)
         .unwrap();
-    state.publish_context_root(sys, 0x40000, 0x50004).unwrap();
+    state.publish_context_root(sys, root, 0x50004).unwrap();
     assert!(state.publish_system_context(sys));
-    assert!(state.publish_installed(
-        sys,
-        Installed::coherent(0x40000, 3, 0x280000, 0x280806, 0x8755400000).unwrap()
-    ));
+    assert!(state.publish_installed(sys, system));
     assert!(state.publish_installed(
         target,
         Installed::coherent(0x20000, 17, 0x1234567000, 0x1234567806, 0x510000).unwrap()
@@ -5485,6 +5493,42 @@ fn paging_owners(ctx: &mut WddmAdapterContext, token: usize) -> (WddmContextWrap
     c.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
     c.policy.class = 0;
     (c, target)
+}
+
+// Continue the GSP fixture through the actual BuildPagingBuffer callback.
+// This passes only the copyable readback across the large-stack boundary.
+impl HwExecManager {
+    pub(crate) fn check_copy_flush(&self, index: usize) {
+        let channel = &self.channels[index];
+        let system = self.installed_directory(index).unwrap();
+        let slot = channel.vaspace_idx;
+        let root = self.vaspaces[slot].root_pd2_pa;
+        let target = channel.fence_pb_va + 0x60;
+        with_adapter(move |ctx| {
+            let mut owner = 0usize;
+            let token = from_mut(&mut owner) as usize;
+            let (mut c, _) = paging_owners_with_system(ctx, token, root, system);
+            let mut page = PagingBytes([0xcccccccc; 1024]);
+            let mut private = [0xa5; paging::PRIVATE_SIZE];
+            let mut q = build_args(&mut page, &mut private, &mut c, 12);
+            q.payload[2] = token as u64;
+            let (hi, lo) = ((target >> 32) as u32, target as u32);
+            for next in 0..2 {
+                q.p_dma_buffer = page.0.as_mut_ptr().cast();
+                q.dma_size = 164;
+                assert_eq!(build_paging_callback(ctx, &mut q), 0);
+                assert_eq!(page.0[1..4], [hi, lo, next]);
+                assert_eq!(page.0[7..10], [lo, hi, next]);
+                assert_eq!(page.0[13..17], [0, 0, 0x34567aa0, 0x48000012]);
+                assert_eq!(ctx.paging_batches.directories(), (1 << 17) | (1 << slot));
+                assert!(ctx.wddm_state.publish_installed(c.handle, system));
+            }
+            ctx.paging_batches
+                .discard_context(q.h_system_context as usize);
+            assert_eq!(ctx.paging_batches.directories(), 0);
+            ctx.wddm_state.release_process(token).unwrap();
+        });
+    }
 }
 
 #[test]
@@ -5694,13 +5738,13 @@ fn installed_directory_requires_coherent_readback_and_successful_release() {
     let pd4 = page();
     let pa = pd4.phys_addr();
     let pd2 = pa + 0x2000;
-    let tracking = 0x8755400000;
+    let tracking = crate::hw_exec::KMD_VA_BASE;
     let va = &mut hw.vaspaces[slot];
     va.in_use = true;
     va.pd_bound = true;
     va.root_ap = Aperture::SystemCoherent;
     va.root_pd2_pa = pd2;
-    va.gsp_vaspace_handle = 5;
+    va.record_directory(123, 234, 5);
     va.pd4_dma = Some(pd4);
     let channel = &mut hw.channels[0];
     channel.in_use = true;
@@ -5719,6 +5763,7 @@ fn installed_directory_requires_coherent_readback_and_successful_release() {
             .add(0x200)
             .cast::<u64>()
     };
+    hw.test_ordinary(0, 123, 234);
     for wrong in [0, pa, pa | 0x805, pa | 0x807, pd2 | 0x806] {
         unsafe { core::ptr::write_volatile(ramin, wrong) };
         assert_eq!(hw.installed_directory(0), None);

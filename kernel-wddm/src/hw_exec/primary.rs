@@ -117,6 +117,51 @@ impl HwChannel {
             && self.gpfifo_va & 7 == 0
             && self.sem_cpu_va.load(Ordering::Acquire) == 0
     }
+    // 140e30480 reserves the rows before advancing the PB. A registered
+    // primary borrows them from the VA's GP allocation, while ordinary
+    // channels keep a private PB. Neither can substitute for the other.
+    pub(super) fn tracking_backed(&self, va: &super::HwVaSpace, slot: usize) -> bool {
+        use super::release::Owner;
+        use nv_win_core::wddm_state::GP_HEADER_BYTES;
+        const _: () = assert!(HEADER as usize == GP_HEADER_BYTES);
+        match (&self.primary, &self.owner) {
+            (Queue::Empty, Owner::Ordinary { device, .. }) => {
+                va.owned_by(self.rm_client, *device)
+                    && va.private[slot].is_some()
+                    && self.fence_pb_va == super::private_pb_base(slot)
+                    && self
+                        .fence_pb_dma
+                        .as_ref()
+                        .is_some_and(|pb| pb.size() >= GP_HEADER_BYTES)
+            }
+            (Queue::Registered(q), Owner::Registered { device }) => {
+                let (Some(view), Some(dma)) = (q.view, va.paging_backing.get()) else {
+                    return false;
+                };
+                self.primary_owner()
+                    && q.owner == self.identity()
+                    && va.owned_by(self.rm_client, *device)
+                    && va
+                        .paging
+                        .get(self.rm_client, va.gsp_vaspace_handle)
+                        .is_some()
+                    && va.paging_backing.slot() == Some(slot)
+                    && self.gpfifo_dma.is_none()
+                    && self.fence_pb_dma.is_none()
+                    && self.sem_dma.is_none()
+                    && view.base.as_ptr() == dma.as_ptr()
+                    && view.size == dma.size()
+                    && q.header == GP_HEADER_BYTES
+                    && q.gp_bytes
+                        .checked_add(q.header)
+                        .is_some_and(|end| end <= view.size)
+                    && self.gpfifo_va == super::primary_gp_base(slot)
+                    && self.gpfifo_va.checked_add(q.gp_bytes as u64) == Some(self.fence_pb_va)
+            }
+            _ => false,
+        }
+    }
+
     /// Bind once under exclusive channel ownership before worker access.
     /// # Safety
     /// The caller owns a live GPU registration of the specified GP capacity,
@@ -402,6 +447,20 @@ impl Device for Io<'_> {
 }
 
 #[cfg(test)]
+impl super::HwExecManager {
+    pub(crate) fn test_ordinary(&mut self, index: usize, client: u32, device: u32) {
+        let ch = &mut self.channels[index];
+        self.vaspaces[ch.vaspace_idx].private[index] =
+            Some(super::private::Reservation::new().unwrap());
+        ch.rm_client = client;
+        ch.owner = super::release::Owner::Ordinary {
+            device,
+            subdevice: 0,
+        };
+    }
+}
+
+#[cfg(test)]
 impl HwChannel {
     pub(crate) fn test_client(&mut self, client: u32) {
         self.rm_client = client;
@@ -477,7 +536,8 @@ impl super::HwExecManager {
         page_kind: PagingQueueKind,
     ) -> Result<(), Failure> {
         let va = self.vaspaces.get_mut(index).ok_or(Failure::Ownership)?;
-        if !va.owned_by(client, device)
+        if !va.attached()
+            || !va.owned_by(client, device)
             || !matches!(va.paging, Source::Absent)
             || !matches!(va.paging_backing, Backing::Empty)
             || self
