@@ -145,6 +145,7 @@ impl Channel {
         group_index: i32,
     ) -> Result<(), Error> {
         if self.withdrawn
+            || !self.auxiliary.group.matches_index(group_index)
             || self.cpu != Phase::New
             || !self.identified()
             || self.queue.requested_handle() != Some(self.handle)

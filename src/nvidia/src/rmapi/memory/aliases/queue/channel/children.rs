@@ -158,6 +158,7 @@ impl Channel {
             return Err(Error::Ownership);
         };
         if self.withdrawn
+            || !self.auxiliary.group.matches_index(setup.group_index)
             || self.children.attempted
             || !self.identified()
             || self.queue.requested_handle() != Some(self.handle)

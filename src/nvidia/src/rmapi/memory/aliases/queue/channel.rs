@@ -6,6 +6,7 @@ use crate::rmapi::memory::{class_packet, context, put, word};
 
 pub mod children;
 mod cpu;
+pub mod group;
 pub mod notifications;
 pub mod submission;
 pub mod token;
@@ -13,6 +14,7 @@ pub mod token;
 #[derive(Debug, Default)]
 pub struct Auxiliary {
     pub parent: u32,
+    pub group: group::Binding,
     pub children: [u32; 17],
     pub notification: u32,
     pub memory: u32,
@@ -140,20 +142,27 @@ fn pointer<T>(b: &mut [u8], off: usize, value: &T) {
     b[off..off + 8].copy_from_slice(&(core::ptr::from_ref(value) as usize as u64).to_le_bytes());
 }
 
-impl Config {
-    // 141960260. The allocation context is version gated independently
-    // of the object passed to the release service.
-    fn class_object(self, channel: &Channel, p: &mut impl Services) -> u64 {
-        let mut object = 0;
-        if self.object != 0 && matches!(self.kind, 1 | 4) {
-            if self.version == 0 {
-                p.channel(channel, Call::Diagnostic);
-            }
-            if self.version >= 0x2500 {
-                object = self.object;
-            }
-        }
+// 141960260 gates the allocation context independently of the object
+// passed to the release service.
+fn allocation_object(object: u64, kind: u32, version: u32, diagnostic: impl FnOnce()) -> u64 {
+    if object == 0 || !matches!(kind, 1 | 4) {
+        return 0;
+    }
+    if version == 0 {
+        diagnostic();
+    }
+    if version >= 0x2500 {
         object
+    } else {
+        0
+    }
+}
+
+impl Config {
+    fn class_object(self, channel: &Channel, p: &mut impl Services) -> u64 {
+        allocation_object(self.object, self.kind, self.version, || {
+            p.channel(channel, Call::Diagnostic);
+        })
     }
 }
 impl Channel {
@@ -221,6 +230,7 @@ impl Channel {
             || self.queue.role != 0x1d
             || self.queue.class != 0xca6f
             || self.flags() & 0x4000 != 0
+            || !self.auxiliary.group.compatible(self.queue.source.channel)
             || self.queue.source.channel.device == 0
         {
             return Err(Error::Ownership);
@@ -390,24 +400,24 @@ impl Channel {
             return;
         }
         self.withdrawn = true;
-        let device = self.queue.source.channel.device;
         if self.handle != 0 {
             self.free(p, self.parent(), self.handle);
             self.handle = 0;
         } else if self.flags() & 1 == 0 && self.auxiliary.parent != 0 && !suppress_missing {
             p.channel(self, Call::MissingChannel);
         }
-        if member_index >= 0 && self.auxiliary.parent != 0 {
-            for i in 0..17 {
-                let h = self.auxiliary.children[i];
-                if h != 0 {
-                    self.free(p, self.auxiliary.parent, h);
-                    self.auxiliary.children[i] = 0;
+        group::retire(
+            self,
+            member_index,
+            self.queue.source.channel,
+            |c| &mut c.auxiliary,
+            |c, client, parent, h| {
+                let mut b = free_packet(client, parent, h);
+                if p.channel(c, Call::Free(&mut b)) != NvStatus::OK {
+                    p.channel(c, Call::Diagnostic);
                 }
-            }
-            self.free(p, device, self.auxiliary.parent);
-            self.auxiliary.parent = 0;
-        }
+            },
+        );
     }
 
     /// 140E4B786. After withdrawal, including on a failed lookup.

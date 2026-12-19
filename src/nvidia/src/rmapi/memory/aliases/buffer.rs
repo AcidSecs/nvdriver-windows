@@ -760,6 +760,35 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_group_survives_channel_withdrawal_at_index_zero() {
+        let (a, mut d, s) = setup(0);
+        let mut storage = Lab::default();
+        let (mut q, ok) = request(s, true).prepare(&mut storage, &a, Route::Private(&mut d));
+        ok.unwrap();
+        let mut indices = Table::empty();
+        q.reserve(&mut indices).unwrap();
+        let mut aux = physical::Auxiliary::default();
+        aux.inherit_group(61, 72).unwrap();
+        aux.children[16] = 62;
+        let mut c = physical::Channel::new(q, aux);
+        c.handle = 0xff04_0000;
+        let mut p = Port::default();
+        c.withdraw(&mut p, 0, false);
+        c.withdraw(&mut p, 0, false);
+        assert_eq!(&p.free[..p.count], &[0xff04_0000]);
+        assert!(c.auxiliary.group.shared());
+        assert_eq!(
+            (
+                c.auxiliary.parent,
+                c.auxiliary.group.output(),
+                c.auxiliary.children[16]
+            ),
+            (61, 72, 62)
+        );
+        assert!(c.finish(&mut p, None, &mut storage, Some(&mut d), &mut indices));
+    }
+
+    #[test]
     fn cpu_policy_rejection_is_diagnostic_and_unmap_precedes_channel_free() {
         for map_status in [0, 0x51] {
             let (a, mut d, s) = setup(0);
