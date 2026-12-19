@@ -1,5 +1,6 @@
 //! DA3D70. Selection uses a pair of keys. Unlike eligibility, the
 //! newest entry is examined last and diagnosed if it matches.
+pub mod slot;
 use super::{
     alternate::Alternate,
     emission::{cross_member, Access, Emission, Targets, Update},
@@ -7,6 +8,7 @@ use super::{
     Private, RingError,
 };
 use crate::scheduler::{push::Buffer, ring::Ring};
+use slot::Busy;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record<R> {
@@ -23,14 +25,13 @@ pub struct Data {
 
 /// The controller and all returned identities are pinned through resume.
 /// The event provider receives the unscaled payload before DA82F0.
-pub trait Device: Access + Alternate {
+pub trait Device: Access + Alternate + Busy<Self::Resource> {
     fn second_key(&mut self, source: u64) -> u32;
     fn paired_key(&self, r: Self::Resource, index: u32) -> u32;
     fn member_mask(&self, r: Self::Resource, index: u32) -> u32;
     fn flags(&self, r: Self::Resource, index: u32) -> u32;
     fn report(&mut self, code: u32, reason: u32);
     fn enabled(&self, record: Record<Self::Resource>) -> bool;
-    fn busy(&mut self, record: Record<Self::Resource>) -> bool;
     fn data(&self, record: Record<Self::Resource>) -> Data;
     fn event(&mut self, record: Record<Self::Resource>, source: Option<u64>, key: u32, value: u32);
     fn fallback_present(&self, index: u32) -> bool;

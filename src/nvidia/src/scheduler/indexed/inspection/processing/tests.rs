@@ -117,6 +117,12 @@ impl Alternate for Port {
         true
     }
 }
+impl Busy<u8> for Port {
+    fn busy(&mut self, _: Record<u8>) -> bool {
+        self.checks += 1;
+        false
+    }
+}
 impl Device for Port {
     fn second_key(&mut self, id: u64) -> u32 {
         assert_eq!(id, 3);
@@ -141,10 +147,6 @@ impl Device for Port {
     }
     fn enabled(&self, t: Record<u8>) -> bool {
         t.slot != 0 || !self.disabled
-    }
-    fn busy(&mut self, _: Record<u8>) -> bool {
-        self.checks += 1;
-        false
     }
     fn data(&self, t: Record<u8>) -> Data {
         assert_eq!((t.index, t.slot), (63, 1));
