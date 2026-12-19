@@ -1,6 +1,9 @@
 //! Deterministic scheduler for the platform boundary. The RefCell also
 //! rejects any wait, stall or wake while the registry is still locked.
 use nv_win_abi::NvStatus;
+use nv_win_core::gpu::interrupts;
+#[path = "interrupts.rs"]
+mod controller;
 use nv_win_core::rmapi::guard::slots::lifecycle::{
     initialize, register, remove, teardown, Lifecycle,
 };
@@ -14,6 +17,7 @@ use std::{
 pub(super) struct Driver {
     pub(super) registry: RefCell<Registry>,
     shared: Shared,
+    controller: Option<controller::Io>,
     locks: Cell<u64>,
     semaphores: Cell<u64>,
     failure: Cell<u8>,
@@ -104,9 +108,17 @@ impl Runtime for Driver {
         self.signals.borrow_mut().push(i)
     }
     fn acquired(&self, i: u32) {
+        if let Some(io) = &self.controller {
+            assert!(self.registry.try_borrow().is_err());
+            interrupts::acquired(io, i);
+        }
         self.events.borrow_mut().push((1, i))
     }
     fn releasing(&self, i: u32) {
+        if let Some(io) = &self.controller {
+            assert!(self.registry.try_borrow().is_err());
+            interrupts::releasing(io, i);
+        }
         self.events.borrow_mut().push((2, i))
     }
     fn event(&self, n: u32) {
