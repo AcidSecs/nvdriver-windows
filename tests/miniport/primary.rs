@@ -89,6 +89,14 @@ fn with_primary(
                 None,
             )
             .unwrap();
+        // This fixture supplies a cold adapter, independently of the
+        // channel binding below. Published-stream replay is already live.
+        layout
+            .cold_stores(table.size() as u64, |index, value| {
+                inject(&mut table, 4 * index as usize, value);
+            })
+            .unwrap();
+        assert_eq!(sample(&table, 0x3f0), 0xfeed);
         let reg = Registration {
             binding: b,
             layout,

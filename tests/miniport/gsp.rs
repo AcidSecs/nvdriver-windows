@@ -704,18 +704,44 @@ impl crate::hw_exec::primary::Children for ServiceChildren {
     }
 }
 
+const SERVICE_CAPS: u64 = (1 << 25) | (1 << 43) | (1 << 45);
+
+fn cold_scheduler(table: &mut DmaAllocation) -> crate::hw_exec::primary::SchedulerTable {
+    scheduler_with_caps(table, SERVICE_CAPS)
+}
+
+fn scheduler_with_caps(
+    table: &mut DmaAllocation,
+    caps: u64,
+) -> crate::hw_exec::primary::SchedulerTable {
+    use nv_win_core::scheduler::semaphore::{Layout, Topology};
+    let mut layout = Layout::default();
+    layout
+        .initialize(
+            Topology {
+                nodes: 21,
+                engines: 1,
+                members: 1,
+            },
+            16384,
+            caps,
+            None,
+        )
+        .unwrap();
+    let cpu = core::ptr::NonNull::new(table.as_mut_ptr()).unwrap();
+    unsafe { crate::hw_exec::primary::SchedulerTable::initialize_cold(layout, cpu, table.size()) }
+        .unwrap()
+}
+
 fn paging_view(
     s: &GspRuntimeSession,
     owner: &mut ServiceChildren,
-    table: &mut DmaAllocation,
+    scheduler: crate::hw_exec::primary::SchedulerTable,
 ) -> crate::hw_exec::primary::Surface {
     use crate::hw_exec::primary::Surface;
     use nv_win_core::{
         rmapi::channel::{Cursor, Route},
-        scheduler::{
-            copy::{Channel, Engine},
-            semaphore::{Layout, Topology},
-        },
+        scheduler::copy::{Channel, Engine},
     };
     let engines = s.r620_engines.as_ref().unwrap();
     let route = Route::group(13).unwrap();
@@ -734,7 +760,7 @@ fn paging_view(
         role: 0x1d,
         class: 0xcab5,
         flags: 0x1020e,
-        bits: (1 << 25) | (1 << 43) | (1 << 45),
+        bits: SERVICE_CAPS,
         preferred: true,
         cap66: true,
     };
@@ -748,26 +774,11 @@ fn paging_view(
         reserved_count: 96,
         tracking_base: None,
     };
-    let mut layout = Layout::default();
-    layout
-        .initialize(
-            Topology {
-                nodes: 21,
-                engines: 1,
-                members: 1,
-            },
-            16384,
-            engine.bits,
-            None,
-        )
-        .unwrap();
     Surface {
         children: core::ptr::NonNull::from(owner),
         engine,
         channel,
-        layout,
-        cpu: core::ptr::NonNull::new(table.as_mut_ptr()).unwrap(),
-        bytes: table.size(),
+        scheduler,
         pad_bytes: 8192,
     }
 }
@@ -780,7 +791,7 @@ fn install_surface(
     mdl: bool,
     page_kind: nv_win_core::wddm_state::PagingQueueKind,
 ) {
-    let view = paging_view(s, owner, table);
+    let view = paging_view(s, owner, cold_scheduler(table));
     use crate::dma::physical::tests as backing;
     hw.physical = if mdl {
         backing::legacy::provider()
@@ -835,7 +846,7 @@ fn inactive_directories_cannot_supply_an_alias_or_reserve_a_queue() {
         assert!(hw.vaspaces[0].in_use);
         hw.physical = backing::provider();
         let kind = PagingQueueKind::from_policy(true, false);
-        let view = paging_view(s, &mut owner, &mut table);
+        let view = paging_view(s, &mut owner, cold_scheduler(&mut table));
         let pde = hw.private_pde(0);
         let entrance = unsafe { hw.install_paging_surface(0, 123, 234, view, kind) };
         assert_eq!(
@@ -876,9 +887,29 @@ fn paging_surface_rejects_a_different_directory_owner_before_allocation() {
     bound_directory(&mut hw.vaspaces[0], 345);
     hw.physical = backing::provider();
     let kind = PagingQueueKind::from_policy(true, false);
+    // The preferred engine profile requires cap45. A different
+    // layout can resolve +520 but has no dedicated +538 rows.
+    let mut short = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let missing = scheduler_with_caps(&mut short, SERVICE_CAPS & !(1 << 45));
+    let view = paging_view(s, &mut owner, missing);
+    assert_eq!(
+        unsafe { hw.install_paging_surface(0, 123, 234, view, kind) },
+        Err(Failure::Mapping)
+    );
+    backing::expect("");
+    let scheduler = cold_scheduler(&mut table);
+    // Simulate an already-closed gate on another node. Neither a
+    // rejected nor a successful registration may reopen it.
+    unsafe {
+        table
+            .as_mut_ptr()
+            .add(0x3f0)
+            .cast::<u32>()
+            .write_volatile(0xf00d)
+    };
     for (client, device) in [(456, 234), (123, 0), (123, 567)] {
         hw.vaspaces[0].record_directory(client, device, 345);
-        let view = paging_view(s, &mut owner, &mut table);
+        let view = paging_view(s, &mut owner, scheduler.clone());
         assert_eq!(
             unsafe { hw.install_paging_surface(0, 123, 234, view, kind) },
             Err(Failure::Ownership)
@@ -887,8 +918,12 @@ fn paging_surface_rejects_a_different_directory_owner_before_allocation() {
         backing::expect("");
     }
     hw.vaspaces[0].record_directory(123, 234, 345);
-    let view = paging_view(s, &mut owner, &mut table);
+    let view = paging_view(s, &mut owner, scheduler);
     unsafe { hw.install_paging_surface(0, 123, 234, view, kind) }.unwrap();
+    assert_eq!(
+        unsafe { table.as_ptr().add(0x3f0).cast::<u32>().read_volatile() },
+        0xf00d
+    );
     backing::expect("CMOA");
     unsafe {
         core::ptr::drop_in_place(manager);
@@ -1535,6 +1570,12 @@ fn copy_attempt(
                 let at = 0x20080 + i * 4;
                 assert_eq!(&bytes[at..at + 4], &w.to_le_bytes());
             }
+            // 1418b52d5 runs before the first EDh acquire. The 21-node
+            // fixture uses node 16, member 0. The gate isn't a receipt.
+            let word = |off| unsafe { table.as_ptr().add(off).cast::<u32>().read_volatile() };
+            assert_eq!(word(0x4f0), 0xfeed);
+            assert_eq!(word(0x8a0), 0);
+            assert_eq!(word(0x640), 0);
             assert_eq!(ch.primary_receipt(), Some(0));
         }
     }
@@ -2608,7 +2649,7 @@ fn unresolved_directory_allocation_blocks_reuse_and_a_second_request() {
         let mut owner = ServiceChildren::default();
         let mut table =
             unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
-        let view = paging_view(s, &mut owner, &mut table);
+        let view = paging_view(s, &mut owner, cold_scheduler(&mut table));
         hw.physical = crate::dma::physical::tests::provider();
         let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(true, false);
         assert_eq!(

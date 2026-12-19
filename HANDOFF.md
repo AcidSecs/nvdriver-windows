@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 00:22 UTC · Cold scheduler initialization
+
+Previous main 928cf9058161acfb5c809589531933a90dc95499 verified. 766 and 767 distinguish initial admission from restore and single-gate transitions. 608 and 608b now match 1,248 stable synthetic layouts and 63,000 stores in order. Admission rejects a capability mismatch. The registered fixture sees FEED in the correct gate before work, with no artificial completion in the scheduler table. Windows pre608 6/6, 261 miniport. The three readback and callback comparisons still match. No activation on hardware. 621.01 remains installed, default HAGS. No Steam sign-in on the active test desktop. Continue construction through the first queued 84-byte fill and receipt processing under the two synthetic providers, then address physical acquisition and teardown before scheduling a new deployment. Keep 2472 stop conditions.
+
+---
+
 ## 2026-12-19 00:14 UTC · Paging directory publication
 
 Previous main f2e56174ec561a21897ea839d80ffa9220d45f01 verified. 607b fixes the incompatible private-buffer condition that prevented publication after registered channel creation. Both layouts reject displaced tracking aliases. Detached and unbound roots cannot reserve pages or use the cache. Windows pre607 passed all 6 gates. Host and guest 261/261 miniport tests. Three offline comparisons each matched 1,920 update/flush/fill sequences. No real DMA, no device switch. Stock boot 20261218-131628 remains the last verified state. No renewed deployment after the 2472 hang. Next verify the registered channel from actual startup to its first queued command and retirement in the isolated fixture, separating the persistent scheduler owner, local children and the mapped page-table lifecycle. Resolve boot ownership and safe quiescence before deployment.

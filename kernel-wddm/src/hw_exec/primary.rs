@@ -225,7 +225,14 @@ impl HwChannel {
         {
             return Err(Failure::Mapping);
         }
-        let offsets = check_surface(&c, &reg.layout, reg.cpu, reg.bytes, reg.pad_bytes)?;
+        let offsets = check_surface(
+            &c,
+            b.engine.bits,
+            &reg.layout,
+            reg.cpu,
+            reg.bytes,
+            reg.pad_bytes,
+        )?;
         let (put, free, cursor) = match start {
             Start::Cold => (0, 0, 0),
             Start::Published { put, cursor, free } => (put, free, cursor),
@@ -469,12 +476,16 @@ impl HwChannel {
 
 fn check_surface(
     c: &nv_win_core::scheduler::copy::Channel,
+    caps: u64,
     layout: &Layout,
     cpu: NonNull<u8>,
     bytes: usize,
     pad_bytes: usize,
 ) -> Result<nv_win_core::scheduler::semaphore::Offsets, Failure> {
-    if bytes > isize::MAX as usize
+    // The extension may start at the would-be +538 offset if cap45
+    // was clear when the adapter layout was initialized.
+    if (layout.base_end() == 4) != (caps & (1 << 45) != 0)
+        || bytes > isize::MAX as usize
         || cpu.as_ptr().addr() & 3 != 0
         || c.mapped_bytes > bytes as u64
         || layout.capacity_bytes() as u64 > c.mapped_bytes
@@ -492,6 +503,47 @@ fn check_surface(
         .offsets(c.node, c.member, c.member, c.mapped_bytes)
         .ok_or(Failure::Mapping)
 }
+/// A view of the adapter's shared CPU mapping. Cloning a view to
+/// register another VA must preserve every live ticket and gate.
+#[derive(Clone)]
+pub struct SchedulerTable {
+    layout: Layout,
+    cpu: NonNull<u8>,
+    bytes: usize,
+}
+
+impl SchedulerTable {
+    /// # Safety
+    /// Once per cold adapter, after admission to 1418b5273. The caller
+    /// owns a zeroed writable mapping of bytes and an initialized layout
+    /// with the adapter's stable topology and capability bits. No GPU or
+    /// CPU consumer can race these stores. Keep the mapping pinned until
+    /// every registered channel is disarmed and its DMA is quiescent.
+    /// Do not use this for reset, resume or a channel rebind.
+    #[inline(never)]
+    pub unsafe fn initialize_cold(
+        layout: Layout,
+        cpu: NonNull<u8>,
+        bytes: usize,
+    ) -> Result<Self, Failure> {
+        if cpu.as_ptr().addr() & 3 != 0 || bytes > isize::MAX as usize {
+            return Err(Failure::Mapping);
+        }
+        layout
+            .cold_stores(bytes as u64, |index, value| {
+                // 140dfba30 returns the first DWORD of a complete row.
+                unsafe {
+                    cpu.cast::<u32>()
+                        .as_ptr()
+                        .add(index as usize)
+                        .write_volatile(value)
+                };
+            })
+            .ok_or(Failure::Mapping)?;
+        Ok(Self { layout, cpu, bytes })
+    }
+}
+
 /// The VA owner supplies both aliases. Installation precedes channel
 /// allocation and stays tied to that VA identity through teardown.
 pub struct Surface {
@@ -499,9 +551,7 @@ pub struct Surface {
     pub children: NonNull<dyn Children>,
     pub engine: nv_win_core::scheduler::copy::Engine,
     pub channel: nv_win_core::scheduler::copy::Channel,
-    pub layout: Layout,
-    pub cpu: NonNull<u8>,
-    pub bytes: usize,
+    pub scheduler: SchedulerTable,
     pub pad_bytes: usize,
 }
 
@@ -563,7 +613,15 @@ impl super::HwExecManager {
         {
             return Err(Failure::Unsupported);
         }
-        check_surface(&channel, &view.layout, view.cpu, view.bytes, view.pad_bytes)?;
+        let table = &view.scheduler;
+        check_surface(
+            &channel,
+            engine.bits,
+            &table.layout,
+            table.cpu,
+            table.bytes,
+            view.pad_bytes,
+        )?;
         let end = channel
             .registered_base
             .checked_add(channel.mapped_bytes)
@@ -628,9 +686,9 @@ impl Surface {
         };
         let reg = Registration {
             binding,
-            layout: self.layout.clone(),
-            cpu: self.cpu,
-            bytes: self.bytes,
+            layout: self.scheduler.layout.clone(),
+            cpu: self.scheduler.cpu,
+            bytes: self.scheduler.bytes,
             pad_bytes: self.pad_bytes,
             rows: ROWS,
             channel_flags: 0x1826,

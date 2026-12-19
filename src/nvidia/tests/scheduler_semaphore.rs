@@ -140,3 +140,43 @@ fn ranks_and_expanded_capacity_distinguish_engines_and_members() {
     table.initialize(huge, 64, 0, None).unwrap();
     assert_eq!(table.offsets(0, 0, 0, 256), None);
 }
+
+#[test]
+fn cold_gate_pass_precedes_all_cap45_clears() {
+    let mut layout = Layout::default();
+    let mut writes = Vec::new();
+    for caps in [MID, 0] {
+        // Keep the old +538 descriptor across the second initialization.
+        // Only the current capability controls its use.
+        layout
+            .initialize(PROFILE, 16384, caps | EXTRA, EXT)
+            .unwrap();
+        writes.clear();
+        layout
+            .cold_stores(65536, |word, value| writes.push((word, value)))
+            .unwrap();
+        let mut expected: Vec<_> = (0..17).map(|i| (204 + 4 * i, 0xfeed)).collect();
+        if caps == MID {
+            expected.extend((0..17).map(|i| (344 + 8 * i, 0)));
+        }
+        assert_eq!(writes, expected);
+    }
+}
+
+#[test]
+fn cold_gate_writes_never_start_on_an_invalid_mapping() {
+    let mut layout = Layout::default();
+    let never = |_, _| panic!("write before admission");
+    assert!(layout.cold_stores(65536, never).is_none());
+    layout.initialize(PROFILE, 480, MID, None).unwrap();
+    assert!(layout.cold_stores(1919, never).is_none());
+    assert!(layout.initialize(PROFILE, 479, MID, None).is_err());
+    assert!(layout.cold_stores(65536, never).is_none());
+    let shape = Topology {
+        nodes: 1 << 31,
+        engines: 2,
+        members: 2,
+    };
+    layout.initialize(shape, 16384, MID, None).unwrap();
+    assert!(layout.cold_stores(65536, never).is_none());
+}

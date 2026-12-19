@@ -220,6 +220,28 @@ impl Layout {
         Ok(())
     }
 
+    /// 1418b5273..538a, after startup admission, with stable dimensions
+    /// shared by the adapter and table owner. The callback takes a DWORD
+    /// index and a value. Finish the gate pass before any +538 clears.
+    /// Channel creation and resume must not rerun this cold phase.
+    pub fn cold_stores(&self, mapped_bytes: u64, mut write: impl FnMut(u32, u32)) -> Option<()> {
+        if !self.addressable || u64::from(self.capacity_bytes()) > mapped_bytes {
+            return None;
+        }
+        // initialize checked products and every active descriptor's end.
+        // Both passes flatten node then member, independent of EF8.
+        let count = self.shape.nodes * self.shape.members;
+        for rank in 0..count {
+            write(self.descriptors[2].word(rank), 0xfeed);
+        }
+        if self.base_end == 4 {
+            for rank in 0..count {
+                write(self.descriptors[4].word(rank), 0);
+            }
+        }
+        Some(())
+    }
+
     /// 140df6d80 and 140e4cae7. The channel supplies its own view of
     /// the scheduler allocation. The singleton is common to GR and
     /// compute, independent of the channel ordinal and member.
