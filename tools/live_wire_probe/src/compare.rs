@@ -1,5 +1,5 @@
 //! Compare a single GB202 WDDM adapter with an independent in-memory RM server.
-//! Scope is limited to the fixed-size read-only queries below and their setup.
+//! Fixed-size queries, setup and rejection checks on the temporary client only.
 #[path = "../../host_cpu.rs"]
 mod host_cpu;
 #[path = "../../observe_private.rs"]
@@ -1339,6 +1339,101 @@ struct HeapSample {
     after: [u32; 6],
 }
 
+/// All requested handles already belong to this test's client. These are
+/// ordinary ownership conflicts. Never submit a fresh backing request.
+fn heap_conflict(
+    target: &mut impl Target,
+    client: u32,
+    parent: u32,
+    existing: u32,
+) -> Result<[u8; 184]> {
+    use nv_win_abi::wddm::RmVidHeapControl;
+    if !matches!(existing, DEV | SUB) {
+        return Err("Expected an existing child".into());
+    }
+    let mut input = RmVidHeapControl {
+        h_root: client,
+        h_object_parent: parent,
+        function: 2,
+        h_vaspace: 0,
+        ivc_heap_number: 0,
+        _pad0: 0,
+        status: 0,
+        total: 0x1234,
+        free: 0x5678,
+        data: [0; 144],
+    };
+    for (offset, value) in [
+        (0x2c, existing),
+        (0x34, 0x1400c),
+        (0x38, 0x0080_0000),
+        (0x58, 0x2000),
+        (0x90, 8),
+    ] {
+        input.data[offset - 0x28..offset - 0x24].copy_from_slice(&value.to_le_bytes());
+    }
+    let (reply, _) = request(target, esc_id::RM_VID_HEAP_CONTROL, input, 0)?;
+    if reply.h_root != client || reply.h_object_parent != parent {
+        return Err("Heap reply changed the client or parent".into());
+    }
+    let mut bytes = [0; 184];
+    reply
+        .encode(&mut bytes)
+        .map_err(|_| "Heap reply encoding failed")?;
+    bytes[..8].fill(0);
+    Ok(bytes)
+}
+
+fn compare_heap_admission(left: &mut impl Target, right: &mut impl Target) -> Result<usize> {
+    with_client(left, |live, a| {
+        with_client(right, |shadow, b| {
+            let mut differences = 0;
+            for (label, p, q, existing) in [
+                ("device", DEV, DEV, SUB),
+                ("subdevice", SUB, SUB, DEV),
+                ("root", a, b, DEV),
+                ("zero", 0, 0, SUB),
+            ] {
+                let x = heap_conflict(live, a, p, existing)?;
+                if x[0x14..0x18] == [0; 4] {
+                    return Err(format!("Stock accepted an occupied handle under {label}"));
+                }
+                let y = heap_conflict(shadow, b, q, existing)?;
+                let offsets: Vec<_> = (8..184)
+                    .step_by(4)
+                    .filter(|&i| x[i..i + 4] != y[i..i + 4])
+                    .collect();
+                if !offsets.is_empty() {
+                    differences += 1;
+                    let status =
+                        |data: &[u8]| u32::from_le_bytes(data[0x14..0x18].try_into().unwrap());
+                    println!(
+                        "Conflict {label} live={:#x} shadow={:#x} offsets={:x?}",
+                        status(&x),
+                        status(&y),
+                        offsets
+                    );
+                }
+            }
+            println!("Compared 4 heap conflicts, {differences} differences");
+            Ok(differences)
+        })
+    })
+}
+
+#[test]
+fn heap_conflict_guard_refuses_fresh_handles_before_dispatch() {
+    struct NoSend;
+    impl Target for NoSend {
+        fn send(&mut self, _: &mut [u8]) -> Result<()> {
+            panic!("fresh handle reached dispatch")
+        }
+    }
+    for handle in [0, 0xff00_00ff, 0xff00_00fa] {
+        assert!(heap_conflict(&mut NoSend, 1, DEV, handle).is_err());
+    }
+}
+
 fn heap_sample(target: &mut impl Target, client: u32, object: u32) -> Result<HeapSample> {
     use nv_win_abi::wddm::RmVidHeapControl;
     let before = heap_counters(target, client)?;
@@ -1468,7 +1563,7 @@ fn attached_subdevice_resolves_both_directions() {
 
 pub(super) fn run() -> Result<usize> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Expected --compare-gb202 [--subdevice|--heap-info|--send-nvdx|--read-nvdx|--class-inventory|--send-apertures|--read-apertures|--workload-context|--first-difference|--cpu|--engines|--send-reference|--read-reference|--send-partners|--read-partners|--classes HEX_COPY_MASK]";
+    let usage = "Expected --compare-gb202 [--subdevice|--heap-info|--heap-admission|--send-nvdx|--read-nvdx|--class-inventory|--send-apertures|--read-apertures|--workload-context|--first-difference|--cpu|--engines|--send-reference|--read-reference|--send-partners|--read-partners|--classes HEX_COPY_MASK]";
     let option = args.next().unwrap_or_default();
     let flag = option.to_str().ok_or(usage)?;
     let extra = if flag == "--classes" {
@@ -1482,6 +1577,7 @@ pub(super) fn run() -> Result<usize> {
             flag,
             "" | "--subdevice"
                 | "--heap-info"
+                | "--heap-admission"
                 | "--send-nvdx"
                 | "--read-nvdx"
                 | "--send-apertures"
@@ -1554,6 +1650,9 @@ pub(super) fn run() -> Result<usize> {
     shadow.set_gpu_id(u32::from(bus) << 8);
     if flag == "--subdevice" {
         return compare_subdevice(&mut live, &mut shadow);
+    }
+    if flag == "--heap-admission" {
+        return compare_heap_admission(&mut live, &mut shadow);
     }
     if flag == "--heap-info" {
         return compare_heap(&mut live, &mut shadow);

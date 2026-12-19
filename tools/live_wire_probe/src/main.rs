@@ -1,8 +1,8 @@
-//! Read-only Wave 14 user-mode live wire probe against stock NVIDIA Windows KMD (`nvlddmkm.sys`).
+//! Wave 14 user-mode live wire probe against stock NVIDIA Windows KMD (`nvlddmkm.sys`).
 //!
 //! Invokes `gdi32.dll` (`D3DKMTEnumAdapters2`, `D3DKMTCreateDevice`, `D3DKMTQueryAdapterInfo`,
 //! `D3DKMTEscape`, `D3DKMTDestroyDevice`, `D3DKMTCloseAdapter`) and `\\.\NvAdminDevice`
-//! (`IOCTL 0x08DE0004` adapter enumeration + `IOCTL 0x08DE0008` RM escape) strictly read-only
+//! (`IOCTL 0x08DE0004` adapter enumeration + `IOCTL 0x08DE0008` RM escape) for queries and temporary client checks
 //! to verify `nv-win-abi` wire codecs byte-for-byte against live RTX 5090 silicon (`[O]`).
 
 use core::ffi::c_void;
