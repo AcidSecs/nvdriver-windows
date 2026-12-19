@@ -1182,8 +1182,9 @@ fn context_dma_uses_actual_parent_and_pins_construction_until_free() {
         forward: |_, _, _, _| panic!(),
         link: |_, _| panic!(),
     }));
+    use memory::legacy::context::worker::{Backing, Policy, Request};
     let mut provider = Provider {
-        construct: |p| {
+        prepare: |p| {
             assert_eq!((p.gpu, p.parent), (0x100, 21));
             assert_eq!(p.class, 2);
             let mut expected = [0u8; 32];
@@ -1203,11 +1204,37 @@ fn context_dma_uses_actual_parent_and_pins_construction_until_free() {
             if p.handle >= 0xcaf0_0000 {
                 return Err(NvStatus(0x51));
             }
-            Ok(memory::objects::Owner::new(p.handle as usize, 0, |id| {
-                assert_eq!(id, 41);
-                RELEASE.fetch_add(1, Ordering::Relaxed);
-            }))
+            Ok((
+                memory::objects::Owner::new(p.handle as usize, 0, |id| {
+                    assert_eq!(id, 41);
+                    RELEASE.fetch_add(1, Ordering::Relaxed);
+                }),
+                Backing {
+                    bytes: 1 << 57,
+                    inherited: None,
+                    handle: 31,
+                },
+            ))
         },
+        step: |_, _, state, op| {
+            match op {
+                Request::Select(gpu) => {
+                    assert_eq!(state.state.selector, 81);
+                    *gpu = 0x100;
+                }
+                Request::Device { handle, .. } => *handle = 21,
+                Request::Policy { policy, .. } => *policy = Policy::default(),
+                Request::Ready(gpu) => assert_eq!(gpu, 0x100),
+                Request::Kind(kind) => *kind = 2,
+                Request::Subrange { bytes, descriptor } => {
+                    assert_eq!(bytes, 0x4321_0000_0001);
+                    *descriptor = 103;
+                }
+                _ => panic!(),
+            }
+            NvStatus::OK
+        },
+        publish: |owner, state| assert_eq!((owner.token(), state.state.descriptor), (41, 103)),
         link: |_, memory, context| {
             assert_eq!((memory, context), (31, 41));
             NvStatus(0x51)

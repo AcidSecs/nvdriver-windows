@@ -1,6 +1,7 @@
 //! 1405B4E20. Class 2 has a second lookup after reference creation.
 //! The late flag rejection leaves an initialized state for teardown.
 use super::{word, NvStatus};
+pub mod worker;
 
 /// Constructor arguments and initial scalar values. No driver pointers
 /// are imported into the provider's object representation.

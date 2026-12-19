@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 09:50:33 UTC · 646c stock occupied child rejection and independent GB202 responder
+
+Verified main e8b55dd89fda79d825eba50c23d861eb8c7974e7. Windows gate646 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe 8ae2efe92751cfd8ed81edfa2e568641948de90adf77a6fd23827634a0259549. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 09:50:26 UTC · 646b stock mapping and memory rejection and independent GB202 responder
+
+Verified main e8b55dd89fda79d825eba50c23d861eb8c7974e7. Windows gate646 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size memory admission checks in live-wire-probe 8ae2efe92751cfd8ed81edfa2e568641948de90adf77a6fd23827634a0259549. New private client, Device and Subdevice with automatic FREE. 0A and 22 use occupied Subdevice handle, 3E with no initial map. CPU and GPU map and unmap use only absent children in this new hierarchy with zero addresses. 0B and 1D request only the occupied child. 1D uses a missing memory object and 1E names two missing handles. Require failures and compare stock and shadow payloads, retain statuses and offset differences only. No allocation request for an unused handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 09:50:20 UTC · 646a stock mapping and memory rejection and independent GB202 responder
+
+Verified main e8b55dd89fda79d825eba50c23d861eb8c7974e7. Windows gate646 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size memory admission checks in live-wire-probe 8ae2efe92751cfd8ed81edfa2e568641948de90adf77a6fd23827634a0259549. New private client, Device and Subdevice with automatic FREE. 0A and 22 use occupied Subdevice handle, 3E with no initial map. CPU and GPU map and unmap use only absent children in this new hierarchy with zero addresses. 0B and 1D request only the occupied child. 1D uses a missing memory object and 1E names two missing handles. Require failures and compare stock and shadow payloads, retain statuses and offset differences only. No allocation request for an unused handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 2026-12-19 09:42:44 UTC · 645c stock occupied child rejection and independent GB202 responder
 
 Verified main 4aecf298d85440eada7387e89bf702c008f1ffd9. Windows gate645f all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe 6a71f236707d722951722d6c6aa4cf46712422c9d08b205e5112e7d4db88a5fa. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.

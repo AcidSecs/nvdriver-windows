@@ -10,6 +10,7 @@ use nv_win_abi::{
 };
 
 pub mod context;
+use context::worker::{self, Backing, Progress};
 pub mod virtual_memory;
 
 pub enum Request<'a> {
@@ -147,7 +148,11 @@ pub struct Binding<'a> {
 
 #[derive(Clone, Copy)]
 pub struct Provider {
-    pub construct: fn(Construction<'_>) -> Result<Owner, NvStatus>,
+    /// Retain the inherited object and backing before 1405B42A0.
+    pub prepare: fn(&Construction<'_>) -> Result<(Owner, Backing), NvStatus>,
+    pub step: fn(&Construction<'_>, &Owner, &Progress, worker::Request<'_>) -> NvStatus,
+    /// Publish the completed state before registering the dependency.
+    pub publish: fn(&Owner, &Progress),
     /// 140401C30 takes the source and dependent references in this order.
     pub link: fn(client: u32, memory: u32, context: u32) -> NvStatus,
     pub irql: fn() -> u8,
@@ -208,7 +213,7 @@ impl RmServer {
             let provider = server.registration.context_dma;
             let make = |initial: &context::State, memory: Option<&Owner>| {
                 let source = provider.ok_or(NvStatus::NOT_SUPPORTED)?;
-                (source.construct)(Construction {
+                let construction = Construction {
                     gpu: server.gpu_id(),
                     client,
                     parent,
@@ -217,7 +222,17 @@ impl RmServer {
                     parameters,
                     initial,
                     memory,
-                })
+                };
+                let (owner, backing) = (source.prepare)(&construction)?;
+                let mut progress = Progress::new(*initial);
+                let status = worker::run(&mut progress, backing, |state, op| {
+                    (source.step)(&construction, &owner, state, op)
+                });
+                if status != NvStatus::OK {
+                    return Err(status);
+                }
+                (source.publish)(&owner, &progress);
+                Ok(owner)
             };
             context::initialize(
                 &mut None,
