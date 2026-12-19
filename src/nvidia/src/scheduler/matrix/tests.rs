@@ -542,7 +542,11 @@ impl membership::Registry for Adapter {
         f: impl FnOnce(membership::Members<'_>, &mut dyn FnMut()) -> T,
     ) -> T {
         use membership::{Link, Members};
-        let mut links = [Link::detached(1), Link::detached(0)];
+        let mut links = if self.references.load(core::sync::atomic::Ordering::SeqCst) == 0 {
+            [Link::detached(0), Link::detached(1)]
+        } else {
+            [Link::detached(1), Link::detached(0)]
+        };
         f(
             Members {
                 links: &mut links,
@@ -662,6 +666,149 @@ fn last_context_retires_secondary_before_primary_and_clears_objects_after_deleti
         } else {
             assert!(x.secondary.is_some() && retained.primary.is_some());
             assert_eq!((p.events, p.destroyed, p.count), (12356789, 0, 2));
+        }
+    }
+}
+
+use crate::scheduler::schedule::{Dispatch, Group, GroupOutcome, Observer};
+impl Observer for Adapter {
+    fn diagnostic(&mut self) {
+        self.policy_checks += 1;
+    }
+    fn report(&mut self, _: u32, _: u32, _: Option<u32>) {
+        panic!()
+    }
+    fn request(&mut self, h: u32, c: u32, v: &mut [u8]) -> Dispatch {
+        assert_eq!((h, c), (11, 0xa06c0103));
+        self.events = self.events * 10000 + u64::from_le_bytes(v.try_into().unwrap());
+        Dispatch::Returned(NvStatus::NOT_SUPPORTED)
+    }
+}
+impl admission::Admission for Adapter {
+    type Device = u8;
+    type Manager = u8;
+    type Object = u8;
+    fn adapter(&mut self) -> u8 {
+        2
+    }
+    fn policy(&self, _: u8) -> admission::Policy {
+        admission::Policy {
+            entry: 1,
+            mask: 1,
+            ..Default::default()
+        }
+    }
+    fn role(&mut self, _: u8, _: u32) -> u32 {
+        0x18
+    }
+    fn manager(&mut self, _: u8) -> Option<u8> {
+        Some(3)
+    }
+    fn eligible(&mut self, m: u8, index: u32, flags: u32) -> bool {
+        assert_eq!((m, index, flags), (3, u32::MAX, 0));
+        true
+    }
+    fn register(&mut self, m: u8) -> bool {
+        assert_eq!(m, 3);
+        !self.change_permission
+    }
+    fn with_group<R>(&mut self, f: impl FnOnce(Group, &mut dyn Observer) -> R) -> Option<R> {
+        Some(f(
+            Group {
+                handle: 11,
+                index: 0,
+            },
+            self,
+        ))
+    }
+    fn first_object(&mut self, allocation: Allocation) -> Option<u8> {
+        assert_eq!(
+            (allocation.bytes, allocation.flags, allocation.tag),
+            (16, 0x200, 0x4942764e)
+        );
+        self.failure.is_none().then_some(6)
+    }
+    fn last_object(&mut self, first: &u8) -> Option<u8> {
+        assert_eq!(*first, 6);
+        self.queries += 1;
+        None
+    }
+    fn missing_primary(&mut self, _: u8, _: u64, _: u32, _: u32, _: u32, _: u32) {
+        panic!()
+    }
+    fn initialize_process(&mut self) -> bool {
+        panic!()
+    }
+    fn initialize_owner(&mut self) -> bool {
+        panic!()
+    }
+}
+
+#[test]
+fn linked_context_and_first_object_survive_late_registration_failure() {
+    use core::sync::atomic::Ordering;
+    for kind in [0, 1] {
+        for fail in [true, false] {
+            let s = Slot { node: 0, member: 0 };
+            let mut rows = [const { [const { None }; MEMBERS] }; 2];
+            rows[0][0] = Some(Owner(s));
+            let m = Matrix::new(&mut rows);
+            let mut p = Adapter {
+                selector_flags: Some(1),
+                failure: fail.then_some(s),
+                change_permission: kind == 0,
+                ..Default::default()
+            };
+            p.flags[0].flags = 1;
+            p.selector.flags_2d0 = 3;
+            p.selector.kind = kind;
+            let mut x = retirement::Context {
+                primary: primary::Primary { current: None },
+                secondary: None,
+                first: None,
+                last: None,
+            };
+            let empty = [const { None }; MEMBERS];
+            let out = x.admit(
+                &m,
+                &mut p,
+                &[],
+                primary::Tables {
+                    first: &empty,
+                    second: &empty,
+                    version: 0,
+                    alternate: false,
+                },
+                admission::Input {
+                    flags_18: 1,
+                    ..Default::default()
+                },
+            );
+            assert!(x.primary.current.is_some());
+            assert_eq!(p.references.load(Ordering::SeqCst), 1);
+            assert!(x.last.is_none());
+            if fail {
+                assert_eq!(out.result, Err(admission::Error::Allocation));
+                assert!(x.first.is_none());
+                assert_eq!(p.last_fault, 0xb60000);
+            } else if kind == 0 {
+                assert_eq!(out.result, Err(admission::Error::Registration));
+                assert_eq!(x.first, Some(6));
+                assert_eq!(p.events, 40_000_125);
+                let rejected = Some(GroupOutcome::Requested(Dispatch::Returned(
+                    NvStatus::NOT_SUPPORTED,
+                )));
+                assert_eq!(
+                    (out.effects.initial, out.effects.policy),
+                    (rejected, rejected)
+                );
+            } else {
+                assert_eq!(out.result, Ok(()));
+                assert_eq!((p.queries, p.events), (1, 0));
+            }
+            let retained = x.retire(&m, &mut p).unwrap();
+            assert!(retained.primary.is_some());
+            assert_eq!(p.references.load(Ordering::SeqCst), 0);
         }
     }
 }

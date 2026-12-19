@@ -37,6 +37,34 @@ pub trait Observer {
     fn request(&mut self, target: u32, command: u32, params: &mut [u8]) -> Dispatch;
 }
 
+/// Group control at 14197F760. Keep a missing group distinct from a
+/// request that reached RM, even when the caller ignores both results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupOutcome {
+    NegativeIndex,
+    Missing,
+    Requested(Dispatch),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub handle: u32,
+    pub index: i32,
+}
+
+impl Group {
+    pub fn issue(self, value: u64, p: &mut dyn Observer) -> GroupOutcome {
+        if self.index < 0 {
+            GroupOutcome::NegativeIndex
+        } else if self.handle == 0 {
+            p.diagnostic();
+            GroupOutcome::Missing
+        } else {
+            GroupOutcome::Requested(p.request(self.handle, 0xa06c0103, &mut value.to_le_bytes()))
+        }
+    }
+}
+
 impl Schedule {
     /// At 141982310 preserve both results even though the outer
     /// constructor ignores diagnostic control failures. The provider

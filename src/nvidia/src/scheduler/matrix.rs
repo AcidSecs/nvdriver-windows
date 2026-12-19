@@ -4,6 +4,7 @@
 //! owning handles to pinned children and survives a retained shutdown.
 use crate::rmapi::runlist::{Policy, Setup, SetupOutcome};
 
+pub mod admission;
 pub mod context;
 pub mod membership;
 pub mod primary;

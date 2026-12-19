@@ -32,7 +32,7 @@ pub struct Members<'a> {
     pub node: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Index,
     Inconsistent,

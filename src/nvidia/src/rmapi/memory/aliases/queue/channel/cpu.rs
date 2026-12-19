@@ -3,7 +3,9 @@
 use super::{put, transition, userd, Call, Channel, Error, NvStatus, Services};
 use crate::rmapi::memory::mapping;
 
-use crate::scheduler::schedule::{Context, Dispatch, Observer, Outcome, Schedule};
+use crate::scheduler::schedule::{
+    Context, Dispatch, Group, GroupOutcome, Observer, Outcome, Schedule,
+};
 
 struct Private<'a, P> {
     channel: &'a Channel,
@@ -184,13 +186,49 @@ impl Channel {
         self.cpu = Phase::Bound;
         // 14197F760. A failed policy request produces a diagnostic
         // but does not undo the CPU view or fail the enclosing stage.
-        let parent = self.auxiliary.parent;
-        if group_index >= 0
-            && (parent == 0 || !self.control(p, parent, 0xa06c0103, &mut 4000u64.to_le_bytes()))
-        {
+        let result = Group {
+            handle: self.auxiliary.parent,
+            index: group_index,
+        }
+        .issue(
+            4000,
+            &mut Private {
+                channel: self,
+                provider: p,
+            },
+        );
+        if matches!(result,GroupOutcome::Requested(reply) if !reply.accepted()) {
             p.channel(self, Call::Diagnostic);
         }
         Ok(())
+    }
+
+    /// A context can target the group again after its primary has been
+    /// published. Keep the selected channel pinned during the control.
+    pub fn with_group<R>(
+        &self,
+        p: &mut impl Services,
+        index: i32,
+        operation: impl FnOnce(Group, &mut dyn Observer) -> R,
+    ) -> Option<R> {
+        if !self.initialized
+            || !self.cpu_bound()
+            || self.queue.requested_handle() != Some(self.handle)
+            || !self.auxiliary.group.matches_index(index)
+        {
+            return None;
+        }
+        let group = Group {
+            handle: self.auxiliary.parent,
+            index,
+        };
+        Some(operation(
+            group,
+            &mut Private {
+                channel: self,
+                provider: p,
+            },
+        ))
     }
 
     /// Reevaluate availability after worker quiescence, before the
