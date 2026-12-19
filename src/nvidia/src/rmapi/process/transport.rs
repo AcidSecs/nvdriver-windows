@@ -22,7 +22,7 @@ pub trait Transport: Sized {
     fn send(&mut self, message: Message<'_>) -> NvStatus;
 }
 
-pub(super) fn blocked(p: &impl Transport) -> bool {
+pub(in crate::rmapi) fn blocked(p: &impl Transport) -> bool {
     matches!(p.adapter_state(), (2 | 3, 1 | 3) | (1 | 2, 2))
 }
 

@@ -5,6 +5,7 @@ use crate::mmu::activation::Handles;
 use nv_win_abi::NvStatus;
 
 pub mod local;
+pub mod mapping;
 pub mod objects;
 
 pub type Packet = [u8; 184];
@@ -190,6 +191,10 @@ impl Backing {
     /// 140E35910, one member. The caller must withdraw the aliases and
     /// quiesce DMA first. The separate pad DMA handle has its own release.
     pub fn release(self, p: &mut impl Transport) -> Option<NvStatus> {
+        self.release_inner(p)
+    }
+
+    fn release_inner(&self, p: &mut impl Transport) -> Option<NvStatus> {
         release(p, core::iter::once(self.owner), self.tag, self.handle, 3)
     }
 }
