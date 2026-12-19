@@ -45,6 +45,18 @@ pub(super) fn gpu_packet(
     b
 }
 
+/// 141962CC0 and 1419630B0, with a single client.
+pub(super) fn unmap_packet(owner: Handles, dma: u32, handle: u32, gpu: u64) -> [u8; 48] {
+    let mut b = [0; 48];
+    put(&mut b, 0, owner.client);
+    put(&mut b, 4, owner.device);
+    put(&mut b, 8, dma);
+    put(&mut b, 12, handle);
+    b[24..32].copy_from_slice(&gpu.to_le_bytes());
+    put(&mut b, 40, NvStatus::NOT_SUPPORTED.0);
+    b
+}
+
 impl Backing {
     /// 1419621E0. Offset zero. A rejected request also clears the seed.
     pub fn map_gpu(

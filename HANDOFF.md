@@ -4,6 +4,42 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 10:12:10 UTC · 649f stock occupied child rejection and independent GB202 responder
+
+Verified main fd57b55cbeb853132be490462aa977efbc09b0d0. Windows gate649 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe a2fb96a5ea9af56ea580b002d94d7a7dec3ea7e4eebc3a2148bca8417f38e073. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 10:11:58 UTC · 649e stock mapping and memory rejection and independent GB202 responder
+
+Verified main fd57b55cbeb853132be490462aa977efbc09b0d0. Windows gate649 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size memory admission checks in live-wire-probe a2fb96a5ea9af56ea580b002d94d7a7dec3ea7e4eebc3a2148bca8417f38e073. New private client, Device and Subdevice with automatic FREE. 0A and 22 use occupied Subdevice handle, 3E with no initial map. CPU and GPU map and unmap use only absent children in this new hierarchy with zero addresses. 0B and 1D request only the occupied child. 1D uses a missing memory object and 1E names two missing handles. Require failures and compare stock and shadow payloads, retain statuses and offset differences only. No allocation request for an unused handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 10:11:34 UTC · 649d stock private queue mapping cache
+
+Verified main fd57b55cbeb853132be490462aa977efbc09b0d0. Windows gate649 6/6, 265 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only owner verification on the previously identified single-member queue. Confirm adapter, scheduler, topology, process, channel, translation and first duplicated handle. Sample cached VA equality and presence, the eight member aliases, published H.180,188,190,1A0,1A8,1B0..1E8, policy predicates, secondary handle presence and four adapter handle equality predicates twice. Feed only normalized equality labels, predicates and no raw address or handle into paired offline 1924BD0 and Rust cached-path publication. Retain aggregate results. No settings changes, graphics workload, register writes, driver load or new GPU submissions. Stop on health failure.
+
+---
+
+## 2026-12-19 10:10:59 UTC · 649c stock private queue mapping cache
+
+Verified main fd57b55cbeb853132be490462aa977efbc09b0d0. Windows gate649 6/6, 265 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only owner verification on the previously identified single-member queue. Confirm adapter, scheduler, topology, process, channel, translation and first duplicated handle. Sample cached VA equality and presence, the eight member aliases, published H.180,188,190,1A0,1A8,1B0..1E8, policy predicates, secondary handle presence and four adapter handle equality predicates twice. Feed only normalized equality labels, predicates and no raw address or handle into paired offline 1924BD0 and Rust cached-path publication. Retain aggregate results. No settings changes, graphics workload, register writes, driver load or new GPU submissions. Stop on health failure.
+
+---
+
+## 2026-12-19 10:10:06 UTC · 649b stock private queue mapping cache
+
+Verified main fd57b55cbeb853132be490462aa977efbc09b0d0. Windows gate649 6/6, 265 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only owner verification on the previously identified single-member queue. Confirm adapter, scheduler, topology, process, channel, translation and first duplicated handle. Sample cached VA equality and presence, the eight member aliases, published H.180,188,190,1A0,1A8,1B0..1E8, policy predicates, secondary handle presence and four adapter handle equality predicates twice. Feed only normalized equality labels, predicates and no raw address or handle into paired offline 1924BD0 and Rust cached-path publication. Retain aggregate results. No settings changes, graphics workload, register writes, driver load or new GPU submissions. Stop on health failure.
+
+---
+
+## 2026-12-19 10:09:33 UTC · 649a stock private queue mapping cache
+
+Verified main fd57b55cbeb853132be490462aa977efbc09b0d0. Windows gate649 6/6, 265 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only owner verification on the previously identified single-member queue. Confirm adapter, scheduler, topology, process, channel, translation and first duplicated handle. Sample cached VA equality and presence, the eight member aliases, published H.180,188,190,1A0,1A8,1B0..1E8, policy predicates, secondary handle presence and four adapter handle equality predicates twice. Feed only normalized equality labels, predicates and no raw address or handle into paired offline 1924BD0 and Rust cached-path publication. Retain aggregate results. No settings changes, graphics workload, register writes, driver load or new GPU submissions. Stop on health failure.
+
+---
+
 ## 2026-12-19 10:01:53 UTC · 648c stock occupied child rejection and independent GB202 responder
 
 Verified main 9e184e8b4bc2ed34917761a4bc99a81e51ce9520. Windows gate648 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe a6a140c14c315a4eb75f89f1c6920f132bc0f6d816ef870ec9e2b6ec16964da0. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.

@@ -252,13 +252,7 @@ impl Padding {
             }
             if a.handle != 0 {
                 if self.dma != 0 {
-                    let mut b = [0; 48];
-                    put(&mut b, 0, a.owner.client);
-                    put(&mut b, 4, a.owner.device);
-                    put(&mut b, 8, self.dma);
-                    put(&mut b, 12, a.handle);
-                    b[24..32].copy_from_slice(&self.gpu.to_le_bytes());
-                    put(&mut b, 40, NvStatus::NOT_SUPPORTED.0);
+                    let mut b = super::mapping::unmap_packet(a.owner, self.dma, a.handle, self.gpu);
                     p.gpu_unmap(&mut b);
                     drop_selector(p, a.owner, DMA_TAG, self.dma);
                 }
