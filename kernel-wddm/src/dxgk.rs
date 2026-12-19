@@ -6874,7 +6874,9 @@ unsafe extern "system" fn dxgk_ddi_escape(
             0x0500_002b | 0x0500_0024 if buf.len() >= 0x3c => {
                 u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap())
             }
-            0x0500_0003 | 0x0500_0021 | 0x0500_002a if buf.len() >= 0x40 => {
+            0x0500_0003 | 0x0500_000a | 0x0500_001d | 0x0500_0022 | 0x0500_002a
+                if buf.len() >= 0x40 =>
+            {
                 u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap())
             }
             _ => u32::from_le_bytes(buf[0x00..0x04].try_into().unwrap()),

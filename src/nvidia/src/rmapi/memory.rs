@@ -8,6 +8,7 @@ pub mod local;
 pub mod mapping;
 pub mod objects;
 pub mod padding;
+pub mod public;
 pub mod system;
 
 pub type Packet = [u8; 184];

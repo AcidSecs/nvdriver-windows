@@ -829,3 +829,246 @@ fn heap_references_pin_the_owner_across_client_and_handle_reuse() {
     drop(s);
     assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
 }
+
+// 642a,b, 621.01 RTX 5090. Fresh client and exactly two child objects.
+#[test]
+fn public_memory_selectors_match_stock_without_gsp_or_new_references() {
+    #[derive(Default)]
+    struct Count(u32);
+    impl GspRpcForwarder for Count {
+        fn forward_rpc(&mut self, _: u32, _: &mut [u8]) -> Result<NvStatus, NvStatus> {
+            self.0 += 1;
+            Ok(NvStatus::NOT_SUPPORTED)
+        }
+    }
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 0x1001, 0x80).unwrap();
+    let sub = s.alloc_object(c, d, 0x2001, 0x2080).unwrap();
+    let old = s.next_gpu_va;
+    let mut traced = Count::default();
+    let mut statuses = [0; 6];
+    for (i, (code, n, status)) in [
+        (10, 48, 40),
+        (34, 48, 40),
+        (27, 48, 40),
+        (32, 64, 56),
+        (28, 32, 24),
+        (33, 48, 40),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut b = packet(0x0500_0000 + code, n + 48);
+        let mut set = |at: usize, v: u32| b[48 + at..52 + at].copy_from_slice(&v.to_le_bytes());
+        set(0, c);
+        set(4, d);
+        set(status, 0x56);
+        if i < 2 {
+            set(8, sub);
+            set(12, 0x3e);
+            set(16, 0x4000_2010);
+            set(32, 8191);
+        } else {
+            set(8, 0x3001);
+            if i == 3 || i == 5 {
+                set(12, 0x3002);
+            }
+            if i == 2 || i == 3 {
+                set(24, 4096);
+            }
+            if i == 3 {
+                set(32, 0x100);
+            }
+        }
+        let mut expected = b[48..].to_vec();
+        assert_eq!(
+            dispatch_nvl_escape_with_gsp(&mut s, None, Some(&mut traced), &mut b),
+            Ok(n + 48)
+        );
+        assert_eq!(&b[44..48], &1u32.to_le_bytes());
+        statuses[i] = u32::from_le_bytes(b[48 + status..52 + status].try_into().unwrap());
+        expected[status..status + 4].copy_from_slice(&statuses[i].to_le_bytes());
+        assert_eq!(expected, &b[48..]);
+    }
+    assert_eq!(statuses, [0x19, 0x19, 0x57, 0x57, 0x57, 0x57]);
+    assert_eq!(traced.0, 0);
+    assert_eq!(s.next_gpu_va, old);
+    assert_eq!(s.objects.iter().filter(|x| x.in_use).count(), 2);
+}
+
+#[test]
+fn mapping_admission_and_address_copyback_preserve_other_fields() {
+    use memory::public::Request;
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 21, 0x80).unwrap();
+    let h = s.alloc_object(c, d, 22, 0x2080).unwrap();
+    s.set_memory_service(Some(|gpu, op| {
+        assert_eq!(gpu, 0x100);
+        match op {
+            Request::Cpu {
+                request, address, ..
+            } => {
+                *address = 345;
+                if request.length != 0 {
+                    return NvStatus::OK;
+                }
+            }
+            Request::Gpu {
+                request, address, ..
+            } => {
+                assert_eq!(*address, request.dma_offset);
+                *address = 678;
+            }
+            Request::UnmapGpu {
+                selector,
+                device,
+                length,
+                flags,
+                address,
+                ..
+            } => {
+                assert_eq!(
+                    (selector, device, length, flags, address),
+                    (22, 21, 0, 123, 234)
+                );
+            }
+            _ => panic!(),
+        }
+        NvStatus(0x51)
+    }));
+    for (code, client, handle, bytes, status, out) in [
+        (27, 0x1111, h, 0, 0x33u32, None),
+        (28, 0x1111, h, 0, 0x33, None),
+        (27, c, 77, 0, 0x57, None),
+        (27, c, h, 0, 0x51, None),
+        (27, c, h, 1, 0, Some((32, 345u64))),
+        (32, 0x1111, h, 0, 0x2e, None),
+        (32, c, 77, 1, 0x57, None),
+        (32, c, h, 1, 0x51, Some((48, 678))),
+        (33, c, h, 0, 0x51, None),
+    ] {
+        let (n, off) = match code {
+            27 | 33 => (48, 40),
+            28 => (32, 24),
+            _ => (64, 56),
+        };
+        let mut b = packet(0x0500_0000 + code, 48 + n);
+        let p = &mut b[48..];
+        p.fill(0xa5);
+        for (i, x) in [client, d, handle].into_iter().enumerate() {
+            p[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+        if code == 33 {
+            p[16..20].copy_from_slice(&123u32.to_le_bytes());
+            p[24..32].copy_from_slice(&234u64.to_le_bytes());
+            p[32..40].fill(0);
+        } else if code != 28 {
+            p[24..32].copy_from_slice(&u64::from(bytes as u32).to_le_bytes());
+            if code == 32 {
+                p[12..16].copy_from_slice(&d.to_le_bytes());
+            }
+        }
+        let mut expected = p.to_vec();
+        expected[off..off + 4].copy_from_slice(&status.to_le_bytes());
+        if let Some((at, addr)) = out {
+            expected[at..at + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(48 + n));
+        assert_eq!(&b[48..], expected, "selector {code:x}");
+    }
+    s.detach_gpu();
+    assert!(s.registration.memory_service.is_none());
+}
+
+#[test]
+fn initial_map_failure_releases_the_constructed_owner_once() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 21, 0x80).unwrap();
+    s.set_heap_constructor(Some(|a| {
+        assert_eq!((a.class, a.handle), (0x3e, 72));
+        Ok(memory::objects::Owner::new(321, 4096, |token| {
+            assert_eq!(token, 321);
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }))
+    }));
+    s.set_memory_service(Some(|_, op| {
+        let memory::public::Request::Initial {
+            handle,
+            bytes,
+            address,
+            owner,
+            ..
+        } = op
+        else {
+            panic!()
+        };
+        assert_eq!((handle, bytes, *address, owner.token()), (72, 4096, 0, 321));
+        *address = 0x1234;
+        NvStatus(0x51)
+    }));
+    let mut b = packet(esc_id::RM_ALLOC_MEMORY, 96);
+    for (off, v) in [
+        (0, c),
+        (4, d),
+        (8, 72),
+        (12, 0x3e),
+        (16, 0x2010),
+        (32, 4095),
+    ] {
+        b[48 + off..52 + off].copy_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(96));
+    assert_eq!(&b[72..80], &0x1234u64.to_le_bytes());
+    assert_eq!(&b[88..92], &0x51u32.to_le_bytes());
+    assert!(!s.has_object(c, 72));
+    assert_eq!(s.vram_used, 0);
+    drop(s);
+    assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn idle_conversion_cleans_up_the_failed_array_in_forward_order() {
+    use memory::public::{idle, Idle};
+    use nv_win_abi::wddm::RmIdleChannels;
+    let mut p = RmIdleChannels::decode(&[0; 56]).unwrap();
+    p.count = 1 << 30;
+    idle(&mut p, |_| panic!());
+    assert_eq!(p.status, 0x1f);
+    p.count = 17;
+    p.clients = 1;
+    p.devices = 2;
+    p.channels = 3;
+    let mut trace = std::vec::Vec::new();
+    idle(&mut p, |op| {
+        let Idle::Array {
+            release,
+            source,
+            bytes,
+            temporary,
+        } = op
+        else {
+            panic!()
+        };
+        assert_eq!(bytes, 68);
+        trace.push((release, source, *temporary));
+        if release {
+            return NvStatus(0x56);
+        }
+        *temporary = source + 10;
+        if source == 2 {
+            NvStatus(0x57)
+        } else {
+            NvStatus::OK
+        }
+    });
+    assert_eq!(
+        trace,
+        [(false, 1, 0), (false, 2, 0), (true, 1, 11), (true, 2, 12)]
+    );
+    assert_eq!(p.status, 0x57);
+}

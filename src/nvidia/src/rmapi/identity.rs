@@ -30,6 +30,7 @@ pub(super) struct Registration {
     pub groups: DeviceGroups,
     pub properties: GpuProperties,
     pub virtualization: Option<super::virtualization::Device>,
+    pub memory_service: Option<super::memory::public::Service>,
     pub heap_constructor: Option<super::memory::objects::Constructor>,
     pub heap_query: Option<super::framebuffer::Query>,
     status: Option<NvStatus>,
@@ -43,6 +44,7 @@ impl Registration {
         groups: DeviceGroups::EMPTY,
         properties: GpuProperties::single_board(VACANT),
         virtualization: None,
+        memory_service: None,
         heap_constructor: None,
         heap_query: None,
         status: None,
@@ -68,6 +70,7 @@ impl Registration {
             status: Some(NvStatus::OK),
             groups: DeviceGroups::SINGLE,
             virtualization: None,
+            memory_service: None,
             heap_constructor: None,
             heap_query: None,
             properties: GpuProperties::single_board(id),
@@ -80,6 +83,7 @@ impl Registration {
     pub fn attach(&mut self, instance: u32) {
         if self.id != VACANT && instance < NO_DEVICE {
             if self.groups.instance() != instance {
+                self.memory_service = None;
                 self.heap_constructor = None;
                 self.heap_query = None;
             }
@@ -90,6 +94,7 @@ impl Registration {
     pub fn detach(&mut self) {
         self.groups.publish(NO_DEVICE);
         self.virtualization = None;
+        self.memory_service = None;
         self.heap_constructor = None;
         self.heap_query = None;
         self.uuid = [0; UUID_BYTES];
@@ -99,6 +104,7 @@ impl Registration {
         if self.id != VACANT {
             self.status = Some(status);
             if status != NvStatus::OK {
+                self.memory_service = None;
                 self.heap_constructor = None;
                 self.heap_query = None;
             }

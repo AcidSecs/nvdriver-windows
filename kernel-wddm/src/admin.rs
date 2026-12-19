@@ -552,7 +552,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             0x0500_002b | 0x0500_0024 if buf.len() >= 0x48 => {
                 u32::from_le_bytes(buf[0x44..0x48].try_into().unwrap())
             }
-            0x0500_0003 | 0x0500_0021 | 0x0500_002a if buf.len() >= 0x4c => {
+            0x0500_0003 | 0x0500_000a | 0x0500_001d | 0x0500_0022 | 0x0500_002a
+                if buf.len() >= 0x4c =>
+            {
                 u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap())
             }
             _ => u32::from_le_bytes(buf[0x0c..0x10].try_into().unwrap()),
@@ -587,11 +589,11 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         }
     };
 
-    // For pointer-based root client allocation (`0x05000003` / `0x05000021`), write the allocated
+    // For pointer-based root client allocation (`0x05000003`), write the allocated
     // `h_client` into `*pAllocParms` back at PASSIVE_LEVEL so `nvml.dll` / `nvcuda64.dll` receive it.
     if res.is_ok()
         && ioctl == IOCTL_NV_ADMIN_ESCAPE
-        && (esc_id == esc_id::RM_ALLOC_NVOS21 || esc_id == esc_id::RM_ALLOC_WITH_RIGHTS)
+        && esc_id == esc_id::RM_ALLOC_NVOS21
         && buf.len() >= 0x5c
     {
         let class_id = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap());
