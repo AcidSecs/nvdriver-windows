@@ -187,3 +187,15 @@ impl Channel {
         })
     }
 }
+
+impl crate::scheduler::staging::auxiliary::Channel for Controller<'_> {
+    fn flags(&self) -> u32 {
+        self.channel.flags()
+    }
+    fn descriptor_bit(&self, bit: u8) -> bool {
+        self.channel.queue.descriptor_flags & (1u32 << bit) != 0
+    }
+    fn raw_limit(&self) -> u32 {
+        self.channel.queue.geometry.map_or(0, |g| g.limit)
+    }
+}

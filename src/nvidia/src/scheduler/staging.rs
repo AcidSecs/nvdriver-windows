@@ -1,6 +1,7 @@
 //! GP range staging. The GPU writes the destination entries. The CPU
 //! publishes descriptors for the copy and accounts for the reserved
 //! region without synthesizing any of the copied entries.
+pub mod auxiliary;
 mod nested;
 pub use nested::Inline;
 
@@ -47,6 +48,9 @@ pub struct Request<'a> {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Failure {
+    Admission,
+    ChangedLimit { requested: u32, current: u32 },
+    Range { index: u32, count: u32, total: u32 },
     Capacity { available: u32, required: u32 },
     Incomplete,
     EmptySegment,
