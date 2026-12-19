@@ -179,14 +179,12 @@ impl Padding {
         if transport::blocked(p) {
             return Err(Error::System(None));
         }
-        let mut b = [0; 48];
-        put(&mut b, 0, owner.client);
-        put(&mut b, 4, owner.device);
-        put(&mut b, 8, temp.handle);
-        put(&mut b, 12, 0x3e);
-        put(&mut b, 16, 0x2000 | (u32::from(option ^ 1) << 4));
-        put(&mut b, 32, BYTES as u32 - 1);
-        put(&mut b, 40, NvStatus::NOT_SUPPORTED.0);
+        let mut b = super::system::packet(
+            owner,
+            temp.handle,
+            0x2000 | (u32::from(option ^ 1) << 4),
+            BYTES as u64 - 1,
+        );
         let status = p.system_memory(&mut b);
         if status != NvStatus::OK {
             return Err(Error::System(Some(status)));

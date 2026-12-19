@@ -39,7 +39,7 @@ impl Directory {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Source {
     pub channel: Handles,
     pub dma: u32,
@@ -314,9 +314,10 @@ impl Buffer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Allocation, Cache, Request, Sources};
+    use super::super::{queue, Allocation, Cache, Request, Sources};
     use super::*;
     use crate::rmapi::memory::{word, Policy};
+    use crate::scheduler::geometry::Ordinary;
 
     #[derive(Default)]
     struct Lab {
@@ -325,6 +326,10 @@ mod tests {
         unmap: u64,
         free: u32,
         fallback: bool,
+        calls: u32,
+        missing: u32,
+        releases: u32,
+        diag_bits: u32,
     }
 
     impl Services for Lab {
@@ -341,11 +346,12 @@ mod tests {
         }
         fn buffer(&mut self, b: &Buffer, used: u32, op: Call<'_>) -> NvStatus {
             match op {
-                Call::Resolve | Call::Diagnostic => (),
+                Call::Resolve | Call::Membership(_) => (),
+                Call::Diagnostic => self.diag_bits = used,
                 Call::Duplicate(p) => {
                     assert_eq!(
                         (word(p, 0), word(p, 4), word(p, 12), word(p, 16)),
-                        (11, 21, 31, 41)
+                        (11, 21, 31, if self.calls == 0 { 41 } else { 0xff00_000d })
                     );
                     assert_ne!(used & (1 << (word(p, 8) - FIRST)), 0);
                 }
@@ -373,7 +379,6 @@ mod tests {
                     assert_eq!(b.views.members, [u64::MAX; 8]);
                     return NvStatus(0x51);
                 }
-                _ => panic!(),
             }
             NvStatus::OK
         }
@@ -467,5 +472,102 @@ mod tests {
                 (0x400000, FIRST + 31, 0, 0x7fff_ffff)
             );
         }
+    }
+
+    impl queue::Storage for Lab {
+        fn system(&mut self, owner: &queue::Queue, b: &mut [u8; 48]) -> NvStatus {
+            let size = if self.calls == 0 { 0x2b000 } else { 0x1b000 };
+            assert_eq!(owner.rows, 4);
+            assert_eq!((word(b, 0), word(b, 4), word(b, 8)), (31, 32, 0xff00_000d));
+            assert_eq!(
+                (word(b, 12), word(b, 16), word(b, 32)),
+                (0x3e, 0x2010, size - 1)
+            );
+            self.calls += 1;
+            if self.calls > self.missing {
+                b[24..32].copy_from_slice(&0x800000u64.to_le_bytes());
+            }
+            NvStatus::OK
+        }
+        fn release(&mut self, owner: &queue::Queue, b: &mut [u8; 16]) -> NvStatus {
+            assert_eq!(
+                (word(b, 0), word(b, 4), word(b, 8)),
+                (31, 32, owner.handle())
+            );
+            assert_eq!(owner.buffer.gpu, 0);
+            self.releases += 1;
+            NvStatus(0x51)
+        }
+    }
+    fn request(s: Source, active: bool) -> queue::Request {
+        queue::Request {
+            channel: s.channel,
+            dma: s.dma,
+            class: 0xca6f,
+            sizing: Ordinary {
+                active,
+                role: 0x1d,
+                descriptor_flags: 0x1020e,
+                preferred_flags: 0x1020e,
+                channel_flags: 0x1826,
+                slots: 96,
+                requested: 0,
+                buffer: 0x6000,
+                held: 0x4000,
+                cap45: true,
+                extra_reserve: false,
+            },
+        }
+    }
+    #[test]
+    fn private_queue_owns_backing_even_when_cpu_address_is_missing() {
+        for missing in [0, 1] {
+            let (a, mut d, s) = setup(7);
+            let mut p = Lab {
+                missing,
+                ..Lab::default()
+            };
+            let (mut o, status) = request(s, true).prepare(&mut p, &a, Route::Private(&mut d));
+            assert_eq!(p.calls, 1);
+            assert_eq!(o.handle(), 0xff00_000d);
+            if missing == 0 {
+                status.unwrap();
+                assert_eq!((o.buffer.ring_cpu, o.buffer.ring_gpu), (0x800000, 0x400000));
+                assert_eq!((o.buffer.cpu, o.buffer.gpu), (0x820000, 0x420000));
+                assert_eq!(d.occupied(), 15);
+            } else {
+                assert_eq!(status, Err(queue::Error::MissingCpu));
+                assert_eq!(o.geometry, None);
+            }
+            o.retire(&mut p, Some(&mut d));
+            o.retire(&mut p, Some(&mut d));
+            assert_eq!(
+                (o.handle(), p.releases, d.occupied(), p.diag_bits),
+                (0, 1, 7, 7)
+            );
+            assert_eq!(p.unmap, if missing == 0 { 0x400000 } else { 0 });
+        }
+    }
+    #[test]
+    fn direct_queue_retries_before_mapping_then_partitions_the_smaller_ring() {
+        let (a, _, s) = setup(0);
+        let mut p = Lab {
+            missing: 1,
+            ..Lab::default()
+        };
+        let (mut o, status) = request(s, false).prepare(
+            &mut p,
+            &a,
+            Route::Direct {
+                views: &Channel::default(),
+                device_present: true,
+            },
+        );
+        status.unwrap();
+        assert_eq!(p.calls, 2);
+        assert_eq!(o.geometry.unwrap().entries, 8192);
+        assert_eq!((o.buffer.cpu, o.buffer.gpu), (0x810000, 0x410000));
+        o.retire(&mut p, None);
+        assert_eq!((p.unmap, p.releases), (0, 1));
     }
 }

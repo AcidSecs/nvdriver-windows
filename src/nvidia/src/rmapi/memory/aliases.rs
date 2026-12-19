@@ -5,6 +5,7 @@ use super::{mapping, padding, put, word, Failure, Handles, NvStatus, Policy};
 use crate::rmapi::process::transport::{duplicate_packet, free_packet, transition};
 
 pub mod buffer;
+pub mod queue;
 
 #[cfg(test)]
 mod tests;

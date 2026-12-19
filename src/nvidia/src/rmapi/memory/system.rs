@@ -2,6 +2,20 @@
 //! returning the allocation. The adapter's CPU alias is a separate call.
 use super::{put, word, Allocation, NvStatus};
 
+/// 14195EB90. The requested limit is inclusive. No caller CPU pointer
+/// enters the packet and the trailing four bytes are zero.
+pub(super) fn packet(owner: super::Handles, handle: u32, flags: u32, limit: u64) -> [u8; 48] {
+    let mut b = [0; 48];
+    put(&mut b, 0, owner.client);
+    put(&mut b, 4, owner.device);
+    put(&mut b, 8, handle);
+    put(&mut b, 12, 0x3e);
+    put(&mut b, 16, flags);
+    b[32..40].copy_from_slice(&limit.to_le_bytes());
+    put(&mut b, 40, NvStatus::NOT_SUPPORTED.0);
+    b
+}
+
 pub enum Request<'a> {
     Allocate(Allocation<'a>),
     /// Offset and flags are both zero at context slot +18.
