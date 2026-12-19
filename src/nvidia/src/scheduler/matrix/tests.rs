@@ -27,6 +27,9 @@ struct Adapter {
     policy_checks: usize,
     applied: Option<(Slot, u32)>,
     queries: u64,
+    releases: u32,
+    events: u64,
+    references: core::sync::atomic::AtomicU32,
 }
 
 fn index(slot: Slot) -> usize {
@@ -527,4 +530,138 @@ fn inconsistent_neighbors_leave_both_links_and_count_intact() {
     assert_eq!(list.remove(&mut || panic!()), Err(Error::Inconsistent));
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(links, original);
+}
+
+impl membership::Registry for Adapter {
+    fn channel_node(&self, h: &Owner) -> u16 {
+        h.0.node as u16
+    }
+    fn with_members<T>(
+        &mut self,
+        _: &Owner,
+        f: impl FnOnce(membership::Members<'_>, &mut dyn FnMut()) -> T,
+    ) -> T {
+        use membership::{Link, Members};
+        let mut links = [Link::detached(1), Link::detached(0)];
+        f(
+            Members {
+                links: &mut links,
+                head: 0,
+                node: 1,
+                count: &self.references,
+            },
+            &mut || panic!(),
+        )
+    }
+}
+impl retirement::Retirement for Adapter {
+    type Endpoint = u8;
+    type Object = u8;
+    fn embedded(&mut self) {
+        self.events = 1;
+    }
+    fn descriptors(&mut self) {
+        self.events = self.events * 10 + 2;
+    }
+    fn device(&mut self) -> u8 {
+        2
+    }
+    fn service(&mut self, device: u8) -> u8 {
+        assert_eq!(device, 2);
+        3
+    }
+    fn unregister(&mut self, s: u8) {
+        assert_eq!(s, 3);
+        self.events = self.events * 10 + 3;
+    }
+    fn attached(&mut self) -> bool {
+        false
+    }
+    fn owner_service(&mut self) -> u8 {
+        4
+    }
+    fn observer(&mut self, _: u8) -> Option<u8> {
+        None
+    }
+    fn notify(&mut self, _: u8) {
+        panic!()
+    }
+    fn listener(&mut self, _: u8) -> Option<u8> {
+        None
+    }
+    fn disconnect(&mut self, _: u8) {
+        panic!()
+    }
+    fn members_now(&self, h: &Owner) -> u32 {
+        if h.0.node == 0 {
+            self.references.load(core::sync::atomic::Ordering::SeqCst)
+        } else {
+            0
+        }
+    }
+    fn report_secondary(&mut self, _: u32, _: u32, _: &Owner) {
+        panic!()
+    }
+    fn delete(&mut self, obj: u8) {
+        self.events = self.events * 10 + u64::from(obj);
+    }
+    fn clear(&mut self, slot: retirement::Slot) {
+        use retirement::Slot::*;
+        self.events = self.events * 10
+            + match slot {
+                Secondary => {
+                    assert_eq!(self.destroyed, 1);
+                    4
+                }
+                Primary => {
+                    self.releases += 1;
+                    5
+                }
+                First => 7,
+                Last => 9,
+            };
+    }
+}
+
+#[test]
+fn last_context_retires_secondary_before_primary_and_clears_objects_after_deletion() {
+    use crate::mmu::activation::Handles;
+    use core::sync::atomic::Ordering;
+    for count in [1, 2] {
+        let mut p = Adapter {
+            selector_flags: Some(8),
+            ..Default::default()
+        };
+        p.references.store(count, Ordering::SeqCst);
+        let mut rows = [const { [const { None }; MEMBERS] }; 2];
+        let m = Matrix::new(&mut rows);
+        p.selector.flags_234 = 8;
+        let clients = [Handles {
+            client: 111,
+            ..Default::default()
+        }];
+        let primary = m.select(&mut p, &clients, false, false).unwrap();
+        p.selector.node = 1;
+        let secondary = m.select(&mut p, &clients, false, true).unwrap();
+        p.selector.node = 0;
+        let mut x = retirement::Context {
+            primary: primary::Primary {
+                current: Some(primary::Source::Selected(primary)),
+            },
+            secondary: Some(secondary),
+            first: Some(6),
+            last: Some(8),
+        };
+        let retained = x.retire(&m, &mut p).unwrap();
+        assert_eq!(p.references.load(Ordering::SeqCst), count - 1);
+        assert!(x.primary.current.is_none() && x.first.is_none() && x.last.is_none());
+        assert_eq!(p.releases, 1);
+        if count == 1 {
+            assert!(x.secondary.is_none() && retained.primary.is_none());
+            assert_eq!((p.events, p.destroyed, p.count), (123456789, 2, 0));
+        } else {
+            assert!(x.secondary.is_some() && retained.primary.is_some());
+            assert_eq!((p.events, p.destroyed, p.count), (12356789, 0, 2));
+        }
+    }
 }
