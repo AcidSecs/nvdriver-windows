@@ -33,7 +33,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Adjustment<B> {
     pub fn begin(
         p: &[u8; 128],
         client: u32,
-        object: u32,
+        ancestor_handle: u32,
         mut pool: impl FnMut(usize) -> Option<B>,
     ) -> Result<Self, NvStatus> {
         let mut take = |n| {
@@ -68,7 +68,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Adjustment<B> {
             set(d, offset, wide(p, 64));
         }
         put(d, 0x98, client);
-        put(d, 0x9c, object);
+        put(d, 0x9c, ancestor_handle);
         let flags = word(p, 8);
         set(
             d,

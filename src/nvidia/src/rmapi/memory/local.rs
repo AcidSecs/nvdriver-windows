@@ -3,6 +3,7 @@
 //! retains the reservation until attachment or constructor rollback.
 pub mod adjustment;
 pub mod attachment;
+pub mod constructor;
 pub mod descriptor;
 pub mod physical;
 pub mod validation;

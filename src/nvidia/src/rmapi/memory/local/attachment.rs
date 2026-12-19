@@ -73,11 +73,22 @@ pub fn attach<P: Provider>(
     provider: P,
     config: &Config,
     client: u32,
-    object: u32,
+    ancestor_handle: u32,
     p: &mut [u8; 128],
     reservation: Reservation<P::Buffer>,
 ) -> Result<Attached<P>, Error> {
-    let descriptor = match prepare(&provider, config, client, object, p, &reservation) {
+    let result = prepare(&provider, config, client, ancestor_handle, p, &reservation);
+    finish(provider, p, reservation, result)
+}
+
+// The outer constructor relinquishes only its own guard before this step.
+pub(super) fn finish<P: Provider>(
+    provider: P,
+    p: &[u8; 128],
+    reservation: Reservation<P::Buffer>,
+    result: Result<Storage<P::Buffer>, Error>,
+) -> Result<Attached<P>, Error> {
+    let descriptor = match result {
         Ok(b) => b,
         Err(e) => {
             // The work and any unattached descriptor have already unwound.
@@ -109,11 +120,11 @@ pub fn attach<P: Provider>(
 }
 
 #[inline(never)]
-fn prepare<P: Provider>(
+pub(super) fn prepare<P: Provider>(
     provider: &P,
     config: &Config,
     client: u32,
-    object: u32,
+    ancestor_handle: u32,
     p: &mut [u8; 128],
     reservation: &Reservation<P::Buffer>,
 ) -> Result<Storage<P::Buffer>, Error> {
@@ -133,7 +144,7 @@ fn prepare<P: Provider>(
     }
     let pool = |n| provider.pool(n);
     let check = |site| provider.diagnostic(site, Report::Check);
-    let mut work = Adjustment::begin(p, client, object, |n| {
+    let mut work = Adjustment::begin(p, client, ancestor_handle, |n| {
         let b = pool(n).filter(|b| b.as_ref().len() == n);
         if b.is_none() {
             provider.diagnostic(

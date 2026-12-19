@@ -3,6 +3,7 @@ use nv_win_abi::NvStatus;
 use nv_win_core::rmapi::framebuffer::Heap;
 use nv_win_core::rmapi::memory::local::adjustment::{Adjustment, Config};
 use nv_win_core::rmapi::memory::local::attachment::{self, Provider};
+use nv_win_core::rmapi::memory::local::constructor::{Ordinary, Service as Constructor};
 use nv_win_core::rmapi::memory::local::descriptor::{Contiguous, Storage};
 use nv_win_core::rmapi::memory::local::physical::{self, Boundary, LocalHeap, Notification};
 use nv_win_core::rmapi::memory::local::validation::{self, Context, Report};
@@ -351,6 +352,14 @@ struct Local {
     adapter: RefCell<Adapter>,
     reports: RefCell<Vec<(u32, Report)>>,
     unlink_count: Cell<usize>,
+    owned: Cell<bool>,
+    borrowed: (bool, bool),
+    acquire: NvStatus,
+    reading: Option<Result<u64, NvStatus>>,
+    locked: Cell<usize>,
+    unlocked: Cell<usize>,
+    checks: Cell<usize>,
+    fail_record: bool,
 }
 impl Local {
     fn new(pages: u32) -> Self {
@@ -358,12 +367,23 @@ impl Local {
             adapter: RefCell::new(Adapter::new(pages)),
             reports: RefCell::default(),
             unlink_count: Cell::new(0),
+            owned: Cell::new(false),
+            borrowed: (false, false),
+            acquire: NvStatus::OK,
+            reading: None,
+            locked: Cell::new(0),
+            unlocked: Cell::new(0),
+            checks: Cell::new(0),
+            fail_record: false,
         }
     }
 }
 impl Provider for &Local {
     type Buffer = Vec<u8>;
     fn pool(&self, n: usize) -> Option<Self::Buffer> {
+        if self.fail_record && n == 48 {
+            return None;
+        }
         Some(vec![0xaa; n])
     }
     fn diagnostic(&self, site: u32, action: Report) {
@@ -375,8 +395,65 @@ impl Provider for &Local {
         self.unlink_count.set(self.unlink_count.get() + 1);
     }
     fn release(&self, a: &[[u8; 8]], n: u64, special: bool) {
+        assert!(!self.owned.get());
         assert_eq!((a.len(), n, special), (1, 65536, false));
         physical::release(&mut *self.adapter.borrow_mut(), a, n, special).unwrap();
+    }
+}
+
+impl Constructor for &Local {
+    fn place(&self, p: memory::local::Placement, a: &mut [[u8; 8]]) -> Result<NvStatus, Boundary> {
+        assert!(!self.owned.get());
+        physical::place(
+            &mut *self.adapter.borrow_mut(),
+            p,
+            a,
+            &mut physical::Reply::default(),
+        )
+    }
+    fn owns_adapter(&self) -> bool {
+        self.borrowed.0
+    }
+    fn owns_all(&self) -> bool {
+        assert!(!self.borrowed.0);
+        self.borrowed.1
+    }
+    fn acquire(&self, flags: u32) -> NvStatus {
+        assert_eq!(self.borrowed, (false, false));
+        assert_eq!(flags, 0x2000);
+        self.locked.set(self.locked.get() + 1);
+        assert!(!self.owned.replace(self.acquire == NvStatus::OK));
+        self.acquire
+    }
+    fn unlock(&self) -> NvStatus {
+        assert!(self.owned.replace(false));
+        self.unlocked.set(self.unlocked.get() + 1);
+        NvStatus(0x40)
+    }
+    fn capability(&self) -> Option<u32> {
+        assert!(self.owned.get() || self.borrowed.0 || self.borrowed.1);
+        self.checks.set(self.checks.get() + 1);
+        Some(if self.reading.is_some() { 0x100 } else { 0 })
+    }
+    fn filter_enabled(&self) -> bool {
+        true
+    }
+    fn sample(&self) -> Result<u64, NvStatus> {
+        self.reading.unwrap()
+    }
+    fn require_special(&self) -> bool {
+        false
+    }
+    fn unavailable(&self) -> bool {
+        false
+    }
+}
+
+fn ordinary() -> Ordinary {
+    Ordinary {
+        config: adjust_input().1,
+        client_value: 5,
+        ancestor_mode: 0,
     }
 }
 
@@ -397,10 +474,6 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
         level: Some(2),
         ..Execution::default()
     };
-    let mut owner = physical_owner();
-    owner.layout.mmu.as_mut().unwrap().large = [true, true, false];
-    owner.layout.prefer_2m = false;
-    owner.allow_fallback = false;
     for (tag, flags, size) in [(0x4c44444d, 0x14004, 65536), (0xff08000b, 0x1400c, 8192)] {
         let mut packet = [0; 184];
         for (k, x) in [
@@ -417,38 +490,14 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
         }
         let result = memory::allocate(&mut packet, |call| {
             assert_eq!((call.client, call.device, call.class), (11, 21, 0x40));
-            assert_eq!(
-                validation::admit(&mut context, 0, call.parameters),
-                NvStatus::OK
-            );
-            assert_eq!(&call.parameters[8..12], &(flags | 0x8000).to_le_bytes());
-            let r = owner
-                .reserve_local(
-                    call.parameters,
-                    |n| {
-                        assert_eq!(n, 48);
-                        Some(vec![0xaa; n])
-                    },
-                    &mut *local.adapter.borrow_mut(),
-                )
-                .unwrap();
-            assert!(r.contiguous());
-            assert_eq!(r.extent(), 65536);
-            let config = Config {
-                layout: owner.layout,
-                kinds: Kinds::default(),
-                preserve_kind: true,
-                global_alignment: 4096,
-            };
-            let memory = attachment::attach(
-                &local,
-                &config,
-                owner.client_value,
-                *call.handle,
-                call.parameters,
-                r,
-            )
+            // In this fixture the Device is the matched ancestor.
+            let memory = Ordinary {
+                client_value: call.client,
+                ..ordinary()
+            }
+            .construct(&local, &mut context, call.device, call.parameters)
             .unwrap();
+            assert_eq!(&call.parameters[8..12], &(flags | 0x8000).to_le_bytes());
             assert_eq!(&call.parameters[72..80], &4096u64.to_le_bytes());
             assert_eq!(&memory.scalars()[16..20], &tag.to_le_bytes());
             assert_eq!(
@@ -490,6 +539,10 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
         );
     }
     assert_eq!(local.unlink_count.get(), 2);
+    assert_eq!(
+        (local.locked.get(), local.unlocked.get(), local.checks.get()),
+        (2, 2, 2)
+    );
     assert!(local.reports.borrow().is_empty());
     let adapter = local.adapter.borrow();
     assert_eq!(adapter.heap.counters(), &original);
@@ -1044,5 +1097,88 @@ fn single_reference_faults_preserve_first_error_and_physical_release_order() {
             expected.push(Free(400));
         }
         assert_eq!(hooks.events.into_inner(), expected);
+    }
+}
+
+#[test]
+fn constructor_guard_ownership_and_capability_precede_work() {
+    for borrowed in [(false, false), (true, false), (false, true)] {
+        for (reading, secondary, expected) in [
+            (Ok(0xff7f), 8, 0),
+            (Err(NvStatus(0x51)), 8, 0),
+            (Ok(0x80), 0x208, 0x1a),
+            (Ok(0x7f), 0x208, 0x56),
+        ] {
+            let mut local = Local::new(1);
+            local.borrowed = borrowed;
+            local.reading = Some(reading);
+            let (mut p, _) = adjust_input();
+            put(&mut p, 0, 5);
+            put(&mut p, 24, 0x800000);
+            put(&mut p, 28, secondary);
+            let mut caller = Execution {
+                level: Some(2),
+                ..Default::default()
+            };
+            let result = ordinary().construct(&local, &mut caller, 11, &mut p);
+            let paired = usize::from(borrowed == (false, false));
+            assert_eq!((local.locked.get(), local.unlocked.get()), (paired, paired));
+            assert_eq!(local.checks.get(), 1);
+            assert_eq!(
+                local.reports.borrow().contains(&(0x2ec, Report::Check)),
+                paired == 0
+            );
+            assert_eq!(&p[24..28], &0x10800000u32.to_le_bytes());
+            assert_eq!(
+                &p[28..32],
+                &(if expected == 0x1a {
+                    secondary
+                } else {
+                    secondary | 1
+                })
+                .to_le_bytes()
+            );
+            if expected == 0 {
+                assert_eq!(local.adapter.borrow().heap.counters()[1], 0);
+                drop(result.unwrap());
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(physical::Error::Status(NvStatus(expected)))
+                );
+            }
+            assert_eq!(local.adapter.borrow().heap.counters()[1], 1);
+            assert_eq!(local.unlink_count.get(), usize::from(expected == 0));
+        }
+    }
+}
+
+#[test]
+fn constructor_does_not_unlock_a_failed_acquisition() {
+    for fail_record in [true, false] {
+        let mut local = Local::new(1);
+        local.acquire = NvStatus(0x26);
+        local.fail_record = fail_record;
+        let (mut p, _) = adjust_input();
+        put(&mut p, 0, 5);
+        put(&mut p, 24, 0x800000);
+        let mut caller = Execution {
+            level: Some(2),
+            ..Default::default()
+        };
+        let result = ordinary().construct(&local, &mut caller, 11, &mut p);
+        let (code, site, locks, primary) = if fail_record {
+            (0x51, 0x131, 0, 0x800000u32)
+        } else {
+            (0x26, 0x2e6, 1, 0x10800000)
+        };
+        assert_eq!(result.err(), Some(physical::Error::Status(NvStatus(code))));
+        assert_eq!(&p[24..28], &primary.to_le_bytes());
+        assert_eq!(*local.reports.borrow(), [(site, Report::Check)]);
+        assert_eq!(
+            (local.locked.get(), local.unlocked.get(), local.checks.get()),
+            (locks, 0, 0)
+        );
+        assert_eq!(local.adapter.borrow().heap.counters()[1], 1);
     }
 }
