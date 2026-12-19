@@ -1,5 +1,4 @@
-//! Local type-2 descriptors for contiguous, preallocated framebuffer
-//! memory. Only scalar state lives in the pool record. The reservation
+//! Single-address type-2 framebuffer and type-4 virtual descriptors. Only scalar state lives in the pool record. The reservation
 //! is owned separately. The empty per-GPU override list uses the inline
 //! address slot. No process or kernel pointers are serialized.
 use super::{put, wide, word, Reservation, NO_MEMORY};
@@ -18,6 +17,15 @@ pub struct Storage<B>(B);
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> Storage<B> {
     pub fn new(size: u64, pool: impl FnOnce(usize) -> Option<B>) -> Result<Self, NvStatus> {
+        Self::record(size, 0x20600, 2, pool)
+    }
+
+    fn record(
+        size: u64,
+        flags: u64,
+        kind: u32,
+        pool: impl FnOnce(usize) -> Option<B>,
+    ) -> Result<Self, NvStatus> {
         if size == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -27,11 +35,11 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Storage<B> {
             return Err(NO_MEMORY);
         }
         data.fill(0);
-        set(data, 8, 0x20600);
+        set(data, 8, flags);
         set(data, 0x20, 1);
         set(data, 0x30, size);
         set(data, 0x38, size);
-        put(data, 0x68, 2);
+        put(data, 0x68, kind);
         for index in [0x6c, 0x70, 0x74, 0x8c, 0x90] {
             put(data, index, 1);
         }
@@ -81,12 +89,17 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Storage<B> {
     /// includes any byte displacement at the beginning of the extent.
     pub fn populate(&mut self, address: u64, kind: u32, properties: u32) {
         let b = self.0.as_mut();
-        let size = wide(b, 0x30);
-        let offset = address & (PAGE - 1);
-        let span = size.wrapping_add(offset).wrapping_add(PAGE - 1) & !(PAGE - 1);
         set(b, 8, 0x20602);
         put(b, 0x84, if kind == 6 { 0x100 } else { kind });
         put(b, 0x94, properties);
+        self.range(address);
+    }
+
+    fn range(&mut self, address: u64) {
+        let b = self.0.as_mut();
+        let size = wide(b, 0x30);
+        let offset = address & (PAGE - 1);
+        let span = size.wrapping_add(offset).wrapping_add(PAGE - 1) & !(PAGE - 1);
         set(b, 0x18, span >> 12);
         set(b, 0x38, span);
         put(b, 0x60, offset as u32);
@@ -114,6 +127,83 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Storage<B> {
             }
         }
         NvStatus::OK
+    }
+}
+
+/// 1403CE5B0 for class 70h. A virtual range has no physical
+/// reservation or framebuffer granularity selection.
+pub struct Virtual<B>(Storage<B>);
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Virtual<B> {
+    pub fn new(
+        base: u64,
+        bytes: u64,
+        pool: impl FnOnce(usize) -> Option<B>,
+    ) -> Result<Self, NvStatus> {
+        let mut record = Storage::record(bytes, 0x600, 4, pool)?;
+        record.range(base);
+        Ok(Self(record))
+    }
+
+    pub fn scalars(&self) -> &[u8] {
+        self.0.scalars()
+    }
+
+    /// Transfer a staged record into private provider storage.
+    pub fn retain<T: AsRef<[u8]> + AsMut<[u8]>>(
+        &self,
+        pool: impl FnOnce(usize) -> Option<T>,
+    ) -> Result<Virtual<T>, NvStatus> {
+        let mut b = pool(BYTES).ok_or(NO_MEMORY)?;
+        if b.as_mut().len() != BYTES {
+            return Err(NO_MEMORY);
+        }
+        b.as_mut().copy_from_slice(self.scalars());
+        Ok(Virtual(Storage(b)))
+    }
+
+    /// 1403CDA50 after successful type-4 manager admission, for a
+    /// single reference without additional mappings. The self links
+    /// are implicit. Only a device-associated view needs 1403CD630.
+    pub fn attach<F: FnOnce(&[u8])>(self, unlink: Option<F>) -> VirtualView<B, F> {
+        let mut scalars = [0; 128];
+        put(&mut scalars, 4, 0x70);
+        scalars[8..16].copy_from_slice(&self.scalars()[0x30..0x38]);
+        put(&mut scalars, 0x14, 1);
+        scalars[0x28] = 1;
+        VirtualView {
+            descriptor: self.0,
+            scalars,
+            unlink,
+        }
+    }
+}
+
+#[must_use]
+pub struct VirtualView<B: AsRef<[u8]> + AsMut<[u8]>, F: FnOnce(&[u8])> {
+    descriptor: Storage<B>,
+    scalars: [u8; 128],
+    unlink: Option<F>,
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>, F: FnOnce(&[u8])> VirtualView<B, F> {
+    pub fn scalars(&self) -> &[u8; 128] {
+        &self.scalars
+    }
+    pub fn descriptor(&self) -> &[u8] {
+        self.descriptor.scalars()
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>, F: FnOnce(&[u8])> Drop for VirtualView<B, F> {
+    fn drop(&mut self) {
+        // 14054FCD1 -> 1403CE710, then 14054FD7E. The association
+        // callback observes no links and one remaining reference.
+        self.descriptor.detach();
+        if let Some(unlink) = self.unlink.take() {
+            unlink(self.descriptor.scalars());
+        }
+        self.descriptor.retire();
     }
 }
 

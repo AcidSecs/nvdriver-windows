@@ -1158,10 +1158,34 @@ fn context_dma_uses_actual_parent_and_pins_construction_until_free() {
     s.alloc_reference(c, d, 31, 0x40).unwrap();
     s.alloc_reference(c, d, 32, 0x70).unwrap();
     s.alloc_reference(c, d, 33, 0xca6f).unwrap();
+    use memory::legacy::virtual_memory as vm;
+    s.set_virtual_memory_provider(Some(vm::Provider {
+        end: |_| 1 << 57,
+        acquire: |o, descriptor| {
+            let b = descriptor.scalars();
+            assert_eq!((o.parent, o.handle), (21, 42));
+            assert_eq!(&b[0x188..], &0x1234_5678_0000u64.to_le_bytes());
+            assert_eq!(
+                &b[0x30..0x38],
+                &(0x4321_0000_0001u64 - 0x1234_5678_0000).to_le_bytes()
+            );
+            Ok(memory::objects::Owner::new(42, 0, |id| {
+                assert_eq!(id, 42);
+                RELEASE.fetch_add(1, Ordering::Relaxed);
+            }))
+        },
+        attach: |_, _| NvStatus::OK,
+        route: |_, _, s| {
+            assert_eq!((s.selector, s.attached), (0, true));
+            vm::Route::Local
+        },
+        forward: |_, _, _, _| panic!(),
+        link: |_, _| panic!(),
+    }));
     let mut provider = Provider {
         construct: |p| {
             assert_eq!((p.gpu, p.parent), (0x100, 21));
-            assert_eq!(p.initial.is_some(), p.class == 2);
+            assert_eq!(p.class, 2);
             let mut expected = [0u8; 32];
             let (at, len) = match p.class {
                 2 => {
@@ -1170,7 +1194,7 @@ fn context_dma_uses_actual_parent_and_pins_construction_until_free() {
                     expected[8..12].copy_from_slice(&31u32.to_le_bytes());
                     (16, 32)
                 }
-                0x70 => (0, 24),
+
                 _ => panic!(),
             };
             expected[at..at + 8].copy_from_slice(&0x1234_5678_0000u64.to_le_bytes());
@@ -1180,7 +1204,7 @@ fn context_dma_uses_actual_parent_and_pins_construction_until_free() {
                 return Err(NvStatus(0x51));
             }
             Ok(memory::objects::Owner::new(p.handle as usize, 0, |id| {
-                assert!(matches!(id, 41 | 42));
+                assert_eq!(id, 41);
                 RELEASE.fetch_add(1, Ordering::Relaxed);
             }))
         },
@@ -1243,4 +1267,137 @@ fn context_dma_uses_actual_parent_and_pins_construction_until_free() {
     s.unregister_gpu();
     assert_eq!(RELEASE.load(Ordering::Relaxed), 2);
     assert!(s.registration.context_dma.is_none());
+    assert!(s.registration.virtual_memory.is_none());
+}
+
+fn allocate_virtual(
+    s: &mut RmServer,
+    c: u32,
+    h: u32,
+    selector: u32,
+    base: u64,
+    limit: u64,
+) -> (u32, u64) {
+    let mut b = packet(esc_id::RM_ALLOC_INLINE, 96);
+    for (offset, value) in [
+        (0, c),
+        (4, 21),
+        (8, h),
+        (12, 0x70),
+        (16, 24),
+        (20, 0x56),
+        (40, selector),
+    ] {
+        b[48 + offset..52 + offset].copy_from_slice(&value.to_le_bytes());
+    }
+    b[72..80].copy_from_slice(&base.to_le_bytes());
+    b[80..88].copy_from_slice(&limit.to_le_bytes());
+    assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(96));
+    (
+        u32::from_le_bytes(b[68..72].try_into().unwrap()),
+        u64::from_le_bytes(b[80..88].try_into().unwrap()),
+    )
+}
+
+#[test]
+fn class_70_resolves_explicit_space_before_attachment_or_bounds_checks() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 21, 0x80).unwrap();
+    let v = s.alloc_va_object(c, d, 31, 0x90f1, &mut [0; 56]).unwrap();
+    let end = 1u64 << 57;
+    let actual = [
+        allocate_virtual(&mut s, c, 41, 32, 0, u64::MAX),
+        allocate_virtual(&mut s, c, 41, d, 0, u64::MAX),
+        allocate_virtual(&mut s, c, 41, v, 0, end),
+        allocate_virtual(&mut s, c, 41, v, end, 0),
+        allocate_virtual(&mut s, c, 41, v, 64, 63),
+    ];
+    assert_eq!(
+        actual,
+        [
+            (0x57, u64::MAX),
+            (0x33, u64::MAX),
+            (0x2e, end),
+            (0x37, 0),
+            (0x37, 63)
+        ]
+    );
+    assert!(!s.has_object(c, 41));
+}
+
+#[test]
+fn virtual_owner_lives_through_forwarding_and_drops_once_on_either_failure() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use memory::legacy::virtual_memory::{Provider, Route};
+    static FREED: AtomicUsize = AtomicUsize::new(0);
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 21, 0x80).unwrap();
+    let v = s.alloc_va_object(c, d, 31, 0x90f1, &mut [0; 56]).unwrap();
+    s.set_virtual_memory_provider(Some(Provider {
+        end: |_| 1 << 44,
+        acquire: |o, r| {
+            assert_eq!(r.scalars()[0x68], 4);
+            assert_eq!(&r.scalars()[16..24], &[0; 8]);
+            Ok(memory::objects::Owner::new(o.handle as usize, 0, |h| {
+                assert_eq!(h, 41 + FREED.fetch_add(1, Ordering::Relaxed));
+            }))
+        },
+        attach: |o, _| {
+            if o.handle == 41 {
+                NvStatus(0x11)
+            } else {
+                NvStatus::OK
+            }
+        },
+        route: |o, _, s| {
+            assert!(s.attached && !s.forwarded);
+            if o.handle == 42 {
+                Route::Packed
+            } else {
+                Route::Local
+            }
+        },
+        forward: |o, _, route, p| {
+            assert_eq!((o.handle, route), (42, Route::Packed));
+            p[8..16].copy_from_slice(&123u64.to_le_bytes());
+            NvStatus(0x51)
+        },
+        link: |o, selector| {
+            assert_eq!((o.handle, selector), (44, 31));
+            NvStatus(0x1a)
+        },
+    }));
+    assert_eq!(allocate_virtual(&mut s, c, 41, 0, 0, 0), (0x11, 0));
+    assert_eq!(allocate_virtual(&mut s, c, 42, v, 0, 0), (0x51, 123));
+    assert_eq!(FREED.load(Ordering::Relaxed), 2);
+    assert!(!s.has_object(c, 41) && !s.has_object(c, 42));
+    assert_eq!(
+        allocate_virtual(&mut s, c, 43, u32::MAX, 1, 0),
+        (0, (1 << 40) - 1)
+    );
+    assert_eq!(allocate_virtual(&mut s, c, 44, v, 1, 0), (0, (1 << 57) - 1));
+    assert_eq!(s.free_object(c, 43), NvStatus::OK);
+    s.unregister_gpu();
+    assert_eq!(FREED.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn virtual_descriptor_detaches_before_retiring_without_framebuffer_pages() {
+    use memory::local::descriptor::Virtual;
+    let template = Virtual::new(0x12038, 8192, |_| Some([0u8; 400])).unwrap();
+    let mut b = [0xa5; 400];
+    let record = template.retain(|n| b.get_mut(..n)).unwrap();
+    let mut unlinked = false;
+    let view = record.attach(Some(|d: &[u8]| {
+        assert_eq!(&d[0x8c..0x94], &1u64.to_le_bytes());
+        unlinked = true;
+    }));
+    assert_eq!(view.descriptor(), template.scalars());
+    assert_eq!(view.scalars()[4], 0x70);
+    assert_eq!(&view.scalars()[8..16], &8192u64.to_le_bytes());
+    drop(view);
+    assert!(unlinked);
+    assert_eq!(&b[0x8c..0x94], &[0; 8]);
 }

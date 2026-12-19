@@ -10,6 +10,7 @@ use nv_win_abi::{
 };
 
 pub mod context;
+pub mod virtual_memory;
 
 pub enum Request<'a> {
     Allocate {
@@ -134,7 +135,7 @@ pub struct Construction<'a> {
     pub class: u32,
     pub parameters: &'a [u8],
     pub memory: Option<&'a Owner>,
-    pub initial: Option<&'a context::State>,
+    pub initial: &'a context::State,
 }
 pub struct Binding<'a> {
     pub gpu: u32,
@@ -200,12 +201,12 @@ impl RmServer {
         class: u32,
         parameters: &[u8],
     ) -> NvStatus {
-        if !matches!((class, parameters.len()), (2, 32) | (0x70, 24)) {
+        if class != 2 || parameters.len() != 32 {
             return NvStatus::NOT_SUPPORTED;
         }
         self.owned_allocation(client, parent, handle, class, |server, selected| {
             let provider = server.registration.context_dma;
-            let make = |initial: Option<&context::State>, memory: Option<&Owner>| {
+            let make = |initial: &context::State, memory: Option<&Owner>| {
                 let source = provider.ok_or(NvStatus::NOT_SUPPORTED)?;
                 (source.construct)(Construction {
                     gpu: server.gpu_id(),
@@ -218,9 +219,6 @@ impl RmServer {
                     memory,
                 })
             };
-            if class == 0x70 {
-                return make(None, None);
-            }
             context::initialize(
                 &mut None,
                 parent,
@@ -234,7 +232,7 @@ impl RmServer {
                     if !context::memory_class(o.class_id) {
                         return Err(NvStatus(0x31));
                     }
-                    make(Some(s), server.memory_owner(client, o.h_object))
+                    make(s, server.memory_owner(client, o.h_object))
                 },
                 |i, _| {
                     // Success from make implies a registered constructor.
@@ -262,6 +260,9 @@ impl RmServer {
         // converter can supply a different size than the class descriptor.
         if params.is_empty() && !rule.accepts_size(0) {
             return NvStatus::INVALID_ARGUMENT;
+        }
+        if class == 0x70 && params.len() == 24 {
+            return self.virtual_allocation(client, parent, handle, params);
         }
         if !params.is_empty() {
             return self.context_allocation(client, parent, handle, class, params);

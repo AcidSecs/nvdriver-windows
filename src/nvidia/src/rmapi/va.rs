@@ -336,6 +336,18 @@ impl RmServer {
         self.device_va(i)
     }
 
+    // 1405524A6. The explicit selector is a direct reference to a
+    // FERMI_VASPACE_A. There is no implicit Device lookup on this path.
+    pub(super) fn virtual_limit(&self, client: u32, h: u32) -> Result<u64, NvStatus> {
+        let i = self.object_index(client, h)?;
+        let object = &self.objects[i];
+        if object.class_id != rm_class::FERMI_VASPACE_A {
+            return Err(NvStatus::INVALID_OBJECT_HANDLE);
+        }
+        let r = object.va.ok_or(NvStatus::INVALID_OBJECT_HANDLE)?;
+        Ok(self.spaces.space(r).high)
+    }
+
     pub(super) fn resolve_va(
         &mut self,
         client: u32,

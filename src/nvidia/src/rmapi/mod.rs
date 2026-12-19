@@ -369,7 +369,10 @@ impl RmServer {
             *h_new = self.alloc_root(*h_new)?;
             return Ok(*h_new);
         }
-        if matches!(class_id, 2 | 0x70) {
+        if class_id == 0x70 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if class_id == 2 {
             let params = input.ok_or(NvStatus::INVALID_ARGUMENT)?;
             let status = self.context_allocation(h_root, h_parent, h_new, class_id, params);
             return if status == NvStatus::OK {
@@ -801,7 +804,15 @@ impl RmServer {
         let h = RmAllocInlineHeader::decode(&payload[..RmAllocInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let params = &mut payload[format.parameters..];
-        let result = if capabilities::gb202(identity)
+        let result = if h.class == 0x70 {
+            let mut selected = h.h_new;
+            let status = self.virtual_allocation(h.h_root, h.h_parent, &mut selected, params);
+            if status == NvStatus::OK {
+                Ok(selected)
+            } else {
+                Err(status)
+            }
+        } else if capabilities::gb202(identity)
             && matches!(h.class, rm_class::NV01_DEVICE_0 | rm_class::FERMI_VASPACE_A)
         {
             self.alloc_va_object(h.h_root, h.h_parent, h.h_new, h.class, params)
