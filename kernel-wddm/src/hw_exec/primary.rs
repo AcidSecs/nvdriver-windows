@@ -55,7 +55,7 @@ pub struct Registration {
     pub layout: Layout,
     pub cpu: NonNull<u8>,
     pub bytes: usize,
-    pub pad_bytes: usize,
+    pub padding: PaddingAlias,
     pub rows: u32,
     pub channel_flags: u32,
 }
@@ -186,6 +186,9 @@ impl HwChannel {
         if self.primary_bound() || !self.primary_owner() {
             return Err(Failure::Ownership);
         }
+        if reg.padding.client != self.rm_client {
+            return Err(Failure::Ownership);
+        }
         if b.engine.role != 0x1d
             || !b.engine.preferred
             || reg.channel_flags & 4 == 0
@@ -231,7 +234,7 @@ impl HwChannel {
             &reg.layout,
             reg.cpu,
             reg.bytes,
-            reg.pad_bytes,
+            reg.padding,
         )?;
         let (put, free, cursor) = match start {
             Start::Cold => (0, 0, 0),
@@ -480,8 +483,12 @@ fn check_surface(
     layout: &Layout,
     cpu: NonNull<u8>,
     bytes: usize,
-    pad_bytes: usize,
+    padding: PaddingAlias,
 ) -> Result<nv_win_core::scheduler::semaphore::Offsets, Failure> {
+    let cpu_start = cpu.as_ptr().addr();
+    let pad_start = padding.cpu.as_ptr().addr();
+    let cpu_end = cpu_start.checked_add(bytes).ok_or(Failure::Mapping)?;
+    let pad_end = pad_start.checked_add(PAD_BYTES).ok_or(Failure::Mapping)?;
     // The extension may start at the would-be +538 offset if cap45
     // was clear when the adapter layout was initialized.
     if (layout.base_end() == 4) != (caps & (1 << 45) != 0)
@@ -491,18 +498,95 @@ fn check_surface(
         || layout.capacity_bytes() as u64 > c.mapped_bytes
         || c.registered_base == 0
         || c.registered_base & 3 != 0
-        || c.registered_base.checked_add(c.mapped_bytes).is_none()
-        || c.reserved_target == 0
-        || c.reserved_target & 3 != 0
-        || pad_bytes < 0x2000
-        || c.reserved_target.checked_add(0x2000).is_none()
+        || c.reserved_target != padding.gpu
+        || (cpu_start < pad_end && pad_start < cpu_end)
     {
+        return Err(Failure::Mapping);
+    }
+    let end = c
+        .registered_base
+        .checked_add(c.mapped_bytes)
+        .ok_or(Failure::Mapping)?;
+    if c.registered_base < padding.gpu + PAD_BYTES as u64 && padding.gpu < end {
         return Err(Failure::Mapping);
     }
     layout
         .offsets(c.node, c.member, c.member, c.mapped_bytes)
         .ok_or(Failure::Mapping)
 }
+const PAD_BYTES: usize = 0x2000;
+
+/// The adapter owns one allocation independently of its private VA
+/// aliases. Only the single-member production path is admitted here.
+pub struct Padding {
+    cpu: NonNull<u8>,
+}
+
+impl Padding {
+    /// # Safety
+    /// Once, on the successful member-zero CPU mapping from 1418a846e.
+    /// The caller owns a writable, pinned mapping of at least PAD_BYTES
+    /// at allocation offset zero and excludes all concurrent consumers.
+    /// It must provide the platform's visibility guarantees before use
+    /// and retain the backing through quiescence and final alias release.
+    #[inline(never)]
+    pub unsafe fn initialize_cold(cpu: NonNull<u8>, bytes: usize) -> Result<Self, Failure> {
+        if bytes < PAD_BYTES || bytes > isize::MAX as usize || cpu.as_ptr().addr() & 3 != 0 {
+            return Err(Failure::Mapping);
+        }
+        // 1400e3bef zeroes the complete logical allocation, including
+        // the tail. 1418a84d0 runs after the last successful mapping.
+        for offset in 0..PAD_BYTES {
+            unsafe { cpu.as_ptr().add(offset).write_volatile(0) };
+        }
+        for offset in (0x1f60..PAD_BYTES).step_by(8) {
+            unsafe {
+                let pair = cpu.as_ptr().add(offset).cast::<u32>();
+                pair.write_volatile(0x2001_0002);
+                pair.add(1).write_volatile(0);
+            }
+        }
+        Ok(Self { cpu })
+    }
+
+    /// # Safety
+    /// Supply the completed offset-zero private mapping of this exact
+    /// allocation in the named RM directory. The adapter-wide VA may
+    /// differ. Retain the private mapping while any copy is in use.
+    pub unsafe fn mapped_at(
+        &self,
+        client: u32,
+        device: u32,
+        vaspace: u32,
+        gpu: u64,
+    ) -> Result<PaddingAlias, Failure> {
+        if client == 0 || device == 0 || vaspace == 0 {
+            return Err(Failure::Ownership);
+        }
+        if gpu == 0 || gpu & 3 != 0 || gpu.checked_add(PAD_BYTES as u64).is_none() {
+            return Err(Failure::Mapping);
+        }
+        Ok(PaddingAlias {
+            cpu: self.cpu,
+            gpu,
+            client,
+            device,
+            vaspace,
+        })
+    }
+}
+
+/// A borrowed mapping. Copying this record never reinitializes memory
+/// or duplicates an RM handle.
+#[derive(Clone, Copy)]
+pub struct PaddingAlias {
+    cpu: NonNull<u8>,
+    gpu: u64,
+    client: u32,
+    device: u32,
+    vaspace: u32,
+}
+
 /// A view of the adapter's shared CPU mapping. Cloning a view to
 /// register another VA must preserve every live ticket and gate.
 #[derive(Clone)]
@@ -552,7 +636,7 @@ pub struct Surface {
     pub engine: nv_win_core::scheduler::copy::Engine,
     pub channel: nv_win_core::scheduler::copy::Channel,
     pub scheduler: SchedulerTable,
-    pub pad_bytes: usize,
+    pub padding: PaddingAlias,
 }
 
 #[repr(u8)]
@@ -588,6 +672,11 @@ impl super::HwExecManager {
         let va = self.vaspaces.get_mut(index).ok_or(Failure::Ownership)?;
         if !va.attached()
             || !va.owned_by(client, device)
+            || (
+                view.padding.client,
+                view.padding.device,
+                view.padding.vaspace,
+            ) != (client, device, va.gsp_vaspace_handle)
             || !matches!(va.paging, Source::Absent)
             || !matches!(va.paging_backing, Backing::Empty)
             || self
@@ -620,19 +709,8 @@ impl super::HwExecManager {
             &table.layout,
             table.cpu,
             table.bytes,
-            view.pad_bytes,
+            view.padding,
         )?;
-        let end = channel
-            .registered_base
-            .checked_add(channel.mapped_bytes)
-            .ok_or(Failure::Mapping)?;
-        let pad_end = channel
-            .reserved_target
-            .checked_add(view.pad_bytes as u64)
-            .ok_or(Failure::Mapping)?;
-        if channel.registered_base < pad_end && channel.reserved_target < end {
-            return Err(Failure::Mapping);
-        }
         let dma =
             unsafe { self.physical.queue(geometry.allocation as usize) }.ok_or(Failure::Mapping)?;
         va.paging_backing = Backing::Owned {
@@ -689,7 +767,7 @@ impl Surface {
             layout: self.scheduler.layout.clone(),
             cpu: self.scheduler.cpu,
             bytes: self.scheduler.bytes,
-            pad_bytes: self.pad_bytes,
+            padding: self.padding,
             rows: ROWS,
             channel_flags: 0x1826,
         };

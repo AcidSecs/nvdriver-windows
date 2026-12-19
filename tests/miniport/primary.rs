@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     dma::DmaAllocation,
-    hw_exec::primary::{Registration, Start},
+    hw_exec::primary::{Padding, PaddingAlias, Registration, Start},
 };
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_core::{
@@ -18,6 +18,61 @@ use nv_win_core::{
 
 fn dma(n: usize) -> DmaAllocation {
     unsafe { DmaAllocation::alloc_coherent(n, u64::MAX) }.unwrap()
+}
+
+#[test]
+fn cold_single_member_padding_preserves_mapping_bounds_and_survives_alias_reuse() {
+    use nv_win_core::scheduler::copy::primary::Failure;
+    let mut storage = dma(0x3000);
+    let start = core::ptr::NonNull::new(storage.as_mut_ptr()).unwrap();
+    let cpu = unsafe { start.add(4) };
+    unsafe { start.as_ptr().write_bytes(0x9d, 0x3000) };
+    for (ptr, size) in [
+        (cpu, 8191),
+        (unsafe { cpu.add(1) }, 8192),
+        (cpu, usize::MAX),
+    ] {
+        assert!(matches!(
+            unsafe { Padding::initialize_cold(ptr, size) },
+            Err(Failure::Mapping)
+        ));
+    }
+    let image = || unsafe { core::slice::from_raw_parts(start.as_ptr(), 0x3000) };
+    assert!(image().iter().all(|&b| b == 0x9d));
+    let pad = unsafe { Padding::initialize_cold(cpu, 0x2ffc) }.unwrap();
+    let mut expected = std::vec![0x9d; 0x3000];
+    expected[4..4 + 0x2000].fill(0);
+    for i in 0..20 {
+        let dst = 4 + 0x1f60 + 8 * i;
+        expected[dst..dst + 4].copy_from_slice(&0x2001_0002u32.to_le_bytes());
+    }
+    assert_eq!(image(), expected);
+    for bad in [0, 2, u64::MAX - 3, u64::MAX - 8191] {
+        assert!(matches!(
+            unsafe { pad.mapped_at(1, 2, 3, bad) },
+            Err(Failure::Mapping)
+        ));
+    }
+    for (client, device, va) in [(0, 2, 3), (1, 0, 3), (1, 2, 0)] {
+        assert!(matches!(
+            unsafe { pad.mapped_at(client, device, va, 0x15000000) },
+            Err(Failure::Ownership)
+        ));
+    }
+    // Mark a byte in the synthetic view after initialization to detect
+    // any later clearing during a second directory registration.
+    unsafe { cpu.as_ptr().add(1024).write_volatile(0xac) };
+    expected[4 + 1024] = 0xac;
+    for (va, gpu) in [(3, 0x15000000), (4, 0x14000000)] {
+        unsafe { pad.mapped_at(1, 2, va, gpu) }.unwrap();
+        assert_eq!(image(), expected);
+    }
+}
+
+fn test_pad(allocation: &mut DmaAllocation, gpu: u64) -> Option<PaddingAlias> {
+    let cpu = core::ptr::NonNull::new(allocation.as_mut_ptr()).unwrap();
+    let pad = unsafe { Padding::initialize_cold(cpu, allocation.size()) }.unwrap();
+    unsafe { pad.mapped_at(5, 6, 7, gpu) }.ok()
 }
 
 fn with_primary(
@@ -97,12 +152,13 @@ fn with_primary(
             })
             .unwrap();
         assert_eq!(sample(&table, 0x3f0), 0xfeed);
+        let mut pad = dma(0x2000);
         let reg = Registration {
             binding: b,
             layout,
             cpu: core::ptr::NonNull::new(table.as_mut_ptr()).unwrap(),
             bytes: table.size(),
-            pad_bytes: 0x2000,
+            padding: test_pad(&mut pad, b.channel.reserved_target).unwrap(),
             rows: 4,
             channel_flags: 0x1826,
         };
@@ -142,6 +198,7 @@ impl WddmAdapterContext {
         hw: &mut HwExecManager,
         bar: &mut MappedBar0,
         table: &mut DmaAllocation,
+        pad: &DmaAllocation,
         device: u32,
     ) {
         self.preemption_caps.update_architecture(0x1b0, 2);
@@ -185,7 +242,16 @@ impl WddmAdapterContext {
             assert_eq!(gp[0], (16u64 << 40) | pb);
             assert_eq!(gp[1], (88u64 << 40) | (pb + 16));
             assert_eq!(gp[2], 1 << 63);
-            assert_eq!(gp[3..99], [0x40015000000; 96]);
+            // Resolve all repeated four-byte descriptors against the
+            // same private mapping, independently of PB and scheduler.
+            assert_eq!(pad.size(), 0x2000);
+            for &entry in &gp[3..99] {
+                assert_eq!(entry >> 40, 4);
+                let offset = (entry & ((1 << 40) - 1)).checked_sub(0x15000000).unwrap();
+                assert_eq!(offset, 0);
+                assert_eq!(sample(pad, offset as usize), 0);
+            }
+            assert_eq!(sample(pad, 0x1ff8), 0x2001_0002);
             assert_eq!(gp[99], 0x540000400000);
             assert_eq!(gp[100], (24u64 << 40) | (pb + 104));
             assert_eq!(gp[101], 0);
@@ -425,6 +491,8 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
         .ok()?;
     // Only compare traffic through the first response. There is no
     // speculative preceding completion or GPU execution on this device.
+    let mut pad = dma(0x2000);
+    let padding = test_pad(&mut pad, b.channel.reserved_target)?;
     let mut storage = dma(65536);
     let c = context(ctx);
     let index = gp_lane(NODE, 0)?;
@@ -453,7 +521,7 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
         layout,
         cpu: core::ptr::NonNull::new(storage.as_mut_ptr()).unwrap(),
         bytes: storage.size(),
-        pad_bytes: 0x2000,
+        padding,
         rows: 4,
         channel_flags: 0x1826,
     };

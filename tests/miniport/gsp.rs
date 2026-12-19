@@ -660,6 +660,7 @@ fn uuid_requires_a_complete_ready_reply_and_nonzero_bytes() {
 // resolved through the same local route and cursor as the miniport.
 #[derive(Default)]
 struct ServiceChildren {
+    padding: Option<(DmaAllocation, crate::hw_exec::primary::Padding)>,
     parent: u32,
     calls: std::vec::Vec<u32>,
     fail: usize,
@@ -774,12 +775,23 @@ fn paging_view(
         reserved_count: 96,
         tracking_base: None,
     };
+    // This coherent host allocation stands in for the adapter-owned
+    // 8 KiB mapping. The private VA is synthetic and held until FREE.
+    let (_, pad) = owner.padding.get_or_insert_with(|| {
+        let mut storage =
+            unsafe { DmaAllocation::alloc_coherent(0x2000, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+        let cpu = core::ptr::NonNull::new(storage.as_mut_ptr()).unwrap();
+        let pad = unsafe { crate::hw_exec::primary::Padding::initialize_cold(cpu, storage.size()) }
+            .unwrap();
+        (storage, pad)
+    });
+    let padding = unsafe { pad.mapped_at(123, 234, 345, 0x15000000) }.unwrap();
     Surface {
         children: core::ptr::NonNull::from(owner),
         engine,
         channel,
         scheduler,
-        pad_bytes: 8192,
+        padding,
     }
 }
 
@@ -898,6 +910,36 @@ fn paging_surface_rejects_a_different_directory_owner_before_allocation() {
     );
     backing::expect("");
     let scheduler = cold_scheduler(&mut table);
+    // The repeated descriptor starts at offset zero of a separate
+    // 8 KiB object. A shifted target still passes alignment checks.
+    let mut shifted = paging_view(s, &mut owner, scheduler.clone());
+    shifted.channel.reserved_target += 4;
+    assert_eq!(
+        unsafe { hw.install_paging_surface(0, 123, 234, shifted, kind) },
+        Err(Failure::Mapping)
+    );
+    backing::expect("");
+    for (client, device, handle) in [(1, 234, 345), (123, 2, 345), (123, 234, 3)] {
+        let mut view = paging_view(s, &mut owner, scheduler.clone());
+        let (_, pad) = owner.padding.as_ref().unwrap();
+        view.padding = unsafe { pad.mapped_at(client, device, handle, 0x15000000) }.unwrap();
+        assert_eq!(
+            unsafe { hw.install_paging_surface(0, 123, 234, view, kind) },
+            Err(Failure::Ownership)
+        );
+        backing::expect("");
+    }
+    for address in [0x2fffe004, 0x30000000, 0x3000fffc] {
+        let mut view = paging_view(s, &mut owner, scheduler.clone());
+        let (_, pad) = owner.padding.as_ref().unwrap();
+        view.padding = unsafe { pad.mapped_at(123, 234, 345, address) }.unwrap();
+        view.channel.reserved_target = address;
+        assert_eq!(
+            unsafe { hw.install_paging_surface(0, 123, 234, view, kind) },
+            Err(Failure::Mapping)
+        );
+        backing::expect("");
+    }
     // Simulate an already-closed gate on another node. Neither a
     // rejected nor a successful registration may reopen it.
     unsafe {
@@ -1633,7 +1675,8 @@ fn run_copy_attempt(
         }
     }
     if let Some((ctx, device)) = adapter {
-        ctx.check_registered_fill(hw, &mut f.bar, &mut table, device);
+        let (pad, _) = owner.padding.as_ref().unwrap();
+        ctx.check_registered_fill(hw, &mut f.bar, &mut table, pad, device);
         check_queue_frames(hw);
         check_provider(mdl, false);
     }

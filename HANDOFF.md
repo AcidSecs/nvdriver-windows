@@ -4,6 +4,36 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 00:34:15 UTC · 611 single-member padding
+
+Base a157ba650dc462a2d272a2d6ae1bff185826a583. Default HAGS boot and 621.01 unchanged. Stock 610a/b and 611a/b passed health and owner validation, all 17 gate/clear pairs and all 2,048 padding words matched in each read. REA 768, offline 54-case initialization oracle and through-construction test pass. Fixed shifted-target admission before allocation. Windows goal611 all six passed, 263 miniport tests. No physical provider supplies the paired aliases at boot. Continue from that ownership boundary. Preserve 2472 stop, no live PnP retry or switch. No new games or valid four-game comparison.
+
+---
+
+## 2026-12-19 00:30:42 UTC · 611b stock padding allocation
+
+Verified main a157ba650dc462a2d272a2d6ae1bff185826a583. Windows gate610 6/6, 262 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only observation of both pages of the 8 KiB device-zero mapping twice, subject to the stable channel, scheduler, process, duplicated handle, topology and BAR1 checks. Retain only aggregate content matches and address predicates. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 00:30:23 UTC · 611a stock padding allocation
+
+Verified main a157ba650dc462a2d272a2d6ae1bff185826a583. Windows gate610 6/6, 262 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only observation of both pages of the 8 KiB device-zero mapping twice, subject to the stable channel, scheduler, process, duplicated handle, topology and BAR1 checks. Retain only aggregate content matches and address predicates. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 00:26:49 UTC · 610b stock scheduler rows
+
+Verified main a157ba650dc462a2d272a2d6ae1bff185826a583. Windows gate610 6/6, 262 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only check of the 17-node cold gate and optional clear locations after independent confirmation of all five base descriptors, scheduler and channel ownership, BAR1 page and topology. Two bounded reads of the 34 selected DWORDs. Retain only aggregate FEED, F00D and zero counts, preferred-node predicates and structural flags. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 00:26:30 UTC · 610a stock scheduler rows
+
+Verified main a157ba650dc462a2d272a2d6ae1bff185826a583. Windows gate610 6/6, 262 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only check of the 17-node cold gate and optional clear locations after independent confirmation of all five base descriptors, scheduler and channel ownership, BAR1 page and topology. Two bounded reads of the 34 selected DWORDs. Retain only aggregate FEED, F00D and zero counts, preferred-node predicates and structural flags. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
 ## 2026-12-19 00:25 UTC · First registered work
 
 Previous main 78db1d3d7aa223399831bcf259e88ebcc273b912 verified. 609 adds the first joined regression from a created system context, the registered queue's initial bind, and the final coherent readback through BuildPagingBuffer, SubmitCommandVirtual, the worker and receipt, then through RM and backing release. The test injects the reply. Host and Windows passed all 262 miniport cases, pre609 6/6. The stock emitter replay covered 32 PB words and the first 99 slots, with the synthetic input descriptor and final slot separately checked. No change to deployed hardware, HAGS or Steam. Keep the 2472 stop conditions. Next check live scheduler dimensions and gate evidence against the layout and preserve the distinction between the ordinary cold path and restore. Never infer safe reuse from scheduler progress alone.
