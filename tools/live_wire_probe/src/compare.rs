@@ -1384,15 +1384,18 @@ fn heap_conflict(
     Ok(bytes)
 }
 
-// 621.01 RM inner switch at 1418C3E40. Keep this independent of the
+// 621.01 RM switches at 1418BFEF0 and 1418C3E40. Keep this independent of the
 // port's packet names and decoders. No positive allocation is requested.
-const MEMORY_CASES: [(u32, usize, usize); 6] = [
+const MEMORY_CASES: [(u32, usize, usize); 9] = [
     (0x0500_000a, 48, 40),
     (0x0500_0022, 48, 40),
     (0x0500_001b, 48, 40),
     (0x0500_0020, 64, 56),
     (0x0500_001c, 32, 24),
     (0x0500_0021, 48, 40),
+    (0x0500_000b, 20, 16),
+    (0x0500_001d, 56, 48),
+    (0x0500_001e, 16, 12),
 ];
 
 fn memory_case(target: &mut impl Target, client: u32, index: usize) -> Result<(u32, Vec<u8>)> {
@@ -1413,6 +1416,22 @@ fn memory_case(target: &mut impl Target, client: u32, index: usize) -> Result<(u
     put(4, DEV);
     put(status, 0x56);
     match id {
+        0x0500_000b => {
+            put(8, SUB);
+            put(12, 0x2080);
+        }
+        0x0500_001d => {
+            // Missing memory must fail the parent query before allocation.
+            // Also reserve the requested handle against unexpected dispatch.
+            put(8, SUB);
+            put(12, 2);
+            put(24, MISSING);
+            put(40, 4095);
+        }
+        0x0500_001e => {
+            put(4, MISSING + 1);
+            put(8, MISSING);
+        }
         0x0500_000a | 0x0500_0022 => {
             put(8, SUB);
             put(12, 0x3e);
@@ -1489,8 +1508,17 @@ fn memory_probe_uses_only_conflicts_or_absent_objects() {
             assert_eq!(&b[16..20], &id.to_le_bytes());
             let p = &b[48..];
             let get = |n| u32::from_le_bytes(p[n..n + 4].try_into().unwrap());
-            assert_eq!((get(0), get(4), get(status)), (11, DEV, 0x56));
-            if self.0 < 2 {
+            assert_eq!((get(0), get(status)), (11, 0x56));
+            if id != 0x0500_001e {
+                assert_eq!(get(4), DEV);
+            }
+            if id == 0x0500_000b {
+                assert_eq!((get(8), get(12)), (SUB, 0x2080));
+            } else if id == 0x0500_001d {
+                assert_eq!((get(8), get(12), get(24), get(40)), (SUB, 2, 0x3001, 4095));
+            } else if id == 0x0500_001e {
+                assert_eq!((get(4), get(8)), (0x3002, 0x3001));
+            } else if self.0 < 2 {
                 assert_eq!((get(8), get(12), get(16)), (SUB, 0x3e, 0x4000_2010));
             } else {
                 assert_eq!(get(8), 0x3001);
