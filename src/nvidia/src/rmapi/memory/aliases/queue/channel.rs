@@ -4,6 +4,7 @@ use super::super::userd;
 use super::{free_packet, transition, Access, Directory, NvStatus, Queue, Storage};
 use crate::rmapi::memory::{class_packet, context, put, word};
 
+pub mod children;
 mod cpu;
 
 #[derive(Debug, Default)]
@@ -16,7 +17,7 @@ pub struct Auxiliary {
     pub mapped: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub va_space: u32,
     pub engine: u32,
@@ -39,6 +40,8 @@ pub struct Channel {
     pub handle: u32,
     pub class_output: u32,
     pub id: u32,
+    config: Option<Config>,
+    children: children::Children,
     userd_cpu: u64,
     cpu: cpu::Phase,
     started: bool,
@@ -132,6 +135,22 @@ fn pointer<T>(b: &mut [u8], off: usize, value: &T) {
     b[off..off + 8].copy_from_slice(&(core::ptr::from_ref(value) as usize as u64).to_le_bytes());
 }
 
+impl Config {
+    // 141960260. The allocation context is version gated independently
+    // of the object passed to the release service.
+    fn class_object(self, channel: &Channel, p: &mut impl Services) -> u64 {
+        let mut object = 0;
+        if self.object != 0 && matches!(self.kind, 1 | 4) {
+            if self.version == 0 {
+                p.channel(channel, Call::Diagnostic);
+            }
+            if self.version >= 0x2500 {
+                object = self.object;
+            }
+        }
+        object
+    }
+}
 impl Channel {
     pub fn new(queue: Queue, auxiliary: Auxiliary) -> Self {
         Self {
@@ -141,6 +160,8 @@ impl Channel {
             handle: 0,
             class_output: 0,
             id: u32::MAX,
+            config: None,
+            children: children::Children::default(),
             userd_cpu: 0,
             cpu: cpu::Phase::New,
             started: false,
@@ -159,7 +180,10 @@ impl Channel {
     fn report(&self, p: &mut impl Services, reason: u32, arg: Option<u32>) {
         p.channel(self, Call::Diagnostic);
         for category in [0x40c1233e, 0x38c1233e] {
-            if reason == 0x5941000 && self.flags() & 2 != 0 && self.id == u32::MAX {
+            if matches!(reason, 0x5941000 | 0xc51000)
+                && self.flags() & 2 != 0
+                && self.id == u32::MAX
+            {
                 p.channel(self, Call::Diagnostic);
             }
             p.channel(
@@ -264,15 +288,7 @@ impl Channel {
         if transition(p.state()) {
             return Err(Error::Blocked);
         }
-        let mut object = 0;
-        if cfg.object != 0 && matches!(cfg.kind, 1 | 4) {
-            if cfg.version == 0 {
-                p.channel(self, Call::Diagnostic);
-            }
-            if cfg.version >= 0x2500 {
-                object = cfg.object;
-            }
-        }
+        let object = cfg.class_object(self, p);
         let mut packet = class_packet(
             source.channel.client,
             self.parent(),
@@ -294,6 +310,7 @@ impl Channel {
         }
         self.class_output = word(b, 0x8c);
         self.handle = h;
+        self.config = Some(cfg);
         self.lookup(p);
         if self.id == u32::MAX {
             if self.flags() & 2 != 0 {
@@ -358,7 +375,7 @@ impl Channel {
     /// 140E4B535 after channel quiescence, optional CPU withdrawal and
     /// the adapter's synchronized virtual call. Unlinked role 1D only.
     pub fn withdraw(&mut self, p: &mut impl Services, member_index: i32, suppress_missing: bool) {
-        if self.withdrawn || self.cpu == cpu::Phase::Bound {
+        if self.withdrawn || self.cpu == cpu::Phase::Bound || self.children.published() != 0 {
             return;
         }
         self.withdrawn = true;

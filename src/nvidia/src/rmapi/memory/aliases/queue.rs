@@ -40,6 +40,7 @@ pub struct Queue {
     source: Source,
     active: bool,
     role: u32,
+    descriptor_flags: u32,
     index: Option<u32>,
 }
 
@@ -75,6 +76,7 @@ impl Request {
             },
             active: self.sizing.active,
             role: self.sizing.role,
+            descriptor_flags: self.sizing.descriptor_flags,
             index: None,
         };
         let result = q.prepare(p, adapter, route, self.sizing);
