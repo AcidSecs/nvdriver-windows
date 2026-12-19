@@ -62,21 +62,27 @@ impl Access for Table {
             Bank::Channel => &mut self.channels,
             Bank::Secondary => &mut self.secondary,
         };
-        match op {
-            Operation::Reserve => {
-                let (i, word) = words
-                    .iter_mut()
-                    .enumerate()
-                    .find(|(_, w)| **w != u32::MAX)?;
-                let bit = word.trailing_ones();
-                *word |= 1 << bit;
-                Some(i as u32 * 32 + bit)
-            }
-            Operation::Release(i) => {
-                let word = words.get_mut((i / 32) as usize)?;
-                *word &= !(1 << (i % 32));
-                Some(i)
-            }
+        update(words, op)
+    }
+}
+
+/// Single-bit RTL bitmap requests, with a zero search hint. The owner
+/// provides serialization for this exact bank.
+pub(crate) fn update(words: &mut [u32], op: Operation) -> Option<u32> {
+    match op {
+        Operation::Reserve => {
+            let (i, word) = words
+                .iter_mut()
+                .enumerate()
+                .find(|(_, w)| **w != u32::MAX)?;
+            let bit = word.trailing_ones();
+            *word |= 1 << bit;
+            Some(i as u32 * 32 + bit)
+        }
+        Operation::Release(i) => {
+            let word = words.get_mut((i / 32) as usize)?;
+            *word &= !(1 << (i % 32));
+            Some(i)
         }
     }
 }

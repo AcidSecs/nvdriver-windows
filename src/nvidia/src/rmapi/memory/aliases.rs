@@ -6,6 +6,7 @@ use crate::rmapi::process::transport::{duplicate_packet, free_packet, transition
 
 pub mod buffer;
 pub mod queue;
+pub mod userd;
 
 #[cfg(test)]
 mod tests;
