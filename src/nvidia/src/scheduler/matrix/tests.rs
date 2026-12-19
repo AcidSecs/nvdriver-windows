@@ -13,6 +13,11 @@ struct Adapter {
     failure: Option<Slot>,
     reuse: bool,
     private: bool,
+    selector: selector::Context,
+    selector_flags: Option<u32>,
+    last_fault: u32,
+    last_report: u32,
+    change_permission: bool,
     mutex: bool,
     locked: Option<usize>,
     destroyed: usize,
@@ -60,14 +65,18 @@ impl Service for Adapter {
     fn descriptor(&mut self, node: usize) -> Descriptor {
         Descriptor {
             role: if node == 0 { 0x1d } else { 0xb },
-            flags: 8,
+            flags: self.selector_flags.unwrap_or(8),
         }
     }
     fn base(&self) -> u32 {
         0
     }
     fn fault(&mut self, _: u32, r: u32) {
-        assert_eq!(r, 0x1b630000);
+        if self.selector_flags.is_some() {
+            self.last_fault = r;
+        } else {
+            assert_eq!(r, 0x1b630000);
+        }
     }
     fn construct(&mut self, s: Slot, a: Allocation) -> Option<Owner> {
         assert_eq!(a.bytes, 0xa80);
@@ -133,15 +142,22 @@ impl Service for Adapter {
         assert!(self.locked.is_none() && !self.mutex);
         assert_eq!(
             m.get(h.0).is_some(),
-            !self.private && self.failure != Some(h.0)
+            if self.private {
+                self.reuse
+            } else {
+                self.failure != Some(h.0)
+            }
         );
         assert_eq!(self.fields(h).flags & 2, 0);
         self.stops += 1;
     }
     fn cleanup(&mut self, _: &Table, _: &Owner) {}
     fn destroy(&mut self, m: &Table, h: Owner) {
-        assert!(m.get(h.0).is_none());
+        assert_eq!(m.get(h.0).is_some(), self.private && self.reuse);
         self.destroyed += 1;
+        if self.change_permission {
+            self.selector.flags_2d0 ^= 2;
+        }
     }
 }
 
@@ -201,7 +217,12 @@ impl context::Factory for Adapter {
         self.construct(slot, a)
     }
     fn factory_report(&mut self, c: u32, r: u32) {
-        assert_eq!((c, r), (0x38972b52, 0x1bfe0000));
+        if c == 0x385f67b4 {
+            assert_eq!(self.selector.flags_234 & 8, 0);
+            self.last_report = r;
+        } else {
+            assert_eq!((c, r), (0x38972b52, 0x1bfe0000));
+        }
     }
 }
 
@@ -246,5 +267,91 @@ fn private_client_selection_activation_and_withdrawal() {
             o.retire(&m, &mut p);
         }
         assert_eq!((p.destroyed, p.stops, p.count), (1, 1, 0));
+    }
+}
+
+impl selector::Selector for Adapter {
+    fn context(&mut self) -> &mut selector::Context {
+        &mut self.selector
+    }
+}
+
+#[test]
+fn cached_selection_precedes_mandatory_factory_and_preserves_the_slot() {
+    use selector::{Choice, Error};
+    let slot = Slot { node: 0, member: 0 };
+    let mut rows = [const { [const { None }; MEMBERS] }; 2];
+    rows[0][0] = Some(Owner(slot));
+    let m = Matrix::new(&mut rows);
+    let mut p = Adapter {
+        selector_flags: Some(0x41),
+        ..Default::default()
+    };
+    p.selector.flags_234 = 0x108;
+    assert!(matches!(
+        m.select(&mut p, &[], false, false),
+        Err(Error::Unavailable(0x6bf0000))
+    ));
+    assert_eq!(p.selector.flags_234, 0x108);
+    p.selector.flags_2d0 = 2;
+    let selected = m.select(&mut p, &[], false, false).unwrap();
+    assert!(core::ptr::eq(selected.handle(), m.get(slot).unwrap()));
+    assert!(matches!(selected, Choice::Cached { fallback: None, .. }));
+    assert_eq!((p.selector.flags_234, p.last_report), (0x100, 0x6b90000));
+    p.selector_flags = Some(0x40);
+    assert!(matches!(
+        m.select(&mut p, &[], false, false),
+        Err(Error::Unavailable(0x6d20000))
+    ));
+    assert_eq!((p.constructed, p.destroyed), (0, 0));
+}
+
+#[test]
+fn failed_factory_rechecks_fallback_after_destruction() {
+    use crate::mmu::activation::Handles;
+    use selector::{Choice, Error};
+    let slot = Slot { node: 0, member: 0 };
+    for populated in [true, false] {
+        let mut rows = [const { [const { None }; MEMBERS] }; 2];
+        if populated {
+            rows[0][0] = Some(Owner(slot));
+        }
+        let m = Matrix::new(&mut rows);
+        let mut p = Adapter {
+            selector_flags: Some(0x1020e),
+            failure: Some(slot),
+            change_permission: true,
+            reuse: populated,
+            ..Default::default()
+        };
+        p.selector.flags_234 = 8;
+        let selected = m.select(
+            &mut p,
+            &[Handles {
+                client: 111,
+                ..Default::default()
+            }],
+            false,
+            false,
+        );
+        if populated {
+            assert!(matches!(
+                selected,
+                Ok(Choice::Cached {
+                    fallback: Some(context::Error::Initialization),
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(
+                selected,
+                Err(Error::Empty(Some(context::Error::Initialization)))
+            ));
+        }
+        assert_eq!(
+            (p.stops, p.destroyed, p.selector.flags_234, p.last_report),
+            (1, 1, 0, 0x6fb0000)
+        );
+        assert_eq!(m.get(slot).is_some(), populated);
     }
 }
