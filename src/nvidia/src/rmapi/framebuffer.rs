@@ -4,7 +4,7 @@
 
 use nv_win_abi::NvStatus;
 mod physical;
-pub use physical::{Heap, Layout};
+pub use physical::{Candidate, Heap, Layout, Search};
 
 /// A single request against the current adapter. No pointers into a
 /// caller's packet or allocator storage survive the call.

@@ -1,5 +1,6 @@
 //! 621.01 adapter memory (synthetic RM boundaries, no device I/O).
 use nv_win_abi::NvStatus;
+use nv_win_core::rmapi::framebuffer::{Candidate, Heap, Search};
 use nv_win_core::rmapi::memory::{self, Failure, Policy, Resource};
 use nv_win_core::{
     mmu::activation::{Handles, Request},
@@ -286,6 +287,9 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
         }
         let result = memory::allocate(&mut packet, |call| {
             assert_eq!((call.client, call.device, call.class), (11, 21, 0x40));
+            let mut heap = Heap::<Vec<u8>, 1>::EMPTY;
+            heap.register(0, 64, false, |n| Some(vec![0; n])).unwrap();
+            heap.update(0, 0..6, 2, 127).unwrap();
             let r = physical_owner()
                 .reserve(
                     call.parameters,
@@ -306,8 +310,27 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
                             }
                         );
                         assert_eq!(addresses, &[[0; 8]]);
-                        addresses[0] = 0x60000u64.to_le_bytes();
-                        NvStatus::OK
+                        // Inject only the outer admission and commit boundary.
+                        let mut found = Candidate::default();
+                        let status = heap
+                            .contiguous(
+                                0,
+                                Search {
+                                    minimum: plan.minimum,
+                                    maximum: plan.maximum,
+                                    count: u64::from(plan.pages),
+                                    page_bytes: plan.page_bytes,
+                                    alignment: plan.alignment,
+                                    upper_half: None,
+                                    reverse: false,
+                                    suppress_fallback: false,
+                                },
+                                &mut found,
+                            )
+                            .unwrap();
+                        assert_eq!(found.completed, 1);
+                        addresses[0] = found.address.to_le_bytes();
+                        status
                     },
                 )
                 .unwrap();

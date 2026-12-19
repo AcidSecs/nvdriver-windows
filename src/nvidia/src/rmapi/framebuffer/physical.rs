@@ -2,6 +2,8 @@
 //! The owner supplies exclusive pool buffers and holds synchronization
 //! across registration, page state changes, queries and teardown.
 use super::{Field, Plane, Region};
+mod search;
+pub use search::{Candidate, Search};
 mod update;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
