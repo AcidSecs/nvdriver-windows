@@ -1,12 +1,12 @@
 //! Single-member adapter mappings. These services take the internal
 //! dispatch variant and have distinct packets from process aliases.
-use super::{put, Backing, Failure, Handles, NvStatus, Policy, Resource, Transport};
+use super::{put, Backing, Failure, Handles, NvStatus, Policy, Resource, Single};
 use crate::rmapi::process::transport::blocked;
 
 /// The provider owns both address spaces. The CPU value is an opaque
 /// identifier for a retained mapping, never a pointer to dereference here.
 /// A successful nonnull CPU reply must cover the caller's initialization.
-pub trait Maps: Transport {
+pub trait Maps: Single {
     fn gpu_map(&mut self, packet: &mut [u8; 64]) -> NvStatus;
     fn cpu_map(&mut self, packet: &mut [u8; 48]) -> NvStatus;
     fn cpu_unmap(&mut self, packet: &mut [u8; 32], adapter_active: bool) -> NvStatus;
@@ -77,7 +77,7 @@ impl Backing {
         put(&mut b, 8, self.handle);
         put64(&mut b, 16, cpu);
         put(&mut b, 24, NvStatus::NOT_SUPPORTED.0);
-        p.cpu_unmap(&mut b, p.adapter_state().0 != 0)
+        p.cpu_unmap(&mut b, p.state().0 != 0)
     }
 }
 

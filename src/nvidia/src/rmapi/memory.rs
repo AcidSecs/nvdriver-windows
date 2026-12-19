@@ -1,6 +1,6 @@
 //! 621.01 private RM heap operations. The adapter calls 140E34EE0
 //! directly. Only the separate 140E33650 entry requires a private range.
-use super::process::transport::{release, send_memory, Transport};
+use super::process::transport::{release, send_memory, Single};
 use crate::mmu::activation::Handles;
 use nv_win_abi::NvStatus;
 
@@ -8,6 +8,7 @@ pub mod local;
 pub mod mapping;
 pub mod objects;
 pub mod padding;
+pub mod system;
 
 pub type Packet = [u8; 184];
 
@@ -139,7 +140,7 @@ impl Resource {
     #[inline(never)]
     pub fn acquire(
         self,
-        p: &mut impl Transport,
+        p: &mut impl Single,
         owner: Handles,
         policy: Policy,
     ) -> Result<Backing, Failure> {
@@ -191,11 +192,11 @@ impl Backing {
 
     /// 140E35910, one member. The caller must withdraw the aliases and
     /// quiesce DMA first. The separate pad DMA handle has its own release.
-    pub fn release(self, p: &mut impl Transport) -> Option<NvStatus> {
+    pub fn release(self, p: &mut impl Single) -> Option<NvStatus> {
         self.release_inner(p)
     }
 
-    fn release_inner(&self, p: &mut impl Transport) -> Option<NvStatus> {
+    fn release_inner(&self, p: &mut impl Single) -> Option<NvStatus> {
         release(p, core::iter::once(self.owner), self.tag, self.handle, 3)
     }
 }

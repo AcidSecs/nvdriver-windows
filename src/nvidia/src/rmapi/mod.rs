@@ -789,15 +789,27 @@ impl RmServer {
         }
         let request: &mut memory::Packet =
             payload.try_into().map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        self.heap_request(identity, request, self.heap_source());
+        Ok(())
+    }
+
+    fn heap_request(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        request: &mut memory::Packet,
+        source: Option<(u32, memory::objects::Constructor)>,
+    ) -> NvStatus {
         let status = match memory::operation(request) {
             Err(status) => status,
-            Ok(2) => memory::allocate(request, |allocation| self.heap_allocation(allocation)),
+            Ok(2) => memory::allocate(request, |allocation| {
+                self.heap_allocation(allocation, source)
+            }),
             Ok(3) => memory::free(request, |client, handle| self.free_object(client, handle)),
             Ok(5) => self.heap_info(identity, request),
             Ok(_) => NvStatus::NOT_SUPPORTED,
         };
         request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
-        Ok(())
+        status
     }
 
     #[inline(never)]

@@ -22,8 +22,28 @@ pub trait Transport: Sized {
     fn send(&mut self, message: Message<'_>) -> NvStatus;
 }
 
-pub(in crate::rmapi) fn blocked(p: &impl Transport) -> bool {
-    matches!(p.adapter_state(), (2 | 3, 1 | 3) | (1 | 2, 2))
+/// The adapter's one-member calls have no group rollback or secondary lock.
+/// A process transport supports this subset without changing its packets.
+pub trait Single {
+    fn state(&self) -> (u8, u8);
+    fn heap_packet(&mut self, packet: &mut [u8; 184]) -> NvStatus;
+    fn free_packet(&mut self, packet: &mut [u8; 16]) -> NvStatus;
+}
+
+impl<T: Transport> Single for T {
+    fn state(&self) -> (u8, u8) {
+        self.adapter_state()
+    }
+    fn heap_packet(&mut self, b: &mut [u8; 184]) -> NvStatus {
+        self.send(Message::Memory(b))
+    }
+    fn free_packet(&mut self, b: &mut [u8; 16]) -> NvStatus {
+        self.send(Message::Free(b))
+    }
+}
+
+pub(in crate::rmapi) fn blocked(p: &impl Single) -> bool {
+    matches!(p.state(), (2 | 3, 1 | 3) | (1 | 2, 2))
 }
 
 fn get(b: &[u8], i: usize) -> u32 {
@@ -54,7 +74,7 @@ const OK: Option<NvStatus> = Some(NvStatus::OK);
 // 140E334A0, 140E33530, 140E34B30. Failure of any free must not
 // suppress subsequent attempts. Keep the first error for the caller.
 pub(in crate::rmapi) fn free(
-    p: &mut impl Transport,
+    p: &mut impl Single,
     rows: impl Iterator<Item = Handles>,
     handle: u32,
     alias: bool,
@@ -64,7 +84,7 @@ pub(in crate::rmapi) fn free(
         let parent = if alias { row.client } else { row.device };
         let mut b = [0; 16];
         prefix(&mut b, &[row.client, parent, handle, PENDING]);
-        let status = p.send(Message::Free(&mut b));
+        let status = p.free_packet(&mut b);
         if result == NvStatus::OK {
             result = status;
         }
@@ -139,7 +159,7 @@ fn map(
 }
 
 pub(in crate::rmapi) fn send_memory(
-    p: &mut impl Transport,
+    p: &mut impl Single,
     row: Handles,
     b: &mut [u8; 184],
 ) -> Option<NvStatus> {
@@ -147,7 +167,7 @@ pub(in crate::rmapi) fn send_memory(
         return None;
     }
     prefix(b, &[row.client, row.device]);
-    let st = p.send(Message::Memory(b));
+    let st = p.heap_packet(b);
     set(b, 20, st.0);
     Some(st)
 }
@@ -156,7 +176,7 @@ pub(in crate::rmapi) fn send_memory(
 // sequence. Even a failed row can modify what later rows receive.
 #[inline(never)]
 pub(in crate::rmapi) fn release(
-    p: &mut impl Transport,
+    p: &mut impl Single,
     rows: impl Iterator<Item = Handles>,
     owner: u32,
     handle: u32,
@@ -241,11 +261,7 @@ fn acquire(p: &mut impl Transport, rows: &[Handles], b: &mut [u8; 184]) -> Optio
     OK
 }
 
-pub(in crate::rmapi) fn memory(
-    p: &mut impl Transport,
-    rows: &[Handles],
-    b: &mut [u8; 184],
-) -> Option<NvStatus> {
+fn memory(p: &mut impl Transport, rows: &[Handles], b: &mut [u8; 184]) -> Option<NvStatus> {
     let flags = get(b, 52);
     if rows.is_empty()
         || !matches!(get(b, 8), 2 | 14)

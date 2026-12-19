@@ -1,5 +1,6 @@
 //! Private WDDM process objects. Their client and Device handles belong to a
 //! distinct server. Nothing here accepts an escape or an inline control ID.
+pub mod heap;
 pub mod transport;
 use super::{rm_class, va, RmServer};
 use crate::mmu::activation::{Handles, Request, ASSOCIATE, QUERY, RESERVE};

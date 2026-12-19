@@ -4,6 +4,8 @@ use nv_win_core::rmapi::framebuffer::Heap;
 use nv_win_core::rmapi::guard::{slots, Backend, Control};
 #[path = "adapter_memory/guard.rs"]
 mod guard;
+#[path = "adapter_memory/heap.rs"]
+mod heap;
 #[path = "adapter_memory/mapping.rs"]
 mod mapping;
 #[path = "adapter_memory/padding.rs"]

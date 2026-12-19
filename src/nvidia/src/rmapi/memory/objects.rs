@@ -29,6 +29,11 @@ pub struct Owner {
 }
 
 impl Owner {
+    /// The provider may resolve this token only for the borrowed lifetime.
+    pub fn token(&self) -> usize {
+        self.token
+    }
+
     pub fn new(token: usize, resident: u64, release: fn(usize)) -> Self {
         Self {
             token,
@@ -56,15 +61,24 @@ impl RmServer {
         }
     }
 
+    pub(in crate::rmapi) fn heap_source(&self) -> Option<(u32, Constructor)> {
+        let gpu = &self.registration;
+        gpu.attached().then_some((gpu.id, gpu.heap_constructor?))
+    }
+
+    pub(in crate::rmapi) fn memory_owner(&self, client: u32, handle: u32) -> Option<&Owner> {
+        let index = self.object_index(client, handle).ok()?;
+        let key = self.objects[index].memory?;
+        self.heap_owners[usize::from(key.0.get()) - 1].as_ref()
+    }
+
     fn construct_memory(
         &mut self,
         index: usize,
         parameters: &mut [u8; 128],
+        source: Option<(u32, Constructor)>,
     ) -> Result<(), NvStatus> {
-        let constructor = self
-            .registration
-            .heap_constructor
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let (gpu, constructor) = source.ok_or(NvStatus::NOT_SUPPORTED)?;
         let slot = self
             .heap_owners
             .iter()
@@ -72,7 +86,7 @@ impl RmServer {
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let object = &mut self.objects[index];
         let owner = constructor(Construction {
-            gpu: self.registration.id,
+            gpu,
             client: object.h_client,
             parent: object.h_parent,
             handle: object.h_object,
@@ -94,7 +108,11 @@ impl RmServer {
     /// 1402C5BC0 selects the handle before 1402798E0 calls the constructor.
     /// Keep that handle visible on later failure, including a depth failure.
     #[inline(never)]
-    pub(crate) fn heap_allocation(&mut self, request: Allocation<'_>) -> NvStatus {
+    pub(in crate::rmapi) fn heap_allocation(
+        &mut self,
+        request: Allocation<'_>,
+        source: Option<(u32, Constructor)>,
+    ) -> NvStatus {
         let Allocation {
             client,
             device,
@@ -113,7 +131,7 @@ impl RmServer {
             Err(status) => return status,
         };
         *handle = self.objects[index].h_object;
-        if let Err(status) = self.construct_memory(index, parameters) {
+        if let Err(status) = self.construct_memory(index, parameters, source) {
             self.release_object(index);
             return status;
         }

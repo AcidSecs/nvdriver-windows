@@ -84,7 +84,7 @@ fn reserve(
     put(&mut b, 128, 0x4000_0000);
     b[136..144].copy_from_slice(&0xff_ffff_ffffu64.to_le_bytes());
     put(&mut b, 144, 9);
-    let status = transport::memory(p, &[owner], &mut b);
+    let status = transport::send_memory(p, owner, &mut b);
     if status != Some(NvStatus::OK) {
         return Err(Error::Selector(status));
     }
