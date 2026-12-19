@@ -167,3 +167,17 @@ impl Request {
         Ok(owned)
     }
 }
+
+impl Fields {
+    /// Begin independent 197ECB0 provisioning using the same captured
+    /// process override and role flags as the channel factory.
+    pub fn open_namespace(
+        &self,
+        slot: Slot,
+        seed: u32,
+        objects: &mut crate::rmapi::process::cleanup::Objects,
+        p: &mut impl crate::rmapi::process::provision::Provider,
+    ) -> Result<(), crate::rmapi::process::provision::Error> {
+        objects.open(p, slot, self.flags, self.client, seed)
+    }
+}

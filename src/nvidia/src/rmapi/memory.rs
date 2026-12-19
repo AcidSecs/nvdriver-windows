@@ -17,11 +17,11 @@ pub mod windows;
 
 pub type Packet = [u8; 184];
 
-fn word(b: &[u8], i: usize) -> u32 {
+pub(in crate::rmapi) fn word(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
 
-fn put(b: &mut [u8], i: usize, v: u32) {
+pub(in crate::rmapi) fn put(b: &mut [u8], i: usize, v: u32) {
     b[i..i + 4].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -33,9 +33,28 @@ pub(in crate::rmapi) fn context(object: u64) -> [u8; 40] {
     b
 }
 
+// 141960260 gates the allocation context independently of the object
+// passed to the release service.
+pub(in crate::rmapi) fn allocation_object(
+    object: u64,
+    kind: u32,
+    version: u32,
+    reload: impl FnOnce() -> u32,
+) -> u64 {
+    if object == 0 || !matches!(kind, 1 | 4) {
+        return 0;
+    }
+    let version = if version == 0 { reload() } else { version };
+    if version >= 0x2500 {
+        object
+    } else {
+        0
+    }
+}
+
 /// At 141960260 the parameters stay pinned through the synchronous service
 /// call. The service writes its result separately from the request.
-fn class_packet(
+pub(in crate::rmapi) fn class_packet(
     client: u32,
     parent: u32,
     handle: u32,

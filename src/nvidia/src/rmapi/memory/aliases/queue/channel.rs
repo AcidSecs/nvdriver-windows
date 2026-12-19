@@ -2,7 +2,7 @@
 //! requested handle, class output, and channel-list result are distinct.
 use super::super::userd;
 use super::{free_packet, transition, Access, Directory, NvStatus, Queue, Storage};
-use crate::rmapi::memory::{class_packet, context, put, word};
+use crate::rmapi::memory::{allocation_object, class_packet, context, put, word};
 
 pub mod children;
 mod cpu;
@@ -142,26 +142,11 @@ fn pointer<T>(b: &mut [u8], off: usize, value: &T) {
     b[off..off + 8].copy_from_slice(&(core::ptr::from_ref(value) as usize as u64).to_le_bytes());
 }
 
-// 141960260 gates the allocation context independently of the object
-// passed to the release service.
-fn allocation_object(object: u64, kind: u32, version: u32, diagnostic: impl FnOnce()) -> u64 {
-    if object == 0 || !matches!(kind, 1 | 4) {
-        return 0;
-    }
-    if version == 0 {
-        diagnostic();
-    }
-    if version >= 0x2500 {
-        object
-    } else {
-        0
-    }
-}
-
 impl Config {
     fn class_object(self, channel: &Channel, p: &mut impl Services) -> u64 {
         allocation_object(self.object, self.kind, self.version, || {
             p.channel(channel, Call::Diagnostic);
+            self.version
         })
     }
 }

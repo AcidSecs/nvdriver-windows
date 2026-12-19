@@ -10,7 +10,7 @@ pub struct Objects {
     pub rows: [Handles; MEMBERS],
     devices: usize,
     subdevices: usize,
-    pub flags: u8,
+    pub flags: u32,
     /// C.10 remains pinned until the last root release.
     pub backing: u64,
     pub markers: [u32; 2],
@@ -65,6 +65,10 @@ pub trait Dispatch {
 }
 
 impl Objects {
+    pub(super) fn copy_counts(&mut self, src: &Self) {
+        self.devices = src.devices;
+        self.subdevices = src.subdevices;
+    }
     pub fn counts(&self) -> (usize, usize) {
         (self.devices, self.subdevices)
     }

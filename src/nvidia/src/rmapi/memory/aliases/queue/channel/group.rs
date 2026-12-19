@@ -119,7 +119,7 @@ fn free(p: &mut impl Provider, a: &Auxiliary, client: u32, parent: u32, h: u32, 
 }
 
 impl Auxiliary {
-    fn fresh_group(&self) -> bool {
+    pub(in crate::rmapi) fn fresh_group(&self) -> bool {
         matches!(self.group.origin, Origin::External)
             && self.parent == 0
             && self.children.iter().all(|h| *h == 0)
@@ -176,6 +176,7 @@ impl Auxiliary {
             } else {
                 let obj = allocation_object(s.object, s.kind, s.version, || {
                     p.issue(self, Call::Diagnostic);
+                    s.version
                 });
                 let mut b = class_packet(h.client, h.device, self.parent, 0xa06c, Some(&params));
                 let status = p.issue(
