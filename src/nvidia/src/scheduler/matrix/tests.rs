@@ -7,6 +7,8 @@ type Table<'a> = Matrix<'a, Owner>;
 
 #[derive(Default)]
 struct Adapter {
+    objects: [cleanup::Objects; 4],
+    reaper: Reaper,
     flags: [Fields; 4],
     constructed: usize,
     pending: Option<Slot>,
@@ -156,7 +158,14 @@ impl Service for Adapter {
         assert_eq!(self.fields(h).flags & 2, 0);
         self.stops += 1;
     }
-    fn cleanup(&mut self, _: &Table, _: &Owner) {}
+    fn cleanup(
+        &mut self,
+        _: &Table,
+        h: &Owner,
+    ) -> (&mut cleanup::Objects, &mut dyn cleanup::Provider) {
+        assert!(!self.mutex && self.locked.is_none());
+        (&mut self.objects[index(h.0)], &mut self.reaper)
+    }
     fn destroy(&mut self, m: &Table, h: Owner) {
         assert_eq!(m.get(h.0).is_some(), self.private && self.reuse);
         self.destroyed += 1;
@@ -811,4 +820,183 @@ fn linked_context_and_first_object_survive_late_registration_failure() {
             assert_eq!(p.references.load(Ordering::SeqCst), 0);
         }
     }
+}
+
+use cleanup::{Association, Event as FreeEvent, Objects};
+use membership::Link;
+
+#[derive(Default)]
+struct Reaper {
+    order: u32,
+    linked: bool,
+    locked: bool,
+    links: Option<[Link; 2]>,
+    calls: usize,
+    pending: [u32; 3],
+    packets: [[u32; 3]; 12],
+    diagnostics: usize,
+    retained: bool,
+}
+impl cleanup::Dispatch for Reaper {
+    fn adapter(&self) -> Option<(u32, u8)> {
+        self.retained.then_some((4, 2))
+    }
+    fn configured(&self) -> bool {
+        true
+    }
+    fn suppress_child(&self) -> bool {
+        false
+    }
+    fn observe(&mut self, _: &Objects, e: FreeEvent<'_>) {
+        match e {
+            FreeEvent::Trace { id: 0x105, packet } => {
+                self.pending = core::array::from_fn(|i| {
+                    u32::from_le_bytes(packet[i * 4..i * 4 + 4].try_into().unwrap())
+                });
+                assert_eq!(&packet[12..], &0x56u32.to_le_bytes());
+            }
+            FreeEvent::Diagnostic => self.diagnostics += 1,
+            _ => {}
+        }
+    }
+    fn release(&mut self, o: &mut Objects, client: u32, object: u32, c: [u8; 40]) -> NvStatus {
+        assert!(!self.locked && !self.linked);
+        assert_eq!((client, object), (self.pending[0], self.pending[2]));
+        assert_eq!(&c[..8], &[2, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&c[8..16], &o.backing.to_le_bytes());
+        self.packets[self.calls] = self.pending;
+        self.calls += 1;
+        if self.calls == 1 {
+            NvStatus::NOT_SUPPORTED
+        } else {
+            NvStatus::OK
+        }
+    }
+}
+impl cleanup::Provider for Reaper {
+    fn binding(&mut self) -> usize {
+        self.linked as usize
+    }
+    fn role(&mut self) -> u32 {
+        1
+    }
+    fn wait(&mut self, k: usize) -> Association<'_> {
+        assert_eq!(k, 1);
+        self.locked = true;
+        Association::new(self.links.as_mut().unwrap(), 0, 1).unwrap()
+    }
+    fn unlock(&mut self) {
+        assert!(self.locked);
+        self.locked = false;
+        assert_eq!(self.links.unwrap(), [Link::detached(0), Link::detached(1)]);
+    }
+    fn reference(&mut self, k: usize) {
+        assert_eq!(k, 1);
+        self.order = self.order * 10 + 1;
+    }
+    fn dereference(&mut self, k: usize) {
+        assert_eq!(k, 1);
+        assert!(!self.locked && self.linked);
+        self.order = self.order * 10 + 2;
+    }
+    fn store(&mut self, k: usize) {
+        assert!(!self.locked);
+        self.order = self.order * 10 + 3;
+        self.linked = k != 0;
+    }
+}
+
+#[test]
+fn stop_retires_both_handles_and_ancestors_after_a_failed_free() {
+    use crate::mmu::activation::Handles;
+    let mut rows = [const { [const { None }; MEMBERS] }; 2];
+    let m = Matrix::new(&mut rows);
+    let mut p = Adapter {
+        private: true,
+        ..Default::default()
+    };
+    p.reaper.linked = true;
+    p.reaper.links = Some([Link::detached(1), Link::detached(0)]);
+    let o = &mut p.objects[0];
+    o.set_counts(2, 1).unwrap();
+    assert!(o.set_counts(1, 9).is_err());
+    o.client_child = 9;
+    o.device_child = 8;
+    o.backing = 0x1_0000_0020;
+    o.rows[0] = Handles {
+        client: 1,
+        device: 2,
+        subdevice: 3,
+    };
+    o.rows[1] = Handles {
+        client: 4,
+        device: 5,
+        subdevice: 6,
+    };
+    o.extra = 7;
+    m.detach(&mut p, 0, &Owner(Slot { node: 0, member: 0 }));
+    let o = &p.objects[0];
+    assert_eq!(
+        (o.client_child, o.device_child, o.backing, o.extra),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(o.rows[0], Handles::default());
+    assert_eq!(o.rows[1].subdevice, 6);
+    assert_eq!(p.reaper.diagnostics, 1);
+    assert_eq!(
+        &p.reaper.packets[..p.reaper.calls],
+        &[
+            [1, 1, 9],
+            [4, 4, 9],
+            [1, 2, 8],
+            [4, 5, 8],
+            [1, 3, 7],
+            [1, 2, 3],
+            [1, 1, 2],
+            [4, 4, 5],
+            [1, 1, 1],
+            [4, 4, 4]
+        ]
+    );
+}
+
+#[test]
+fn retained_client_survives_only_the_conditional_inner_release() {
+    use crate::mmu::activation::Handles;
+    let mut r = Reaper {
+        retained: true,
+        ..Default::default()
+    };
+    let mut o = Objects::default();
+    o.set_counts(1, 1).unwrap();
+    o.rows[0] = Handles {
+        client: 10,
+        device: 20,
+        subdevice: 30,
+    };
+    o.markers = [5, 6];
+    o.backing = 11;
+    o.inherited = true;
+    o.release_channel(&mut r, 0);
+    o.inherited = false;
+    o.release_channel(&mut r, 0xffff_fffe);
+    assert_eq!(r.calls, 0);
+    o.release_namespace(&mut r, true);
+    assert_eq!(o.rows[0].client, 10);
+    assert_eq!(o.backing, 11);
+    assert_eq!(o.markers, [u32::MAX; 2]);
+    assert_eq!(r.packets[0], [10, 0xff1f0000, 0xff1f0001]);
+    assert_eq!(r.calls, 4);
+    o.release_channel(&mut r, u32::MAX);
+    assert_eq!((r.calls, o.rows[0].client, o.backing), (5, 0, 0));
+}
+
+#[test]
+fn replacing_a_binding_with_itself_preserves_the_reference() {
+    let mut p = Reaper::default();
+    cleanup::replace(&mut p, 1);
+    cleanup::replace(&mut p, 1);
+    cleanup::replace(&mut p, 0);
+    assert_eq!(p.order, 1312323);
+    assert!(!p.linked);
 }

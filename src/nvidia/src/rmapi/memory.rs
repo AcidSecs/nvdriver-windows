@@ -25,7 +25,7 @@ fn put(b: &mut [u8], i: usize, v: u32) {
     b[i..i + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn context(object: u64) -> [u8; 40] {
+pub(in crate::rmapi) fn context(object: u64) -> [u8; 40] {
     let mut b = [0; 40];
     put(&mut b, 0, 2);
     put(&mut b, 4, 1);

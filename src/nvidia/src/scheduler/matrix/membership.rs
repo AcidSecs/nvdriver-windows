@@ -15,6 +15,23 @@ pub struct Link {
 }
 
 impl Link {
+    pub(super) fn validate(links: &[Link], node: usize) -> core::result::Result<(), Error> {
+        let Link { next, previous } = links[node];
+        if links.get(next).map(|l| l.previous) != Some(node)
+            || links.get(previous).map(|l| l.next) != Some(node)
+        {
+            return Err(Error::Inconsistent);
+        }
+        Ok(())
+    }
+
+    pub(super) fn unlink(links: &mut [Link], node: usize) {
+        let Link { next, previous } = links[node];
+        links[previous].next = next;
+        links[next].previous = previous;
+        links[node] = Link::detached(node);
+    }
+
     pub const fn detached(index: usize) -> Self {
         Self {
             next: index,
@@ -104,15 +121,8 @@ impl Members<'_> {
                 return Ok(Change::Unchanged);
             }
         }
-        let Link { next, previous } = self.links[node];
-        if self.links.get(next).map(|l| l.previous) != Some(node)
-            || self.links.get(previous).map(|l| l.next) != Some(node)
-        {
-            return Err(Error::Inconsistent);
-        }
-        self.links[previous].next = next;
-        self.links[next].previous = previous;
-        self.links[node] = Link::detached(node);
+        Link::validate(self.links, node)?;
+        Link::unlink(self.links, node);
         self.count.fetch_sub(1, Ordering::SeqCst);
         Ok(Change::Changed)
     }

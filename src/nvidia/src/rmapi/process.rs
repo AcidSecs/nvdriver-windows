@@ -1,5 +1,6 @@
 //! Private WDDM process objects. Their client and Device handles belong to a
 //! distinct server. Nothing here accepts an escape or an inline control ID.
+pub mod cleanup;
 pub mod heap;
 pub mod transport;
 use super::{rm_class, va, RmServer};

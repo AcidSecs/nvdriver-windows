@@ -5,6 +5,7 @@
 use crate::rmapi::runlist::{Policy, Setup, SetupOutcome};
 
 pub mod admission;
+pub mod cleanup;
 pub mod context;
 pub mod membership;
 pub mod primary;
@@ -86,7 +87,12 @@ pub trait Service: Setup {
     fn decrement_active(&mut self);
     fn release_node(&mut self, node: usize, previous_irql: u8);
     fn stop(&mut self, m: &Matrix<'_, Self::Handle>, h: &Self::Handle);
-    fn cleanup(&mut self, m: &Matrix<'_, Self::Handle>, h: &Self::Handle);
+    /// Return the stopped channel's private namespace and its pinned service.
+    fn cleanup(
+        &mut self,
+        m: &Matrix<'_, Self::Handle>,
+        h: &Self::Handle,
+    ) -> (&mut cleanup::Objects, &mut dyn cleanup::Provider);
     fn destroy(&mut self, m: &Matrix<'_, Self::Handle>, h: Self::Handle);
 }
 
@@ -272,8 +278,11 @@ impl<'a, H> Matrix<'a, H> {
             p.diagnostic();
         }
         p.stop(self, h);
-        p.fields(h).clear_client();
-        p.cleanup(self, h);
+        let fields = p.fields(h);
+        fields.clear_client();
+        let index = fields.group_index;
+        let (objects, provider) = p.cleanup(self, h);
+        cleanup::finish(objects, provider, index);
     }
 }
 
