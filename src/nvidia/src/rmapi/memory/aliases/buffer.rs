@@ -864,4 +864,117 @@ mod tests {
             assert_eq!((d.occupied(), storage.releases), (0, 1));
         }
     }
+    #[derive(Default)]
+    struct Token {
+        failure: bool,
+        allocations: usize,
+        aliases: u32,
+        released: [(u32, u32); 6],
+        frees: usize,
+        diagnostics: usize,
+    }
+    impl physical::token::Provider for Token {
+        fn state(&self) -> (u8, u8) {
+            (0, 0)
+        }
+        fn issue(&mut self, aux: &physical::Auxiliary, op: physical::token::Call<'_>) -> NvStatus {
+            use physical::token::Call as Action;
+            match op {
+                Action::Allocate(b) => {
+                    self.allocations += 1;
+                    assert_eq!(
+                        [word(b, 8), word(b, 12), word(b, 16), word(b, 32)],
+                        [0xff00000c, 0x3e, 0x1010, 4095]
+                    );
+                    b[24..32].copy_from_slice(&0x123000u64.to_le_bytes());
+                    b[32..40].copy_from_slice(&0x10000abcd_u64.to_le_bytes());
+                }
+                Action::Duplicate(b) => {
+                    assert_eq!(word(b, 12), 11);
+                    assert_eq!(word(b, 8), word(b, 16));
+                }
+                Action::Alias(b) => {
+                    assert_eq!(word(b, 0), 11 + self.aliases);
+                    assert_eq!(word(b, 4), 0);
+                    assert_eq!(&b[40..48], &0x10000abcd_u64.to_le_bytes());
+                    self.aliases += 1;
+                    if self.failure && self.aliases == 3 {
+                        return NvStatus(0x51);
+                    }
+                }
+                Action::Free(b) => {
+                    let (client, parent, handle) = (word(b, 0), word(b, 4), word(b, 8));
+                    self.released[self.frees] = (client, parent);
+                    self.frees += 1;
+                    if self.failure {
+                        assert_eq!(aux.memory, 0);
+                    } else {
+                        assert_eq!(aux.mapped, 0x123018);
+                        if handle == 0xff00000c {
+                            assert_eq!(aux.notification, 0);
+                        }
+                    }
+                    if self.frees == 1 {
+                        return NvStatus::NOT_SUPPORTED;
+                    }
+                }
+                Action::Diagnostic => self.diagnostics += 1,
+            }
+            NvStatus::OK
+        }
+    }
+
+    #[test]
+    fn token_backing_keeps_the_limit_and_retires_after_all_aliases() {
+        let rows: [Handles; 3] = core::array::from_fn(|i| Handles {
+            client: 11 + i as u32,
+            device: 21 + i as u32,
+            subdevice: 0,
+        });
+        for failure in [true, false] {
+            let (mut a, _, _) = setup(0);
+            let mut aux = physical::Auxiliary::default();
+            let mut p = Token {
+                failure,
+                ..Token::default()
+            };
+            a.flags_3b6c = 8;
+            a.policy.capabilities = 1 << 43;
+            aux.bind_token(&mut p, &a, &rows).unwrap();
+            assert_eq!(p.allocations, 0);
+            a.policy.capabilities |= 1 << 63;
+            let result = aux.bind_token(&mut p, &a, &rows);
+            if failure {
+                assert_eq!(
+                    result,
+                    Err(physical::token::Failure::Alias(2, Some(NvStatus(0x51))))
+                );
+                assert_eq!(aux.mapped, 0);
+            } else {
+                result.unwrap();
+                assert_eq!(aux.mapped, 0x123018);
+                assert_eq!((aux.notification, aux.memory), (0xff1fe314, 0xff00000c));
+            }
+            aux.withdraw_token(&mut p, &rows).unwrap();
+            aux.withdraw_token(&mut p, &rows).unwrap();
+            assert_eq!(p.allocations, 1);
+            assert_eq!(
+                (aux.cpu, aux.mapped, aux.memory, aux.notification),
+                (0, 0, 0, 0)
+            );
+            if failure {
+                assert_eq!(p.diagnostics, 2);
+                assert_eq!(
+                    &p.released[..p.frees],
+                    &[(12, 12), (11, 11), (11, 21), (12, 22), (13, 23)]
+                );
+            } else {
+                assert_eq!(p.diagnostics, 1);
+                assert_eq!(
+                    p.released,
+                    [(11, 11), (12, 12), (13, 13), (11, 21), (12, 22), (13, 23)]
+                );
+            }
+        }
+    }
 }

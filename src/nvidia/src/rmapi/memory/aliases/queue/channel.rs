@@ -6,6 +6,7 @@ use crate::rmapi::memory::{class_packet, context, put, word};
 
 pub mod children;
 mod cpu;
+pub mod token;
 
 #[derive(Debug, Default)]
 pub struct Auxiliary {
@@ -417,16 +418,12 @@ impl Channel {
             return false;
         }
         self.queue.retire(storage, directory, indices);
-        if self.auxiliary.notification != 0 {
-            self.free(p, client.client, self.auxiliary.notification);
-            self.auxiliary.notification = 0;
-        }
-        if self.auxiliary.memory != 0 {
-            self.free(p, client.device, self.auxiliary.memory);
-            self.auxiliary.memory = 0;
-            self.auxiliary.cpu = 0;
-            self.auxiliary.mapped = 0;
-        }
+        token::retire(
+            self,
+            core::slice::from_ref(&client),
+            |c| &mut c.auxiliary,
+            |c, _, parent, handle| c.free(p, parent, handle),
+        );
         self.queue.class = 0;
         self.id = u32::MAX;
         true

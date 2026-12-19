@@ -154,6 +154,20 @@ fn auxiliary(
     OK
 }
 
+pub(in crate::rmapi) fn map_packet(
+    client: u32,
+    alias: u32,
+    flags: u32,
+    source: u32,
+    extent: u64,
+) -> [u8; 52] {
+    let mut b = [0; 52];
+    prefix(&mut b, &[client, 0, alias, 2, flags, 0, source]);
+    set64(&mut b, 40, extent);
+    set(&mut b, 48, PENDING);
+    b
+}
+
 // 14195E100. The alias is passed by value. Its parent during teardown
 // is the client even though the map request itself contains zero.
 fn map(
@@ -168,10 +182,7 @@ fn map(
         let status = if blocked(p) {
             None
         } else {
-            let mut b = [0; 52];
-            prefix(&mut b, &[row.client, 0, alias, 2, flags, 0, source]);
-            set64(&mut b, 40, extent);
-            set(&mut b, 48, PENDING);
+            let mut b = map_packet(row.client, alias, flags, source, extent);
             Some(p.send(Message::Map(&mut b)))
         };
         if status != OK {
