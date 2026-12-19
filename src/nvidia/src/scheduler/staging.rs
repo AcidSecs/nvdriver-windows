@@ -49,6 +49,9 @@ pub struct Request<'a> {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Failure {
     Admission,
+    PrivateAddress(u64),
+    AddressLimit(u64),
+    Packed { address: u64, bytes: u32 },
     ChangedLimit { requested: u32, current: u32 },
     Range { index: u32, count: u32, total: u32 },
     Capacity { available: u32, required: u32 },

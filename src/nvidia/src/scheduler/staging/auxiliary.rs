@@ -1,5 +1,7 @@
 //! E38120 primary admission. Selection persists across calls even
 //! when a later validation failure prevents the submission.
+pub mod primary;
+
 use super::{Failure, Range, Report};
 
 pub const INVALID_PARAMETER: u32 = 0xc000_000d;
@@ -205,6 +207,14 @@ mod tests {
     }
     #[derive(Default)]
     struct Port {
+        get: u32,
+        word: u64,
+        raw: u64,
+        reads: u32,
+        bases: u32,
+        entry: Option<u64>,
+        output: Option<u32>,
+        writes: usize,
         selection: u32,
         failure: Option<Failure>,
         diagnostics: u32,
@@ -365,5 +375,224 @@ mod tests {
                 }
             );
         }
+    }
+
+    use super::primary::{Device, Outcome};
+    use crate::{
+        paging::table::Tracking,
+        scheduler::{
+            push::{Buffer, Writer},
+            ring::{Controller, Event, Get, Ring, RingError},
+            staging::{Operation, Request},
+        },
+    };
+    impl Controller for Port {
+        fn sample(&mut self, _: Get) -> u32 {
+            self.get
+        }
+        fn issue(&mut self, e: Event) {
+            if let Event::Slot(_, w) = e {
+                self.entry = Some(w.0)
+            }
+        }
+    }
+    impl Writer for Port {
+        fn reservation_warning(&mut self) {
+            panic!()
+        }
+        fn write(&mut self, _: u32, words: &[u32]) {
+            self.writes += words.len()
+        }
+    }
+    impl<'a> Device<'a> for Port {
+        type Transfer = Operation<'a>;
+        fn mode(&mut self) -> u32 {
+            0
+        }
+        fn member_zero(&mut self) -> bool {
+            false
+        }
+        fn context_count(&mut self) -> u32 {
+            panic!()
+        }
+        fn stream_count(&mut self) -> u32 {
+            panic!()
+        }
+        fn exclusion_word(&mut self) -> u64 {
+            panic!()
+        }
+        fn saved(&mut self) -> u32 {
+            panic!()
+        }
+        fn save(&mut self, _: u32) {
+            panic!()
+        }
+        fn cap66(&mut self) -> bool {
+            panic!()
+        }
+        fn process_base(&mut self) -> u64 {
+            self.bases += 1;
+            0x10000
+        }
+        fn process_extent(&mut self) -> u64 {
+            0x80
+        }
+        fn raw(&mut self) -> u64 {
+            self.raw
+        }
+        fn stride(&mut self) -> u32 {
+            0x8000_0001
+        }
+        fn packed(&mut self, i: u32) -> Result<u64, RingError> {
+            assert_eq!(i, 0);
+            self.reads += 1;
+            Ok(self.word)
+        }
+        fn cursor(&mut self, value: u32) {
+            assert!(self.output.replace(value).is_none())
+        }
+        fn prepare(
+            &mut self,
+            source: u64,
+            ranges: &'a [Range],
+        ) -> Result<Self::Transfer, RingError> {
+            assert_eq!(source, self.raw + 8 * 0x8000_0021);
+            Request {
+                source,
+                ranges,
+                padding: 0x2200001000,
+                reserve: 4,
+                descriptor_flags: 0x1028e,
+            }
+            .address(0x23ffffffc0)
+        }
+    }
+
+    fn resources() -> (Tracking, Buffer, Ring) {
+        (
+            Tracking {
+                base: 0x4400,
+                rows: 4,
+                next: 0,
+            },
+            Buffer::new(0x1400000000, 512, 0, 0, 0).unwrap(),
+            Ring::new(4, 32, 31, 31, 32, false).unwrap(),
+        )
+    }
+    fn one(p: &mut Port) -> Selection {
+        Input {
+            start: 0,
+            end: 1,
+            total: 1,
+            exclusions: None,
+        }
+        .select(&limits(), p)
+        .unwrap()
+    }
+
+    #[test]
+    fn packed_retry_keeps_validated_entry_and_preinsert_cursor() {
+        let mut p = Port {
+            word: (1 << 42) | 0x2013,
+            get: 0,
+            ..Port::default()
+        };
+        let (mut t, mut b, _) = resources();
+        let mut r = Ring::new(4, 32, 31, 31, 1, false).unwrap();
+        let selection = one(&mut p);
+        let mut work = selection.primary(false, 5, &t);
+        assert_eq!(
+            work.advance(&limits(), &mut b, &mut r, &mut t, &mut p),
+            Err(RingError::Pending)
+        );
+        assert_eq!(
+            (p.reads, p.bases, p.output, p.entry),
+            (1, 2, Some(31), None)
+        );
+        p.word = 0x10000;
+        p.get = 1;
+        for _ in 0..2 {
+            assert_eq!(
+                work.advance(&limits(), &mut b, &mut r, &mut t, &mut p),
+                Ok(Outcome::Status(0))
+            );
+        }
+        assert_eq!(
+            (p.reads, p.bases, p.entry, r.published()),
+            (1, 2, Some((1 << 42) | 0x2010), 0)
+        );
+    }
+
+    #[test]
+    fn private_last_byte_reports_both_failures_before_publication() {
+        let mut p = Port {
+            word: (1 << 42) | 0xfffd,
+            ..Port::default()
+        };
+        let (mut t, mut b, mut r) = resources();
+        let selection = one(&mut p);
+        let out =
+            selection
+                .primary(false, 0, &t)
+                .advance(&limits(), &mut b, &mut r, &mut t, &mut p);
+        assert_eq!(out, Ok(Outcome::Status(INVALID_PARAMETER)));
+        assert_eq!(
+            p.failure,
+            Some(Failure::Packed {
+                address: 0xfffd,
+                bytes: 4
+            })
+        );
+        assert_eq!(
+            (p.diagnostics, p.output, p.entry, p.fences),
+            (2, None, None, 3)
+        );
+    }
+
+    #[test]
+    fn empty_selection_still_validates_raw_source_and_preserves_output() {
+        for (raw, status) in [(0, INVALID_PARAMETER), (0x10000, INVALID_PARAMETER), (1, 0)] {
+            let mut p = Port {
+                raw,
+                ..Port::default()
+            };
+            let (mut t, mut b, mut r) = resources();
+            let selection = select(
+                &mut p,
+                Exclusion {
+                    first: 0,
+                    count: 8,
+                    flags: 1 << 30,
+                },
+            )
+            .unwrap();
+            let out =
+                selection
+                    .primary(false, 0, &t)
+                    .advance(&limits(), &mut b, &mut r, &mut t, &mut p);
+            assert_eq!(out, Ok(Outcome::Status(status)));
+            assert_eq!(
+                (p.bases, p.output, p.entry),
+                (u32::from(raw != 0), None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn raw_stride_feeds_the_real_address_producer() {
+        let mut p = Port {
+            raw: 0x20000,
+            ..Port::default()
+        };
+        let (mut t, mut b, mut r) = resources();
+        let mut l = limits();
+        l.flags |= 128;
+        let selection = one(&mut p);
+        let out = selection
+            .primary(false, 0, &t)
+            .advance(&l, &mut b, &mut r, &mut t, &mut p);
+        assert_eq!(out, Ok(Outcome::Status(0)));
+        assert_eq!((p.bases, p.output, r.published()), (1, Some(5), 6));
+        assert!(p.writes > 23);
     }
 }
