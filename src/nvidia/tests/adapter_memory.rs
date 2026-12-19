@@ -1,6 +1,7 @@
 //! 621.01 adapter memory (synthetic RM boundaries, no device I/O).
 use nv_win_abi::NvStatus;
 use nv_win_core::rmapi::framebuffer::Heap;
+use nv_win_core::rmapi::memory::local::descriptor::{Contiguous, Storage};
 use nv_win_core::rmapi::memory::local::physical::{self, Boundary, LocalHeap, Notification};
 use nv_win_core::rmapi::memory::local::validation::{self, Context, Report};
 use nv_win_core::rmapi::memory::{self, Failure, Policy, Resource};
@@ -391,7 +392,18 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
                 .unwrap();
             assert!(r.contiguous());
             assert_eq!(r.extent(), 65536);
-            records.push(r);
+            // Inject the independently measured adjustment outputs.
+            let mut descriptor = Contiguous::bind(r, u64::from(size), 0, 0, |n| {
+                assert_eq!(n, 400);
+                Some(vec![0xa5; n])
+            })
+            .unwrap_or_else(|(s, _)| panic!("descriptor failed {s:?}"));
+            assert_eq!(descriptor.select_granularity(|_| panic!()), NvStatus::OK);
+            assert_eq!(descriptor.pages(), u64::from(size) / 4096);
+            assert_eq!(descriptor.kind(), 0);
+            assert_eq!(descriptor.size(), u64::from(size));
+            assert_eq!(descriptor.page_address(size / 4096), None);
+            records.push(descriptor);
             NvStatus::OK
         });
         assert_eq!(result, NvStatus::OK);
@@ -401,8 +413,13 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
     }
     assert_eq!(adapter.heap.page_state(0, 6, true), Some(0x12));
     assert_eq!(adapter.heap.page_state(0, 7, true), Some(0x12));
-    for (r, page) in records.into_iter().rev().zip([7u64, 6]) {
-        r.rollback(|a, bytes, special| {
+    for (d, page) in records.into_iter().rev().zip([7u64, 6]) {
+        assert_eq!(d.page_address(0), Some(page << 16));
+        assert_eq!(
+            d.page_address((d.pages() - 1) as u32),
+            Some((page << 16) + d.size() - 4096)
+        );
+        d.into_reservation().rollback(|a, bytes, special| {
             assert_eq!(a, &[(page << 16).to_le_bytes()]);
             assert_eq!((bytes, special), (65536, false));
             physical::release(&mut adapter, a, bytes, special).unwrap();
@@ -624,4 +641,47 @@ fn validation_preserves_early_and_late_mutations() {
         (0xa3, Report::Detail(NvStatus(0x51))),
         (0x273, Report::Detail(NvStatus(0x51)))
     ]));
+}
+
+#[test]
+fn descriptor_displacement_storage_and_size_conflict() {
+    let mut d = Storage::new(4097, |n| Some(vec![0xa5; n])).unwrap();
+    d.populate(0x2fff, 6, 9);
+    let read = |k| u64::from_le_bytes(d.scalars()[k..k + 8].try_into().unwrap());
+    assert_eq!(
+        (read(0x18), read(0x30), read(0x38), read(0x60)),
+        (2, 4097, 8192, 4095)
+    );
+    assert_eq!(&d.scalars()[0x84..0x88], &256u32.to_le_bytes());
+    assert_eq!(d.address(0), 0x2000);
+    assert_eq!(d.address(1), 0x3000);
+    assert_eq!(d.address(0x100001), 0x3000);
+    d.set_granularity(65536);
+    let mut diagnostic = None;
+    assert_eq!(
+        d.select_granularity(|n| diagnostic = Some(n)),
+        NvStatus::INVALID_ARGUMENT
+    );
+    assert_eq!(diagnostic, Some(0x5f2));
+    assert_eq!(&d.scalars()[16..24], &65536u64.to_le_bytes());
+}
+
+#[test]
+fn descriptor_pool_failure_returns_intact_page_zero_for_rollback() {
+    let mut a = Adapter::new(1);
+    let mut p = [0; 128];
+    put(&mut p, 8, 0x1c004);
+    put(&mut p, 24, 0x800000);
+    put(&mut p, 64, 4096);
+    let r = physical_owner()
+        .reserve_local(&mut p, |n| Some(vec![0; n]), &mut a)
+        .unwrap();
+    let (status, r) = Contiguous::bind(r, 4096, 0, 0, |_| None::<Vec<u8>>)
+        .err()
+        .unwrap();
+    assert_eq!(status, NvStatus(0x51));
+    assert_eq!(r.addresses(), &[[0; 8]]);
+    assert_eq!(a.heap.counters()[1], 0);
+    r.rollback(|v, n, b| physical::release(&mut a, v, n, b).unwrap());
+    assert_eq!(a.heap.counters()[1], 1);
 }
