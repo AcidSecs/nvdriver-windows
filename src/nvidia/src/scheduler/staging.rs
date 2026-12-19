@@ -1,6 +1,9 @@
 //! GP range staging. The GPU writes the destination entries. The CPU
 //! publishes descriptors for the copy and accounts for the reserved
 //! region without synthesizing any of the copied entries.
+mod nested;
+pub use nested::Inline;
+
 use super::{
     push::{self, Buffer, Writer},
     ring::{Ring, RingError},
@@ -46,6 +49,8 @@ pub struct Request<'a> {
 pub enum Failure {
     Capacity { available: u32, required: u32 },
     Incomplete,
+    EmptySegment,
+    MissingTracking,
     Start,
     End,
 }
@@ -57,7 +62,8 @@ pub trait Report {
 }
 
 #[derive(Clone, Copy)]
-enum Phase {
+enum Phase<'a> {
+    Nested(nested::State<'a>),
     Setup,
     Reserve,
     Credit,
@@ -71,18 +77,19 @@ enum Phase {
 }
 
 #[must_use]
-pub struct Address<'a> {
+pub struct Operation<'a> {
     request: Request<'a>,
     destination: u64,
     total: u32,
     required: u32,
     start: u32,
     end: u32,
-    phase: Phase,
+    phase: Phase<'a>,
+    check_end: bool,
 }
 
 impl<'a> Request<'a> {
-    pub fn address(self, destination: u64) -> Result<Address<'a>, RingError> {
+    pub fn address(self, destination: u64) -> Result<Operation<'a>, RingError> {
         let total = self
             .ranges
             .iter()
@@ -92,7 +99,8 @@ impl<'a> Request<'a> {
             .checked_add(self.reserve)
             .and_then(|n| n.checked_add(2))
             .ok_or(RingError::InvalidCount)?;
-        Ok(Address {
+        Ok(Operation {
+            check_end: true,
             request: self,
             destination,
             total,
@@ -104,12 +112,11 @@ impl<'a> Request<'a> {
     }
 }
 
-impl Address<'_> {
-    fn fail(&mut self, io: &mut impl Report, reason: Failure) -> Option<u32> {
+impl Operation<'_> {
+    fn reject(&mut self, io: &mut impl Report, reason: Failure) {
         io.invalid(reason);
         io.diagnostic();
         self.phase = Phase::Done(None);
-        None
     }
 
     // The second reservation covers every range and at most one
@@ -176,6 +183,7 @@ impl Address<'_> {
         let publish = self.request.descriptor_flags & 0x0208_0000 == 0;
         loop {
             self.phase = match self.phase {
+                Nested(state) => self.nested_step(state, b, r, tracking, io)?,
                 Setup => {
                     let bytes = self.total.wrapping_mul(8);
                     b.append(
@@ -199,13 +207,14 @@ impl Address<'_> {
                         ],
                     )?;
                     if self.required > r.capacity() {
-                        return Ok(self.fail(
+                        self.reject(
                             io,
                             Failure::Capacity {
                                 available: r.capacity(),
                                 required: self.required,
                             },
-                        ));
+                        );
+                        return Ok(None);
                     }
                     Reserve
                 }
@@ -221,7 +230,8 @@ impl Address<'_> {
                 Credit => {
                     r.ensure(io, self.required)?;
                     if !self.segments(b, r, io)? {
-                        return Ok(self.fail(io, Failure::Incomplete));
+                        self.reject(io, Failure::Incomplete);
+                        return Ok(None);
                     }
                     Release
                 }
@@ -267,14 +277,16 @@ impl Address<'_> {
                 Pad => {
                     r.pad(io, self.request.padding, self.request.reserve)?;
                     if r.staged() != self.start {
-                        return Ok(self.fail(io, Failure::Start));
+                        self.reject(io, Failure::Start);
+                        return Ok(None);
                     }
                     Account
                 }
                 Account => {
                     r.advance_device(io, self.total)?;
-                    if self.end != r.staged() {
-                        return Ok(self.fail(io, Failure::End));
+                    if self.check_end && self.end != r.staged() {
+                        self.reject(io, Failure::End);
+                        return Ok(None);
                     }
                     if publish {
                         r.publish(io);

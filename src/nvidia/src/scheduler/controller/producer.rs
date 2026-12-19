@@ -131,15 +131,37 @@ impl Producer {
     /// busy until channel teardown.
     #[inline(never)]
     pub fn address<'a>(&'a mut self, request: staging::Request<'a>) -> Result<Transfer<'a>, Error> {
+        self.transfer(request, None)
+    }
+
+    /// E4D860 requires the inline object bound to this controller.
+    pub fn nested<'a>(
+        &'a mut self,
+        request: staging::Request<'a>,
+        inline: staging::Inline<'a>,
+    ) -> Result<Transfer<'a>, Error> {
+        self.transfer(request, Some(inline))
+    }
+
+    #[inline(never)]
+    fn transfer<'a>(
+        &'a mut self,
+        request: staging::Request<'a>,
+        inline: Option<staging::Inline<'a>>,
+    ) -> Result<Transfer<'a>, Error> {
         let cursors = self.cursors()?;
         let s = &self.state;
         if s.gp_gpu == 0
             || s.gp_gpu.checked_add(8 * u64::from(s.capacity)).is_none()
-            || (request.reserve != 0 && request.padding == 0)
+            || ((request.reserve != 0 || inline.is_some()) && request.padding == 0)
         {
             return Err(Error::Layout);
         }
-        let operation = request.address(s.gp_gpu).map_err(Error::Ring)?;
+        let operation = match inline {
+            None => request.address(s.gp_gpu),
+            Some(input) => request.nested(s.gp_gpu, input),
+        }
+        .map_err(Error::Ring)?;
         Ok(Transfer {
             producer: self,
             cursors,
@@ -170,7 +192,7 @@ impl Producer {
 pub struct Transfer<'a> {
     producer: &'a mut Producer,
     cursors: Cursors,
-    operation: staging::Address<'a>,
+    operation: staging::Operation<'a>,
 }
 
 impl Transfer<'_> {
