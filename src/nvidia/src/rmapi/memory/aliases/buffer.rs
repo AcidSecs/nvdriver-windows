@@ -582,4 +582,170 @@ mod tests {
         o.retire(&mut p, None, &mut Table::empty());
         assert_eq!((p.unmap, p.releases), (0, 1));
     }
+    use super::super::{queue::channel as physical, userd};
+
+    #[derive(Default)]
+    struct Port {
+        free: [u32; 4],
+        count: usize,
+        reject: bool,
+        discards: usize,
+    }
+    impl userd::Provider for Port {
+        fn state(&self) -> (u8, u8) {
+            (0, 0)
+        }
+        fn locked<R>(
+            &mut self,
+            _: &userd::Registration,
+            _: &mut userd::Member<'_>,
+            _: impl FnOnce(&mut Self, &mut userd::Member<'_>) -> R,
+        ) -> Option<R> {
+            panic!()
+        }
+        fn call(
+            &mut self,
+            _: &userd::Registration,
+            _: Option<&userd::Member<'_>>,
+            _: userd::Call<'_>,
+        ) -> NvStatus {
+            panic!()
+        }
+    }
+    impl physical::Services for Port {
+        type Block = [u8; 376];
+        fn allocate(&mut self, _: &physical::Channel, _: physical::Scratch) -> Option<Self::Block> {
+            Some([0xcc; 376])
+        }
+        fn discard(&mut self, _: &physical::Channel, kind: physical::Scratch, _: Self::Block) {
+            assert_eq!(kind.size(), [376, 80][self.discards]);
+            self.discards += 1;
+        }
+        fn channel(&mut self, c: &physical::Channel, op: physical::Call<'_>) -> NvStatus {
+            match op {
+                physical::Call::Create {
+                    packet,
+                    context,
+                    parameters,
+                } => {
+                    assert_eq!(
+                        (
+                            word(packet, 0),
+                            word(packet, 4),
+                            word(packet, 8),
+                            word(packet, 12)
+                        ),
+                        (31, 61, 0xff04_0000, 0xca6f)
+                    );
+                    assert_eq!(
+                        (word(context, 0), word(context, 4), word(context, 8)),
+                        (2, 1, 81)
+                    );
+                    assert_eq!(
+                        (
+                            word(parameters, 0),
+                            word(parameters, 4),
+                            word(parameters, 8),
+                            word(parameters, 16)
+                        ),
+                        (63, 71, 0x400000, 16384)
+                    );
+                    assert_eq!(
+                        (
+                            word(parameters, 0x88),
+                            word(parameters, 0x8c),
+                            word(parameters, 0x90),
+                            word(parameters, 0x170)
+                        ),
+                        (13, 0, 1, 74)
+                    );
+                    parameters[140..144].copy_from_slice(&123u32.to_le_bytes());
+                }
+                physical::Call::Lookup {
+                    packet,
+                    parameters,
+                    output,
+                    ..
+                } => {
+                    assert_eq!(
+                        (c.handle, c.class_output, c.id),
+                        (0xff04_0000, 123, u32::MAX)
+                    );
+                    assert_eq!(
+                        (
+                            word(packet, 4),
+                            word(packet, 8),
+                            word(packet, 24),
+                            word(parameters, 0)
+                        ),
+                        (32, 0x80170d, 24, 1)
+                    );
+                    *output = 0;
+                    if self.reject {
+                        return NvStatus(0x51);
+                    }
+                }
+                physical::Call::Free(b) => {
+                    let (parent, h) = [(61, 0xff04_0000), (61, 62), (32, 61), (31, 63)][self.count];
+                    assert_eq!((word(b, 4), word(b, 8)), (parent, h));
+                    assert_eq!(c.queue().index().is_some(), self.count < 3);
+                    self.free[self.count] = h;
+                    self.count += 1;
+                }
+                physical::Call::ControlFailure(st) => assert_eq!(st, NvStatus(0x51)),
+                physical::Call::Diagnostic => assert!(self.reject),
+                _ => panic!(),
+            }
+            NvStatus::OK
+        }
+    }
+    #[test]
+    fn failed_channel_lookup_keeps_handle_until_withdrawal_then_releases_storage() {
+        for reject in [false, true] {
+            let (a, mut d, s) = setup(0);
+            let mut storage = Lab::default();
+            let mut p = Port {
+                reject,
+                ..Port::default()
+            };
+            let (mut o, result) =
+                request(s, true).prepare(&mut storage, &a, Route::Private(&mut d));
+            result.unwrap();
+            let mut indices = Table::empty();
+            assert_eq!(o.reserve(&mut indices), Some(0));
+            let mut aux = physical::Auxiliary {
+                parent: 61,
+                notification: 63,
+                ..physical::Auxiliary::default()
+            };
+            aux.children[16] = 62;
+            let mut c = physical::Channel::new(o, aux);
+            let cfg = physical::Config {
+                va_space: 71,
+                engine: 13,
+                descriptor: 74,
+                member_mask: true,
+                adapter_client: 11,
+                dma: 51,
+                userd: false,
+                object: 81,
+                kind: 4,
+                version: 0x2500,
+            };
+            assert_eq!(c.activate(&mut p, None, cfg).is_ok(), !reject);
+            assert_eq!(
+                (c.identified(), c.handle, c.class_output, p.discards),
+                (!reject, 0xff04_0000, 123, 2)
+            );
+            assert!(!c.finish(&mut p, None, &mut storage, Some(&mut d), &mut indices));
+            c.withdraw(&mut p, 0, false);
+            assert_eq!(p.count, 3);
+            assert!(c.finish(&mut p, None, &mut storage, Some(&mut d), &mut indices));
+            assert_eq!(
+                (p.count, c.id, c.class_output, c.queue().class),
+                (4, u32::MAX, 123, 0)
+            );
+            assert_eq!((d.occupied(), storage.releases), (0, 1));
+        }
+    }
 }

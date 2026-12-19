@@ -8,6 +8,7 @@ use crate::scheduler::geometry::{Geometry, Ordinary, ROWS};
 
 use crate::scheduler::indices::{Access, Bank, Operation};
 
+pub mod channel;
 const HANDLE: u32 = 0xff00_000d;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub struct Queue {
     pub geometry: Option<Geometry>,
     source: Source,
     active: bool,
+    role: u32,
     index: Option<u32>,
 }
 
@@ -72,6 +74,7 @@ impl Request {
                 flags: self.sizing.channel_flags,
             },
             active: self.sizing.active,
+            role: self.sizing.role,
             index: None,
         };
         let result = q.prepare(p, adapter, route, self.sizing);
