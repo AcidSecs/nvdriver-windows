@@ -11,6 +11,7 @@ mod classes;
 mod dma;
 pub mod framebuffer;
 pub mod groups;
+pub mod guard;
 mod identity;
 pub mod memory;
 pub use identity::ControlStorage;

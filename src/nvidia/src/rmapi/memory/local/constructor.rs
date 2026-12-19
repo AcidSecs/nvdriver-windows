@@ -14,12 +14,8 @@ use nv_win_abi::NvStatus;
 /// The same provider owns placement, guard state and final release.
 /// The allocator lock is internal to place/release and is distinct from
 /// the adapter guard. Implementations resolve the current owner on demand.
-pub trait Service: Provider {
+pub trait Service: Provider + crate::rmapi::guard::Control {
     fn place(&self, plan: Placement, addresses: &mut [[u8; 8]]) -> Result<NvStatus, Boundary>;
-    fn owns_adapter(&self) -> bool;
-    fn owns_all(&self) -> bool;
-    fn acquire(&self, flags: u32) -> NvStatus;
-    fn unlock(&self) -> NvStatus;
     /// Default capability +1A0 from the 140124640 selection.
     fn capability(&self) -> Option<u32>;
     fn filter_enabled(&self) -> bool;

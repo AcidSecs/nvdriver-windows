@@ -1,6 +1,7 @@
 //! 621.01 adapter memory (synthetic RM boundaries, no device I/O).
 use nv_win_abi::NvStatus;
 use nv_win_core::rmapi::framebuffer::Heap;
+use nv_win_core::rmapi::guard::{Backend, Control};
 use nv_win_core::rmapi::memory::local::adjustment::{Adjustment, Config};
 use nv_win_core::rmapi::memory::local::attachment::{self, Provider};
 use nv_win_core::rmapi::memory::local::constructor::{Ordinary, Service as Constructor};
@@ -360,6 +361,13 @@ struct Local {
     unlocked: Cell<usize>,
     checks: Cell<usize>,
     fail_record: bool,
+    group: Cell<u32>,
+    reported: u32,
+    drift: Option<u32>,
+    flags: Cell<u32>,
+    global: bool,
+    registered: Cell<bool>,
+    release_args: Cell<Option<(u32, Option<u32>)>>,
 }
 impl Local {
     fn new(pages: u32) -> Self {
@@ -375,6 +383,13 @@ impl Local {
             unlocked: Cell::new(0),
             checks: Cell::new(0),
             fail_record: false,
+            group: Cell::new(1),
+            reported: 1,
+            drift: None,
+            flags: Cell::new(0x80),
+            global: false,
+            registered: Cell::new(true),
+            release_args: Cell::new(None),
         }
     }
 }
@@ -401,6 +416,106 @@ impl Provider for &Local {
     }
 }
 
+impl Backend for &Local {
+    type Thread = u32;
+    type Object = u32;
+    fn instance(&self) -> u32 {
+        0
+    }
+    fn membership(&self, i: u32) -> u32 {
+        assert_eq!(i, 0);
+        self.group.get()
+    }
+    fn active_mask(&self) -> u32 {
+        assert!(!self.borrowed.0);
+        if self.borrowed.1 {
+            2
+        } else {
+            1
+        }
+    }
+    fn current_thread(&self) -> u32 {
+        9
+    }
+    fn owner(&self, i: u32) -> u32 {
+        if (i == 0 && self.borrowed.0) || (i == 1 && self.borrowed.1) {
+            9
+        } else {
+            3
+        }
+    }
+    fn ready(&self) -> bool {
+        true
+    }
+    fn global(&self) -> bool {
+        self.global
+    }
+    fn device(&self) -> u32 {
+        7
+    }
+    fn members(&self, i: u32) -> Option<u32> {
+        assert_eq!(i, 7);
+        Some(self.group.get())
+    }
+    fn held_mask(&self) -> u32 {
+        self.reported
+    }
+    fn target(&self) -> u32 {
+        37
+    }
+    fn attached(&self) -> u32 {
+        1
+    }
+    fn lookup(&self, i: u32) -> Option<u32> {
+        assert_eq!(i, 0);
+        self.registered.get().then_some(37)
+    }
+    fn enabled(&self, o: u32) -> bool {
+        o == 37
+    }
+    fn lock(&self, mask: u32, option: u32) -> Result<u32, NvStatus> {
+        assert_eq!(self.borrowed, (false, false));
+        assert_eq!(
+            mask,
+            if self.global {
+                u32::MAX
+            } else {
+                self.group.get()
+            }
+        );
+        assert_eq!(option, 0x2000);
+        self.locked.set(self.locked.get() + 1);
+        if self.acquire != NvStatus::OK {
+            return Err(self.acquire);
+        }
+        assert!(!self.owned.replace(true));
+        if let Some(next) = self.drift {
+            self.group.set(next);
+        }
+        Ok(self.reported)
+    }
+    fn first(&self, i: u32) -> Option<u32> {
+        Some(100 + i)
+    }
+    fn prepare_unlock(&self, mask: u32) {
+        assert!(self.owned.get());
+        assert_eq!(mask, self.reported);
+    }
+    fn release(&self, mask: u32, target: Option<u32>) -> NvStatus {
+        assert!(self.owned.replace(false));
+        self.release_args.set(Some((mask, target)));
+        self.unlocked.set(self.unlocked.get() + 1);
+        NvStatus(0x40)
+    }
+    fn with_context(&self, change: impl FnOnce(Option<&mut u32>)) {
+        let mut f = self.flags.get();
+        change(Some(&mut f));
+        self.flags.set(f);
+    }
+    fn diagnostic(&self, site: u32) {
+        panic!("unexpected guard diagnostic {site:x}")
+    }
+}
 impl Constructor for &Local {
     fn place(&self, p: memory::local::Placement, a: &mut [[u8; 8]]) -> Result<NvStatus, Boundary> {
         assert!(!self.owned.get());
@@ -411,27 +526,9 @@ impl Constructor for &Local {
             &mut physical::Reply::default(),
         )
     }
-    fn owns_adapter(&self) -> bool {
-        self.borrowed.0
-    }
-    fn owns_all(&self) -> bool {
-        assert!(!self.borrowed.0);
-        self.borrowed.1
-    }
-    fn acquire(&self, flags: u32) -> NvStatus {
-        assert_eq!(self.borrowed, (false, false));
-        assert_eq!(flags, 0x2000);
-        self.locked.set(self.locked.get() + 1);
-        assert!(!self.owned.replace(self.acquire == NvStatus::OK));
-        self.acquire
-    }
-    fn unlock(&self) -> NvStatus {
-        assert!(self.owned.replace(false));
-        self.unlocked.set(self.unlocked.get() + 1);
-        NvStatus(0x40)
-    }
     fn capability(&self) -> Option<u32> {
         assert!(self.owned.get() || self.borrowed.0 || self.borrowed.1);
+        assert_eq!(self.flags.get() & 4, if self.owned.get() { 4 } else { 0 });
         self.checks.set(self.checks.get() + 1);
         Some(if self.reading.is_some() { 0x100 } else { 0 })
     }
@@ -1181,4 +1278,44 @@ fn constructor_does_not_unlock_a_failed_acquisition() {
         );
         assert_eq!(local.adapter.borrow().heap.counters()[1], 1);
     }
+}
+
+#[test]
+fn adapter_guard_rechecks_membership_and_unwinds_the_actual_mask() {
+    let mut local = Local::new(1);
+    local.reported = 3;
+    local.drift = Some(2);
+    assert_eq!((&local).acquire(0x2000), NvStatus(0x26));
+    assert_eq!(local.release_args.get(), Some((3, Some(37))));
+    assert_eq!(local.flags.get(), 0x80);
+    local.global = true;
+    local.reported = 8;
+    assert_eq!((&local).acquire(0x2000), NvStatus(0x26));
+    assert_eq!(local.release_args.get(), Some((8, Some(103))));
+    local.reported = 10;
+    local.registered.set(false);
+    assert_eq!((&local).acquire(0x2000), NvStatus(0x26));
+    assert_eq!(local.release_args.get(), Some((10, None)));
+    assert_eq!(local.unlocked.get(), 3);
+    local.registered.set(true);
+    assert_eq!((&local).acquire(0x2000), NvStatus::OK);
+    assert_eq!(local.flags.get(), 0x84);
+    assert_eq!((&local).unlock(), NvStatus(0x40));
+    assert_eq!(local.flags.get(), 0x80);
+    assert_eq!(local.release_args.get(), Some((10, None)));
+}
+
+#[test]
+fn partial_ownership_and_missing_groups_cannot_borrow_the_guard() {
+    let mut local = Local::new(1);
+    local.borrowed = (true, false);
+    for (mask, expected) in [(1, true), (0, false), (3, false), (0x80000001, false)] {
+        local.group.set(mask);
+        assert_eq!((&local).owns_adapter(), expected);
+    }
+    local.borrowed = (false, false);
+    local.acquire = NvStatus(0x10006);
+    assert_eq!((&local).acquire(0x2000), NvStatus(0x26));
+    assert_eq!(local.unlocked.get(), 0);
+    assert_eq!(local.flags.get(), 0x80);
 }
