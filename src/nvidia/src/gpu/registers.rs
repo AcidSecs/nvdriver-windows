@@ -1,21 +1,28 @@
-//! R620 register reads using aperture zero, instance zero.
+//! R620 checked register access using aperture zero, instance zero.
 //! The provider owns the mapping, synchronization and GPU-specific services.
 //! This is the checked access path, separate from the low-level DWORD load.
 
 use nv_win_abi::NvStatus;
 
-/// Inputs consumed by the second half of 621.01 14012D2C0 after +310.
-/// The PCI query for state 3 must occur before testing the last four flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReadState {
-    pub a41: bool,
-    pub a42: bool,
-    pub state: u32,
-    pub aa4: bool,
-    pub a87: bool,
-    /// Optional G+27D0 object's byte +120. False when absent.
-    pub dependent: bool,
-    pub a44: bool,
+mod write;
+pub use write::*;
+
+/// Sampling boundaries of 14012D2C0 for both checked reads and writes.
+pub trait Validation {
+    /// Save the optional G+27D0 object's +120 byte before any callback.
+    fn dependent(&self) -> bool;
+    /// Any of A52, A53, A54 or A65.
+    fn blocked(&self) -> bool;
+    fn enabled(&self) -> bool;
+    fn check(&mut self, offset: u32) -> NvStatus;
+    /// 140125570 returns true when both A41 and A42 are clear.
+    fn unrestricted(&self) -> bool;
+    fn state(&self) -> u32;
+    fn pci_present(&mut self) -> bool;
+    /// AA4 or A87. Sample after a failed PCI predicate.
+    fn override_active(&self) -> bool;
+    fn a44(&self) -> bool;
+    fn state_error(&mut self);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,23 +34,27 @@ pub struct Registration {
     pub last: u32,
 }
 
-/// An active traversal of the 140327BF0 registrations. Only provide this
-/// after checking the thread's bit 3 and pinning the list under its lock.
-/// The provider releases that reference under the lock and drains pending
-/// removals at the last exit. Callbacks execute outside the lock.
-pub trait Traversal {
+/// Intrusive registration list shared by read and write dispatchers.
+/// Callbacks may change an entry's flags and successor during a walk.
+pub trait List {
     type Key: Copy;
     fn first(&self) -> Option<Self::Key>;
     fn next(&self, key: Self::Key) -> Option<Self::Key>;
     fn registration(&self, key: Self::Key) -> Registration;
+}
+
+pub trait Traversal: List {
     /// None denotes a null function. Width and preceding flags are inputs.
     fn invoke(&mut self, key: Self::Key, offset: u32, width: u32, flags: u32) -> Option<u32>;
 }
 
-/// Flags are accumulated even when the matching registration lacks a
-/// callback. The last supplying callback wins. An observer can unregister
-/// during its call, so sample its flags and successor again afterwards.
-pub fn observe(list: &mut impl Traversal, offset: u32) -> Option<u32> {
+// Both traversals consume the pre-call range and the post-call flags
+// and successor. A missing callback still contributes its node's flags.
+fn walk<L: List>(
+    list: &mut L,
+    offset: u32,
+    mut invoke: impl FnMut(&mut L, L::Key, u32) -> Option<u32>,
+) -> (u32, u32) {
     let mut item = list.first();
     let mut flags = 0;
     let mut value = 0;
@@ -54,7 +65,7 @@ pub fn observe(list: &mut impl Traversal, offset: u32) -> Option<u32> {
             && before.instance == 0
             && (before.first..=before.last).contains(&offset)
         {
-            let result = list.invoke(key, offset, 32, flags);
+            let result = invoke(list, key, flags);
             let current = list.registration(key).flags;
             if current & 1 != 0
                 && let Some(v) = result
@@ -65,25 +76,24 @@ pub fn observe(list: &mut impl Traversal, offset: u32) -> Option<u32> {
         }
         item = list.next(key);
     }
+    (flags, value)
+}
+
+/// The last supplying read callback wins. Requires a pinned list.
+/// Use observe_read to manage walker references and final cleanup.
+pub fn observe(list: &mut impl Traversal, offset: u32) -> Option<u32> {
+    let (flags, value) = walk(list, offset, |l, k, f| l.invoke(k, offset, 32, f));
     (flags & 1 != 0).then_some(value)
 }
 
 /// Operations on a live, retained GPU and its aperture-zero descriptor.
 /// Direct reads include 140170A80 window handling. Observers run only in
 /// the outer dispatcher. Recovery and diagnostics do not supply a value.
-pub trait Aperture {
+pub trait Aperture: Validation {
     /// G+A5E and the optional G+22B8 object chain.
     fn redirect(&mut self, offset: u32) -> Option<u32>;
     /// Count one read, acquire/cache descriptor zero and return G+A66.
     fn begin_read(&mut self) -> bool;
-    /// Any of A52, A53, A54 or A65.
-    fn blocked(&self) -> bool;
-    /// G+A4F.
-    fn enabled(&self) -> bool;
-    fn check(&mut self, offset: u32) -> NvStatus;
-    fn state(&self) -> ReadState;
-    fn pci_present(&mut self) -> bool;
-    fn state_error(&mut self);
     fn observe(&mut self, offset: u32) -> Option<u32>;
     fn direct(&mut self, offset: u32) -> u32;
     fn recover(&mut self);
@@ -92,7 +102,8 @@ pub trait Aperture {
 
 /// 14012D2C0 returns a status and a separate substitution value.
 /// None means access can proceed.
-pub fn rejection(io: &mut impl Aperture, offset: u32) -> Option<(NvStatus, u32)> {
+pub fn rejection(io: &mut impl Validation, offset: u32) -> Option<(NvStatus, u32)> {
+    let dependent = io.dependent();
     if io.blocked() {
         return Some((NvStatus(0x10), u32::MAX));
     }
@@ -103,15 +114,15 @@ pub fn rejection(io: &mut impl Aperture, offset: u32) -> Option<(NvStatus, u32)>
     if status != NvStatus::OK {
         return Some((status, 0));
     }
-    let s = io.state();
-    if (!s.a41 && !s.a42)
-        || s.state == 1
-        || (s.state == 3 && io.pci_present())
-        || s.aa4
-        || s.a87
-        || s.dependent
-        || s.a44
-    {
+    if io.unrestricted() {
+        return None;
+    }
+    match io.state() {
+        1 => return None,
+        3 if io.pci_present() => return None,
+        _ => {}
+    }
+    if io.override_active() || dependent || io.a44() {
         return None;
     }
     io.state_error();

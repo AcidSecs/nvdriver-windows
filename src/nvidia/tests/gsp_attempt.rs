@@ -50,13 +50,9 @@ impl Boot {
         (st, again)
     }
 }
-impl Aperture for Boot {
-    fn redirect(&mut self, _: u32) -> Option<u32> {
-        None
-    }
-    fn begin_read(&mut self) -> bool {
-        self.count += 1;
-        self.direct
+impl Validation for Boot {
+    fn dependent(&self) -> bool {
+        false
     }
     fn blocked(&self) -> bool {
         self.blocked
@@ -68,22 +64,33 @@ impl Aperture for Boot {
         self.checks += 1;
         self.denial.unwrap_or(NvStatus::OK)
     }
-    fn state(&self) -> ReadState {
-        ReadState {
-            a41: true,
-            a42: false,
-            state: 1,
-            aa4: false,
-            a87: false,
-            dependent: false,
-            a44: false,
-        }
+    fn unrestricted(&self) -> bool {
+        false
+    }
+    fn state(&self) -> u32 {
+        1
     }
     fn pci_present(&mut self) -> bool {
         panic!()
     }
+    fn override_active(&self) -> bool {
+        panic!()
+    }
+    fn a44(&self) -> bool {
+        panic!()
+    }
     fn state_error(&mut self) {
         panic!()
+    }
+}
+
+impl Aperture for Boot {
+    fn redirect(&mut self, _: u32) -> Option<u32> {
+        None
+    }
+    fn begin_read(&mut self) -> bool {
+        self.count += 1;
+        self.direct
     }
     fn observe(&mut self, _: u32) -> Option<u32> {
         None
@@ -379,7 +386,7 @@ fn zero_limit_never_divides_by_zero() {
 #[test]
 fn registrations_observe_prior_flags_and_last_provider_wins() {
     struct Registrations(Vec<(usize, u32)>);
-    impl Traversal for Registrations {
+    impl List for Registrations {
         type Key = usize;
         fn first(&self) -> Option<usize> {
             Some(0)
@@ -396,6 +403,8 @@ fn registrations_observe_prior_flags_and_last_provider_wins() {
                 last: if k == 5 { 7 } else { 8 },
             }
         }
+    }
+    impl Traversal for Registrations {
         fn invoke(&mut self, k: usize, off: u32, width: u32, flags: u32) -> Option<u32> {
             assert_eq!((off, width), (8, 32));
             self.0.push((k, flags));
