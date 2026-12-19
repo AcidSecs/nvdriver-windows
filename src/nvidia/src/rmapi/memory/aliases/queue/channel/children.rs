@@ -110,6 +110,7 @@ pub enum Error {
     Binding,
     Token,
     Cpu(super::Error),
+    Notifications(super::notifications::Failure),
 }
 
 impl Setup {
@@ -298,6 +299,9 @@ impl Channel {
     /// USERD and the parent channel. RM release sees the linked record.
     #[inline(never)]
     pub fn withdraw_children(&mut self, p: &mut impl Provider) {
+        if self.notifications.occupied() {
+            return;
+        }
         let Some(cfg) = self.config else { return };
         self.children.attached = false;
         for i in [1, 0] {

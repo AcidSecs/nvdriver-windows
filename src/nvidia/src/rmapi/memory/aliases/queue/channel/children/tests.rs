@@ -20,6 +20,11 @@ const SETUP: Setup = Setup {
 
 #[derive(Default)]
 struct Fixture {
+    records: [[u8; 24]; 6],
+    reject_record: Option<notify::Slot>,
+    clears: Vec<(usize, u64)>,
+    discarded: Vec<notify::Slot>,
+    notifications: Vec<(u32, u32, Option<u32>)>,
     calls: Vec<u32>,
     fail: u32,
     reports: Vec<(u32, u32, Option<u32>)>,
@@ -304,4 +309,122 @@ fn failed_group_enable_preserves_ownership_and_reports_the_channel() {
     assert!(!p.calls.contains(&0xa06f0103));
     assert!(c.cpu_bound() && c.children().published() == 3 && p.released.is_empty());
     c.withdraw_children(&mut p);
+}
+
+use super::super::notifications as notify;
+impl notify::Provider for Fixture {
+    fn reserve(&mut self, _: &notify::Owner, s: notify::Slot) -> Option<notify::Key> {
+        assert_eq!(self.calls.last(), Some(&GET_WORK_SUBMIT_TOKEN));
+        if self.reject_record == Some(s) {
+            return None;
+        }
+        self.records[s as usize].fill(0xcc);
+        NonZeroU64::new(s as u64 + 1)
+    }
+    fn record(&mut self, k: notify::Key) -> &mut [u8; 24] {
+        &mut self.records[k.get() as usize - 1]
+    }
+    fn release(&mut self, o: &notify::Owner, s: notify::Slot, k: notify::Key) {
+        assert!(self.released.is_empty());
+        assert_eq!(o.get(s), Some(k));
+        self.discarded.push(s);
+    }
+    fn clear_word(&mut self, _: &notify::Owner, i: usize, address: u64) {
+        self.clears.push((i, address));
+    }
+    fn diagnostic(&mut self, _: &notify::Owner) {}
+    fn report(&mut self, _: &notify::Owner, c: u32, r: u32, role: Option<u32>) {
+        self.notifications.push((c, r, role));
+    }
+}
+
+#[test]
+fn notification_failure_retains_records_until_channel_withdrawal() {
+    use crate::rmapi::memory::{
+        aliases::{Adapter, Allocation, Sources},
+        Policy,
+    };
+    use notify::Slot::*;
+    let a = Adapter {
+        client: 11,
+        control: 41,
+        kind: 1,
+        policy: Policy {
+            capabilities: 0,
+            global_enabled: false,
+            adapter_enabled: false,
+        },
+        capabilities_high: 0,
+        flags_19ec: 0,
+        flags_3b6c: 32,
+        flags_c2c: 0x80,
+        member_mapping: false,
+        storage_mode: 0,
+        sources: Sources {
+            scheduler: Allocation::default(),
+            padding: Allocation::default(),
+            common: 0,
+            optional: Allocation::default(),
+        },
+    };
+    let b = notify::Layout {
+        members: 2,
+        cpu: [0x10000, 0x30000, 0, 0, 0, 0, 0, 0],
+        size: 4096,
+        flags_1a38: 0x100,
+        secondary: 16,
+        clear: 32,
+        ordinary: 64,
+        realtime: 128,
+        offsets: [0, 0x100, 0x300, 0x2300, 0x2400],
+    };
+    for fail in [true, false] {
+        let mut p = Fixture {
+            reject_record: fail.then_some(Last),
+            ..Default::default()
+        };
+        let mut c = start(&mut p);
+        c.queue.descriptor_flags = 0;
+        c.queue.buffer.views.padding[2] = 0x90000;
+        let result = c.bind_views(&mut p, &a, &b, SETUP, None);
+        if fail {
+            assert_eq!(
+                result,
+                Err(Error::Notifications(notify::Failure::Allocation(Last)))
+            );
+            assert_eq!(p.notifications.last(), Some(&(0x38e5db6a, 0x3da0000, None)));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(c.cpu_bound(), !fail);
+        assert_eq!(p.clears, [(0, 0x10020), (1, 0x30020)]);
+        assert_eq!(p.notifications[0], (0x40e5db6a, 0x3571000, Some(0x1d)));
+        assert_eq!(p.notifications[2], p.notifications[0]);
+        let first = &p.records[First as usize];
+        assert_eq!(&first[..8], &[255, 255, 255, 255, 1, 204, 204, 204]);
+        assert_eq!(&first[8..16], &0x90100u64.to_le_bytes());
+        assert_eq!(&first[16..], &0x10100u64.to_le_bytes());
+        assert!(c.notification_records().occupied());
+        c.withdraw_children(&mut p);
+        assert!(p.released.is_empty());
+        c.withdraw_views(&mut p);
+        c.withdraw_views(&mut p);
+        assert_eq!(
+            p.discarded,
+            &[Base, First, Second, Secondary, Clear, Last][..if fail { 5 } else { 6 }]
+        );
+        assert_eq!(p.released.len(), 2);
+        let records = c.notification_records();
+        assert!(!records.occupied());
+        assert_eq!(
+            (
+                records.size,
+                records.gpu,
+                records.role_gpu,
+                records.role_cpu
+            ),
+            (0, 0, 0, 0x10000)
+        );
+        assert_eq!(&records.inline[1][8..], &0x92400u64.to_le_bytes());
+    }
 }

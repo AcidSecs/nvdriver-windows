@@ -6,6 +6,7 @@ use crate::rmapi::memory::{class_packet, context, put, word};
 
 pub mod children;
 mod cpu;
+pub mod notifications;
 pub mod token;
 
 #[derive(Debug, Default)]
@@ -43,6 +44,7 @@ pub struct Channel {
     pub id: u32,
     config: Option<Config>,
     children: children::Children,
+    notifications: notifications::Owner,
     userd_cpu: u64,
     cpu: cpu::Phase,
     started: bool,
@@ -163,6 +165,7 @@ impl Channel {
             id: u32::MAX,
             config: None,
             children: children::Children::default(),
+            notifications: notifications::Owner::default(),
             userd_cpu: 0,
             cpu: cpu::Phase::New,
             started: false,
@@ -376,7 +379,11 @@ impl Channel {
     /// 140E4B535 after channel quiescence, optional CPU withdrawal and
     /// the adapter's synchronized virtual call. Unlinked role 1D only.
     pub fn withdraw(&mut self, p: &mut impl Services, member_index: i32, suppress_missing: bool) {
-        if self.withdrawn || self.cpu == cpu::Phase::Bound || self.children.published() != 0 {
+        if self.withdrawn
+            || self.cpu == cpu::Phase::Bound
+            || self.children.published() != 0
+            || self.notifications.occupied()
+        {
             return;
         }
         self.withdrawn = true;
