@@ -289,6 +289,8 @@ impl Aperture for Bus {
         self.relative.push(r);
         r
     }
+}
+impl Recover for Bus {
     fn recover(&mut self, cause: RecoveryCause) {
         if self.special {
             assert_eq!(cause, RecoveryCause::ConfirmedBad);

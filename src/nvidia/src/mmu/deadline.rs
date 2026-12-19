@@ -118,14 +118,8 @@ impl TickDefaults {
         if flags & SKIP_EXTERNAL == 0 {
             flags |= SKIP_LOCAL;
         }
-        let factor = if self.f81 && self.flag_5470 { 10 } else { 1 };
-        let duration_ns = u64::from(self.duration_us) * 1000 * factor;
-        let increment_ns = clock.increment_ns();
-        let expires_ns = clock
-            .now_ns()
-            .wrapping_add(increment_ns)
-            .wrapping_add(duration_ns);
-        Some((Deadline::new(flags), TickLimit { expires_ns }))
+        let limit = TickLimit::start(clock, self.duration_us, self.f81 && self.flag_5470);
+        Some((Deadline::new(flags), limit))
     }
 }
 
@@ -136,6 +130,18 @@ pub struct TickLimit {
 }
 
 impl TickLimit {
+    /// Common tick-mode arm for both default and explicit durations.
+    /// The caller resolves inherited flags before starting the clock.
+    pub fn start(clock: &mut impl TickClock, duration_us: u32, slow: bool) -> Self {
+        let duration_ns = u64::from(duration_us) * if slow { 10_000 } else { 1000 };
+        let increment_ns = clock.increment_ns();
+        let expires_ns = clock
+            .now_ns()
+            .wrapping_add(increment_ns)
+            .wrapping_add(duration_ns);
+        Self { expires_ns }
+    }
+
     pub const fn expires_ns(&self) -> u64 {
         self.expires_ns
     }

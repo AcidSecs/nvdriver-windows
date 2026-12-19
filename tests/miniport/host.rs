@@ -47,6 +47,8 @@ std::thread_local! {
     static MAPPING: core::cell::Cell<(*mut u8, usize)> = const {core::cell::Cell::new((core::ptr::null_mut(),0))};
     static REPLIES: core::cell::Cell<Option<u32>> = const {core::cell::Cell::new(None)};
     static TRACE:core::cell::RefCell<Option<std::vec::Vec<Event>>>=const {core::cell::RefCell::new(None)};
+    // Queue waits must advance only with reads from this fixture's thread.
+    static INTERRUPT_TIME: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
     static TEST_TICKS: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
     static FAIL_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -109,7 +111,6 @@ unsafe extern "system" fn ExFreePoolWithTag(ptr: crate::nt::Pvoid, _: u32) {
 
 #[unsafe(no_mangle)]
 extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
-    static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     // On this test thread only, publish each scripted response *after*
     // the corresponding command. A pre-existing response would correctly
     // be consumed by the unrelated-event drain during destruction.
@@ -130,7 +131,7 @@ extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
             }
         }
     }
-    NOW.fetch_add(10, Ordering::Relaxed)
+    INTERRUPT_TIME.replace(INTERRUPT_TIME.get().wrapping_add(10))
 }
 
 // Only the queue tests use these mappings. The addresses are synthetic
@@ -326,3 +327,18 @@ unsafe extern "system" fn KeReleaseSpinLockFromDpcLevel(lock: *mut KSpinLock) {
 
 #[path = "worker.rs"]
 pub mod worker;
+
+#[test]
+fn unrelated_fixtures_cannot_expire_an_in_flight_wait() {
+    let start = KeQueryUnbiasedInterruptTime();
+    std::thread::spawn(|| {
+        let first = KeQueryUnbiasedInterruptTime();
+        for _ in 0..5000 {
+            KeQueryUnbiasedInterruptTime();
+        }
+        assert_eq!(KeQueryUnbiasedInterruptTime() - first, 50_010);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(KeQueryUnbiasedInterruptTime() - start, 10);
+}

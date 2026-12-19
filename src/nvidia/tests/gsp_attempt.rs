@@ -130,6 +130,8 @@ impl Aperture for Boot {
         self.events.push("read");
         value
     }
+}
+impl Recover for Boot {
     fn recover(&mut self, cause: RecoveryCause) {
         assert_eq!(cause, RecoveryCause::AllOnes);
         self.recovery += 1;

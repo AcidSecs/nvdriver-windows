@@ -4,6 +4,8 @@
 
 use nv_win_abi::NvStatus;
 
+pub mod recovery;
+pub use recovery::Recover;
 mod report;
 pub use report::*;
 mod write;
@@ -164,7 +166,7 @@ pub enum RecoveryCause {
 /// Operations on a live, retained GPU and its aperture-zero descriptor.
 /// Direct reads include 140170A80 window handling. Observers run only in
 /// the outer dispatcher. Recovery and diagnostics do not supply a value.
-pub trait Aperture: Validation + WindowAccess + BadRead {
+pub trait Aperture: Validation + WindowAccess + BadRead + Recover {
     /// G+A5E and the optional G+22B8 object chain.
     fn redirect(&mut self, offset: u32) -> Option<u32>;
     /// Count one read, acquire/cache descriptor zero and return G+A66.
@@ -174,7 +176,6 @@ pub trait Aperture: Validation + WindowAccess + BadRead {
     fn refresh(&mut self);
     fn load(&mut self, dword_index: u32) -> u32;
     fn read_window(&mut self, relative: u32) -> u32;
-    fn recover(&mut self, cause: RecoveryCause);
 }
 
 /// 14012D2C0 returns a status and a separate substitution value.
