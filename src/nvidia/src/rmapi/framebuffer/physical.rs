@@ -2,6 +2,7 @@
 //! The owner supplies exclusive pool buffers and holds synchronization
 //! across registration, page state changes, queries and teardown.
 use super::{Field, Plane, Region};
+mod update;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Layout {

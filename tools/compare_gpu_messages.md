@@ -154,3 +154,22 @@ cargo test --manifest-path tests/miniport/Cargo.toml --locked --release -- contr
 For a live comparison build the same test with `--no-run`. Set `NVWIN_PRIMARY_STREAM=1` for the test process only and pipe verified rows to its callbacks executable with `--exact dxgk::contracts::primary::primary_stream --nocapture`. Require a successful exit and one nonempty WORKER report. Malformed, truncated, unsupported or empty input fails the test. Keep excluded counts upstream. Output contains aggregate counts and first relative mismatching indices. Never persist raw rows.
 
 Admit independently verified pre-completion snapshots of the 621.01 single-member preferred paging engine. Require EDh controller flags, four tracking rows, sentinel GET, 16,384 queue entries, 10,176 usable PB DWORDs, 96 reserved entries, 64 KiB semaphore table, valid aliases and token availability. Use a verified starting slot and the saved pre-reservation PB cursor. The replay begins after adapter admission with no older work, an empty credit cache and no GPU. The observed words and slots are used only for comparison. It checks the staged commands, final PUT, kick destination value and absence of early retirement. It cannot prove startup, elapsed time, intermediate MMIO timing, cross-group dependencies, GPU completion or the cause of a TDR.
+
+## Physical heap occupancy and INFO
+
+Run `cargo run --locked --release -p nv-win-core --example compare_heap` from the repository root. The comparator reads normalized rows from standard input. It never opens a device. Run `cargo test --locked -p nv-win-core --example compare_heap` to exercise malformed rows, fragmented occupancy and a mutation in every compared field.
+
+Use this only for a single ordinary GB202 region starting at zero, with 64 KiB pages, no mirrored or alternate accounting, no reservation adjustment and a zero extra getter. Verify the adapter, provider identities and heap geometry separately. Sample the occupancy independently of the expected lookup results. Do not infer occupancy from free bytes or the INFO offset. Reject changing captures, mixed owners and unsupported modes upstream.
+
+Each line contains unsigned decimal fields separated by spaces. The row begins with the region page count (1–524,288), then up to 256 sorted, disjoint occupied intervals, each given by its first page and exclusive end page. In a private test environment reduce the union of the first two planes to these intervals in memory. Omit locations that cannot be shared and skip their entire sample. Never include physical addresses, object handles, bitmaps or allocation contents. The **last 29 numbers** are independent observations, ordered as follows.
+
+| Difference index | Expected value |
+|---|---|
+| 0–11 | Twelve shared counters in order at allocator offsets 260h through 2B8h |
+| 12–17 | Framebuffer selectors 16h, 09h, 10h, 11h, 12h and 13h in KiB before INFO |
+| 18–22 | Operation 5 outputs at 18h, 20h, 30h, 38h and 40h in bytes |
+| 23–28 | Same six selectors after INFO |
+
+The replay applies the intervals to a fresh CPU allocator, reads its counters, executes the operation 5 marshaler with a synthetic Subdevice, samples again, retires its reservations and checks the final balance. It reports rows, field counts and relative mismatches. Empty input, malformed input and differences fail the run. Each invocation accepts up to 256 lines of at most 16 KiB each.
+
+A match establishes consistency of those counters and replies for that occupancy. It cannot prove allocation order, state bits outside the union, locking, hardware completion, allocator selection at boot or ownership of live VRAM.
