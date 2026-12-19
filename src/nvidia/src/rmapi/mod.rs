@@ -113,6 +113,7 @@ impl RmClient {
 struct RmObjectEntry {
     in_use: bool,
     depth: u8,
+    subdevice_index: u32,
     channel_cursor: channel::Cursor,
     engine: Option<channel::Route>,
     channel_child: Option<channel::Object>,
@@ -128,6 +129,7 @@ impl RmObjectEntry {
     const fn empty() -> Self {
         Self {
             depth: 0,
+            subdevice_index: 0,
             channel_cursor: channel::Cursor::NEW,
             engine: None,
             channel_child: None,
@@ -183,7 +185,7 @@ impl RmServer {
             vram_total: DEFAULT_VRAM_BYTES,
             vram_used: 0,
             registration: identity::Registration::active(0x0100),
-            control_storage: None,
+            control_storage: Some(Self::standalone_storage),
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             spaces: va::Spaces::new(),
@@ -368,6 +370,11 @@ impl RmServer {
         }
         self.check_class(h_root, h_parent, h_new, class_id)?;
         let index = self.insert_object(h_root, h_parent, h_new, class_id)?;
+        if class_id == rm_class::NV20_SUBDEVICE_0 {
+            if let Some(bytes) = input.and_then(|p| p.get(..4)) {
+                self.objects[index].subdevice_index = u32::from_le_bytes(bytes.try_into().unwrap());
+            }
+        }
         if let Err(status) = self.register_channel_resource(index, input) {
             self.release_object(index);
             return Err(status);
@@ -638,8 +645,100 @@ impl RmServer {
         Ok(())
     }
 
+    // The wire-only server has no Windows pool. The miniport uses
+    // rm_pool::initialize on zeroed storage and installs its own provider.
     #[inline(never)]
-    fn handle_vid_heap_control(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+    fn standalone_storage(size: usize, visit: &mut dyn FnMut(&mut [u8]) -> NvStatus) -> NvStatus {
+        if size == 0x404 {
+            visit(&mut [0; 0x404])
+        } else {
+            identity::local_storage(size, visit)
+        }
+    }
+
+    #[inline(never)]
+    fn heap_info(&mut self, identity: Option<ProbedIdentity>, b: &mut memory::Packet) -> NvStatus {
+        let Some(storage) = self.control_storage else {
+            return NvStatus(0x51);
+        };
+        storage(0x404, &mut |raw| {
+            let Ok(buffer) = raw.try_into() else {
+                return NvStatus(0x51);
+            };
+            memory::info(b, buffer, |request| match request {
+                memory::Info::Control {
+                    client,
+                    object,
+                    command,
+                    parameters,
+                } => self.dispatch_control_params(identity, client, object, command, parameters),
+                memory::Info::Temporary {
+                    client,
+                    device,
+                    handle,
+                } => match self.alloc_object(client, device, 0, rm_class::NV20_SUBDEVICE_0) {
+                    Ok(h) => {
+                        *handle = h;
+                        NvStatus::OK
+                    }
+                    Err(status) => status,
+                },
+                memory::Info::Release { client, handle } => self.free_object(client, handle),
+            })
+        })
+    }
+
+    // 1402DB180 resolves the supplied reference before checking which
+    // property to return. Selector one writes only the low DWORD.
+    fn object_property(&self, client: u32, data: &mut [u8]) -> NvStatus {
+        let object = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let (parent, class) = if object == client {
+            (0, rm_class::NV01_ROOT_CLIENT)
+        } else {
+            match self.object_index(client, object) {
+                Ok(i) => (self.objects[i].h_parent, self.objects[i].class_id),
+                Err(s) => return s,
+            }
+        };
+        match u32::from_le_bytes(data[4..8].try_into().unwrap()) {
+            1 => data[8..12].copy_from_slice(&parent.to_le_bytes()),
+            2 => data[8..16].copy_from_slice(&u64::from(class).to_le_bytes()),
+            _ => return NvStatus::INVALID_ARGUMENT,
+        }
+        NvStatus::OK
+    }
+
+    // 140428F40 and 1402D87F0, single physical member. Only a child
+    // of this particular Device can be borrowed for the control.
+    fn get_subdevice(&self, client: u32, device: u32, data: &mut [u8]) -> NvStatus {
+        if !self.objects.iter().any(|o| {
+            o.in_use
+                && o.h_client == client
+                && o.h_object == device
+                && o.class_id == rm_class::NV01_DEVICE_0
+        }) {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        let ordinal = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let Some(sub) = self.objects.iter().find(|o| {
+            o.in_use
+                && o.h_client == client
+                && o.h_parent == device
+                && o.class_id == rm_class::NV20_SUBDEVICE_0
+                && o.subdevice_index == ordinal
+        }) else {
+            return NvStatus::OBJECT_NOT_FOUND;
+        };
+        data[4..8].copy_from_slice(&sub.h_object.to_le_bytes());
+        NvStatus::OK
+    }
+
+    #[inline(never)]
+    fn handle_vid_heap_control(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        payload: &mut [u8],
+    ) -> Result<(), NvStatus> {
         if payload.len() != RmVidHeapControl::SIZE {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -656,6 +755,11 @@ impl RmServer {
                 request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
                 return Ok(());
             }
+            Ok(5) => {
+                let status = self.heap_info(identity, request);
+                request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
+                return Ok(());
+            }
             Ok(op) => op,
         };
         let h_root = u32::from_le_bytes(payload[0x00..0x04].try_into().unwrap());
@@ -663,7 +767,7 @@ impl RmServer {
             NvStatus::INVALID_CLIENT
         } else {
             match function {
-                // Legacy accounting for ALLOC_SIZE and INFO.
+                // Legacy accounting for ALLOC_SIZE.
                 2 => {
                     let size = u64::from_le_bytes(payload[0x38..0x40].try_into().unwrap());
                     let align_sz = (size.saturating_add(0xfff)) & !0xfff;
@@ -676,7 +780,6 @@ impl RmServer {
                         NvStatus::INSUFFICIENT_RESOURCES
                     }
                 }
-                5 => NvStatus::OK,
                 _ => {
                     payload[0x14..0x18].copy_from_slice(&NvStatus::NOT_SUPPORTED.0.to_le_bytes());
                     return Ok(());
@@ -916,6 +1019,15 @@ impl RmServer {
         }
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
+        }
+        if h_client != 0 && capabilities::gb202(identity) {
+            match (cmd, params.len()) {
+                (0xd02, 16) if h_object == h_client => {
+                    return self.object_property(h_client, params)
+                }
+                (0x800293, 8) => return self.get_subdevice(h_client, h_object, params),
+                _ => {}
+            }
         }
         if matches!(
             cmd,
@@ -1453,7 +1565,7 @@ impl RmServer {
                     packet::reply(buf, -10);
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
-                self.handle_vid_heap_control(payload)?;
+                self.handle_vid_heap_control(identity, payload)?;
             }
             esc_id::RM_I2C_ACCESS => self.handle_i2c_access(payload)?,
             esc_id::RM_MAP_MEMORY => self.handle_map_memory(payload)?,

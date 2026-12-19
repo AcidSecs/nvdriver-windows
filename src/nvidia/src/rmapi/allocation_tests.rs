@@ -537,3 +537,52 @@ fn heap_free_uses_the_supplied_reference_and_restores_the_carrier() {
         assert!(s.has_object(c, d));
     }
 }
+
+#[test]
+fn info_uses_the_object_owner_and_the_same_six_framebuffer_counters() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 0x1001, 0x80).unwrap();
+    let h = s.alloc_object(c, d, 0x2001, 0x2080).unwrap();
+    let mut fb = [0; 0x404];
+    fb[0] = 6;
+    for (i, k) in [0x16, 9, 0x10, 0x11, 0x12, 0x13].into_iter().enumerate() {
+        fb[4 + i * 8] = k;
+    }
+    assert_eq!(
+        s.dispatch_control_params(None, c, h, 0x20801303, &mut fb),
+        NvStatus::OK
+    );
+    let bytes = |i: usize| {
+        let x = 8 + i * 8;
+        u64::from(u32::from_le_bytes(fb[x..x + 4].try_into().unwrap())) << 10
+    };
+    for obj in [d, h, 0x7777] {
+        let mut b = packet(esc_id::RM_VID_HEAP_CONTROL, 0xe8);
+        let q = &mut b[48..];
+        q.fill(0x7a);
+        q[..4].copy_from_slice(&c.to_le_bytes());
+        q[4..8].copy_from_slice(&obj.to_le_bytes());
+        q[8..12].copy_from_slice(&5u32.to_le_bytes());
+        q[16..18].fill(0);
+        let mut expected = q.to_vec();
+        if obj == 0x7777 {
+            expected[20..24].copy_from_slice(&NvStatus::OBJECT_NOT_FOUND.0.to_le_bytes());
+        } else {
+            expected[20..24].fill(0);
+            for (at, value) in [
+                (24, bytes(1) + bytes(2)),
+                (32, bytes(0)),
+                (48, bytes(5)),
+                (56, bytes(4)),
+                (64, bytes(3)),
+            ] {
+                expected[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        assert_eq!(s.dispatch_nvl_escape(None, &mut b), Ok(0xe8));
+        assert_eq!(b[48..], expected);
+        assert!(s.has_object(c, h));
+        assert_eq!(s.objects.iter().filter(|o| o.in_use).count(), 2);
+    }
+}

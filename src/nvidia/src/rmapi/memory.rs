@@ -190,3 +190,97 @@ impl Backing {
         release(p, core::iter::once(self.owner), self.tag, self.handle, 3)
     }
 }
+
+/// 1403D51E0 and 14015CF30. Each call operates on the caller's RM
+/// namespace. The temporary's output handle starts at zero.
+pub enum Info<'a> {
+    Control {
+        client: u32,
+        object: u32,
+        command: u32,
+        parameters: &'a mut [u8],
+    },
+    Temporary {
+        client: u32,
+        device: u32,
+        handle: &'a mut u32,
+    },
+    Release {
+        client: u32,
+        handle: u32,
+    },
+}
+
+/// The owner supplies an exclusive 404h-byte control buffer. In the KMD
+/// this is outside the kernel stack. The five outputs describe the same
+/// query, including the values returned before a partial control failure.
+#[inline(never)]
+pub fn info(
+    b: &mut Packet,
+    scratch: &mut [u8; 0x404],
+    mut send: impl FnMut(Info<'_>) -> NvStatus,
+) -> NvStatus {
+    let client = word(b, 0);
+    let object = word(b, 4);
+    let mut kind = [0; 16];
+    put(&mut kind, 0, object);
+    put(&mut kind, 4, 2);
+    let status = send(Info::Control {
+        client,
+        object: client,
+        command: 0xd02,
+        parameters: &mut kind,
+    });
+    if status != NvStatus::OK {
+        return status;
+    }
+    let (handle, temporary) = match word(&kind, 8) {
+        0x2080 => (object, false),
+        0x80 => {
+            let mut sub = [0; 8];
+            let status = send(Info::Control {
+                client,
+                object,
+                command: 0x800293,
+                parameters: &mut sub,
+            });
+            let h = word(&sub, 4);
+            if status == NvStatus::OK && h != 0 {
+                (h, false)
+            } else {
+                let mut handle = 0;
+                let status = send(Info::Temporary {
+                    client,
+                    device: object,
+                    handle: &mut handle,
+                });
+                if status != NvStatus::OK {
+                    return status;
+                }
+                (handle, true)
+            }
+        }
+        _ => return NvStatus::INVALID_ARGUMENT,
+    };
+    scratch.fill(0);
+    put(scratch, 0, 6);
+    for (i, id) in [0x16, 9, 0x10, 0x11, 0x12, 0x13].into_iter().enumerate() {
+        put(scratch, 4 + 8 * i, id);
+    }
+    let status = send(Info::Control {
+        client,
+        object: handle,
+        command: 0x20801303,
+        parameters: scratch,
+    });
+    let bytes = |at| u64::from(word(scratch, at)) << 10;
+    b[0x40..0x48].copy_from_slice(&bytes(32).to_le_bytes());
+    b[0x20..0x28].copy_from_slice(&bytes(8).to_le_bytes());
+    b[0x38..0x40].copy_from_slice(&bytes(40).to_le_bytes());
+    b[0x18..0x20].copy_from_slice(&(bytes(16) + bytes(24)).to_le_bytes());
+    b[0x30..0x38].copy_from_slice(&bytes(48).to_le_bytes());
+    if temporary {
+        send(Info::Release { client, handle });
+    }
+    status
+}

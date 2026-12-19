@@ -10,7 +10,7 @@ use nv_win_abi::NvStatus;
 pub type ControlStorage = fn(usize, &mut dyn FnMut(&mut [u8]) -> NvStatus) -> NvStatus;
 
 #[inline(never)]
-fn local_storage(size: usize, visit: &mut dyn FnMut(&mut [u8]) -> NvStatus) -> NvStatus {
+pub(super) fn local_storage(size: usize, visit: &mut dyn FnMut(&mut [u8]) -> NvStatus) -> NvStatus {
     // Standalone wire callers have no WDK allocator.
     let mut bytes = [0; 384];
     match bytes.get_mut(..size) {

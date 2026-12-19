@@ -161,3 +161,90 @@ fn allocation_callback_failure_keeps_the_returned_fields_only() {
         assert_eq!(b, expected);
     }
 }
+
+#[test]
+fn info_preserves_partial_control_values_and_releases_only_its_temporary() {
+    use memory::Info;
+    for borrowed in [false, true] {
+        let mut b = [0xa5; 184];
+        put(&mut b, 0, 11);
+        put(&mut b, 4, 21);
+        put(&mut b, 8, 5);
+        let mut events = Vec::new();
+        let status = memory::info(&mut b, &mut [0xcc; 0x404], |op| match op {
+            Info::Control {
+                client,
+                object,
+                command,
+                parameters: p,
+            } => {
+                assert_eq!(client, 11);
+                events.push(command);
+                match command {
+                    0xd02 => {
+                        assert_eq!(object, 11);
+                        assert_eq!(p, &[21, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                        put(p, 8, 0x80);
+                        NvStatus::OK
+                    }
+                    0x800293 => {
+                        assert_eq!(object, 21);
+                        assert_eq!(p, &[0; 8]);
+                        put(p, 4, 31);
+                        if borrowed {
+                            NvStatus::OK
+                        } else {
+                            NvStatus::OBJECT_NOT_FOUND
+                        }
+                    }
+                    0x20801303 => {
+                        assert_eq!(object, if borrowed { 31 } else { 41 });
+                        let mut expected = [0; 0x404];
+                        expected[0] = 6;
+                        for (i, v) in [0x16, 9, 0x10, 0x11, 0x12, 0x13].into_iter().enumerate() {
+                            expected[4 + i * 8] = v;
+                        }
+                        assert_eq!(p, expected);
+                        put(p, 0, 0);
+                        for (i, v) in [33, u32::MAX, u32::MAX, 55].into_iter().enumerate() {
+                            put(p, 8 + i * 8, v);
+                        }
+                        NvStatus::INVALID_DATA
+                    }
+                    _ => panic!(),
+                }
+            }
+            Info::Temporary {
+                client,
+                device,
+                handle,
+            } => {
+                assert_eq!((client, device, *handle), (11, 21, 0));
+                *handle = 41;
+                events.push(2);
+                NvStatus::OK
+            }
+            Info::Release { client, handle } => {
+                assert_eq!((client, handle), (11, 41));
+                events.push(3);
+                NvStatus::INVALID_CLIENT
+            }
+        });
+        assert_eq!(status, NvStatus::INVALID_DATA);
+        if borrowed {
+            assert_eq!(events, [0xd02, 0x800293, 0x20801303]);
+        } else {
+            assert_eq!(events, [0xd02, 0x800293, 2, 0x20801303, 3]);
+        }
+        for (offset, kib) in [
+            (24, u64::from(u32::MAX) * 2),
+            (32, 33),
+            (48, 0),
+            (56, 0),
+            (64, 55),
+        ] {
+            assert_eq!(&b[offset..offset + 8], &(kib << 10).to_le_bytes());
+        }
+        assert_eq!(b[40..48], [0xa5; 8]);
+    }
+}

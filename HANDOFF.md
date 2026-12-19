@@ -4,6 +4,36 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 00:50:43 UTC · 614b stock heap counter providers
+
+Verified main f9fd80ac7c77d60f04cbe4e4c1f6ba0f925e5422. Windows gate613 6/6, 263 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only check of the current memory and framebuffer provider callbacks, member count, flags and reservation predicate twice. Recheck the attached adapter, owner and scheduler identity before and after. No heap contents, allocations or user memory retained. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 00:50:22 UTC · 614a stock heap counter providers
+
+Verified main f9fd80ac7c77d60f04cbe4e4c1f6ba0f925e5422. Windows gate613 6/6, 263 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read-only check of the current memory and framebuffer provider callbacks, member count, flags and reservation predicate twice. Recheck the attached adapter, owner and scheduler identity before and after. No heap contents, allocations or user memory retained. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 00:49:47 UTC · 613c stock heap INFO and independent GB202 responder
+
+Verified main f9fd80ac7c77d60f04cbe4e4c1f6ba0f925e5422. Windows gate613 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe 02d3483d49dde896a361bed9c5780e512f0bf0180c3ba6eb3fd49f9ae3f816a8. Temporary private client hierarchy with automatic FREE. Sample six 20801303 counters before and after operation 5 against Device and Subdevice and compare against an independent CPU responder. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 00:49:31 UTC · 613b stock heap INFO and independent GB202 responder
+
+Verified main f9fd80ac7c77d60f04cbe4e4c1f6ba0f925e5422. Windows gate613 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe 02d3483d49dde896a361bed9c5780e512f0bf0180c3ba6eb3fd49f9ae3f816a8. Temporary private client hierarchy with automatic FREE. Sample six 20801303 counters before and after operation 5 against Device and Subdevice and compare against an independent CPU responder. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 00:49:09 UTC · 613a stock heap INFO and independent GB202 responder
+
+Verified main f9fd80ac7c77d60f04cbe4e4c1f6ba0f925e5422. Windows gate613 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe 02d3483d49dde896a361bed9c5780e512f0bf0180c3ba6eb3fd49f9ae3f816a8. Temporary private client hierarchy with automatic FREE. Sample six 20801303 counters before and after operation 5 against Device and Subdevice and compare against an independent CPU responder. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 2026-12-19 00:45:00 UTC · 612 adapter requests and heap status
 
 Base af12cae18988e432066a0198056be0f7d85b3c62. Offline 621.01 operation-2 and memory guard comparisons matched, both negative escape controls now pass. Windows goal612 6/6. Startup still requires the RM placement and mapping provider, separate FF08000B backing and 4C44444D alias for the pad, and quiescence. Next verify external ALLOC_SIZE and INFO. Do not treat the old VRAM usage counter as a physical allocation. 621.01 boot untouched. Retain 2472 restrictions and current game caveats.
