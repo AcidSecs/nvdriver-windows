@@ -82,12 +82,17 @@ fn group(b: &impl Backend) -> u32 {
     b.members(i).unwrap_or(0)
 }
 
-// 14010F600 enumerates attached instances first. A registration that
-// disappears in the second pass aborts validation without a later match.
+// 14010C8C0 and the first pass of 14010F600. Only indices with a
+// nonnull registered object participate, regardless of duplicates.
+fn registered(attached: u32, mut present: impl FnMut(u32) -> bool) -> u32 {
+    slots(attached)
+        .filter(|&i| present(i))
+        .fold(0, |m, i| m | (1 << i))
+}
+
+// A registration that disappears in the second pass aborts validation.
 fn valid(b: &impl Backend) -> bool {
-    let candidates = slots(b.attached())
-        .filter(|&i| b.lookup(i).is_some())
-        .fold(0, |m, i| m | (1 << i));
+    let candidates = registered(b.attached(), |i| b.lookup(i).is_some());
     for i in slots(candidates) {
         let Some(object) = b.lookup(i) else {
             return false;

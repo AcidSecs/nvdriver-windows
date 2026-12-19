@@ -1,6 +1,9 @@
 //! Deterministic scheduler for the platform boundary. The RefCell also
 //! rejects any wait, stall or wake while the registry is still locked.
 use nv_win_abi::NvStatus;
+use nv_win_core::rmapi::guard::slots::lifecycle::{
+    initialize, register, remove, teardown, Lifecycle,
+};
 use nv_win_core::rmapi::guard::slots::{acquire, release, Registry, Runtime, Shared, Slot};
 use std::{
     cell::{Cell, RefCell, RefMut},
@@ -11,6 +14,10 @@ use std::{
 pub(super) struct Driver {
     pub(super) registry: RefCell<Registry>,
     shared: Shared,
+    locks: Cell<u64>,
+    semaphores: Cell<u64>,
+    failure: Cell<u8>,
+    attached: Cell<u32>,
     irql: Cell<u8>,
     clock: Cell<u64>,
     stalls: Cell<u32>,
@@ -70,7 +77,14 @@ impl Runtime for Driver {
         assert!(self.registry.try_borrow().is_ok());
         self.stalls.set(self.stalls.get() + 1)
     }
-    fn wait(&self, i: u32) {
+    fn wait(&self, index: Option<u32>) {
+        if index.is_none() {
+            let mut r = self.enter();
+            assert!(r.manager.count <= 0);
+            r.manager.count += 1;
+            return;
+        }
+        let i = index.unwrap();
         let mut r = self.enter();
         self.waits.set(self.waits.get() + 1);
         assert!(self.waits.get() <= 2);
@@ -188,4 +202,144 @@ fn wake_at_high_irql_defers_the_whole_set_then_drains_descending() {
     assert!(r.entries[0].notified);
     assert_eq!((r.history[1].index, r.history[2].index), (1, 0));
     assert_eq!(r.held, 0);
+}
+
+fn handle(index: Option<u32>) -> u64 {
+    1 << index.unwrap_or(32)
+}
+impl Lifecycle for Driver {
+    fn initializing(&mut self) -> &mut Registry {
+        assert_eq!(self.locks.get(), 0);
+        assert_eq!(self.semaphores.get(), 0);
+        self.registry.get_mut()
+    }
+    fn active(&self) -> u32 {
+        self.registry.borrow().active
+    }
+    fn context_present(&self) -> bool {
+        true
+    }
+    fn attached(&self) -> u32 {
+        self.attached.get()
+    }
+    fn present(&self, i: u32) -> bool {
+        self.has_semaphore(Some(i))
+    }
+    fn create_lock(&self, index: Option<u32>) -> bool {
+        if self.failure.get() == 1 {
+            return false;
+        }
+        let h = handle(index);
+        assert_eq!(self.locks.get() & h, 0);
+        self.locks.set(self.locks.get() | h);
+        true
+    }
+    fn create_semaphore(&self, index: Option<u32>, initial: i32, limit: i32) -> bool {
+        assert_eq!((initial, limit), (0, i32::MAX));
+        if self.failure.get() == 2 {
+            return false;
+        }
+        let h = handle(index);
+        assert_ne!(self.locks.get() & h, 0);
+        self.semaphores.set(self.semaphores.get() | h);
+        true
+    }
+    fn destroy_lock(&self, index: Option<u32>) {
+        if index.is_some() {
+            assert!(!self.has_semaphore(index))
+        }
+        self.locks.set(self.locks.get() & !handle(index))
+    }
+    fn destroy_semaphore(&self, index: Option<u32>) {
+        if index.is_none() {
+            assert_eq!(self.locks.get(), 0)
+        }
+        assert!(self.has_semaphore(index));
+        self.semaphores.set(self.semaphores.get() & !handle(index))
+    }
+    fn has_semaphore(&self, index: Option<u32>) -> bool {
+        self.semaphores.get() & handle(index) != 0
+    }
+    fn set_unpublished(&self, index: Option<u32>, slot: Slot) {
+        let mut r = self.enter();
+        if let Some(i) = index {
+            assert_eq!(r.active & (1 << i), 0);
+            r.entries[i as usize] = slot
+        } else {
+            r.manager = slot
+        }
+    }
+    fn count(&self, index: Option<u32>) -> i32 {
+        let r = self.enter();
+        index
+            .map(|i| r.entries[i as usize].count)
+            .unwrap_or(r.manager.count)
+    }
+    fn prepare_unlock(&self, mask: u32) {
+        assert_eq!(self.held_mask(), mask)
+    }
+}
+
+#[test]
+fn registration_serializes_existing_devices_and_teardown_drains_the_manager() {
+    let mut d = Driver::default();
+    d.shared.pending.store(1, SeqCst);
+    assert_eq!(initialize(&mut d), NvStatus::OK);
+    assert_eq!(register(&d, 0, 1), NvStatus::OK);
+    assert_eq!(d.shared.pending.load(SeqCst), 1);
+    assert_eq!(register(&d, 0, 2), NvStatus(0x40));
+    assert_eq!(register(&d, 31, 3), NvStatus::OK);
+    assert_eq!(*d.signals.borrow(), [Some(0)]);
+    assert_eq!(d.active(), 0x8000_0001);
+    assert_eq!(d.held_mask(), 0);
+    let ops: Vec<_> = d.enter().history[..4]
+        .iter()
+        .map(|x| (x.operation, x.index, x.mask))
+        .collect();
+    assert_eq!(ops, [(3, 0, 0), (1, 0, 1), (3, 31, 0), (2, 0, 1)]);
+    teardown(&mut d);
+    assert_eq!(*d.diagnostics.borrow(), [0x1a4, 0x12a]);
+    d.attached.set(1);
+    remove(&d, 31, 4);
+    assert_eq!(d.active(), 1);
+    assert_eq!(d.count(Some(31)), 0);
+    remove(&d, 0, 5);
+    assert_eq!(d.active(), 0);
+    d.enter().manager.count = -1;
+    teardown(&mut d);
+    assert_eq!(*d.signals.borrow(), [Some(0), None, None]);
+    assert_eq!((d.locks.get(), d.semaphores.get()), (0, 0));
+    assert_eq!(d.count(None), 0);
+}
+
+#[test]
+fn failed_registration_releases_only_constructed_objects() {
+    let mut d = Driver::default();
+    for (stage, status) in [(1, 0x1a), (2, 0x51)] {
+        d.failure.set(stage);
+        assert_eq!(initialize(&mut d), NvStatus(status));
+        assert_eq!((d.locks.get(), d.semaphores.get()), (0, 0));
+    }
+    d.failure.set(0);
+    assert_eq!(initialize(&mut d), NvStatus::OK);
+    assert_eq!(register(&d, 0, 1), NvStatus::OK);
+    d.enter().entries[1].count = 7;
+    for (stage, status, count) in [(1, 0x1a, 7), (2, 0x51, 0), (0, 0x63, 1)] {
+        d.irql.set(2);
+        d.failure.set(stage);
+        d.enter().entries[0].count = 0;
+        assert_eq!(register(&d, 1, 2), NvStatus(status));
+        assert_eq!(d.count(Some(1)), count);
+        assert_eq!(d.active(), 1);
+        assert_eq!(d.locks.get(), (1 << 32) | 1);
+        assert_eq!(d.semaphores.get(), d.locks.get());
+    }
+    d.attached.set(1);
+    remove(&d, 0, 3);
+    assert_eq!(d.active(), 1);
+    assert!(d.has_semaphore(Some(0)));
+    d.enter().entries[0].count = 1;
+    remove(&d, 0, 4);
+    teardown(&mut d);
+    assert_eq!((d.locks.get(), d.semaphores.get()), (0, 0));
 }

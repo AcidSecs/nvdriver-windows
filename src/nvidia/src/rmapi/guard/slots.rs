@@ -9,6 +9,8 @@ use core::{
 };
 use nv_win_abi::NvStatus;
 
+pub mod lifecycle;
+
 const EMPTY: NvStatus = NvStatus(0x10006);
 const SIGNALED: NvStatus = NvStatus(0x4d);
 
@@ -52,6 +54,9 @@ pub struct Record {
 #[derive(Default)]
 pub struct Registry {
     pub active: u32,
+    pub secondary: u32,
+    pub conflict: u32,
+    pub manager: Slot,
     pub held: u32,
     pub entries: [Slot; 32],
     pub history: [Record; 32],
@@ -98,7 +103,7 @@ pub trait Runtime {
     fn timing(&self) -> bool;
     fn now(&self) -> u64;
     fn stall_us(&self, us: u32);
-    fn wait(&self, index: u32);
+    fn wait(&self, index: Option<u32>);
     /// Index None denotes the manager's additional semaphore. Report
     /// a missing object through the platform's 787h diagnostic.
     fn signal(&self, index: Option<u32>);
@@ -174,7 +179,7 @@ fn reserve<'a, R: Runtime>(rt: &'a R, mut r: R::Guard<'a>, index: u32) -> (R::Gu
         r.entries[i].count = r.entries[i].count.wrapping_sub(1);
         loop {
             drop(r);
-            rt.wait(index);
+            rt.wait(Some(index));
             r = rt.enter();
             if r.active & bit == 0 {
                 drop(r);
