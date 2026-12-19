@@ -1,6 +1,7 @@
 //! Physical candidate selection. An address returned here is a search
 //! result only. Admission, recovery, commit and notification belong to
 //! the allocator holding the child lock.
+mod scattered;
 use super::{Child, Heap, Layout};
 use nv_win_abi::NvStatus;
 
@@ -36,13 +37,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize> Heap<B, N> {
     pub fn contiguous(&self, index: usize, q: Search, out: &mut Candidate) -> Option<NvStatus> {
         let c = self.children.get(index)?.as_ref()?;
         let layout = c.layout();
-        if q.upper_half.is_some() {
-            if q.reverse || q.alignment > 1 << 25 {
-                return Some(NvStatus(0x1f));
-            }
-            if layout.interior == 0 {
-                return Some(EXHAUSTED);
-            }
+        if let Some(status) = q.early_error(layout) {
+            return Some(status);
         }
         let scan = Scan::new(layout, q)?;
         for fallback in [false, true] {
@@ -60,6 +56,16 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize> Heap<B, N> {
             out.completed = 0;
         }
         Some(EXHAUSTED)
+    }
+}
+
+impl Search {
+    fn early_error(self, layout: Layout) -> Option<NvStatus> {
+        self.upper_half?;
+        if self.reverse || self.alignment > 1 << 25 {
+            return Some(NvStatus(0x1f));
+        }
+        (layout.interior == 0).then_some(EXHAUSTED)
     }
 }
 
@@ -107,6 +113,14 @@ impl Scan {
             half: q.upper_half,
             reverse: q.reverse,
         })
+    }
+
+    fn after_conflict(&self, words: &[[u8; 8]], bit: u64) -> Option<u64> {
+        if self.reverse {
+            Some(locate(words, self.lower, bit, true, true)? + 1)
+        } else {
+            locate(words, bit + 1, self.limit, false, true)
+        }
     }
 
     // The cursor is a start in forward mode and an exclusive end in reverse.
@@ -186,13 +200,7 @@ impl<B: AsRef<[u8]>> Child<B> {
                 if let Some(bit) = locate(words, a, b, s.reverse, false) {
                     // Advance over the entire set run on the first
                     // conflicting plane, even beyond this candidate.
-                    let (a, b) = if s.reverse {
-                        (s.lower, bit)
-                    } else {
-                        (bit + 1, s.limit)
-                    };
-                    let clear = locate(words, a, b, s.reverse, true)?;
-                    *cursor = if s.reverse { clear + 1 } else { clear };
+                    *cursor = s.after_conflict(words, bit)?;
                     pos = s.align(*cursor)?;
                     continue 'candidate;
                 }

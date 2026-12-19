@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 01:36:57 UTC · 620b stock physical allocator notification and recovery providers
+
+Verified main 615229ee6eac6f0ca78e18db04b7f619e47e20fd. Windows gate620 6/6, 264 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Verify shared accounting pointer, all 17 callbacks as module offsets, aligned interior dimensions, counters and aggregate seven-plane popcounts, overlap, prefix predicate, 32 page units and metadata consistency (max 512 records), notification, recovery and vector callback offsets, context equality with current GPU, recovery nullity, auxiliary and lock predicates, scheduler capabilities, policy predicates, descriptor extent equality and small state enums over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 01:36:12 UTC · 620a stock physical allocator notification and recovery providers
+
+Verified main 615229ee6eac6f0ca78e18db04b7f619e47e20fd. Windows gate620 6/6, 264 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Verify shared accounting pointer, all 17 callbacks as module offsets, aligned interior dimensions, counters and aggregate seven-plane popcounts, overlap, prefix predicate, 32 page units and metadata consistency (max 512 records), notification, recovery and vector callback offsets, context presence, auxiliary and lock predicates, scheduler capabilities, policy predicates, descriptor extent equality and small state enums over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
 ## 2026-12-19 01:31:02 UTC · 619b stock physical allocator admission and scheduler mode
 
 Verified main fbea6ed344f71e57953146553d18289daebdf4b9. Windows gate619 6/6, 264 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Verify shared accounting pointer, all 17 callbacks as module offsets, aligned interior dimensions, counters and aggregate seven-plane popcounts, overlap, prefix predicate, 32 page units and metadata consistency (max 512 records), scheduler capabilities, policy predicates, descriptor extent equality and small state enums over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
