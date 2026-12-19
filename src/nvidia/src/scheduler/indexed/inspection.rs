@@ -1,5 +1,6 @@
 //! E523D0 and its consumers in E576B0 and E58BD0. Cache the manager
 //! decision for one submission. Resolve the endpoint afresh for each use.
+pub mod resources;
 use super::{
     dispatch::{Coordinates, Private},
     RingError,
@@ -20,7 +21,6 @@ pub trait Provider: Policy + Selectors {
     fn flags_19ec(&self) -> u32;
     fn version(&self) -> u32;
     fn controller(&mut self) -> Option<Self::Controller>;
-    fn eligible(&mut self, controller: Self::Controller, private: &Private) -> bool;
     fn observe(
         &mut self,
         controller: Self::Controller,
@@ -30,7 +30,11 @@ pub trait Provider: Policy + Selectors {
     );
 }
 
-impl<T: Provider> Inspection for T {
+pub trait Eligibility: Provider {
+    fn eligible(&mut self, controller: Self::Controller, private: &Private) -> bool;
+}
+
+impl<T: Eligibility> Inspection for T {
     fn inspect(&mut self, private: Option<&Private>) -> bool {
         let Some(private) = private else { return false };
         if (self.configured() && self.suppress_child())
@@ -155,14 +159,17 @@ mod tests {
             self.gets += 1;
             self.available.then_some(self.gets)
         }
-        fn eligible(&mut self, c: u32, _: &Private) -> bool {
-            self.events.push(c as u64);
-            self.accepted
-        }
         fn observe(&mut self, c: u32, f: &mut Private, m: u32, h: u64) {
             assert_eq!(m, 1);
             self.events.push(h * 10 + c as u64);
             f.inspection_mask ^= 6;
+        }
+    }
+
+    impl Eligibility for Bus {
+        fn eligible(&mut self, c: u32, _: &Private) -> bool {
+            self.events.push(c as u64);
+            self.accepted
         }
     }
     #[test]

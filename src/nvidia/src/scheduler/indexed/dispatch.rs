@@ -37,6 +37,7 @@ pub struct Private {
     pub count: u32,
     pub member_count: u32,
     pub inspection_mask: u32,
+    pub resource_keys: [u32; 4],
 }
 
 /// Handles are opaque identities in the same pinned object graph.
