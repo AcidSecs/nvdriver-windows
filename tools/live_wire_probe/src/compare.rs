@@ -1302,9 +1302,127 @@ fn class_deltas_bound_counts_and_suppress_matches() {
     assert_eq!(diff.len(), 2);
 }
 
+// The INFO command reads six values from FB_GET_INFO_V2. Sample the
+// control on either side of INFO. Never feed a live value to the shadow.
+const HEAP_IDS: [u32; 6] = [0x16, 9, 0x10, 0x11, 0x12, 0x13];
+
+fn heap_counters(target: &mut impl Target, client: u32) -> Result<[u32; 6]> {
+    let mut input = [0; 0x404];
+    input[..4].copy_from_slice(&6u32.to_le_bytes());
+    for (entry, index) in input[4..].chunks_exact_mut(8).zip(HEAP_IDS) {
+        entry[..4].copy_from_slice(&index.to_le_bytes());
+    }
+    let (status, b) = control(target, client, SUB, FB, &input)?;
+    if status != 0 || b.len() != input.len() || b[..4] != input[..4] {
+        return Err(format!("FB heap query failed ({status:#x})"));
+    }
+    let mut values = [0; 6];
+    for (i, value) in values.iter_mut().enumerate() {
+        let at = 4 + 8 * i;
+        if b[at..at + 4] != input[at..at + 4] {
+            return Err("Reordered FB selectors".into());
+        }
+        *value = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap());
+    }
+    Ok(values)
+}
+
+fn heap_outputs(values: [u32; 6]) -> [u64; 5] {
+    let [available, a, b, x, y, z] = values.map(u64::from);
+    [a + b, available, z, y, x].map(|v| v << 10)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct HeapSample {
+    before: [u32; 6],
+    bytes: [u64; 5],
+    after: [u32; 6],
+}
+
+fn heap_sample(target: &mut impl Target, client: u32, object: u32) -> Result<HeapSample> {
+    use nv_win_abi::wddm::RmVidHeapControl;
+    let before = heap_counters(target, client)?;
+    let input = RmVidHeapControl {
+        h_root: client,
+        h_object_parent: object,
+        function: 5,
+        h_vaspace: 0,
+        ivc_heap_number: 0,
+        _pad0: 0,
+        status: 0,
+        total: 0,
+        free: 0,
+        data: [0; 144],
+    };
+    let (mut reply, _) = request(target, esc_id::RM_VID_HEAP_CONTROL, input, 0)?;
+    if reply.status != 0 {
+        return Err(format!("INFO failed ({:#x})", reply.status));
+    }
+    let at = |offset| u64::from_le_bytes(reply.data[offset..offset + 8].try_into().unwrap());
+    let bytes = [reply.total, reply.free, at(8), at(16), at(24)];
+    reply.total = 0;
+    reply.free = 0;
+    reply.data[8..32].fill(0);
+    if reply != input {
+        return Err("INFO wrote outside the five output fields".into());
+    }
+    Ok(HeapSample {
+        before,
+        bytes,
+        after: heap_counters(target, client)?,
+    })
+}
+
+fn compare_heap(left: &mut impl Target, right: &mut impl Target) -> Result<usize> {
+    with_client(left, |live, a| {
+        with_client(right, |shadow, b| {
+            let mut differences = 0;
+            for (kind, object) in [("device", DEV), ("subdevice", SUB)] {
+                let x = heap_sample(live, a, object)?;
+                let y = heap_sample(shadow, b, object)?;
+                let delta: Vec<_> = [0x18, 0x20, 0x30, 0x38, 0x40]
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, offset)| (x.bytes[i] != y.bytes[i]).then_some(offset))
+                    .collect();
+                let changed: Vec<_> = HEAP_IDS
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, id)| (x.before[i] != x.after[i]).then_some(id))
+                    .collect();
+                let live_match =
+                    x.bytes == heap_outputs(x.before) && x.bytes == heap_outputs(x.after);
+                let shadow_match =
+                    y.bytes == heap_outputs(y.before) && y.bytes == heap_outputs(y.after);
+                println!("INFO {kind} live={x:?} shadow={y:?} changed={changed:x?} fields={delta:x?} live_match={live_match} shadow_match={shadow_match}");
+                differences +=
+                    usize::from(x != y || !live_match || !shadow_match || !changed.is_empty());
+            }
+            Ok(differences)
+        })
+    })
+}
+
+#[test]
+fn info_conversion_uses_64_bit_addition_and_all_five_fields() {
+    let sum = 2 * u64::from(u32::MAX);
+    assert_eq!(
+        heap_outputs([1, u32::MAX, u32::MAX, 2, 3, 4]),
+        [1024 * sum, 1024, 4096, 3072, 2048]
+    );
+    let mut s = RmServer::new();
+    with_client(&mut s, |t, c| {
+        let d = heap_sample(t, c, DEV)?;
+        let h = heap_sample(t, c, SUB)?;
+        assert_eq!(d, h);
+        Ok(())
+    })
+    .unwrap();
+}
+
 pub(super) fn run() -> Result<usize> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Expected --compare-gb202 [--send-nvdx|--read-nvdx|--class-inventory|--send-apertures|--read-apertures|--workload-context|--first-difference|--cpu|--engines|--send-reference|--read-reference|--send-partners|--read-partners|--classes HEX_COPY_MASK]";
+    let usage = "Expected --compare-gb202 [--heap-info|--send-nvdx|--read-nvdx|--class-inventory|--send-apertures|--read-apertures|--workload-context|--first-difference|--cpu|--engines|--send-reference|--read-reference|--send-partners|--read-partners|--classes HEX_COPY_MASK]";
     let option = args.next().unwrap_or_default();
     let flag = option.to_str().ok_or(usage)?;
     let extra = if flag == "--classes" {
@@ -1316,7 +1434,8 @@ pub(super) fn run() -> Result<usize> {
     if args.next().is_some()
         || !matches!(
             flag,
-            "" | "--send-nvdx"
+            "" | "--heap-info"
+                | "--send-nvdx"
                 | "--read-nvdx"
                 | "--send-apertures"
                 | "--read-apertures"
@@ -1386,6 +1505,9 @@ pub(super) fn run() -> Result<usize> {
     }
     let mut shadow = RmServer::new();
     shadow.set_gpu_id(u32::from(bus) << 8);
+    if flag == "--heap-info" {
+        return compare_heap(&mut live, &mut shadow);
+    }
     if flag == "--classes" {
         return compare_classes(&mut live, extra);
     }
