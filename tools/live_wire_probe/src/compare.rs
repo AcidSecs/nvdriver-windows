@@ -1384,6 +1384,131 @@ fn heap_conflict(
     Ok(bytes)
 }
 
+// 621.01 RM inner switch at 1418C3E40. Keep this independent of the
+// port's packet names and decoders. No positive allocation is requested.
+const MEMORY_CASES: [(u32, usize, usize); 6] = [
+    (0x0500_000a, 48, 40),
+    (0x0500_0022, 48, 40),
+    (0x0500_001b, 48, 40),
+    (0x0500_0020, 64, 56),
+    (0x0500_001c, 32, 24),
+    (0x0500_0021, 48, 40),
+];
+
+fn memory_case(target: &mut impl Target, client: u32, index: usize) -> Result<(u32, Vec<u8>)> {
+    let &(id, n, status) = MEMORY_CASES.get(index).ok_or("Unknown memory case")?;
+    let mut bytes = vec![0; NVL_ESC_HEADER_BYTES + n];
+    make_nvl_header(id, bytes.len() as u32, 0)
+        .encode(&mut bytes[..NVL_ESC_HEADER_BYTES])
+        .map_err(|_| "Memory envelope")?;
+    let payload = &mut bytes[NVL_ESC_HEADER_BYTES..];
+    // with_client creates exactly DEV and SUB. Use an occupied child for
+    // allocation and a missing child for the unowned alias checks.
+    const MISSING: u32 = 0x3001;
+    if [0, DEV, SUB, MISSING, MISSING + 1].contains(&client) {
+        return Err("Ambiguous client identifier".into());
+    }
+    let mut put = |at: usize, v: u32| payload[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(0, client);
+    put(4, DEV);
+    put(status, 0x56);
+    match id {
+        0x0500_000a | 0x0500_0022 => {
+            put(8, SUB);
+            put(12, 0x3e);
+            put(16, 0x4000_2010);
+            put(32, 0x1fff);
+        }
+        0x0500_001b | 0x0500_001c => {
+            put(8, MISSING);
+            if id == 0x0500_001b {
+                put(24, 4096);
+            }
+        }
+        0x0500_0020 | 0x0500_0021 => {
+            put(8, MISSING);
+            put(12, MISSING + 1);
+            if id == 0x0500_0020 {
+                put(24, 4096);
+                put(32, 0x100);
+            }
+        }
+        _ => return Err("Unknown selector".into()),
+    }
+    target.send(&mut bytes)?;
+    let h = NvlEscapeHeader::decode(&bytes[..NVL_ESC_HEADER_BYTES])
+        .map_err(|_| "Invalid memory response")?;
+    if h.escape_id != id || h.reserved1[2] != 1 || h.size as usize != bytes.len() {
+        return Err(format!(
+            "Missing acknowledgement for {id:#x}, classification {}",
+            h.reserved1[2] as i32
+        ));
+    }
+    let payload = &mut bytes[NVL_ESC_HEADER_BYTES..];
+    if payload[..4] != client.to_le_bytes() {
+        return Err("Changed client in memory response".into());
+    }
+    payload[..4].fill(0);
+    let result = u32::from_le_bytes(payload[status..status + 4].try_into().unwrap());
+    Ok((result, payload.to_vec()))
+}
+
+fn compare_memory(left: &mut impl Target, right: &mut impl Target) -> Result<usize> {
+    with_client(left, |live, a| {
+        with_client(right, |shadow, b| {
+            let mut differences = 0;
+            for (i, &(id, _, _)) in MEMORY_CASES.iter().enumerate() {
+                let (st, x) = memory_case(live, a, i)?;
+                if st == 0 {
+                    return Err(format!("Unexpected stock acceptance for {id:#x}"));
+                }
+                let (other, y) = memory_case(shadow, b, i)?;
+                let offsets: Vec<_> = (0..x.len())
+                    .step_by(4)
+                    .filter(|&k| x[k..k + 4] != y[k..k + 4])
+                    .collect();
+                differences += usize::from(!offsets.is_empty());
+                println!("Memory {id:#x} live={st:#x} shadow={other:#x} offsets={offsets:x?}");
+            }
+            println!(
+                "Compared {} memory requests, {differences} differences",
+                MEMORY_CASES.len()
+            );
+            Ok(differences)
+        })
+    })
+}
+
+#[test]
+fn memory_probe_uses_only_conflicts_or_absent_objects() {
+    struct Observe(usize);
+    impl Target for Observe {
+        fn send(&mut self, b: &mut [u8]) -> Result<()> {
+            let (id, n, status) = MEMORY_CASES[self.0];
+            assert_eq!(b.len(), 48 + n);
+            assert_eq!(&b[16..20], &id.to_le_bytes());
+            let p = &b[48..];
+            let get = |n| u32::from_le_bytes(p[n..n + 4].try_into().unwrap());
+            assert_eq!((get(0), get(4), get(status)), (11, DEV, 0x56));
+            if self.0 < 2 {
+                assert_eq!((get(8), get(12), get(16)), (SUB, 0x3e, 0x4000_2010));
+            } else {
+                assert_eq!(get(8), 0x3001);
+                if id == 0x0500_0020 || id == 0x0500_0021 {
+                    assert_eq!(get(12), 0x3002);
+                }
+                assert_eq!(&p[16..24], &[0; 8]);
+            }
+            b[44..48].copy_from_slice(&1u32.to_le_bytes());
+            Ok(())
+        }
+    }
+    for i in 0..MEMORY_CASES.len() {
+        assert!(memory_case(&mut Observe(i), SUB, i).is_err());
+        assert_eq!(memory_case(&mut Observe(i), 11, i).unwrap().0, 0x56);
+    }
+}
+
 fn compare_heap_admission(left: &mut impl Target, right: &mut impl Target) -> Result<usize> {
     with_client(left, |live, a| {
         with_client(right, |shadow, b| {
@@ -1563,7 +1688,7 @@ fn attached_subdevice_resolves_both_directions() {
 
 pub(super) fn run() -> Result<usize> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Expected --compare-gb202 [--subdevice|--heap-info|--heap-admission|--send-nvdx|--read-nvdx|--class-inventory|--send-apertures|--read-apertures|--workload-context|--first-difference|--cpu|--engines|--send-reference|--read-reference|--send-partners|--read-partners|--classes HEX_COPY_MASK]";
+    let usage = "Expected --compare-gb202 [--subdevice|--heap-info|--heap-admission|--memory-admission|--send-nvdx|--read-nvdx|--class-inventory|--send-apertures|--read-apertures|--workload-context|--first-difference|--cpu|--engines|--send-reference|--read-reference|--send-partners|--read-partners|--classes HEX_COPY_MASK]";
     let option = args.next().unwrap_or_default();
     let flag = option.to_str().ok_or(usage)?;
     let extra = if flag == "--classes" {
@@ -1578,6 +1703,7 @@ pub(super) fn run() -> Result<usize> {
             "" | "--subdevice"
                 | "--heap-info"
                 | "--heap-admission"
+                | "--memory-admission"
                 | "--send-nvdx"
                 | "--read-nvdx"
                 | "--send-apertures"
@@ -1650,6 +1776,9 @@ pub(super) fn run() -> Result<usize> {
     shadow.set_gpu_id(u32::from(bus) << 8);
     if flag == "--subdevice" {
         return compare_subdevice(&mut live, &mut shadow);
+    }
+    if flag == "--memory-admission" {
+        return compare_memory(&mut live, &mut shadow);
     }
     if flag == "--heap-admission" {
         return compare_heap_admission(&mut live, &mut shadow);
