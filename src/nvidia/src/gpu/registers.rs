@@ -4,6 +4,8 @@
 
 use nv_win_abi::NvStatus;
 
+mod report;
+pub use report::*;
 mod write;
 pub use write::*;
 
@@ -153,10 +155,16 @@ fn route(io: &mut impl WindowAccess, offset: u32) -> Route {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryCause {
+    AllOnes,
+    ConfirmedBad,
+}
+
 /// Operations on a live, retained GPU and its aperture-zero descriptor.
 /// Direct reads include 140170A80 window handling. Observers run only in
 /// the outer dispatcher. Recovery and diagnostics do not supply a value.
-pub trait Aperture: Validation + WindowAccess {
+pub trait Aperture: Validation + WindowAccess + BadRead {
     /// G+A5E and the optional G+22B8 object chain.
     fn redirect(&mut self, offset: u32) -> Option<u32>;
     /// Count one read, acquire/cache descriptor zero and return G+A66.
@@ -166,8 +174,7 @@ pub trait Aperture: Validation + WindowAccess {
     fn refresh(&mut self);
     fn load(&mut self, dword_index: u32) -> u32;
     fn read_window(&mut self, relative: u32) -> u32;
-    fn recover(&mut self);
-    fn report_bad(&mut self, offset: u32, value: u32);
+    fn recover(&mut self, cause: RecoveryCause);
 }
 
 /// 14012D2C0 returns a status and a separate substitution value.
@@ -233,7 +240,7 @@ pub fn read_gb202(io: &mut impl Aperture, offset: u32) -> u32 {
     }
     let mut value = io.observe(offset).unwrap_or_else(|| direct(io, offset));
     if value == u32::MAX && refreshed(io, 0) == u32::MAX {
-        io.recover();
+        io.recover(RecoveryCause::AllOnes);
         value = refreshed(io, offset);
     }
     if value & 0xfff0_0000 == 0xbad0_0000 {

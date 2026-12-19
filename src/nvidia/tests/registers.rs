@@ -25,7 +25,11 @@ struct Bus {
     barriers: u32,
     refreshes: u32,
     recoveries: u32,
-    bad: Vec<(u32, u32)>,
+    diagnostic: Vec<Diagnostic>,
+    bad_window: BadWindow,
+    now: u64,
+    special: bool,
+    queries: Vec<u32>,
     loads: Vec<u32>,
     relative: Vec<u32>,
     extended: bool,
@@ -273,7 +277,9 @@ impl Aperture for Bus {
     }
     fn load(&mut self, index: u32) -> u32 {
         self.loads.push(index);
-        if self.recoveries == 0 {
+        if self.special {
+            0xbadf_0200
+        } else if self.recoveries == 0 {
             u32::MAX
         } else {
             0xbad0_5678
@@ -283,16 +289,48 @@ impl Aperture for Bus {
         self.relative.push(r);
         r
     }
-    fn recover(&mut self) {
+    fn recover(&mut self, cause: RecoveryCause) {
+        if self.special {
+            assert_eq!(cause, RecoveryCause::ConfirmedBad);
+            assert!(!matches!(
+                self.diagnostic.last(),
+                Some(Diagnostic::Notify { .. })
+            ));
+        } else {
+            assert_eq!(cause, RecoveryCause::AllOnes);
+        }
         self.recoveries += 1
     }
-    fn report_bad(&mut self, o: u32, v: u32) {
-        self.bad.push((o, v))
+}
+impl Diagnostics for Bus {
+    fn query(&mut self, selector: u32, out: &mut u32) -> NvStatus {
+        self.queries.push(selector);
+        assert_eq!(*out, 0);
+        match selector {
+            0x2b4 => {
+                *out = 0x301;
+                NvStatus(0x65)
+            }
+            0x2b8 => {
+                *out = 0x0700_0000;
+                NvStatus::OK
+            }
+            _ => panic!(),
+        }
+    }
+    fn ticks(&mut self) -> u64 {
+        self.now
+    }
+    fn bad_window(&mut self) -> &mut BadWindow {
+        &mut self.bad_window
+    }
+    fn emit(&mut self, e: Diagnostic) {
+        self.diagnostic.push(e)
     }
 }
 
 #[test]
-fn observer_supplied_all_ones_refreshes_twice_without_reentering_the_list() {
+fn observer_supplied_all_ones_refreshes_for_probe_retry_and_diagnostics() {
     assert_eq!(read_optional_gb202(None::<&mut Bus>, 8), 0x3d);
     let mut b = Bus {
         first: Some(0),
@@ -303,15 +341,21 @@ fn observer_supplied_all_ones_refreshes_twice_without_reentering_the_list() {
     assert_eq!(read_optional_gb202(Some(&mut b), 8), 0xbad0_5678);
     assert_eq!(
         (b.attempts, b.checks, b.refreshes, b.recoveries),
-        (1, 1, 2, 1)
+        (1, 1, 3, 1)
     );
     assert_eq!(b.calls, [(0, 0)]);
-    assert_eq!(b.loads, [0, 2]);
-    assert_eq!(b.bad, [(8, 0xbad0_5678)]);
+    assert_eq!(b.loads, [0, 2, 0x10f100 >> 2]);
+    assert_eq!(
+        b.diagnostic,
+        [Diagnostic::Individual {
+            offset: 8,
+            value: 0xbad0_5678
+        }]
+    );
     assert_eq!(b.walkers, 0);
     b.redirected = true;
     assert_eq!(read_gb202(&mut b, 8), u32::MAX);
-    assert_eq!((b.attempts, b.refreshes, b.recoveries), (1, 2, 1));
+    assert_eq!((b.attempts, b.refreshes, b.recoveries), (1, 3, 1));
 }
 
 #[test]
@@ -328,4 +372,77 @@ fn read_and_write_share_window_range_remapping_and_consumption() {
     assert_eq!(read_gb202(&mut b, 0x92040), 0);
     assert_eq!(b.relative, [0x18, 0x1c]);
     assert!(b.loads.is_empty());
+}
+
+#[test]
+fn repeated_bad_reads_report_the_previous_window_before_reset() {
+    let mut b = Bus {
+        recoveries: 1,
+        now: u64::MAX - 12,
+        ..Default::default()
+    };
+    let value = 0xbad0_1234;
+    for _ in 0..4 {
+        b.report_bad(8, value);
+    }
+    b.now = b.now.wrapping_add(999_999_999);
+    b.report_bad(8, value);
+    assert_eq!(b.bad_window.count, 5);
+    b.now += 1;
+    b.report_bad(8, value);
+    let single = Diagnostic::Individual { offset: 8, value };
+    assert_eq!(
+        b.diagnostic,
+        [
+            single,
+            single,
+            Diagnostic::Suppressed {
+                offset: 8,
+                value,
+                count: 3
+            },
+            single
+        ]
+    );
+    assert_eq!(b.bad_window.count, 1);
+    assert_eq!(b.bad_window.timestamp, b.now);
+}
+
+#[test]
+fn confirmed_bad_reports_both_outputs_and_recovers_without_retry() {
+    let mut b = Bus {
+        special: true,
+        pci_change: true,
+        ..Default::default()
+    };
+    assert_eq!(read_gb202(&mut b, 0x40), 0xbadf_0200);
+    assert_eq!(b.loads, [16, 0]);
+    assert_eq!((b.refreshes, b.recoveries), (1, 1));
+    assert_eq!(b.queries, [0x2b4, 0x2b8]);
+    let mut expected = vec![
+        Diagnostic::QueryFailure {
+            selector: 0x2b4,
+            status: NvStatus(0x65),
+        },
+        Diagnostic::CheckFailure {
+            site: 0x1cf,
+            status: NvStatus(0x65),
+        },
+        Diagnostic::Words(0x301, 0x0700_0000),
+    ];
+    for detail in [
+        Detail::FirstBit(0),
+        Detail::RepeatedBitZero,
+        Detail::SecondBit24,
+        Detail::SecondCode(3),
+    ] {
+        expected.push(Diagnostic::Detail(detail));
+        expected.push(Diagnostic::Report { code: 0x6e, detail });
+    }
+    expected.push(Diagnostic::Notify {
+        event: 0xa3,
+        code: 0x6e,
+    });
+    assert_eq!(b.diagnostic, expected);
+    assert_eq!(b.bad_window, BadWindow::default());
 }

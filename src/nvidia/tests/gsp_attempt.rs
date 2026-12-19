@@ -130,10 +130,13 @@ impl Aperture for Boot {
         self.events.push("read");
         value
     }
-    fn recover(&mut self) {
+    fn recover(&mut self, cause: RecoveryCause) {
+        assert_eq!(cause, RecoveryCause::AllOnes);
         self.recovery += 1;
         self.events.push("recover")
     }
+}
+impl BadRead for Boot {
     fn report_bad(&mut self, o: u32, v: u32) {
         self.bad.push((o, v))
     }
