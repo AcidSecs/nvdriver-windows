@@ -8,15 +8,21 @@ pub trait Keys {
     fn resolve(&mut self, identity: [u32; 3]) -> u32;
 }
 
+/// The parent and virtual controller getter serve both kinds of search.
+/// The owner pins the selected controller for the entire call.
+pub trait Controllers {
+    type Owner: Copy + Eq;
+    type Controller: Copy;
+    fn current(&self) -> Self::Controller;
+    fn parent(&self, controller: Self::Controller) -> Self::Owner;
+    fn controller(&mut self, adapter: Self::Owner) -> Self::Controller;
+}
+
 /// Registry and table owners pin their current objects through each
 /// access. An active bitmap bit must have a corresponding table entry.
-pub trait Directory: Routing + registry::Locator {
-    type Controller: Copy;
+pub trait Directory: Routing + Controllers + registry::Locator<Adapter = Self::Owner> {
     type Entry: Copy;
-    fn current(&self) -> Self::Controller;
-    fn parent(&self, controller: Self::Controller) -> Self::Adapter;
     fn substitute(&self, adapter: Self::Adapter) -> Option<Self::Adapter>;
-    fn controller(&mut self, adapter: Self::Adapter) -> Self::Controller;
     fn number(&self, adapter: Self::Adapter) -> u16;
     fn flags_c2d(&self, adapter: Self::Adapter) -> u8;
     fn count(&self, controller: Self::Controller) -> u32;
@@ -168,19 +174,22 @@ mod tests {
             (id != 0 && !(self.missing_second && self.resolutions == 2)).then_some(0)
         }
     }
-    impl Directory for Table {
+    impl Controllers for Table {
+        type Owner = u8;
         type Controller = ();
-        type Entry = u16;
         fn current(&self) {}
         fn parent(&self, _: ()) -> u8 {
             0
         }
-        fn substitute(&self, _: u8) -> Option<u8> {
-            Some(1)
-        }
         fn controller(&mut self, a: u8) {
             assert_eq!(a, 1);
             self.gets += 1;
+        }
+    }
+    impl Directory for Table {
+        type Entry = u16;
+        fn substitute(&self, _: u8) -> Option<u8> {
+            Some(1)
         }
         fn number(&self, a: u8) -> u16 {
             assert_eq!(a, 1);

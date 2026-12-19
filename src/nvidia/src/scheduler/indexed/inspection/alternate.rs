@@ -1,6 +1,7 @@
 //! DCB020. Returning false, selecting an absent resource and retaining
 //! the existing resource are three distinct results at DA41D8.
 pub mod keys;
+pub mod target;
 use super::{emission::Routing, resources::View};
 
 pub trait Groups: View + Routing {
@@ -18,6 +19,7 @@ pub trait Alternate: Groups {
     ) -> bool;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Target {
     pub state: u32,
     pub id: u32,
@@ -25,7 +27,7 @@ pub struct Target {
 
 /// The controller holds the source tables, membership ranges and
 /// group objects throughout lookup. Only expose enabled ranges.
-pub trait Provider: Groups + keys::Keys {
+pub trait Provider: Groups + keys::Keys + target::Lookup {
     fn mapping_key(&self, source: u32, ordinal: u32) -> u32;
     fn enabled(&self) -> bool;
     fn key_count(&self) -> u32;
@@ -33,7 +35,6 @@ pub trait Provider: Groups + keys::Keys {
     fn search_id(&self) -> u32;
     fn dimensions(&self, set: u32) -> Option<[u16; 3]>;
     fn identifier(&self, set: u32, index: u32) -> u32;
-    fn target(&mut self, id: u32) -> Option<Target>;
     fn owner_id(&self, member: Option<u32>) -> u32;
     fn group_count(&self, destination: u32) -> u32;
 }
@@ -249,6 +250,12 @@ mod tests {
             self.normalized.unwrap()
         }
     }
+    impl target::Lookup for Maps {
+        fn target(&mut self, id: u32) -> Option<Target> {
+            assert_eq!(id, 9);
+            Some(Target { state: 1, id: 45 })
+        }
+    }
     impl Provider for Maps {
         fn mapping_key(&self, i: u32, j: u32) -> u32 {
             [5, 9, 9, 11][(2 * i + j) as usize]
@@ -271,10 +278,6 @@ mod tests {
         fn identifier(&self, set: u32, i: u32) -> u32 {
             assert_eq!(set, 3);
             8 + i
-        }
-        fn target(&mut self, id: u32) -> Option<Target> {
-            assert_eq!(id, 9);
-            Some(Target { state: 1, id: 45 })
         }
         fn owner_id(&self, m: Option<u32>) -> u32 {
             assert_eq!(m, Some(0));
