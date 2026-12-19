@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 01:11:05 UTC · 616d stock Device and Subdevice references
+
+Verified main 2a7e4fb4a29d4f7e20a598565089c064d583443a. Windows gate616 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe f0356571b0b29198985232cce39a2fefaea813297cf411b75f2e90d8094e9e83. Temporary private client hierarchy with automatic FREE. Compare the two classes, index-zero lookup and parent using 00000D02 and 00800293. No deliberate rejection requests. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-19 01:10:51 UTC · 616c stock Device and Subdevice references
+
+Verified main 2a7e4fb4a29d4f7e20a598565089c064d583443a. Windows gate616 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe f0356571b0b29198985232cce39a2fefaea813297cf411b75f2e90d8094e9e83. Temporary private client hierarchy with automatic FREE. Compare the two classes, index-zero lookup and parent using 00000D02 and 00800293. No deliberate rejection requests. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 2026-12-19 01:07:06 UTC · 616b stock single child accounting and callbacks
 
 Verified main 17ff48e295b01852410c7a0d6a4aff8f540fef00. Windows gate615 6/6, 263 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Verify shared accounting pointer, all 17 callbacks as module offsets, aligned interior dimensions, counters and aggregate seven-plane popcounts over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.

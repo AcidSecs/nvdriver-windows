@@ -3,6 +3,8 @@
 //! The allocator owns and synchronizes both bitmaps for the whole scan.
 
 use nv_win_abi::NvStatus;
+mod physical;
+pub use physical::{Heap, Layout};
 
 /// A single request against the current adapter. No pointers into a
 /// caller's packet or allocator storage survive the call.
@@ -35,10 +37,12 @@ impl Field {
     /// or special client override, extra getter 140006210. The caller must
     /// establish these conditions separately for each selector.
     pub fn ordinary_kib(self, regions: &[Region<'_>], available_pages: u64) -> u32 {
+        self.measure(regions.iter().copied(), available_pages)
+    }
+
+    fn measure<'a>(self, regions: impl Iterator<Item = Region<'a>>, available_pages: u64) -> u32 {
         let pages = match self {
-            Self::Capacity => regions
-                .iter()
-                .fold(0u64, |sum, r| sum.wrapping_add(u64::from(r.pages))),
+            Self::Capacity => regions.fold(0u64, |sum, r| sum.wrapping_add(u64::from(r.pages))),
             Self::Extra => 0,
             Self::Available => available_pages,
             Self::Base | Self::Length | Self::Offset => {
@@ -63,13 +67,30 @@ impl Field {
     }
 }
 
+// The nonpaged pool exposes bytes. Read the same little-endian
+// words without reinterpreting an unaligned buffer as a typed slice.
+#[derive(Clone, Copy)]
+enum Plane<'a> {
+    Words(&'a [u64]),
+    Bytes(&'a [[u8; 8]]),
+}
+impl Plane<'_> {
+    fn read(&self, i: usize) -> u64 {
+        match self {
+            Self::Words(words) => words[i],
+            Self::Bytes(words) => u64::from_le_bytes(words[i]),
+        }
+    }
+}
+
 /// One child of the local allocator, with two independent occupancy
 /// planes. Only bits below the declared capacity participate.
+#[derive(Clone, Copy)]
 pub struct Region<'a> {
     pages: u32,
     base_bytes: u64,
-    left: &'a [u64],
-    right: &'a [u64],
+    left: Plane<'a>,
+    right: Plane<'a>,
 }
 
 impl<'a> Region<'a> {
@@ -81,8 +102,8 @@ impl<'a> Region<'a> {
         Some(Self {
             pages,
             base_bytes,
-            left: left.get(..words)?,
-            right: right.get(..words)?,
+            left: Plane::Words(left.get(..words)?),
+            right: Plane::Words(right.get(..words)?),
         })
     }
 
@@ -91,9 +112,10 @@ impl<'a> Region<'a> {
     /// a run crossing a word boundary. Earlier global winners survive ties.
     pub fn reported_span(&self) -> (u32, u32) {
         let (mut best, mut start, mut carry) = (0, 0, 0);
-        for (i, (&a, &b)) in self.left.iter().zip(self.right).enumerate() {
-            let mut word = a | b;
-            if i + 1 == self.left.len() && !self.pages.is_multiple_of(64) {
+        let words = self.pages.div_ceil(64) as usize;
+        for i in 0..words {
+            let mut word = self.left.read(i) | self.right.read(i);
+            if i + 1 == words && !self.pages.is_multiple_of(64) {
                 word |= u64::MAX << (self.pages % 64);
             }
             if word == 0 {

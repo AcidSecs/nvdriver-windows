@@ -402,3 +402,45 @@ fn completion_scan_requires_the_same_guard_as_withdrawal() {
         assert_eq!(pool_balance(), initial);
     });
 }
+
+#[test]
+fn physical_heap_preserves_sibling_and_rolls_back_each_nonpaged_failure() {
+    use super::rm_pool::Buffer;
+    use nv_win_core::rmapi::framebuffer::{Field, Heap};
+    let before = pool_balance();
+    let mut heap: Heap<Buffer, 2> = Heap::EMPTY;
+    assert_eq!(heap.register(0, 65, false, Buffer::nonpaged), Some(0));
+    let first = *heap.counters();
+    assert_eq!(first, [2, 65, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let existing = pool_balance();
+    assert_eq!(existing, before + 8);
+    for k in 1..=9 {
+        fail_allocation(k);
+        assert_eq!(heap.register(1 << 26, 2048, true, Buffer::nonpaged), None);
+        assert_eq!(heap.layout(1), None);
+        assert_eq!(*heap.counters(), first);
+        assert_eq!(heap.ordinary_kib(Field::Available), Some(65 * 64));
+        assert_eq!(pool_balance(), existing);
+    }
+    assert_eq!(
+        heap.register(1 << 26, 2048, true, Buffer::nonpaged),
+        Some(1)
+    );
+    assert_eq!(pool_balance(), existing + 9);
+    assert_eq!(
+        *heap.counters(),
+        [66, 2113, 66, 64, 2048, 64, 32, 32, 1024, 1024, 32, 32]
+    );
+    assert_eq!(heap.ordinary_kib(Field::Length), Some(2048 * 64));
+    assert_eq!(heap.ordinary_kib(Field::Base), Some(1 << 16));
+    assert_eq!(heap.ordinary_kib(Field::Capacity), Some(2113 * 64));
+    assert_eq!(heap.register(1 << 28, 10, true, Buffer::nonpaged), None);
+    assert!(heap.release_last());
+    assert_eq!(*heap.counters(), first);
+    assert_eq!(pool_balance(), existing);
+    assert!(heap.release_last());
+    assert!(!heap.release_last());
+    assert_eq!(heap.ordinary_kib(Field::Capacity), None);
+    assert_eq!(*heap.counters(), [0; 12]);
+    assert_eq!(pool_balance(), before);
+}
