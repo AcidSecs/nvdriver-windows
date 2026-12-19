@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-19 01:07:06 UTC · 616b stock single child accounting and callbacks
+
+Verified main 17ff48e295b01852410c7a0d6a4aff8f540fef00. Windows gate615 6/6, 263 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Verify shared accounting pointer, all 17 callbacks as module offsets, aligned interior dimensions, counters and aggregate seven-plane popcounts over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 01:06:34 UTC · 616a stock single child accounting and callbacks
+
+Verified main 17ff48e295b01852410c7a0d6a4aff8f540fef00. Windows gate615 6/6, 263 miniport tests. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, guest boot 20261218-131628 with default HAGS, MTT 1080p, audio disabled. Read only the verified single-child allocator on unchanged 614a providers. Verify shared accounting pointer, all 17 callbacks as module offsets, aligned interior dimensions, counters and aggregate seven-plane popcounts over at most 64 KiB per plane. Require two consistent samples and the same adapter and scheduler. Retain no bitmap, pointer, allocation content or user memory. No graphics workload, driver load, register writes or settings changes. Stop on health failure.
+
+---
+
+## 2026-12-19 01:05:58 UTC · 615c stock heap INFO and independent GB202 responder
+
+Verified main 17ff48e295b01852410c7a0d6a4aff8f540fef00. Windows gate615 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Read-only fixed queries in live-wire-probe 981aa60983bc347d29f8a0555e95fd058cece106dfa31aed444776a9e1b5bec3. Temporary private client hierarchy with automatic FREE. Sample six 20801303 counters before and after operation 5 against Device and Subdevice and compare against an independent CPU responder. No allocations of GPU backing requested, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 615 · GB202 physical heap measurements
 
 ef32c15 passed gate614 and both live controls and passive aggregate sampling. Single-member INFO now consistent with its own controls. The three remaining stock versus independent responder differences require a physical allocator. New owner callback and two-plane statistics passed differential tests, including mixed-size multiple children. Production registration, class 40h memory backing, private GPU alias lifetime, paging startup and quiescence remain open. Preserve the earlier 2472 crash stop. Stock 621.01 remains installed with no settings changes. Do not report the game comparison complete.

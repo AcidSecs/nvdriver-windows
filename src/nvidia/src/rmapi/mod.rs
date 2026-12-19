@@ -380,9 +380,25 @@ impl RmServer {
         self.check_class(h_root, h_parent, h_new, class_id)?;
         let index = self.insert_object(h_root, h_parent, h_new, class_id)?;
         if class_id == rm_class::NV20_SUBDEVICE_0 {
-            if let Some(bytes) = input.and_then(|p| p.get(..4)) {
-                self.objects[index].subdevice_index = u32::from_le_bytes(bytes.try_into().unwrap());
+            // 1402D7AB0. On the single-member path 1401842A0 takes
+            // the first member, retaining the caller's ordinal. Handle
+            // selection precedes construction. Exclude the new slot from
+            // the allocating client's walk of existing children.
+            let ordinal = input
+                .and_then(|p| p.get(..4))
+                .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+            if ordinal >= 8 {
+                self.release_object(index);
+                return Err(NvStatus::INVALID_CLASS);
             }
+            if self
+                .subdevice(h_root, h_parent, ordinal, Some(index))
+                .is_some()
+            {
+                self.release_object(index);
+                return Err(NvStatus::INSUFFICIENT_RESOURCES);
+            }
+            self.objects[index].subdevice_index = ordinal;
         }
         if let Err(status) = self.register_channel_resource(index, input) {
             self.release_object(index);
@@ -717,6 +733,24 @@ impl RmServer {
         NvStatus::OK
     }
 
+    fn subdevice(
+        &self,
+        client: u32,
+        device: u32,
+        ordinal: u32,
+        constructing: Option<usize>,
+    ) -> Option<&RmObjectEntry> {
+        self.objects.iter().enumerate().find_map(|(i, o)| {
+            (Some(i) != constructing
+                && o.in_use
+                && o.h_client == client
+                && o.h_parent == device
+                && o.class_id == rm_class::NV20_SUBDEVICE_0
+                && o.subdevice_index == ordinal)
+                .then_some(o)
+        })
+    }
+
     // 140428F40 and 1402D87F0, single physical member. Only a child
     // of this particular Device can be borrowed for the control.
     fn get_subdevice(&self, client: u32, device: u32, data: &mut [u8]) -> NvStatus {
@@ -729,13 +763,7 @@ impl RmServer {
             return NvStatus::INVALID_ARGUMENT;
         }
         let ordinal = u32::from_le_bytes(data[..4].try_into().unwrap());
-        let Some(sub) = self.objects.iter().find(|o| {
-            o.in_use
-                && o.h_client == client
-                && o.h_parent == device
-                && o.class_id == rm_class::NV20_SUBDEVICE_0
-                && o.subdevice_index == ordinal
-        }) else {
+        let Some(sub) = self.subdevice(client, device, ordinal, None) else {
             return NvStatus::OBJECT_NOT_FOUND;
         };
         data[4..8].copy_from_slice(&sub.h_object.to_le_bytes());

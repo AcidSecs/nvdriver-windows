@@ -1420,9 +1420,55 @@ fn info_conversion_uses_64_bit_addition_and_all_five_fields() {
     .unwrap();
 }
 
+// Only the private hierarchy just created by with_client. Never send
+// objects or ordinals obtained from the other responder.
+fn subdevice_fields(t: &mut impl Target, c: u32) -> Result<[Reply; 4]> {
+    let mut params = [0; 16];
+    params[..4].copy_from_slice(&DEV.to_le_bytes());
+    params[4] = 2;
+    let dev = control(t, c, c, 0xd02, &params)?;
+    let index = control(t, c, DEV, 0x800293, &[0; 8])?;
+    params[..4].copy_from_slice(&SUB.to_le_bytes());
+    let sub = control(t, c, c, 0xd02, &params)?;
+    params[4] = 1;
+    let parent = control(t, c, c, 0xd02, &params)?;
+    Ok([dev, index, sub, parent])
+}
+
+fn compare_subdevice(live: &mut impl Target, shadow: &mut impl Target) -> Result<usize> {
+    let a = with_client(live, subdevice_fields)?;
+    let b = with_client(shadow, subdevice_fields)?;
+    let mut count = 0;
+    for ((name, (s, x)), (r, y)) in ["device_class", "index_zero", "subdevice_class", "parent"]
+        .into_iter()
+        .zip(a)
+        .zip(b)
+    {
+        let equal = s == r && x == y;
+        println!("SUB {name} live={s:#x} shadow={r:#x} equal={equal}");
+        count += usize::from(!equal || s != 0);
+    }
+    Ok(count)
+}
+
+#[test]
+fn attached_subdevice_resolves_both_directions() {
+    let mut s = RmServer::new();
+    let values = with_client(&mut s, subdevice_fields).unwrap();
+    for ((status, data), (start, val)) in values.into_iter().zip([
+        (8, NV01_DEVICE_0),
+        (4, SUB),
+        (8, NV20_SUBDEVICE_0),
+        (8, DEV),
+    ]) {
+        assert_eq!(status, 0);
+        assert_eq!(&data[start..start + 4], &val.to_le_bytes());
+    }
+}
+
 pub(super) fn run() -> Result<usize> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Expected --compare-gb202 [--heap-info|--send-nvdx|--read-nvdx|--class-inventory|--send-apertures|--read-apertures|--workload-context|--first-difference|--cpu|--engines|--send-reference|--read-reference|--send-partners|--read-partners|--classes HEX_COPY_MASK]";
+    let usage = "Expected --compare-gb202 [--subdevice|--heap-info|--send-nvdx|--read-nvdx|--class-inventory|--send-apertures|--read-apertures|--workload-context|--first-difference|--cpu|--engines|--send-reference|--read-reference|--send-partners|--read-partners|--classes HEX_COPY_MASK]";
     let option = args.next().unwrap_or_default();
     let flag = option.to_str().ok_or(usage)?;
     let extra = if flag == "--classes" {
@@ -1434,7 +1480,8 @@ pub(super) fn run() -> Result<usize> {
     if args.next().is_some()
         || !matches!(
             flag,
-            "" | "--heap-info"
+            "" | "--subdevice"
+                | "--heap-info"
                 | "--send-nvdx"
                 | "--read-nvdx"
                 | "--send-apertures"
@@ -1505,6 +1552,9 @@ pub(super) fn run() -> Result<usize> {
     }
     let mut shadow = RmServer::new();
     shadow.set_gpu_id(u32::from(bus) << 8);
+    if flag == "--subdevice" {
+        return compare_subdevice(&mut live, &mut shadow);
+    }
     if flag == "--heap-info" {
         return compare_heap(&mut live, &mut shadow);
     }

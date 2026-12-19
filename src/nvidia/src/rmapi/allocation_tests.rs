@@ -42,7 +42,10 @@ fn class_list_precedes_explicit_handle_validation() {
         );
     }
     assert_eq!(s.alloc_object(c, 0x1001, 0x1010, 0x2080), Ok(0x1010));
-    assert_eq!(s.alloc_object(c, 0x1001, 0x1011, 0x2080), Ok(0x1011));
+    assert_eq!(
+        s.allocate_with_input(c, 0x1001, 0x1011, 0x2080, Some(&1u32.to_le_bytes())),
+        Ok(0x1011)
+    );
     assert_eq!(s.alloc_object(c, 0x1010, 0x1004, 0x90f1), Ok(0x1004));
     assert_eq!(s.alloc_object(c, 0x1011, 0x1005, 0x90f1), Ok(0x1005));
 }
@@ -647,4 +650,39 @@ fn heap_query_failure_preserves_the_unprocessed_control_suffix() {
     assert_eq!(p, expected);
     s.complete_gpu_init(NvStatus::INVALID_DATA, [0; 16]);
     assert!(s.registration.heap_query.is_none());
+}
+
+#[test]
+fn subdevice_admission_follows_member_and_visible_ordinal() {
+    let mut s = RmServer::new();
+    let c = s.alloc_root(0).unwrap();
+    let d = s.alloc_object(c, c, 0x1001, 0x80).unwrap();
+    let a = s.alloc_object(c, d, 0x2001, 0x2080).unwrap();
+    let create = |s: &mut RmServer, h, i: u32| {
+        s.allocate_with_input(c, d, h, 0x2080, Some(&i.to_le_bytes()))
+    };
+    assert_eq!(create(&mut s, 0x2002, 0), Err(NvStatus(0x1a)));
+    assert_eq!(create(&mut s, a, 8), Err(NvStatus(0x19)));
+    assert_eq!(create(&mut s, 0x2002, 8), Err(NvStatus(0x22)));
+    assert_eq!(create(&mut s, 0x2002, u32::MAX), Err(NvStatus(0x22)));
+    assert!(!s.has_object(c, 0x2002));
+    for i in 1..8 {
+        let h = a + i;
+        assert_eq!(create(&mut s, h, i), Ok(h));
+        assert_eq!(create(&mut s, 0x2200, i), Err(NvStatus(0x1a)));
+        let mut query = [0xff; 8];
+        query[..4].copy_from_slice(&i.to_le_bytes());
+        assert_eq!(
+            s.dispatch_control_params(None, c, d, 0x800293, &mut query),
+            NvStatus::OK
+        );
+        assert_eq!(&query[4..], &h.to_le_bytes());
+    }
+    assert_eq!(s.alloc_object(c, d, 0, 0x2080), Err(NvStatus(0x1a)));
+    assert_eq!(s.free_object(c, a), NvStatus::OK);
+    assert_eq!(s.alloc_object(c, d, 0x2200, 0x2080), Ok(0x2200));
+    assert!(s.has_object(c, a + 7));
+    let b = s.alloc_root(0).unwrap();
+    assert_eq!(s.alloc_object(b, b, d, 0x80), Ok(d));
+    assert_eq!(s.alloc_object(b, d, 0x2200, 0x2080), Ok(0x2200));
 }

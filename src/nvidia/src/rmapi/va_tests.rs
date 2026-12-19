@@ -202,9 +202,13 @@ fn object_pressure_never_evicts_another_client() {
     let a = client(&mut s, 0);
     let b = client(&mut s, 0);
     for i in 2..MAX_OBJECTS {
-        s.alloc_object(b, DEVID, 0x8000 + i as u32, 0x2080).unwrap();
+        s.alloc_reference(b, DEVID, 0x8000 + i as u32, 0x2080)
+            .unwrap();
     }
-    let _ = s.alloc_object(b, DEVID, 0x3000, 0x2080);
+    assert_eq!(
+        s.alloc_reference(b, DEVID, 0x3000, 0x2080),
+        Err(NvStatus::INSUFFICIENT_RESOURCES)
+    );
     assert!(s.has_client(a));
     assert!(s.has_object(a, DEVID));
 }
@@ -323,6 +327,7 @@ fn explicit_reservation_is_inclusive_and_invalid_parent_precedes_search() {
     }
     for h in [0xc9ef_ffff, 0xc9f8_0000] {
         assert_eq!(s.alloc_object(c, DEVID, h, 0x2080), Ok(h));
+        assert_eq!(s.free_object(c, h), NvStatus::OK);
     }
     assert_eq!(s.alloc_object(c, 0x404, 0, 0x2080), Err(NvStatus(0x57)));
     assert_eq!(s.alloc_object(c, 0x404, DEVID, 0x2080), Err(NvStatus(0x57)));
