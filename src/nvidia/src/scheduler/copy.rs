@@ -24,7 +24,7 @@ impl Engine {
     // 140e4ba51..bad4 selects mode four. 140e58af0 and 140e548dd
     // independently select the completion by descriptor bit 1 and class.
     fn ordinary_copy(self) -> bool {
-        (matches!(self.role, 0x0b..=0x10) || (self.preferred && self.bits & (1 << 25) != 0))
+        super::prepare::copy_channel(self.role, self.preferred, self.bits & (1 << 25) != 0)
             && self.flags & 2 != 0
             && matches!(
                 self.class,

@@ -304,7 +304,6 @@ mod primary {
         let mut io = Memory::default();
         assert_eq!(q.submit(&l, REQ, &mut io, || true), Ok((96, 99)));
         let mut expected = vec![
-            Fence,
             Slot(16382, GpEntry(0x580020000000)),
             Fence,
             Put(16383),
@@ -388,7 +387,7 @@ mod primary {
             let count = |f: fn(&Event) -> bool| io.sink.operations.iter().filter(|e| f(e)).count();
             assert_eq!(count(|e| matches!(e, Event::Slot(..))), 102);
             assert_eq!(count(|e| matches!(e, Event::Doorbell)), 2);
-            assert_eq!(count(|e| matches!(e, Event::Fence)), 4);
+            assert_eq!(count(|e| matches!(e, Event::Fence)), 3);
         }
     }
     #[test]

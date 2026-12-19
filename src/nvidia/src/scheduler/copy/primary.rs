@@ -194,7 +194,7 @@ impl Producer {
         // 140e4ba20 publishes the prefix first. The control and
         // reservation are then staged independently of work length.
         if matches!(p.phase, Phase::Prefix) {
-            self.pb.flush(&mut self.ring, io)?;
+            self.pb.publish(&mut self.ring, io)?;
             p.phase = Phase::Work;
         }
         if matches!(p.phase, Phase::Work) {

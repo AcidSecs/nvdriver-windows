@@ -143,7 +143,7 @@ impl Ring {
 
     // One observation per attempt. The scheduler can retain its current
     // operation across Pending without spinning at elevated IRQL.
-    fn refresh(&mut self, io: &mut impl Controller, need: u32) -> Result<(), RingError> {
+    pub(super) fn refresh(&mut self, io: &mut impl Controller, need: u32) -> Result<(), RingError> {
         let get = if self.flags & 0x40 == 0 {
             io.sample(Get::Userd)
         } else if io.sample(Get::Tracking) == u32::MAX {

@@ -245,20 +245,8 @@ impl Operation<'_> {
                 Release if r.flags() & 0x80 != 0 => {
                     let a = tracking.target().map_err(|_| RingError::InvalidInterval)?;
                     let next = tracking.next.wrapping_add(1);
-                    b.append_with(
-                        r,
-                        io,
-                        8,
-                        &[
-                            0x2003_8090,
-                            (a >> 32) as u32,
-                            a as u32,
-                            next,
-                            0x2001_80c0,
-                            12,
-                        ],
-                        || tracking.next = next,
-                    )?;
+                    let (words, n) = push::extended_release(4, a, next);
+                    b.append_with(r, io, 8, &words[..n], || tracking.next = next)?;
                     Wait(a)
                 }
                 Release => {

@@ -136,9 +136,8 @@ impl Issue {
                 Before(i) if self.tokens[i] == 0 => Before(i + 1),
                 Before(i) if flags & 0x80 != 0 => {
                     let next = tracking.next.wrapping_add(1);
-                    buffer.append_with(ring, io, 8, &release(address, next), || {
-                        tracking.next = next
-                    })?;
+                    let (words, n) = super::push::extended_release(sub >> 13, address, next);
+                    buffer.append_with(ring, io, 8, &words[..n], || tracking.next = next)?;
                     Wait(i)
                 }
                 Before(i) => {

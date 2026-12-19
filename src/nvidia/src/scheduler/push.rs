@@ -209,3 +209,45 @@ impl Buffer {
         Ok(())
     }
 }
+
+/// E30C80 reserves eight words before committing a selector-dependent
+/// prefix. The final wait always uses the original subchannel.
+pub(super) fn extended_release(selector: u32, address: u64, next: u32) -> ([u32; 8], usize) {
+    let (hi, lo) = ((address >> 32) as u32, address as u32);
+    match selector {
+        0 | 1 => {
+            let control = if selector == 0 {
+                0x1000_f010
+            } else {
+                0x1000_0000
+            };
+            (
+                [
+                    0x2004_06c0 | (selector << 13),
+                    hi,
+                    lo,
+                    next,
+                    control,
+                    0,
+                    0,
+                    0,
+                ],
+                5,
+            )
+        }
+        5 => (
+            [
+                0x2003_8090,
+                hi,
+                lo,
+                next,
+                0x2001_80c1,
+                0,
+                0x2001_80c1,
+                0x30000,
+            ],
+            8,
+        ),
+        _ => ([0x2003_8090, hi, lo, next, 0x2001_80c0, 12, 0, 0], 6),
+    }
+}
