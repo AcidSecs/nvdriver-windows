@@ -2,6 +2,7 @@
 //! The caller establishes eligibility, supplies a selected heap and
 //! retains the reservation until attachment or constructor rollback.
 pub mod physical;
+pub mod validation;
 use super::{put, word};
 use crate::surface::layout::{Attributes, Geometry, Policy, Request};
 use nv_win_abi::NvStatus;

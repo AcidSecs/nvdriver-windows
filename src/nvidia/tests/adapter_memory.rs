@@ -2,6 +2,7 @@
 use nv_win_abi::NvStatus;
 use nv_win_core::rmapi::framebuffer::Heap;
 use nv_win_core::rmapi::memory::local::physical::{self, Boundary, LocalHeap, Notification};
+use nv_win_core::rmapi::memory::local::validation::{self, Context, Report};
 use nv_win_core::rmapi::memory::{self, Failure, Policy, Resource};
 use nv_win_core::{
     mmu::activation::{Handles, Request},
@@ -318,6 +319,29 @@ impl LocalHeap for Adapter {
     }
 }
 
+#[derive(Default)]
+struct Execution {
+    level: Option<i32>,
+    reports: Vec<(u32, Report)>,
+}
+impl Context for Execution {
+    fn level(&mut self) -> Option<i32> {
+        self.level
+    }
+    fn global_override(&mut self) -> bool {
+        false
+    }
+    fn domain(&mut self) -> Result<bool, NvStatus> {
+        Err(NvStatus(0x51))
+    }
+    fn domain_enabled(&self) -> bool {
+        false
+    }
+    fn diagnostic(&mut self, site: u32, action: Report) {
+        self.reports.push((site, action));
+    }
+}
+
 #[test]
 fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
     use Action::*;
@@ -325,12 +349,22 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
     adapter.heap.update(0, 0..6, 2, 127).unwrap();
     let original = *adapter.heap.counters();
     let mut records = Vec::new();
-    for (flags, size) in [(0x14004, 65536), (0x1400c, 8192)] {
+    // Observed 623a policy with an injected execution context and ancestor.
+    let mut context = Execution {
+        level: Some(2),
+        ..Execution::default()
+    };
+    let mut owner = physical_owner();
+    owner.layout.mmu.as_mut().unwrap().large = [true, true, false];
+    owner.layout.prefer_2m = false;
+    owner.allow_fallback = false;
+    for (tag, flags, size) in [(0x4c44444d, 0x14004, 65536), (0xff08000b, 0x1400c, 8192)] {
         let mut packet = [0; 184];
         for (k, x) in [
             (0, 11),
             (4, 21),
             (8, 2),
+            (40, tag),
             (52, flags),
             (56, 0x800000),
             (88, size),
@@ -340,7 +374,12 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
         }
         let result = memory::allocate(&mut packet, |call| {
             assert_eq!((call.client, call.device, call.class), (11, 21, 0x40));
-            let r = physical_owner()
+            assert_eq!(
+                validation::admit(&mut context, 0, call.parameters),
+                NvStatus::OK
+            );
+            assert_eq!(&call.parameters[8..12], &(flags | 0x8000).to_le_bytes());
+            let r = owner
                 .reserve_local(
                     call.parameters,
                     |n| {
@@ -356,6 +395,7 @@ fn local_scheduler_and_padding_reach_the_same_physical_granularity() {
             NvStatus::OK
         });
         assert_eq!(result, NvStatus::OK);
+        assert_eq!(&packet[52..56], &flags.to_le_bytes());
         assert_eq!(&packet[56..60], &0x10800000u32.to_le_bytes());
         assert_eq!(&packet[88..92], &size.to_le_bytes());
     }
@@ -539,4 +579,49 @@ fn release_checks_the_full_list_before_clearing_units_and_group_flags() {
             Action::Unlock
         ]
     );
+}
+
+#[test]
+fn validation_preserves_early_and_late_mutations() {
+    let mut p = [0; 128];
+    put(&mut p, 4, 5);
+    put(&mut p, 8, 0x02014004);
+    put(&mut p, 64, 8192);
+    p[96..104].fill(0xa5);
+    let mut c = Execution::default();
+    assert_eq!(validation::admit(&mut c, 5, &mut p), NvStatus(0x40));
+    assert_eq!(&p[24..28], &0x08000000u32.to_le_bytes());
+    assert_eq!(&p[96..104], &[0xa5; 8]);
+    assert_eq!(
+        c.reports,
+        [
+            (0x30, Report::Check),
+            (0x273, Report::Detail(NvStatus(0x40)))
+        ]
+    );
+    c.level = Some(0x80000000u32 as i32);
+    put(&mut p, 112, 1);
+    assert_eq!(validation::admit(&mut c, 2, &mut p), NvStatus(31));
+    assert_eq!(&p[24..28], &0x08000000u32.to_le_bytes());
+    assert_eq!(&p[96..104], &[0xa5; 8]);
+    c.level = Some(2);
+    for id in [0, 0xdeaf0000, 0xdeaf0001, 0xdeaf0002, 0xdeaf0003, u32::MAX] {
+        put(&mut p, 0, id);
+        assert_eq!(validation::validate(&mut c, &mut p), NvStatus(0x39));
+        assert_eq!(&p[8..12], &0x1c004u32.to_le_bytes());
+        assert_eq!(&p[96..104], &[0; 8]);
+        assert_eq!(&p[28..32], &[0; 4]);
+    }
+    for id in [1, 0xdeaeffff, 0xdeaf0004, u32::MAX - 1] {
+        put(&mut p, 0, id);
+        assert_eq!(validation::validate(&mut c, &mut p), NvStatus::OK);
+        assert_eq!(&p[28..32], &0x40000u32.to_le_bytes());
+    }
+    put(&mut p, 28, 0x08000000);
+    assert_eq!(validation::admit(&mut c, 0, &mut p), NvStatus(0x51));
+    assert_eq!(&p[28..32], &0x08040000u32.to_le_bytes());
+    assert!(c.reports.ends_with(&[
+        (0xa3, Report::Detail(NvStatus(0x51))),
+        (0x273, Report::Detail(NvStatus(0x51)))
+    ]));
 }
