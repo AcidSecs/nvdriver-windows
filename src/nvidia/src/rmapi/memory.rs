@@ -12,6 +12,7 @@ pub mod objects;
 pub mod padding;
 pub mod public;
 pub mod system;
+pub mod windows;
 
 pub type Packet = [u8; 184];
 
@@ -21,6 +22,35 @@ fn word(b: &[u8], i: usize) -> u32 {
 
 fn put(b: &mut [u8], i: usize, v: u32) {
     b[i..i + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn context(object: u64) -> [u8; 40] {
+    let mut b = [0; 40];
+    put(&mut b, 0, 2);
+    put(&mut b, 4, 1);
+    b[8..16].copy_from_slice(&object.to_le_bytes());
+    b
+}
+
+/// At 141960260 the parameters stay pinned through the synchronous service
+/// call. The service writes its result separately from the request.
+fn class_packet(
+    client: u32,
+    parent: u32,
+    handle: u32,
+    class: u32,
+    parameters: Option<&[u8]>,
+) -> [u8; 48] {
+    let mut packet = [0; 48];
+    put(&mut packet, 0, client);
+    put(&mut packet, 4, parent);
+    put(&mut packet, 8, handle);
+    put(&mut packet, 12, class);
+    if let Some(b) = parameters {
+        packet[16..24].copy_from_slice(&(b.as_ptr() as usize as u64).to_le_bytes());
+    }
+    put(&mut packet, 40, NvStatus::NOT_SUPPORTED.0);
+    packet
 }
 
 /// 14015D530. The signed short precedes even the operation lookup.

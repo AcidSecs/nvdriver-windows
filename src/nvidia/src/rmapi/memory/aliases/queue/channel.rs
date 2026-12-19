@@ -2,7 +2,7 @@
 //! requested handle, class output, and channel-list result are distinct.
 use super::super::userd;
 use super::{free_packet, transition, Access, Directory, NvStatus, Queue, Storage};
-use crate::rmapi::memory::{put, word};
+use crate::rmapi::memory::{class_packet, context, put, word};
 
 mod cpu;
 
@@ -128,13 +128,6 @@ pub enum Error {
     CpuMap(NvStatus),
 }
 
-fn context(object: u64) -> [u8; 40] {
-    let mut b = [0; 40];
-    put(&mut b, 0, 2);
-    put(&mut b, 4, 1);
-    b[8..16].copy_from_slice(&object.to_le_bytes());
-    b
-}
 fn pointer<T>(b: &mut [u8], off: usize, value: &T) {
     b[off..off + 8].copy_from_slice(&(core::ptr::from_ref(value) as usize as u64).to_le_bytes());
 }
@@ -280,13 +273,13 @@ impl Channel {
                 object = cfg.object;
             }
         }
-        let mut packet = [0; 48];
-        put(&mut packet, 0, source.channel.client);
-        put(&mut packet, 4, self.parent());
-        put(&mut packet, 8, h);
-        put(&mut packet, 12, self.queue.class);
-        pointer(&mut packet, 16, b);
-        put(&mut packet, 40, NvStatus::NOT_SUPPORTED.0);
+        let mut packet = class_packet(
+            source.channel.client,
+            self.parent(),
+            h,
+            self.queue.class,
+            Some(b),
+        );
         let st = p.channel(
             self,
             Call::Create {
