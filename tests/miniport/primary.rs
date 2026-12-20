@@ -497,6 +497,89 @@ fn permanently_rejected_primary_item_does_not_wedge_subsequent_paging() {
 }
 
 #[test]
+fn unmappable_node_zero_submission_does_not_block_paging_fifo() {
+    with_primary(|ctx, c, table, lane| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        // Set up a ready ordinary node-0 channel in slot 1 whose VA space has
+        // no mapping for 0xdead_0000, so stage_group permanently fails.
+        let mut pb0 = dma(0x2_0000);
+        inject(&mut pb0, 0x40, 0);
+        let mut sem0 = dma(0x1000);
+        inject(&mut sem0, 0, 0);
+        let sem0_va = sem0.as_ptr() as u64;
+        let ch0 = unsafe { &mut (*ctx.hw_exec).channels[1] };
+        ch0.in_use = true;
+        ch0.ready = true;
+        ch0.context_handle = 77;
+        ch0.node_ordinal = 0;
+        ch0.test_client(5);
+        ch0.chan_handle = 9;
+        ch0.work_submit_token = 13;
+        ch0.gpfifo_va = 0x2100_0000;
+        ch0.fence_pb_va = 0x2200_0000;
+        ch0.gpfifo_dma = Some(dma(0x4_0000));
+        ch0.fence_pb_dma = Some(pb0);
+        ch0.sem_dma = Some(sem0);
+        ch0.userd_dma = Some(dma(0x1000));
+        ch0.sem_cpu_va.store(sem0_va, Ordering::Release);
+
+        // Queue a node-0 D3D submission with an unmapped gp_va at d3d_q[0].
+        let ticket0 = RecordSource {
+            paging: None,
+            policy: nv_win_core::wddm_state::context::Policy {
+                class: 0,
+                grants: 0,
+                primary_flags: 0,
+                limit_ms: 2000,
+            },
+            kind: 0,
+            present: true,
+            contextless: false,
+        }
+        .queue(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 77, true);
+        let slot0 = &mut ctx.d3d_q[0];
+        *slot0 = unsafe { core::mem::zeroed() };
+        slot0.kind = scheduler::SUBMIT;
+        slot0.ch = 77;
+        slot0.node_ord = 0;
+        slot0.eng_ord = 0;
+        slot0.fence_id = 1;
+        slot0.sequence = 1;
+        slot0.ticket = ticket0;
+        slot0.gp_va = 0xdead_0000;
+        slot0.gp_count = 1;
+        ctx.lanes[0].queued.store(1, Ordering::Release);
+        ctx.d3d_q_tail.store(1, Ordering::Release);
+
+        // Queue an unrelated 84-byte paging fill behind it at d3d_q[1].
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, c, &mut private, 49), 0);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
+
+        // Consumer must reject and consume node 0's unmappable submission
+        // without fabricating completion, and dispatch the paging fill behind it.
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        assert_eq!(ctx.lanes[0].queued.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.bar0_map.read32(BELL), 11);
+        let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+        assert_eq!(ch.gp_put, 100);
+        assert!(trace.packets.is_empty());
+
+        inject(table, 0x180, 1);
+        unsafe {
+            service_deferred_submissions(ctx);
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(trace.packets.len(), 1);
+        assert_eq!(&trace.packets[0][..4], &[1, 49, NODE, 0]);
+        assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 49);
+    });
+}
+
+#[test]
 fn legacy_dispatch_replaces_indexed_identity_on_the_physical_lane_only() {
     use nv_win_core::{scheduler::publication::Cache, wddm_state::GP_PRODUCER};
     for (defer, work, present) in [

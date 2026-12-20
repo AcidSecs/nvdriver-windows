@@ -352,11 +352,21 @@ fn fill_invalid_pdes_4k(dma: &mut DmaAllocation, dual: bool) {
     let _ = dual;
 }
 
+/// Outcome of checking an ordinary channel group before staging/issuing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Readiness {
+    Ready,
+    /// Transient ring-space, in-flight slot, or channel-setup backpressure.
+    Busy,
+    /// Permanent per-submission defect that cannot clear by retrying.
+    Rejected,
+}
+
 /// GB202 has no legacy USERD GET. Queue slot two is a GPU-written
 /// progress marker (621.01 0x140e30097, 0x140e59525, 0x140e38b91).
 /// In addition to ring space, require retirement of the command storage.
 #[inline(never)]
-unsafe fn ring_ready(
+unsafe fn ring_readiness(
     pb: &Option<DmaAllocation>,
     base: u64,
     sem: &Option<DmaAllocation>,
@@ -364,9 +374,12 @@ unsafe fn ring_ready(
     cap: u32,
     put: u32,
     required: u32,
-) -> bool {
+) -> Readiness {
+    if required >= cap {
+        return Readiness::Rejected;
+    }
     let (Some(pb), Some(sem)) = (pb, sem) else {
-        return false;
+        return Readiness::Busy;
     };
     let off = gp_completion_offset(id);
     if base == 0
@@ -387,7 +400,7 @@ unsafe fn ring_ready(
         )
         .is_err()
     {
-        return false;
+        return Readiness::Busy;
     }
     let get = unsafe { ptr::read_volatile(pb.as_ptr().add(0x40).cast::<u32>()) };
     let assigned = unsafe { ptr::read_volatile(pb.as_ptr().add(off + 36).cast::<u32>()) };
@@ -411,8 +424,9 @@ unsafe fn ring_ready(
                 base,
             );
         }
+        return Readiness::Busy;
     }
-    ok
+    Readiness::Ready
 }
 
 #[inline(never)]
@@ -2712,7 +2726,10 @@ impl HwExecManager {
     /// Reserve all participating rings before advancing any PUT. The
     /// single consumer can retry the unchanged head if space is unavailable.
     #[inline(never)]
-    pub unsafe fn group_ready(
+    /// Distinguishes transient ring/channel backpressure (`Busy`) from
+    /// permanent per-submission defects (`Rejected`, such as oversize
+    /// counts or an unconstructed sibling stream).
+    pub unsafe fn group_readiness(
         &self,
         id: usize,
         fence_id: u32,
@@ -2720,29 +2737,30 @@ impl HwExecManager {
         pre: usize,
         indexed: bool,
         counts: &[u32],
-    ) -> bool {
+    ) -> Readiness {
         let ch = &self.channels[id];
-        if ch.primary_bound()
-            || !ch.ready
+        if ch.primary_bound() || counts.len() > GP_CHANNELS {
+            return Readiness::Rejected;
+        }
+        if !ch.ready
             || ch.sem_cpu_va.load(Ordering::Acquire) == 0
             || ch.gpfifo_dma.is_none()
             || ch.userd_dma.is_none()
             || ch.work_submit_token == 0
             || ch.rm_client == 0
             || ch.chan_handle == 0
-            || counts.len() > GP_CHANNELS
         {
-            return false;
+            return Readiness::Busy;
         }
         let base = counts.first().copied().unwrap_or_default();
         let Some(required) = main
             .checked_add(base)
             .and_then(|n| n.checked_add(if indexed { 3 } else { pre as u32 + 1 }))
         else {
-            return false;
+            return Readiness::Rejected;
         };
-        if !unsafe {
-            ring_ready(
+        let main_state = unsafe {
+            ring_readiness(
                 &ch.fence_pb_dma,
                 ch.fence_pb_va,
                 &ch.sem_dma,
@@ -2751,8 +2769,9 @@ impl HwExecManager {
                 ch.gp_put,
                 required,
             )
-        } {
-            return false;
+        };
+        if main_state != Readiness::Ready {
+            return main_state;
         }
         for (i, sib) in ch.siblings.iter().enumerate() {
             let n = if indexed && i == GP_PRODUCER {
@@ -2769,22 +2788,40 @@ impl HwExecManager {
                 || sib.work_submit_token == 0
                 || sib.userd_dma.is_none()
                 || sib.gpfifo_dma.is_none()
-                || !unsafe {
-                    ring_ready(
-                        &sib.fence_pb_dma,
-                        sib.fence_pb_va,
-                        &sib.sem_dma,
-                        fence_id,
-                        sibling_capacity(i),
-                        sib.gp_put,
-                        n.saturating_add(2),
-                    )
-                }
             {
-                return false;
+                return Readiness::Rejected;
+            }
+            let sib_state = unsafe {
+                ring_readiness(
+                    &sib.fence_pb_dma,
+                    sib.fence_pb_va,
+                    &sib.sem_dma,
+                    fence_id,
+                    sibling_capacity(i),
+                    sib.gp_put,
+                    n.saturating_add(2),
+                )
+            };
+            if sib_state != Readiness::Ready {
+                return sib_state;
             }
         }
-        true
+        Readiness::Ready
+    }
+
+    pub unsafe fn group_ready(
+        &self,
+        id: usize,
+        fence_id: u32,
+        main: u32,
+        pre: usize,
+        indexed: bool,
+        counts: &[u32],
+    ) -> bool {
+        matches!(
+            unsafe { self.group_readiness(id, fence_id, main, pre, indexed, counts) },
+            Readiness::Ready
+        )
     }
 
     /// Publish a host semaphore method on the selected ring. A consumer

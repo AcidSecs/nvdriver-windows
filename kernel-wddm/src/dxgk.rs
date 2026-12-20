@@ -6462,10 +6462,11 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                 }
                             }
                         } else {
-                            // group_ready checks every required binding before any
-                            // PUT. Capacity and staging failures here precede launch.
-                            if !unsafe {
-                                hw.group_ready(
+                            // group_readiness distinguishes transient ring/channel
+                            // backpressure (Busy) from permanent per-submission
+                            // defects (Rejected) before any PUT.
+                            match unsafe {
+                                hw.group_readiness(
                                     ch_idx,
                                     item.fence_id,
                                     item.gp_count,
@@ -6474,7 +6475,18 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                     counts,
                                 )
                             } {
-                                break;
+                                crate::hw_exec::Readiness::Busy => break,
+                                crate::hw_exec::Readiness::Rejected => {
+                                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                                    if let Some(record) = ctx.tracking[i].record(item.ticket) {
+                                        record.reject_builder();
+                                    }
+                                    dec_queued(lane);
+                                    ctx.d3d_q_head
+                                        .store(head.wrapping_add(1), Ordering::Release);
+                                    continue;
+                                }
+                                crate::hw_exec::Readiness::Ready => {}
                             }
                             let channel = hw.channels[ch_idx].chan_handle;
                             if item.legacy {
@@ -6484,7 +6496,10 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                     item.ticket,
                                     channel,
                                 ) {
-                                    break;
+                                    dec_queued(lane);
+                                    ctx.d3d_q_head
+                                        .store(head.wrapping_add(1), Ordering::Release);
+                                    continue;
                                 }
                                 crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
                                 Some(unsafe {
@@ -6525,7 +6540,14 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                         },
                                     )
                                 }) else {
-                                    break;
+                                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                                    if let Some(record) = ctx.tracking[i].record(item.ticket) {
+                                        record.reject_builder();
+                                    }
+                                    dec_queued(lane);
+                                    ctx.d3d_q_head
+                                        .store(head.wrapping_add(1), Ordering::Release);
+                                    continue;
                                 };
                                 Some(done)
                             }

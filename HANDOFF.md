@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:09 UTC · 714 · ordinary-channel Readiness split and FIFO unblocking validated
+
+- Reproduced (`red714.log`) and fixed ordinary-channel shared-FIFO wedging when `stage_group` / `submit_d3d_async` or per-submission `group_readiness` (`Readiness::Rejected`) permanently fails on node 0 ahead of unrelated paging work, while preserving `Readiness::Busy` backpressure retry.
+- Added `unmappable_node_zero_submission_does_not_block_paging_fifo` in `tests/miniport/primary.rs`.
+- Verified `hostcheck 714a`, `suite711 714a`, `wirecheck613 714` (17 tests) and Windows `trial714` 6/6 (430 core, 278 miniport, largest stack 1,000 B, 0 SIMD).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal714`, push to `main`, run `gate714`, then audit live custom-driver readiness and remaining parity items (715).
+
+---
+
 ## 2026-12-20 16:51 UTC · 713 · shared-FIFO head-of-line unblocking validated
 
 - Reproduced (`red713.log`) and fixed shared-FIFO head-of-line wedging in `service_deferred_submissions` (`kernel-wddm/src/dxgk.rs`) when a discarded/reset node-0 record or permanently rejected `primary_bound` item sits ahead of unrelated paging work, while preserving transient `RingError::Pending` credit-stall retry.
