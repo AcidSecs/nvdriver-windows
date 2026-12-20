@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:22 UTC · 717 · UMDRIVERPRIVATE A27/A30/A35 selectors validated
+
+- Completed REA 1028 (`selectors1028.out`) for A27 (`+bcd8`/`+bce0`/`+bce4`), A30 (`+cc8c`/`+cc90`), and A35 (`+cde8`).
+- Added `PrivateSelectors` and unconditional `+0xcc90 = 1` in `src/nvidia/src/rmapi/mod.rs`, with full truth-table unit tests.
+- Verified `hostcheck 717a` (432 core unit), `suite711 717a`, and `wirecheck613 717` (17 tests).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal717`, push to `main`, run `gate717`, then continue parity sweep (milestone 718).
+
+---
+
 ## 2026-12-20 17:17 UTC · 716 · UMDRIVERPRIVATE A24/A26 memory size projections validated
 
 - Completed REA 1026 (`memsize1026.out`, A12) and REA 1027 (`memsize1027.out`, A24/A26).

@@ -1973,6 +1973,8 @@ pub fn fill_umdriver_private_with_inventory(
         out[0x1893..0x1897].copy_from_slice(&shader_isa_id.to_le_bytes());
         // +0x189f: exact stock 621.01 flags (bit 31 CacheCoherent = 0 for discrete GPU).
         out[0x189f..0x18a3].copy_from_slice(&0x0640_0600u32.to_le_bytes());
+        // 621.01 14195713a unconditionally sets +0xcc90 = 1 on the reaching path.
+        out[0xcc90..0xcc94].copy_from_slice(&1u32.to_le_bytes());
         out[0xcc9c..0xcca0].copy_from_slice(&1u32.to_le_bytes());
         out[0xcca0..0xcca4].copy_from_slice(&5u32.to_le_bytes());
         out[0xcca4..0xcca8].copy_from_slice(&1u32.to_le_bytes());
@@ -2504,6 +2506,54 @@ impl MemorySizes {
         out[0xbcc8..0xbccc].copy_from_slice(&(local_available as u32).to_le_bytes());
         out[0xbccc..0xbcd0].copy_from_slice(&(self.aperture_budget as u32).to_le_bytes());
         out[0xbcd0..0xbcd4].copy_from_slice(&(extra as u32).to_le_bytes());
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A27 (`14195707c..09e`, `14195757e..58b`),
+/// A30 (`14195713a..221`), and A35 (`141957bca..c68`) selectors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrivateSelectors {
+    /// Capability bit 78 (second qword bit 14) gating `+0xbcd8`.
+    pub cap78: bool,
+    /// `adapter+0x3b58`: shift input (`& 63`) for `+0xbcd8` and raw DWORD at `+0xbce0`.
+    pub field_3b58: u32,
+    /// `adapter+0x3b5c`: raw DWORD at `+0xbce4`.
+    pub field_3b5c: u32,
+    /// Raw EAX from `adapter.v1d8().v3f8()` written to `+0xcc8c` without normalization.
+    pub v3f8_raw: u32,
+    /// `adapter+0x1224a` outer gate for final selector `+0xcde8`.
+    pub flag_1224a: bool,
+    /// `adapter+0xd564` model threshold (`>= 0x2900`) for `+0xcde8`.
+    pub model_d564: u32,
+    /// `adapter+0xbe6e` secondary byte for `+0xcde8`.
+    pub flag_be6e: bool,
+}
+
+impl PrivateSelectors {
+    /// Final A35 selector truth table at `141957c19..c5d`.
+    pub const fn final_selector(self) -> u32 {
+        if !self.flag_1224a {
+            0
+        } else if self.model_d564 >= 0x2900 || self.flag_be6e {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        if self.cap78 {
+            let mask = 1u64 << (self.field_3b58 & 63);
+            out[0xbcd8..0xbce0].copy_from_slice(&mask.to_le_bytes());
+        }
+        out[0xbce0..0xbce4].copy_from_slice(&self.field_3b58.to_le_bytes());
+        out[0xbce4..0xbce8].copy_from_slice(&self.field_3b5c.to_le_bytes());
+        out[0xcc90..0xcc94].copy_from_slice(&1u32.to_le_bytes());
+        out[0xcc8c..0xcc90].copy_from_slice(&self.v3f8_raw.to_le_bytes());
+        out[0xcde8..0xcdec].copy_from_slice(&self.final_selector().to_le_bytes());
     }
 }
 
@@ -4192,6 +4242,53 @@ mod tests {
         assert_eq!(out[0xbcc8..0xbccc], 1u32.to_le_bytes());
         assert_eq!(out[0xbccc..0xbcd0], 1u32.to_le_bytes());
         assert_eq!(out[0xbcd0..0xbcd4], 1u32.to_le_bytes());
+    }
+
+    #[test]
+    fn private_selectors_match_a27_a30_and_a35_truth_tables() {
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        // A27 disabled keeps +bcd8 zero while still writing +bce0/+bce4.
+        let s = PrivateSelectors {
+            cap78: false,
+            field_3b58: 66,
+            field_3b5c: 0x1234_5678,
+            v3f8_raw: 0x0000_0007,
+            flag_1224a: false,
+            model_d564: 0x3200,
+            flag_be6e: true,
+        };
+        s.write(&mut out);
+        assert_eq!(out[0xbcd8..0xbce0], 0u64.to_le_bytes());
+        assert_eq!(out[0xbce0..0xbce4], 66u32.to_le_bytes());
+        assert_eq!(out[0xbce4..0xbce8], 0x1234_5678u32.to_le_bytes());
+        assert_eq!(out[0xcc8c..0xcc90], 7u32.to_le_bytes());
+        assert_eq!(out[0xcc90..0xcc94], 1u32.to_le_bytes());
+        assert_eq!(out[0xcde8..0xcdec], 0u32.to_le_bytes());
+
+        // A27 enabled wraps shift count mod 64 (66 & 63 == 2 -> 4).
+        let mut enabled = s;
+        enabled.cap78 = true;
+        enabled.write(&mut out);
+        assert_eq!(out[0xbcd8..0xbce0], 4u64.to_le_bytes());
+
+        // Full A35 truth table.
+        for (flag_1224a, model_d564, flag_be6e, expected) in [
+            (false, 0x2000, false, 0u32),
+            (false, 0x2900, true, 0),
+            (true, 0x28ff, false, 1),
+            (true, 0x28ff, true, 2),
+            (true, 0x2900, false, 2),
+            (true, 0x3200, true, 2),
+        ] {
+            let sel = PrivateSelectors {
+                flag_1224a,
+                model_d564,
+                flag_be6e,
+                ..enabled
+            };
+            sel.write(&mut out);
+            assert_eq!(out[0xcde8..0xcdec], expected.to_le_bytes());
+        }
     }
 
     #[test]
