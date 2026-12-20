@@ -4,6 +4,17 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:40 UTC · 720 · Fix 0x2080_9064 stride/layout, add 0x2080_9001/0x2080_9004, wire ClockTelemetry into RmServer
+
+- Fixed `0x2080_9064` (`NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS_INFO`) in `src/nvidia/src/rmapi/controls.rs` from guessed stride `0x18` to verified REA 1030 (`clocks1030.out`) stride `0x10` (`+0` public selector `1/4/8`, `+4` mapped RM selector `0x1000`/`0x10`/`0x100000`, `+8` flags, `+c` scaling factor `100`).
+- Added `0x2080_9001` (RM domain mask `0x0010_1010`) and `0x2080_9004` (stride `0x30`, RM selector `+4`, current kHz `+8`) in `src/nvidia/src/rmapi/controls.rs`.
+- Wired `clocks: Option<ClockTelemetry>` into `RmServer` (`set_clock_telemetry`, `clock_telemetry`, `write_private_with_runlist`, cleared in `init_zeroed`) in `src/nvidia/src/rmapi/mod.rs`.
+- Verified red test (`red720.log`), then green `hostcheck` (435 core unit, 279 miniport), `suite711 goal720`, and `wirecheck613 720`.
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal720`, push to `main`, run `gate720`, then continue parity sweep on remaining high-priority items (e.g., interrupt/completion state conversion, monitored-fence packet selection, reset accounting, S06 CreateContext/DestroyContext, or live clock/perf queries in `dxgk_ddi_start_device`).
+
+---
+
 ## 2026-12-20 17:34 UTC · 719 · UMDRIVERPRIVATE A01/A02 clock and performance-row serializer validated
 
 - Completed REA 1030 (`clocks1030.out`) for A01 (`+a8/+ac/+b0`) and A02 (`+b4..+d7`) in `14194e550` and `141956654..6c5`.

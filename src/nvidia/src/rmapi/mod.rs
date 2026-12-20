@@ -138,6 +138,7 @@ pub struct RmServer {
     vram_used: u64,
     registration: identity::Registration,
     control_storage: Option<ControlStorage>,
+    clocks: Option<ClockTelemetry>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
@@ -169,6 +170,7 @@ impl RmServer {
             vram_used: 0,
             registration: identity::Registration::active(0x0100),
             control_storage: Some(Self::standalone_storage),
+            clocks: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             heap_owners: [const { None }; MAX_OBJECTS],
@@ -188,6 +190,7 @@ impl RmServer {
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_used = 0;
         self.registration = identity::Registration::EMPTY;
+        self.clocks = None;
     }
 
     /// Set once for the lifetime of a kernel owner, outside control dispatch.
@@ -305,7 +308,18 @@ impl RmServer {
                 out[0x15cb..0x15db].copy_from_slice(uuid);
             }
         }
+        if let Some(clocks) = self.clocks {
+            clocks.write(out);
+        }
         Ok(())
+    }
+
+    pub fn set_clock_telemetry(&mut self, clocks: Option<ClockTelemetry>) {
+        self.clocks = clocks;
+    }
+
+    pub fn clock_telemetry(&self) -> Option<ClockTelemetry> {
+        self.clocks
     }
 
     pub fn set_cpu_info(&mut self, cpu: cpu::CpuInfo) {
@@ -3717,17 +3731,52 @@ mod tests {
         run_ctrl(&mut srv, gb202, 0x2080_1001, &mut clk_dom);
         assert_ne!(u32::from_le_bytes(clk_dom[0..4].try_into().unwrap()), 0);
         let mut clk_pub = [0u8; 0x208];
-        clk_pub[4..8].copy_from_slice(&2u32.to_le_bytes());
-        clk_pub[8..12].copy_from_slice(&1u32.to_le_bytes()); // GPC
-        clk_pub[32..36].copy_from_slice(&8u32.to_le_bytes()); // MCLK
+        clk_pub[4..8].copy_from_slice(&3u32.to_le_bytes());
+        clk_pub[8..12].copy_from_slice(&1u32.to_le_bytes()); // graphics
+        clk_pub[24..28].copy_from_slice(&4u32.to_le_bytes()); // memory
+        clk_pub[40..44].copy_from_slice(&8u32.to_le_bytes()); // video
         run_ctrl(&mut srv, gb202, 0x2080_9064, &mut clk_pub);
+        // Stride 0x10: +0 public selector, +4 mapped RM selector, +8 flags, +c scaling factor (100)
         assert_eq!(
-            u32::from_le_bytes(clk_pub[16..20].try_into().unwrap()),
+            u32::from_le_bytes(clk_pub[12..16].try_into().unwrap()),
+            0x1000
+        );
+        assert_eq!(u32::from_le_bytes(clk_pub[20..24].try_into().unwrap()), 100);
+        assert_eq!(
+            u32::from_le_bytes(clk_pub[28..32].try_into().unwrap()),
+            0x10
+        );
+        assert_eq!(u32::from_le_bytes(clk_pub[36..40].try_into().unwrap()), 100);
+        assert_eq!(
+            u32::from_le_bytes(clk_pub[44..48].try_into().unwrap()),
+            0x10_0000
+        );
+        assert_eq!(u32::from_le_bytes(clk_pub[52..56].try_into().unwrap()), 100);
+
+        let mut rm_dom = [0u8; 8];
+        run_ctrl(&mut srv, gb202, 0x2080_9001, &mut rm_dom);
+        assert_eq!(
+            u32::from_le_bytes(rm_dom[0..4].try_into().unwrap()),
+            0x0010_1010
+        );
+
+        let mut clk_cur = [0u8; 0x608];
+        clk_cur[4..8].copy_from_slice(&3u32.to_le_bytes());
+        clk_cur[8 + 4..8 + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        clk_cur[8 + 0x30 + 4..8 + 0x30 + 8].copy_from_slice(&0x10u32.to_le_bytes());
+        clk_cur[8 + 0x60 + 4..8 + 0x60 + 8].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        run_ctrl(&mut srv, gb202, 0x2080_9004, &mut clk_cur);
+        assert_eq!(
+            u32::from_le_bytes(clk_cur[8 + 8..8 + 12].try_into().unwrap()),
             2_407_000
         );
         assert_eq!(
-            u32::from_le_bytes(clk_pub[40..44].try_into().unwrap()),
+            u32::from_le_bytes(clk_cur[8 + 0x30 + 8..8 + 0x30 + 12].try_into().unwrap()),
             14_001_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(clk_cur[8 + 0x60 + 8..8 + 0x60 + 12].try_into().unwrap()),
+            1_950_000
         );
         let mut lgc = [0u8; 16];
         run_ctrl(&mut srv, gb202, 0x2080_e0af, &mut lgc);
@@ -4533,6 +4582,36 @@ mod tests {
         for off in [0x00b0, 0x00bc, 0x00c8, 0x00d4] {
             assert_eq!(out[off..off + 4], 0u32.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn rm_server_publishes_clock_telemetry_in_private_buffer() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        srv.set_clock_telemetry(Some(ClockTelemetry {
+            domains: [
+                DomainClockInput {
+                    enabled: true,
+                    factor: 100,
+                    current_raw: 2_407_000,
+                    current_from_snapshot: true,
+                    row1_raw: 2_407_000,
+                    row2_raw: 2_520_000,
+                    row3_raw: Some(2_600_000),
+                },
+                DomainClockInput::default(),
+                DomainClockInput::default(),
+            ],
+            selector4_cap: u32::MAX,
+        }));
+        assert!(srv.clock_telemetry().is_some());
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(None, 1, &mut out).unwrap();
+        assert_eq!(out[0x00a8..0x00ac], 2_407_000u32.to_le_bytes());
+        assert_eq!(out[0x00b4..0x00b8], 2_407_000u32.to_le_bytes());
+        assert_eq!(out[0x00c0..0x00c4], 2_520_000u32.to_le_bytes());
+        assert_eq!(out[0x00cc..0x00d0], 2_600_000u32.to_le_bytes());
+        srv.init_zeroed();
+        assert!(srv.clock_telemetry().is_none());
     }
 
     #[test]

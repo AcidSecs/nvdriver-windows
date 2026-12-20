@@ -1146,21 +1146,23 @@ pub(super) fn dispatch_registered(
             }
             NvStatus::OK
         }
-        0x2080_9009 => {
-            // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS (8 B, verified live on GB202: [0x0, 0xd])
+        0x2080_9001 => {
+            // NV2080_CTRL_CMD_CLK_GET_DOMAINS (8 B, REA 1030 14194ec85):
+            // Supported RM-domain mask returned at +0 (GPCCLK | MCLK | NVDCLK).
             if params.len() < 8 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            wr32(params, 0, 0);
-            wr32(params, 4, 0x0d); // GPC | SYS | MCLK
+            wr32(params, 0, 0x0010_1010);
+            wr32(params, 4, 0);
             NvStatus::OK
         }
-        0x2080_9064 => {
-            // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS_INFO (0x208 B, used by nvml.dll)
-            if params.len() < 0x18 {
+        0x2080_9004 => {
+            // NV2080_CTRL_CMD_CLK_GET_INFO_V2 (0x608 B, REA 1030 14194f1a8..14194f255):
+            // Count at +4, records at +8, stride 0x30, RM selector at +4, current kHz at +8.
+            if params.len() < 8 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            let count = rd32(params, 4).min(16) as usize;
+            let count = rd32(params, 4).min(32) as usize;
             let (gr_khz, mem_khz, vid_khz) = match identity.map(|id| id.arch_family) {
                 Some(ArchFamily::Volta) => (1_530_000u32, 877_000u32, 1_350_000u32),
                 Some(ArchFamily::Hopper) => (1_980_000u32, 2_619_000u32, 1_650_000u32),
@@ -1168,19 +1170,53 @@ pub(super) fn dispatch_registered(
                 _ => (2_407_000u32, 14_001_000u32, 1_950_000u32),
             };
             for i in 0..count {
-                let base = 8 + i * 0x18;
-                if base + 0x18 > params.len() {
+                let base = 8 + i * 0x30;
+                if base + 0x30 > params.len() {
                     break;
                 }
-                let dom = rd32(params, base);
-                let freq = match dom {
-                    0x01 | 0x04 => gr_khz,
-                    0x08 => mem_khz,
-                    _ => vid_khz,
+                let rm_dom = rd32(params, base + 4);
+                let freq = match rm_dom {
+                    0x0000_0001 | 0x0000_1000 => gr_khz,
+                    0x0000_0010 => mem_khz,
+                    0x0010_0000 => vid_khz,
+                    _ => 0,
                 };
-                wr32(params, base + 4, 1);
                 wr32(params, base + 8, freq);
-                wr32(params, base + 12, freq);
+            }
+            NvStatus::OK
+        }
+        0x2080_9009 => {
+            // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS (8 B, verified live on GB202: [0x0, 0xd])
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0);
+            wr32(params, 4, 0x0d); // graphics (1) | memory (4) | video (8)
+            NvStatus::OK
+        }
+        0x2080_9064 => {
+            // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS_INFO (0x208 B, REA 1030 14194e928..14194ec85):
+            // Count at +4, records at +8, stride 0x10:
+            //   +0 public selector (1/4/8), +4 mapped RM selector, +8 flags, +c scaling factor.
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let count = rd32(params, 4).min(32) as usize;
+            for i in 0..count {
+                let base = 8 + i * 0x10;
+                if base + 0x10 > params.len() {
+                    break;
+                }
+                let pub_dom = rd32(params, base);
+                let (rm_dom, factor) = match pub_dom {
+                    0x01 => (0x0000_1000u32, 100u32),
+                    0x04 => (0x0000_0010u32, 100u32),
+                    0x08 => (0x0010_0000u32, 100u32),
+                    _ => (0, 0),
+                };
+                wr32(params, base + 4, rm_dom);
+                wr32(params, base + 8, 0);
+                wr32(params, base + 12, factor);
             }
             NvStatus::OK
         }
