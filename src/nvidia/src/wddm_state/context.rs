@@ -172,6 +172,17 @@ pub fn context_caps(
     }
 }
 
+/// 140e49ca0..ce9 (`ctxresolve.out`): GPFIFO submission entry cap for
+/// private output `+0xDAC`. When descriptor bit 16 is set and bit 7 is
+/// clear, caps `gpfifo_entries` at `0x180`; otherwise returns `gpfifo_entries`.
+pub const fn channel_gpfifo_limit(descriptor: u32, gpfifo_entries: u32) -> u32 {
+    if (descriptor & 0x1_0000) != 0 && (descriptor & 0x80) == 0 && gpfifo_entries > 0x180 {
+        0x180
+    } else {
+        gpfifo_entries
+    }
+}
+
 /// Inputs to the 621.01 ordinary channel return block. The three
 /// identifiers are distinct channel properties (+130, +8, +10),
 /// never a WDDM context pointer. Provider results are snapshots.
@@ -404,6 +415,10 @@ mod tests {
         assert!(write_private_channel(&mut p, None));
         assert!(p[0xd70..0xdc1].iter().all(|&v| v == 0));
         assert_eq!([p[0xd6f], p[0xdc1]], [0xa5; 2]);
+        assert_eq!(channel_gpfifo_limit(0x1_0040, 0x8000), 0x180);
+        assert_eq!(channel_gpfifo_limit(0x1_0040, 0x100), 0x100);
+        assert_eq!(channel_gpfifo_limit(0x1_00c0, 0x8000), 0x8000);
+        assert_eq!(channel_gpfifo_limit(0x0040, 0x8000), 0x8000);
     }
 
     #[test]

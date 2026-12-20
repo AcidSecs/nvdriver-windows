@@ -5042,9 +5042,28 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     out.dma_buffer_segment_set = segments::APERTURE_MASK;
     out.dma_buffer_private_data_size = context::private_capacity(ctx.platform.os.build);
     if let Some(p) = private {
-        // Channel IDs and provider values are not available at this
-        // point. Do not expose a software context handle in their place.
-        context::write_private_channel(p, None);
+        // 1418d9f30 + 140e49ca0 (`ctxresolve.out`): channel RM handles are
+        // not allocated yet (leave 0, never fabricate a software handle),
+        // while `+0xDAC` must report the real hardware GPFIFO submission
+        // entry cap (`min(GPFIFO_ENTRIES, 0x180)` for virtual-capable nodes)
+        // so `nvwgf2umx.dll` sizes its inline GPFIFO budget instead of
+        // recursing on a 0-entry limit.
+        let channel_value =
+            context::channel_gpfifo_limit(descriptor, crate::hw_exec::GPFIFO_ENTRIES);
+        context::write_private_channel(
+            p,
+            Some(context::ChannelInfo {
+                id_130: 0,
+                id_08: 0,
+                id_10: 0,
+                channel_flags: 0,
+                engine_flags: 0,
+                role: request.class,
+                provider_value: 0,
+                role_value: 0,
+                channel_value,
+            }),
+        );
     }
     // SAFETY: one fresh allocation, published only after all fallible steps.
     unsafe {

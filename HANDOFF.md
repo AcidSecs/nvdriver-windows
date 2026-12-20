@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 19:08 UTC · 728 · Populate CreateContext private +0xDAC GPFIFO entry cap via 140e49ca0 (build 20.0.16.2479)
+
+- Live VFIO test of `20.0.16.2478` (`fb133b7`) booted to a clean 1920x1080 Windows 11 desktop with 0 TDRs/faults, but `D3D11CreateDevice` / `D3D12CreateDevice` hit `STATUS_STACK_OVERFLOW` inside `nvwgf2umx.dll` (`+0x1f114e -> +0x2a302c -> +0x1f1e61 -> +0x1f52e9`) generating 42,537 empty `D3dNo20` submissions.
+- Live `cdb.exe` disassembly of `nvwgf2umx.dll` (`+0x1eeaa4`, `+0x1f5916`, `+0x2a300c`) proved the exact root cause: `nvwgf2umx.dll` loads `[rsi+7Ch]` (`max_gpfifo_entries`) from `CreateContext` private output `+0xDAC` (`channel_value`, stock `1418d9f30` -> `140e49ca0`, already REA-proven in `ctxresolve.out:66`). Because `dxgk_ddi_create_context` passed `None` to `write_private_channel`, `+0xDAC` was `0`, clamping `[rbx+78h]`/`[rbx+60h]` to `0` and triggering infinite flush recursion on the 2-entry preamble.
+- Added `context::channel_gpfifo_limit(descriptor, gpfifo_entries)` implementing `140e49ca0..ce9` (`min(gpfifo_entries, 0x180)` when descriptor bit 16 is set and bit 7 is clear, else `gpfifo_entries`), exposed `hw_exec::GPFIFO_ENTRIES`, wired `write_private_channel(p, Some(...))` in `dxgk_ddi_create_context` (leaving unallocated RM handles 0 and preserving `+0xD98..+0xDAC`), updated `private_creation_never_manufactures_channel_identifiers`, and bumped INF to `20.0.16.2479`.
+- Host `hostcheck` (438 core unit) and `suite711 728` (281 miniport callbacks + full parity suite) passed 100%.
+- Next: sync to `win10`, run `wirecheck613 728` and `validate_all.ps1` (6/6), push to `main`, install `20.0.16.2479` live on `win10`, and test D3D11/D3D12 + games.
+
+---
+
 ## 2026-12-20 18:50 UTC · 727 · Stop slamming 32 KiB raw WDDM DMA buffer into GPFIFO on empty NVDA D3dNo20 submissions (build 20.0.16.2478)
 
 - Live VFIO test of `20.0.16.2477` (`1e7f3fe`) **resolved Node 5 (`PAGING_NODE`) completely**: `install_driver.ps1` and `nvidia-smi` succeeded (`29C, P0, 44W/575W, 32607 MiB`), and live `\\.\NvAdminDevice` `klog` captured the exact Node 0 failure:

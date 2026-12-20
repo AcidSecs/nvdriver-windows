@@ -91,7 +91,7 @@ const GB202_SUBCTX_HEADER_BYTES: usize = 64 * 0x1000;
 
 /// Per-channel GPFIFO ring size: `256 KiB` (`32,768` x `8 B` entries = `64` x `4 KiB` pages).
 const GPFIFO_RING_BYTES: usize = 0x4_0000;
-const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
+pub(crate) const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
 const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 
 /// RM class IDs verified against `NVIDIA/open-gpu-kernel-modules` `621.73.03` for `GB202` (RTX 5090).
