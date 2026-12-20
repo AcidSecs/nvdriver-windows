@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 18:22 UTC · 724 · Flush GB202 FB/MMU/L2-SysMem before primary_bound doorbell (build 20.0.16.2475)
+
+- Live VFIO test of `20.0.16.2474` (`202a5c2`) cleared the `FlushGpuVaTlb` `0x10E` bugcheck and reached `VIDEO_ENGINE_TIMEOUT_DETECTED (0x141)` on Node 5 (`PAGING_NODE`, `WATCHDOG-20261220-1310.dmp` / `1311.dmp`, followed by `0x116` `VIDEO_TDR_FAILURE`). Cleanly restored `win10` to stock `621.01` (`oem68.inf`) via transient no-GPU `win10-diag`.
+- Root cause: `primary.rs` (`Io::issue`, `Event::Doorbell`) rang `NV_VIRTUAL_FUNCTION_DOORBELL_BAR0` for `start_service` and `issue_primary` without calling `flush_tlb_gb202(self.bar)` (`BAR0_UFLUSH_FB_FLUSH` + `BAR0_MMU_INVALIDATE` + `BAR0_L2_SYSMEM_INVALIDATE`), which Blackwell `GB202` requires before reading CPU-written SysMem GP/PB/USERD (`perf/findings.md`).
+- Updated `Io::issue` (`kernel-wddm/src/hw_exec/primary.rs`) to invoke `super::flush_tlb_gb202(self.bar)` before writing `BELL` whenever the full BAR0 range is mapped, and bumped INF to `20.0.16.2475`.
+- Next: verify `hostcheck 724a`, `suite711 goal724`, `wirecheck613 724`, `validate goal724` (6/6), push to `main`, `gate724`, then test `20.0.16.2475` live on `win10`.
+
+---
+
 ## 2026-12-20 18:10 UTC · 723 · Fix BugCheck 0x10E (0xB, 0xC000000D) in FlushGpuVaTlb via REA 1032 global-invalidate fallback (build 20.0.16.2474)
 
 - Live VFIO test of `20.0.16.2473` (`9fc79c3`) hit `BugCheck 0x10E (0xB, ..., 0xC000000D, ...)` in `dxgmms2!VIDMM_GLOBAL::CompleteBuildPagingBufferIteration` <- `VIDMM_GLOBAL::FlushGpuVaTlb` (`C:\Windows\Minidump\122026-3453-01.dmp`), diagnosed safely via transient no-GPU `win10-diag` without resetting or touching the RTX 5090. Cleanly uninstalled `nvdriver_wddm.inf` and restored `win10` to healthy stock `621.01` (`oem68.inf`).

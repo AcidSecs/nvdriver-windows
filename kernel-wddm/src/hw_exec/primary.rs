@@ -436,9 +436,19 @@ impl Controller for Io<'_> {
                     .cast::<u32>()
                     .read_volatile();
             },
-            Event::Doorbell => self
-                .bar
-                .write32(BELL, unsafe { ptr::read_volatile(self.token) }),
+            Event::Doorbell => {
+                // Blackwell GB202 requires full FB/MMU/L2-SysMem invalidation before
+                // ringing the doorbell on CPU-written SysMem GP/PB/USERD (perf/findings.md).
+                if self
+                    .bar
+                    .contains32(super::BAR0_L2_SYSMEM_INVALIDATE_COMPLETED)
+                    && self.bar.contains32(super::BAR0_MMU_INVALIDATE)
+                {
+                    super::flush_tlb_gb202(self.bar);
+                }
+                self.bar
+                    .write32(BELL, unsafe { ptr::read_volatile(self.token) });
+            }
             Event::Sample(_) => unreachable!(),
         }
     }
