@@ -137,6 +137,7 @@ pub trait Services: userd::Provider {
 #[derive(PartialEq, Eq, Debug)]
 pub enum Error {
     Ownership,
+    Index,
     Scratch,
     Registration,
     Blocked,
@@ -204,9 +205,41 @@ impl Channel {
             );
         }
     }
-    /// The caller has acquired the adapter index. This is the ordinary
-    /// role 1D pass-through branch of 140E4ABD0. Keep partial ownership
-    /// on every failure until retirement, including a rejected lookup.
+    fn ready_for_class(&self) -> bool {
+        !self.started
+            && !self.withdrawn
+            && self.queue.role == 0x1d
+            && self.queue.class == 0xca6f
+            && self.flags() & 0x4000 == 0
+            && self.auxiliary.group.compatible(self.queue.source.channel)
+            && self.queue.source.channel.device != 0
+    }
+
+    /// 140E4A2C7. Enter from partitioned storage. On this role E4ABD0
+    /// passes unconditionally. Drop the adapter lock before calling RM.
+    /// Even on failure the owner must withdraw and finish this channel.
+    #[inline(never)]
+    pub fn reserve_and_activate(
+        &mut self,
+        indices: &mut impl Access,
+        p: &mut impl Services,
+        owner: Option<&mut userd::Member<'_>>,
+        cfg: Config,
+    ) -> Result<(), Error> {
+        if !self.ready_for_class()
+            || self.queue.index.is_some()
+            || self.queue.geometry.is_none()
+            || self.queue.handle() == 0
+        {
+            return Err(Error::Ownership);
+        }
+        self.started = true;
+        self.queue.reserve(indices).ok_or(Error::Index)?;
+        self.allocate_class(p, owner, cfg)
+    }
+
+    /// Resume after a separate adapter reservation. Keep ownership of
+    /// both the index and any published handle through a failed lookup.
     #[inline(never)]
     pub fn activate(
         &mut self,
@@ -214,20 +247,21 @@ impl Channel {
         owner: Option<&mut userd::Member<'_>>,
         cfg: Config,
     ) -> Result<(), Error> {
-        let Some(handle) = self.queue.requested_handle() else {
-            return Err(Error::Ownership);
-        };
-        if self.started
-            || self.withdrawn
-            || self.queue.role != 0x1d
-            || self.queue.class != 0xca6f
-            || self.flags() & 0x4000 != 0
-            || !self.auxiliary.group.compatible(self.queue.source.channel)
-            || self.queue.source.channel.device == 0
-        {
+        if !self.ready_for_class() || self.queue.index.is_none() {
             return Err(Error::Ownership);
         }
         self.started = true;
+        self.allocate_class(p, owner, cfg)
+    }
+
+    #[inline(never)]
+    fn allocate_class(
+        &mut self,
+        p: &mut impl Services,
+        owner: Option<&mut userd::Member<'_>>,
+        cfg: Config,
+    ) -> Result<(), Error> {
+        let handle = self.queue.requested_handle().ok_or(Error::Ownership)?;
         let Some(mut descriptors) = p.allocate(self, Scratch::Descriptors) else {
             self.report(p, 0xa7e0000, None);
             return Err(Error::Scratch);

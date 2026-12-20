@@ -185,7 +185,7 @@ impl Provider for Fixture {
         NvStatus::OK
     }
 }
-fn attempt(p: &mut Fixture) -> (Channel, Result<(), super::super::Error>) {
+fn prepared() -> (Channel, Config) {
     let sizing = Ordinary {
         active: true,
         role: 0x1d,
@@ -226,18 +226,17 @@ fn attempt(p: &mut Fixture) -> (Channel, Result<(), super::super::Error>) {
         active: true,
         role: sizing.role,
         descriptor_flags: sizing.descriptor_flags,
-        index: Some(0),
+        index: None,
     };
-    let mut c = Channel::new(
+    let c = Channel::new(
         q,
         Auxiliary {
             parent: 119,
             ..Default::default()
         },
     );
-    let result = c.activate(
-        p,
-        None,
+    (
+        c,
         Config {
             va_space: 22,
             engine: 13,
@@ -250,7 +249,18 @@ fn attempt(p: &mut Fixture) -> (Channel, Result<(), super::super::Error>) {
             kind: 4,
             version: 0x2500,
         },
-    );
+    )
+}
+
+use super::super::{
+    activation::{OpenError, Primary},
+    Error as ClassError,
+};
+use crate::scheduler::indices::{Access, Bank, Operation, Table};
+
+fn attempt(p: &mut Fixture) -> (Channel, Result<(), ClassError>) {
+    let (mut c, cfg) = prepared();
+    let result = c.reserve_and_activate(&mut Table::empty(), p, None, cfg);
     (c, result)
 }
 
@@ -563,4 +573,77 @@ fn absent_submission_mapping_preserves_credit_and_control_without_a_doorbell() {
         c.start_controller(&mut p, &w, 0, false),
         Err(submission::Error::Ownership)
     ));
+}
+
+#[test]
+fn exhaustion_never_issues_a_class_or_retries_a_partial_activation() {
+    struct Raw;
+    impl Access for Raw {
+        fn change(&mut self, bank: Bank, op: Operation) -> Option<u32> {
+            assert!(matches!((bank, op), (Bank::Channel, Operation::Reserve)));
+            Some(u32::MAX)
+        }
+    }
+    let (mut c, cfg) = prepared();
+    let mut p = Fixture::default();
+    assert_eq!(
+        c.reserve_and_activate(&mut Raw, &mut p, None, cfg),
+        Err(ClassError::Index)
+    );
+    assert_eq!(c.queue().requested_handle(), None);
+    let mut indices = Table::empty();
+    assert_eq!(
+        c.reserve_and_activate(&mut indices, &mut p, None, cfg),
+        Err(ClassError::Ownership)
+    );
+    assert_eq!(indices.words(Bank::Channel)[0], 0);
+    assert!(p.calls.is_empty());
+}
+
+#[test]
+fn primary_owns_one_index_through_lookup_views_and_controller_start() {
+    for fail in [list::COMMAND, GET_WORK_SUBMIT_TOKEN, 0xa06c0101, 0] {
+        let (mut c, class) = prepared();
+        let mut p = Fixture {
+            fail,
+            ..Default::default()
+        };
+        let mut indices = Table::empty();
+        let mut w = windows();
+        w.initialize(&mut Mapping(0x600000)).unwrap();
+        let setup = || Primary {
+            class,
+            children: SETUP,
+            options: 0,
+            real_time: false,
+        };
+        let result = c.open_primary(&mut indices, &mut p, None, &w, setup());
+        match fail {
+            list::COMMAND => assert!(matches!(
+                result,
+                Err(OpenError::Class(ClassError::Identity))
+            )),
+            GET_WORK_SUBMIT_TOKEN => assert!(matches!(result, Err(OpenError::Views(Error::Token)))),
+            _ => {
+                let ctrl = result.unwrap();
+                assert_eq!(ctrl.outcome().enable.unwrap().accepted(), fail == 0);
+                assert_eq!(
+                    ctrl.state().token,
+                    ctrl.channel().children().token_address().unwrap()
+                );
+                assert!(ctrl.doorbell_mapped());
+                assert!(!ctrl.pending());
+            }
+        }
+        assert_eq!(c.handle, ROOT);
+        assert_eq!(c.queue().index(), Some(0));
+        assert_eq!(p.credits.len(), usize::from(matches!(fail, 0xa06c0101 | 0)));
+        let calls = p.calls.len();
+        assert!(matches!(
+            c.open_primary(&mut indices, &mut p, None, &w, setup()),
+            Err(OpenError::Class(ClassError::Ownership))
+        ));
+        assert_eq!(p.calls.len(), calls);
+        assert_eq!(indices.words(Bank::Channel)[0], 1);
+    }
 }

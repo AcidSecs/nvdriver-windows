@@ -853,11 +853,9 @@ mod tests {
                 reject,
                 ..Port::default()
             };
-            let (mut o, result) =
-                request(s, true).prepare(&mut storage, &a, Route::Private(&mut d));
+            let (o, result) = request(s, true).prepare(&mut storage, &a, Route::Private(&mut d));
             result.unwrap();
             let mut indices = Table::empty();
-            assert_eq!(o.reserve(&mut indices), Some(0));
             let mut aux = physical::Auxiliary {
                 parent: 61,
                 notification: 63,
@@ -877,11 +875,16 @@ mod tests {
                 kind: 4,
                 version: 0x2500,
             };
-            assert_eq!(c.activate(&mut p, None, cfg).is_ok(), !reject);
+            assert_eq!(
+                c.reserve_and_activate(&mut indices, &mut p, None, cfg)
+                    .is_ok(),
+                !reject
+            );
             assert_eq!(
                 (c.identified(), c.handle, c.class_output, p.discards),
                 (!reject, 0xff04_0000, 123, 2)
             );
+            assert_eq!(indices.words(Bank::Channel)[0], 1);
             assert!(!c.finish(&mut p, None, &mut storage, Some(&mut d), &mut indices));
             c.withdraw(&mut p, 0, false);
             assert_eq!(p.count, 3);
@@ -890,6 +893,7 @@ mod tests {
                 (p.count, c.id, c.class_output, c.queue().class),
                 (4, u32::MAX, 123, 0)
             );
+            assert_eq!(indices.words(Bank::Channel)[0], 0);
             assert_eq!((d.occupied(), storage.releases), (0, 1));
         }
     }

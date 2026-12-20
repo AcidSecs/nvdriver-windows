@@ -4,6 +4,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 08:48:47 UTC · 708a passive stock channel membership and tracking survey
+
+Verified main ce3692cbc9e94635b493fba23c108f0841574932, gate708 6/6, 273 offline miniport callbacks. Guest boot 20261218-131628, 621.01 stock GB202, MTT 1080p, audio disabled. Reuse the read-only controller and mapping checks. For up to 16 stable, qualified CE prefixes on the validated channel, compare the two PB and two GP record positions to mapped work under matching sequence, ordinal and member. Check the tracking row, published cursor, observed USERD and independent namespace conditions. Check the common limit, in-flight setting, tracking size, selector, and the 17 member-zero capacity fields against the active allocation predicates. 707a precondition excluded. For the ordinary X.2C8 target linked to its owner, with C60 checked independently, and the selected matrix channel compare four adapter table identities, the two selectors, flags, engine, virtual +10 and presence of a class handle. Compare the list result, reserved index, class output, registered USERD slot and inline work word through equality and mask checks only. Recheck both entries and reservation bits. Retain ordinal counts, flags and predicates only. No workload launch, driver installation, device writes, or settings changes. Timeout 72 seconds and check guest health on return.
+
+---
+
 ## 2026-12-20 UTC · 707b stock channel and tracking results
 
 Source 53a46534aff9f623eb5940d5a70de2115b19bc71, Windows gate707 6/6. Guest unchanged on 621.01 with MTT at 1080p, boot 20261218-131628. No new alerts. 707a stopped on an obsolete sampler prerequisite. 707b repeats the 668b attribution through X.2C8 and finds O.C60 null. See parity.md §8 for the 16 recent stock records, both activation decisions and the separate offline comparison. Next follow private ownership and E49D70 from successful storage to index reservation, CA6F, child views and controller startup. The dedicated registered surface remains unavailable to normal production callers. Keep 2472 node 2, the preceding node 0 timeout and the 94 split-read differences open. No custom driver load.

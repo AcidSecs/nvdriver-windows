@@ -1,7 +1,7 @@
-//! Physical channel virtual +10, 14197F960 through queue storage.
+//! Physical channel virtual +10, 14197F960 through primary controller setup.
 //! The owner pins the adapter tables through the membership test.
 //! Queue publication alone never sets the outer wrapper's ready bit.
-use super::{token, Auxiliary};
+use super::{children, submission, token, userd, Access, Auxiliary, Channel, Config};
 use crate::{
     rmapi::memory::{
         aliases::{
@@ -9,7 +9,7 @@ use crate::{
             queue::{self, Queue, Storage},
             Adapter,
         },
-        Policy,
+        windows, Policy,
     },
     scheduler::matrix::{Fields, MEMBERS},
 };
@@ -94,5 +94,51 @@ impl Activation<'_> {
         request.sizing = self.fields.queue_sizing(request.sizing);
         let (queue, result) = request.prepare(storage, adapter, route);
         (Some(queue), result.map(|()| decision).map_err(Error::Queue))
+    }
+}
+
+/// The ordinary role 1D primary, with descriptor bit 9 suppressing
+/// notification allocation. The class descriptor is H.234, independent
+/// of the queue's D.168 reserve.
+pub struct Primary {
+    pub class: Config,
+    pub children: children::Setup,
+    pub options: u32,
+    pub real_time: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenError {
+    Class(super::Error),
+    Views(children::Error),
+    Controller(submission::Error),
+}
+
+impl Channel {
+    /// 14197F9DC..FA34 after successful storage partitioning. This
+    /// single-member path owns every intermediate stage even on error.
+    /// The controller borrows the channel and its mapped register window.
+    #[inline(never)]
+    pub fn open_primary<'a>(
+        &'a mut self,
+        indices: &mut impl Access,
+        p: &mut (impl children::Provider + submission::Tracking),
+        mut member: Option<&mut userd::Member<'_>>,
+        windows: &'a windows::Owner<'a>,
+        setup: Primary,
+    ) -> Result<submission::Controller<'a>, OpenError> {
+        if self.queue.descriptor_flags & 0x200 == 0
+            || self.queue.descriptor_flags & 0x0208_0000 != 0
+            || setup.class.engine == 0
+            || member.as_ref().is_some_and(|m| m.ordinal != 0)
+        {
+            return Err(OpenError::Class(super::Error::Ownership));
+        }
+        self.reserve_and_activate(indices, p, member.as_deref_mut(), setup.class)
+            .map_err(OpenError::Class)?;
+        self.bind_primary_views(p, setup.children, member.as_deref(), setup.class.userd)
+            .map_err(OpenError::Views)?;
+        self.start_controller(p, windows, setup.options, setup.real_time)
+            .map_err(OpenError::Controller)
     }
 }

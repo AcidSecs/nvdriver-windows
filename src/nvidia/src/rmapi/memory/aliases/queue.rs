@@ -170,7 +170,9 @@ impl Queue {
         if self.geometry.is_none() || self.handle() == 0 || self.index.is_some() {
             return None;
         }
-        self.index = indices.change(Bank::Channel, Operation::Reserve);
+        self.index = indices
+            .change(Bank::Channel, Operation::Reserve)
+            .filter(|&index| index != u32::MAX);
         self.index
     }
 
