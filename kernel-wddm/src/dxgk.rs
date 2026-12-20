@@ -5042,14 +5042,20 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     out.dma_buffer_segment_set = segments::APERTURE_MASK;
     out.dma_buffer_private_data_size = context::private_capacity(ctx.platform.os.build);
     if let Some(p) = private {
-        // 1418d9f30 + 140e49ca0 (`ctxresolve.out`): channel RM handles are
-        // not allocated yet (leave 0, never fabricate a software handle),
-        // while `+0xDAC` must report the real hardware GPFIFO submission
-        // entry cap (`min(GPFIFO_ENTRIES, 0x180)` for virtual-capable nodes)
-        // so `nvwgf2umx.dll` sizes its inline GPFIFO budget instead of
-        // recursing on a 0-entry limit.
+        // 1418d9f30 + 140e49ca0 (`ctxroles.out:82`, `ctxresolve.out:66`):
+        // channel RM handles are not allocated yet (leave 0, never fabricate
+        // a software handle). Virtual-capable contexts (`flags & 4` with
+        // descriptor bit 16) advertise bit 7 (`0x80` -> `+0xD80 = 1`) so
+        // `nvwgf2umx.dll` (`+0x1ed79c -> +0x1ef110`) allocates the separate
+        // GPU-resident GPFIFO ring (`h20`) instead of clamping inline
+        // private-data GPFIFO capacity to `(0x354 - 0x354) >> 6 == 0`.
+        let engine_flags = if (arg.flags & 4) != 0 && (descriptor & 0x1_0000) != 0 {
+            descriptor | 0x80
+        } else {
+            descriptor
+        };
         let channel_value =
-            context::channel_gpfifo_limit(descriptor, crate::hw_exec::GPFIFO_ENTRIES);
+            context::channel_gpfifo_limit(engine_flags, crate::hw_exec::GPFIFO_ENTRIES);
         context::write_private_channel(
             p,
             Some(context::ChannelInfo {
@@ -5057,7 +5063,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
                 id_08: 0,
                 id_10: 0,
                 channel_flags: 0,
-                engine_flags: 0,
+                engine_flags,
                 role: request.class,
                 provider_value: 0,
                 role_value: 0,

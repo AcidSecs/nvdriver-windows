@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 19:22 UTC · 729 · Set engine_flags bit 7 (+0xD80 = 1) on virtual-capable CreateContext for resident GPU GPFIFO (build 20.0.16.2480)
+
+- Live `cdb.exe` trace on `20.0.16.2479` (`be8ea9a`) confirmed `+0xDAC` (`[rbx+7Ch] = 0x180`) reached `nvwgf2umx.dll`, while `nvwgf2umx+0x1f6966` allocates only the `0x354`-byte `NVDA` header for Graphics 3D (`[rbx+2E4h] == 0`). Because `engine_flags` bit 7 (`+0xD80 = 0`) was clear, `nvwgf2umx+0x1ed79c` skipped `nvwgf2umx+0x1ef110` (separate GPU-resident GPFIFO buffer `h20`), leaving `[rbx+78h] = (0x354 - 0x354) >> 6 == 0`.
+- Updated `dxgk_ddi_create_context` to set `engine_flags = descriptor | 0x80` (`+0xD80 = 1`, `+0xDAC = GPFIFO_ENTRIES` per `140e49ca0`) for virtual-capable contexts (`flags & 4` and descriptor bit 16), updated `private_creation_never_manufactures_channel_identifiers`, and bumped INF to `20.0.16.2480`.
+- Next: run `hostcheck`, `suite711 729`, sync to `win10`, `wirecheck613 729`, `validate goal729` (6/6), push to `main`, install `20.0.16.2480` live on `win10`, and test D3D11/D3D12 + games.
+
+---
+
 ## 2026-12-20 19:08 UTC · 728 · Populate CreateContext private +0xDAC GPFIFO entry cap via 140e49ca0 (build 20.0.16.2479)
 
 - Live VFIO test of `20.0.16.2478` (`fb133b7`) booted to a clean 1920x1080 Windows 11 desktop with 0 TDRs/faults, but `D3D11CreateDevice` / `D3D12CreateDevice` hit `STATUS_STACK_OVERFLOW` inside `nvwgf2umx.dll` (`+0x1f114e -> +0x2a302c -> +0x1f1e61 -> +0x1f52e9`) generating 42,537 empty `D3dNo20` submissions.
