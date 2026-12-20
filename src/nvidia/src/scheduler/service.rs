@@ -3,6 +3,8 @@
 //! emission and publication. The scheduler must retain ownership across
 //! Pending. Neither a marker rewrite nor PUT establishes GPU completion.
 
+pub mod dispatch;
+
 use super::{
     push::{Buffer, Writer},
     ring::{Ring, RingError},
@@ -95,8 +97,25 @@ impl Issue {
         tracking: &mut Tracking,
         io: &mut impl Writer,
     ) -> Result<(), RingError> {
+        self.stage(buffer, ring, tracking, io)?;
+        if self.phase == Phase::Publish {
+            buffer.flush(ring, io)?;
+            self.phase = Phase::Done;
+        }
+        Ok(())
+    }
+
+    /// E542D0 ends at the release method. The dispatcher may update
+    /// the resolved object's flags before it publishes this interval.
+    fn stage(
+        &mut self,
+        buffer: &mut Buffer,
+        ring: &mut Ring,
+        tracking: &mut Tracking,
+        io: &mut impl Writer,
+    ) -> Result<(), RingError> {
         use Phase::*;
-        if self.phase == Done {
+        if matches!(self.phase, Publish | Done) {
             return Ok(());
         }
         let (bind, handle, sub, release_control) = match self.binding {
@@ -164,11 +183,7 @@ impl Issue {
                     )?;
                     Publish
                 }
-                Publish => {
-                    buffer.flush(ring, io)?;
-                    Done
-                }
-                Done => return Ok(()),
+                Publish | Done => return Ok(()),
             };
         }
     }
@@ -176,6 +191,7 @@ impl Issue {
 
 #[cfg(test)]
 mod tests {
+    mod dispatch_tests;
     extern crate std;
     use super::*;
     use crate::scheduler::{

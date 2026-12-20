@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 02:35:28 UTC · 700d stock occupied child rejection and independent GB202 responder
+
+Verified main 798f8c37c8f134119c88c35efd4c50c7f57fba8a. Windows gate700 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe 616284b5c2d931d1fb6de9a57cd57db9e70f2053c1acadba99f4947aa7f93bed. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-20 02:35:22 UTC · 700c stock mapping and memory rejection and independent GB202 responder
+
+Verified main 798f8c37c8f134119c88c35efd4c50c7f57fba8a. Windows gate700 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size memory admission checks in live-wire-probe 616284b5c2d931d1fb6de9a57cd57db9e70f2053c1acadba99f4947aa7f93bed. New private client, Device and Subdevice with automatic FREE. 0A and 22 use occupied Subdevice handle, 3E with no initial map. CPU and GPU map and unmap use only absent children in this new hierarchy with zero addresses. 0B and 1D request only the occupied child. 1D uses a missing memory object and 1E names two missing handles. Require failures and compare stock and shadow payloads, retain statuses and offset differences only. No allocation request for an unused handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 2026-12-19 16:14:43 UTC · 698d stock occupied child rejection and independent GB202 responder
 
 Verified main 70a584962512339caaf778362a1883cf94b6baec. Windows gate698 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe 8c0aa15ae068329dc80c3bc41ef5dc913a4a50b66674e051920656dacc0990eb. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
