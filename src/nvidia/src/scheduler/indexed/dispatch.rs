@@ -5,7 +5,7 @@ use super::inspection::Inspection;
 use super::{Binding, Buffer, Cache, Prefix, Preparation, Request, Ring, RingError};
 use crate::{
     rmapi::runlist::continuation::{self, Continuation},
-    scheduler::SubmissionRecord,
+    scheduler::{dependency, SubmissionRecord},
 };
 
 pub const INVALID_HANDLE: u32 = 0xc000_0008;
@@ -32,6 +32,8 @@ impl Cursors {
 pub struct Private {
     pub kind: u32,
     pub flags: u32,
+    /// Original private record +1A8, independent of the queue length.
+    pub dependencies: [u32; 8],
     pub processed: [u8; 8],
     pub skip: [u8; 8],
     pub count: u32,
@@ -102,14 +104,13 @@ pub trait Service: Preparation + Continuation + Inspection {
         prefix: &Prefix<'_>,
         record: &mut SubmissionRecord,
     ) -> Result<u32, RingError>;
-    /// Includes the conditional H.918 transition before setting 38C.
-    fn before_finish(
+    /// E59937. Return None only when the selected channel state is
+    /// different from 2. A missing required binding is an error.
+    fn dependency(
         &mut self,
         coords: Coordinates,
-        record: &mut SubmissionRecord,
-        buffer: &mut Buffer,
-        ring: &mut Ring,
-    ) -> Result<(), RingError>;
+        record: &SubmissionRecord,
+    ) -> Result<Option<&mut dyn dependency::Access>, RingError>;
     fn finish(
         &mut self,
         coords: Coordinates,
@@ -332,7 +333,16 @@ impl Dispatch<'_> {
                     BeforeFinish
                 }
                 BeforeFinish => {
-                    p.before_finish(c, self.record, buffer, ring)?;
+                    if let Some(io) = p.dependency(c, self.record)? {
+                        dependency::indexed(
+                            c,
+                            self.prefix.request.tracked(),
+                            self.prefix.request.processed,
+                            self.record,
+                            self.private,
+                            io,
+                        )?;
+                    }
                     self.private.processed[c.member as usize] = 1;
                     Finish
                 }

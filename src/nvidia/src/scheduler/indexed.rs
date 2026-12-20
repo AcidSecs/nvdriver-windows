@@ -308,6 +308,7 @@ mod tests {
 
     #[derive(Default)]
     struct Bus {
+        dependency: Option<dependencies::Fixture>,
         sample: u32,
         words: Vec<u32>,
         slots: Vec<u64>,
@@ -478,6 +479,7 @@ mod tests {
             }
         }
     }
+    mod dependencies;
     use super::dispatch::*;
     use crate::scheduler::SubmissionRecord;
 
@@ -550,15 +552,16 @@ mod tests {
                 Ok(0)
             }
         }
-        fn before_finish(
+        fn dependency(
             &mut self,
             c: Coordinates,
-            _: &mut SubmissionRecord,
-            _: &mut Buffer,
-            _: &mut Ring,
-        ) -> Result<(), RingError> {
+            _: &SubmissionRecord,
+        ) -> Result<Option<&mut dyn crate::scheduler::dependency::Access>, RingError> {
             assert!(c.inspect);
-            Ok(())
+            Ok(self
+                .dependency
+                .as_mut()
+                .map(|d| d as &mut dyn crate::scheduler::dependency::Access))
         }
         fn finish(
             &mut self,

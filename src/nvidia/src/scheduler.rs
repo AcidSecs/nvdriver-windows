@@ -4,6 +4,7 @@ pub mod bind;
 pub mod capabilities;
 pub mod controller;
 pub mod copy;
+pub mod dependency;
 pub mod dpc;
 pub mod geometry;
 pub mod indexed;
