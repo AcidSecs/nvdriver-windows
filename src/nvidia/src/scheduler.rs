@@ -202,6 +202,26 @@ pub fn tracking_depth(configured: u32, node: u32, selected: u32, extended: bool)
     }
 }
 
+/// 1419A8858..8955. The two device values share the same global
+/// default. Lowering the warning threshold leaves the array floor alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackingConfig {
+    pub in_flight: u32,
+    pub depth: u32,
+    pub extended: bool,
+}
+
+impl TrackingConfig {
+    pub fn resolve(common: u32, progress: u8, limit: Option<u32>, depth: Option<u32>) -> Self {
+        let common = common.min(DEFAULT_IN_FLIGHT);
+        Self {
+            in_flight: limit.unwrap_or(common).min(common),
+            depth: depth.unwrap_or(common).clamp(common, TRACKING_LIMIT),
+            extended: progress != 0,
+        }
+    }
+}
+
 pub fn dispatch_slot(counter: u32) -> usize {
     counter as usize % DISPATCH_SLOTS
 }
@@ -390,6 +410,10 @@ pub struct Tracking {
     // this also includes dispatch failures with no issued DMA.
     processed: u32,
     end: u32,
+    // StartDevice binds the active prefix of this fixed nonpaged storage.
+    depth: Option<core::num::NonZeroU32>,
+    in_flight: u32,
+    limit_diagnostics: u32,
     records: [SubmissionRecord; TRACKING_LIMIT as usize],
 }
 
@@ -401,6 +425,9 @@ impl Tracking {
             start: 0,
             processed: 0,
             end: 0,
+            depth: None,
+            in_flight: DEFAULT_IN_FLIGHT,
+            limit_diagnostics: 0,
             records: [SubmissionRecord::new(0, 0, 0, false); TRACKING_LIMIT as usize],
         }
     }
@@ -411,13 +438,44 @@ impl Tracking {
         self.start = 0;
         self.processed = 0;
         self.end = 0;
+        self.limit_diagnostics = 0;
+        self.records.fill(SubmissionRecord::new(0, 0, 0, false));
+    }
+
+    /// Bind before the first submission, or after a quiesced restart
+    /// that also resets the hardware sequence. Never remap live tickets.
+    pub fn configure(&mut self, config: TrackingConfig, node: u32, selected: u32) -> bool {
+        let depth = tracking_depth(config.depth, node, selected, config.extended);
+        let Some(depth) = core::num::NonZeroU32::new(depth) else {
+            return false;
+        };
+        if depth.get() > TRACKING_LIMIT || self.start != 0 || self.end != 0 {
+            return false;
+        }
+        self.depth = Some(depth);
+        self.in_flight = config.in_flight;
+        true
+    }
+
+    pub fn capacity(&self) -> u32 {
+        self.depth
+            .map_or(TRACKING_LIMIT, core::num::NonZeroU32::get)
+    }
+
+    pub fn limit_diagnostics(&self) -> u32 {
+        self.limit_diagnostics
+    }
+
+    /// 140E3A1CB. The incremented DWORD is divided after it wraps.
+    pub fn sequence_slot(&self, sequence: u32) -> usize {
+        (sequence % self.capacity()) as usize
     }
 
     // Tickets refer to queue ownership (zero based). A published T
     // refers to the new slot, so the first accepted command occupies
-    // slot 1. The record remains available to reset after dispatch.
-    fn slot(ticket: u32) -> usize {
-        (ticket.wrapping_add(1) % TRACKING_LIMIT) as usize
+    // slot 1 modulo depth. Reset can inspect it after dispatch.
+    fn slot(&self, ticket: u32) -> usize {
+        self.sequence_slot(ticket.wrapping_add(1))
     }
 
     pub fn cursors(&self) -> reset::State {
@@ -426,7 +484,7 @@ impl Tracking {
 
     pub fn progress(&self) -> query::Progress {
         let next = self.state.processed.wrapping_add(1);
-        let r = &self.records[(next % TRACKING_LIMIT) as usize];
+        let r = &self.records[self.sequence_slot(next)];
         let present = r.sequence == next && r.context != 0 && r.channel != 0 && !r.withdrawn;
         query::Progress {
             submitted: self.state.submitted,
@@ -516,15 +574,16 @@ impl Tracking {
         out: &mut reset::Outcome,
         event: impl FnMut(reset::Event),
     ) -> bool {
+        let depth = self.capacity() as usize;
         self.state
-            .reset(worker, policy, &mut self.records, out, event)
+            .reset(worker, policy, &mut self.records[..depth], out, event)
     }
 
     /// Called only after the adapter has stopped dispatching and DMA
     /// quiescence is established. A reset cannot prove GPU progress.
     pub fn discard(&mut self) {
         for offset in 0..self.outstanding() {
-            let record = &mut self.records[Self::slot(self.start.wrapping_add(offset))];
+            let record = &mut self.records[self.slot(self.start.wrapping_add(offset))];
             record.flags |= ABORTED;
             record.private_present = false;
             record.withdrawn = true;
@@ -542,14 +601,14 @@ impl Tracking {
     /// awaiting cleanup. Neither phase alone releases the dependency.
     pub fn directories(&self) -> u64 {
         (0..self.outstanding()).fold(0, |mask, off| {
-            let r = &self.records[Self::slot(self.start.wrapping_add(off))];
+            let r = &self.records[self.slot(self.start.wrapping_add(off))];
             mask | r.paging.map_or(0, |s| s.directories)
         })
     }
 
     pub fn unresolved_dma(&self) -> bool {
         (0..self.outstanding()).any(|off| {
-            let r = &self.records[Self::slot(self.start.wrapping_add(off))];
+            let r = &self.records[self.slot(self.start.wrapping_add(off))];
             // begin_issue can precede an exposed prefix PUT. Even before
             // end_issue, this channel can own outstanding GPU-visible work.
             !r.finished && r.channel != 0
@@ -561,7 +620,17 @@ impl Tracking {
     }
 
     pub fn full(&self) -> bool {
-        self.outstanding() >= TRACKING_LIMIT
+        let count = self.outstanding();
+        if count >= self.capacity() {
+            return true;
+        }
+        // Local ownership guard. With a non-power-of-two depth,
+        // DWORD rollover can revisit a slot before the queue fills.
+        if self.end.wrapping_add(1) < self.start.wrapping_add(1) {
+            let next = self.slot(self.end);
+            return (0..count).any(|n| self.slot(self.start.wrapping_add(n)) == next);
+        }
+        false
     }
 
     pub fn accept(&mut self, record: SubmissionRecord) -> Option<u32> {
@@ -569,9 +638,15 @@ impl Tracking {
             return None;
         }
         let ticket = self.end;
-        self.records[Self::slot(ticket)] = record;
+        let slot = self.slot(ticket);
+        self.records[slot] = record;
         self.state.submitted = record.sequence;
         self.end = self.end.wrapping_add(1);
+        // 140E3A359 is a signed diagnostic after publication, never
+        // a rejection. Count it without taking another lock at DPC.
+        if self.depth.is_some() && self.state.outstanding as i32 >= self.in_flight as i32 {
+            self.limit_diagnostics = self.limit_diagnostics.saturating_add(1);
+        }
         Some(ticket)
     }
 
@@ -579,22 +654,22 @@ impl Tracking {
         if ticket.wrapping_sub(self.start) >= self.outstanding() {
             return None;
         }
-        Some(&mut self.records[Self::slot(ticket)])
+        Some(&mut self.records[self.slot(ticket)])
     }
 
     pub fn unprocessed_front(&self) -> Option<&SubmissionRecord> {
-        (self.processed != self.end).then(|| &self.records[Self::slot(self.processed)])
+        (self.processed != self.end).then(|| &self.records[self.slot(self.processed)])
     }
 
     pub fn front(&self) -> Option<&SubmissionRecord> {
-        (self.start != self.end).then(|| &self.records[Self::slot(self.start)])
+        (self.start != self.end).then(|| &self.records[self.slot(self.start)])
     }
 
     /// A withdrawn channel must never borrow the observation of a new
     /// channel that happens to reuse the same handle.
     pub fn withdraw(&mut self, context: u32) {
         for offset in 0..self.outstanding() {
-            let rec = &mut self.records[Self::slot(self.start.wrapping_add(offset))];
+            let rec = &mut self.records[self.slot(self.start.wrapping_add(offset))];
             if rec.context == context {
                 rec.withdrawn = true;
             }
@@ -688,14 +763,14 @@ impl Tracking {
             return Err(TicketError::Ownership);
         }
         if matches!(source, Observation::Polled) {
-            let r = &mut self.records[Self::slot(self.processed)];
+            let r = &mut self.records[self.slot(self.processed)];
             r.poll_count = r.poll_count.wrapping_add(1);
         }
         if delta > self.end.wrapping_sub(self.processed) {
             return Err(TicketError::Ownership);
         }
         for offset in 0..delta {
-            let r = &self.records[Self::slot(self.processed.wrapping_add(offset))];
+            let r = &self.records[self.slot(self.processed.wrapping_add(offset))];
             if r.sequence != cursor.wrapping_add(offset + 1) || !r.issued || r.withdrawn || !owns(r)
             {
                 return Err(TicketError::Ownership);
@@ -711,7 +786,7 @@ impl Tracking {
     /// DestroyContext subsequently drops the channel.
     pub fn observe(&mut self, mut completed: impl FnMut(&SubmissionRecord) -> bool) {
         for offset in 0..self.end.wrapping_sub(self.processed) {
-            let r = &mut self.records[Self::slot(self.processed.wrapping_add(offset))];
+            let r = &mut self.records[self.slot(self.processed.wrapping_add(offset))];
             if r.eligible() && !r.finished && !r.withdrawn && completed(r) {
                 r.finished = true;
             }
@@ -721,7 +796,7 @@ impl Tracking {
     /// The next record must be both owned and ready. In particular an
     /// aborted descriptor may still have outstanding DMA on its channel.
     pub fn ready(&self) -> bool {
-        self.processed != self.end && Self::can_process(&self.records[Self::slot(self.processed)])
+        self.processed != self.end && Self::can_process(&self.records[self.slot(self.processed)])
     }
 
     fn can_process(r: &SubmissionRecord) -> bool {
@@ -752,7 +827,7 @@ impl Tracking {
             if !self.ready() {
                 break;
             }
-            let record = &self.records[Self::slot(self.processed)];
+            let record = &self.records[self.slot(self.processed)];
             self.processed = self.processed.wrapping_add(1);
             if record.issued {
                 self.state.processed = record.sequence;
@@ -797,7 +872,7 @@ impl Tracking {
         mut publish: impl FnMut(Cleanup, &SubmissionRecord, &reset::State),
     ) {
         for _ in 0..limit.min(self.pending_cleanup()) {
-            let record = &mut self.records[Self::slot(self.start)];
+            let record = &mut self.records[self.slot(self.start)];
             if record.issued {
                 self.state.cleaned = record.sequence;
             }
@@ -832,7 +907,7 @@ impl Tracking {
 
     fn mark(&mut self, limit: u32, mut observed: impl FnMut(&SubmissionRecord) -> bool) {
         for offset in 0..limit.min(self.end.wrapping_sub(self.processed)) {
-            let r = &mut self.records[Self::slot(self.processed.wrapping_add(offset))];
+            let r = &mut self.records[self.slot(self.processed.wrapping_add(offset))];
             if r.eligible() && !r.finished && !r.withdrawn && observed(r) {
                 r.finished = true;
             }
@@ -1052,5 +1127,101 @@ mod tests {
         q.clear();
         assert_eq!(q.outstanding(), 0);
         assert!(q.front().is_none());
+    }
+    #[test]
+    fn lane_depth_applies_to_issue_observation_reuse_and_reset() {
+        for (node, depth) in [(0, 37), (3, 64)] {
+            let mut q = Tracking::new();
+            let config = TrackingConfig::resolve(32, 1, Some(1), Some(37));
+            assert!(q.configure(config, node, 3));
+            for seq in 1..=2 * depth + 1 {
+                let ticket = q
+                    .accept(SubmissionRecord::new(seq, 48 + seq, 3, true))
+                    .unwrap();
+                assert_eq!(q.records[(seq % depth) as usize].sequence, seq);
+                assert!(q.begin_issue(ticket, 7, seq as u64));
+                assert!(q.end_issue(ticket, false));
+                assert_eq!(q.progress().issue_ticks, Some(seq as u64));
+                assert!(!q.configure(config, node, 3));
+                if seq == 2 * depth + 1 {
+                    let mut outcome = reset::Outcome::default();
+                    let policy = reset::Policy {
+                        enable_kernel_reset: 1,
+                        ..Default::default()
+                    };
+                    assert!(q.reset(reset::Worker::Sequence, policy, &mut outcome, |_| {}));
+                    assert_ne!(q.record(ticket).unwrap().flags & ABORTED, 0);
+                    assert_eq!(q.cursors().processed, seq);
+                    break;
+                }
+                assert_eq!(
+                    q.retire_ticket(Observation::Polled, seq, || Some(1), |_, _, _| {}),
+                    Ok(Some(48 + seq))
+                );
+            }
+            q.clear();
+            assert_eq!(q.capacity(), depth);
+            assert_eq!(q.progress().issue_ticks, None);
+            assert!(q.configure(config, 0, 3));
+            assert_eq!(q.capacity(), 37);
+        }
+    }
+
+    #[test]
+    fn occupied_slots_and_in_flight_warnings_are_independent() {
+        let mut q = Tracking::new();
+        let config = TrackingConfig::resolve(32, 1, Some(1), Some(2));
+        assert_eq!((config.in_flight, config.depth), (1, 32));
+        assert!(q.configure(config, 0, 3));
+        for seq in 1..=32 {
+            let ticket = q.accept(SubmissionRecord::new(seq, seq, 3, true)).unwrap();
+            assert!(q.begin_issue(ticket, 1, 42));
+            assert!(q.end_issue(ticket, true));
+        }
+        assert_eq!(q.limit_diagnostics(), 31);
+        assert!(q.full());
+        assert_eq!(q.process_ready(32, || None, |_, _, _| {}), Some(32));
+        assert!(q.full());
+        q.cleanup(1, |_, _| {});
+        assert_eq!(q.accept(SubmissionRecord::new(33, 33, 3, true)), Some(32));
+        assert_eq!(q.limit_diagnostics(), 31);
+        q.clear();
+        assert!(!q.configure(TrackingConfig::resolve(0, 0, None, None), 1, 0));
+        assert!(q.configure(TrackingConfig::resolve(0, 1, None, None), 0, 0));
+        assert_eq!(q.capacity(), 64);
+        assert_eq!(q.accept(SubmissionRecord::new(1, 1, 3, true)), Some(0));
+        assert_eq!(q.limit_diagnostics(), 1);
+    }
+
+    #[test]
+    fn non_binary_depth_cannot_overwrite_a_live_slot_at_dword_rollover() {
+        let mut q = Tracking::new();
+        for depth in 1..=TRACKING_LIMIT {
+            q.clear();
+            assert!(q.configure(TrackingConfig::resolve(1, 0, None, Some(depth)), 0, 0));
+            let start = u32::MAX - depth;
+            q.start = start;
+            q.end = start;
+            q.processed = start;
+            for _ in 0..depth * 3 {
+                let slot = q.end.wrapping_add(1) % depth;
+                let occupied =
+                    (0..q.outstanding()).any(|i| q.start.wrapping_add(i + 1) % depth == slot);
+                assert_eq!(q.full(), occupied);
+                if occupied {
+                    assert_eq!(q.accept(SubmissionRecord::new(0, 0, 0, false)), None);
+                    let r = q.front().unwrap();
+                    assert_eq!(r.sequence, q.start.wrapping_add(1));
+                    q.process_ready(1, || None, |_, _, _| {});
+                    q.cleanup(1, |_, _| {});
+                } else {
+                    let seq = q.end.wrapping_add(1);
+                    let ticket = q.accept(SubmissionRecord::new(seq, seq, 3, true)).unwrap();
+                    assert!(q.begin_issue(ticket, 1, 1));
+                    assert!(q.end_issue(ticket, true));
+                    assert_eq!(q.records[slot as usize].sequence, seq);
+                }
+            }
+        }
     }
 }

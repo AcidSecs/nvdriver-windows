@@ -444,3 +444,25 @@ fn physical_heap_preserves_sibling_and_rolls_back_each_nonpaged_failure() {
     assert_eq!(*heap.counters(), [0; 12]);
     assert_eq!(pool_balance(), before);
 }
+
+#[test]
+fn startup_uses_the_advertised_paging_ordinal_for_all_its_members() {
+    use nv_win_core::{scheduler::TrackingConfig, wddm_state::PAGING_NODE};
+    with_adapter(|ctx| {
+        let cfg = TrackingConfig::resolve(32, 1, Some(3), Some(37));
+        assert!(configure_tracking(ctx, cfg));
+        for (i, records) in ctx.tracking.iter().enumerate() {
+            let selected = (i / 8) as u32 == PAGING_NODE;
+            assert_eq!(records.capacity(), if selected { 64 } else { 37 });
+        }
+        assert!(configure_tracking(
+            ctx,
+            TrackingConfig::resolve(32, 0, None, None)
+        ));
+        assert!(ctx.tracking.iter().all(|lane| lane.capacity() == 32));
+        assert!(!configure_tracking(
+            ctx,
+            TrackingConfig::resolve(0, 0, None, None)
+        ));
+    });
+}

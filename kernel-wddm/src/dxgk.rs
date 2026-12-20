@@ -2177,6 +2177,14 @@ unsafe fn admit_start(
     Ok(true)
 }
 
+/// Bind all members of each exposed ordinal to the same depth before
+/// dispatch can begin. The selected ordinal belongs to this inventory.
+fn configure_tracking(ctx: &mut WddmAdapterContext, config: scheduler::TrackingConfig) -> bool {
+    ctx.tracking.iter_mut().enumerate().all(|(i, records)| {
+        records.configure(config, (i / 8) as u32, nv_win_core::wddm_state::PAGING_NODE)
+    })
+}
+
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -2331,6 +2339,18 @@ unsafe fn start_runtime(
             ctx.dxgk_interface.version.min(REGISTERED_INTERFACE),
             true,
         );
+    }
+
+    let tracking = unsafe {
+        driver_settings::tracking(
+            ctx.platform.os,
+            ctx.physical_device_object,
+            ctx.resources.path(),
+        )
+    };
+    if !configure_tracking(ctx, tracking) {
+        // Local safety failure. A zero divisor cannot support any submissions.
+        return NtStatus::INVALID_PARAMETER.raw();
     }
 
     if let Some(hw) = unsafe { ctx.hw_exec.as_mut() } {

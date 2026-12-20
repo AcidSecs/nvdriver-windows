@@ -8,6 +8,9 @@ pub enum DriverKey {
     Service,
 }
 
+pub const BUFFERS_IN_FLIGHT: &str = "BuffersInFlight";
+pub const TRACKING_ARRAY: &str = "dmaTrackingDataArraySize";
+pub const CHECK_PROGRESS: &str = "checkForIsrBufferIDProgressAtDpc";
 pub const VPR_PAGING_CONTEXT: &str = "WDDMv21EnableVprPagingContext";
 
 #[derive(Clone, Copy)]
@@ -229,6 +232,8 @@ pub const IOMMU: [&str; 3] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Startup {
     pub runlist: Runlist,
+    pub buffers_in_flight: u32,
+    pub check_progress: u8,
     pub emulator: u32,
     pub emulator_clock: u32,
     pub model: Option<u32>,
@@ -245,13 +250,19 @@ impl Startup {
             enabled: read(REAL_TIME_RUNLIST).map_or(defaults.enabled, |v| v as u8),
             limit_ms: read(REAL_TIME_LIMIT).unwrap_or(defaults.limit_ms),
         };
+        let buffers_in_flight = read(BUFFERS_IN_FLIGHT)
+            .unwrap_or(crate::scheduler::DEFAULT_IN_FLIGHT)
+            .min(crate::scheduler::DEFAULT_IN_FLIGHT); // 2
         let emulator = read("Emulator").unwrap_or(0); // 16
         let emulator_clock = read("EmuCalibrateGPUClock").unwrap_or(0); // 17
         let model = read(DRIVER_MODEL); // 23
         let (preemption, isolation) = read_preemption(major, build, read, || IOMMU.map(read)); // 53..55
         let vpr = read(VPR_PAGING_CONTEXT).unwrap_or(0) as u8; // 91
+        let check_progress = read(CHECK_PROGRESS).unwrap_or(1) as u8; // 136
         Self {
             runlist,
+            buffers_in_flight,
+            check_progress,
             emulator,
             emulator_clock,
             model,
@@ -383,7 +394,8 @@ mod tests {
         }
         let absent = Absent(Cell::new(0));
         let startup = Startup::read(&absent, 10, 26300);
-        assert_eq!(absent.0.get(), 30);
+        assert_eq!(absent.0.get(), 34);
+        assert_eq!((startup.buffers_in_flight, startup.check_progress), (32, 1));
         assert_eq!(
             startup.runlist,
             Runlist {

@@ -1,5 +1,5 @@
 //! Read-only access to global DriverEntry settings and the per-device
-//! DriverModel value. Registry calls require PASSIVE_LEVEL. Queries keep
+//! model and tracking settings. Registry calls require PASSIVE_LEVEL. Queries keep
 //! no key, PDO, borrowed string or DriverEntry pointer beyond the call.
 use crate::dma::policy::{Interface, Isolation, Models, Platform, Windows};
 use crate::nt::{
@@ -45,6 +45,8 @@ static MODEL: AtomicU32 = AtomicU32::new(0x3200);
 static ISOLATION: AtomicU8 = AtomicU8::new(1);
 static BUILD: AtomicU32 = AtomicU32::new(0);
 static PREEMPTION: AtomicU8 = AtomicU8::new(0);
+static BUFFERS_IN_FLIGHT: AtomicU32 = AtomicU32::new(nv_win_core::scheduler::DEFAULT_IN_FLIGHT);
+static CHECK_PROGRESS: AtomicU8 = AtomicU8::new(1);
 static VPR_SETTING: AtomicU8 = AtomicU8::new(0);
 pub(super) const KEY_READ: u32 = 0x20019;
 const DRIVER_REG_KEY_PARAMETERS: u32 = 0;
@@ -211,7 +213,7 @@ impl DeviceModel {
             self.provider()
         };
         let chosen = interface.negotiate(models, seed, self.adapter(), || unsafe {
-            device_model(os, pdo, path)
+            device_dword(os, pdo, path, settings::DRIVER_MODEL)
         });
         self.provider.store(chosen.provider, Ordering::Release);
         if chosen.publish {
@@ -225,7 +227,12 @@ impl DeviceModel {
 /// 14195C7C0, 141959590 and 141959F70. Ordinary unlinked device, before
 /// the optional external override service is initialized. A failed PDO
 /// lookup on newer systems never retries through the legacy path.
-unsafe fn device_model(os: Windows, pdo: *mut DeviceObject, path: &UnicodeString) -> Option<u32> {
+unsafe fn device_dword(
+    os: Windows,
+    pdo: *mut DeviceObject,
+    path: &UnicodeString,
+    name: &str,
+) -> Option<u32> {
     let mut key = null_mut();
     let status = if modern(os) {
         if pdo.is_null() {
@@ -239,9 +246,26 @@ unsafe fn device_model(os: Windows, pdo: *mut DeviceObject, path: &UnicodeString
     if status < 0 || key.is_null() {
         return None;
     }
-    let value = unsafe { query_value(key, settings::DRIVER_MODEL) };
+    let value = unsafe { query_value(key, name) };
     unsafe { ZwClose(key) };
     value?.dword()
+}
+
+/// 1419A8858. StartDevice owns the live PDO and the legacy path
+/// throughout both independent selector-2 reads at PASSIVE_LEVEL.
+pub(super) unsafe fn tracking(
+    os: Windows,
+    pdo: *mut DeviceObject,
+    path: &UnicodeString,
+) -> nv_win_core::scheduler::TrackingConfig {
+    let limit = unsafe { device_dword(os, pdo, path, settings::BUFFERS_IN_FLIGHT) };
+    let depth = unsafe { device_dword(os, pdo, path, settings::TRACKING_ARRAY) };
+    nv_win_core::scheduler::TrackingConfig::resolve(
+        BUFFERS_IN_FLIGHT.load(Ordering::Acquire),
+        CHECK_PROGRESS.load(Ordering::Acquire),
+        limit,
+        depth,
+    )
 }
 
 /// Called once with the non-null DriverEntry arguments before
@@ -275,6 +299,8 @@ pub(super) unsafe fn init(driver: *mut DriverObject, path: &UnicodeString) {
     VPR_SETTING.store(config.vpr, Ordering::Release);
     PREEMPTION.store(config.preemption.packed(), Ordering::Release);
     RUNLIST.initialize(config.runlist);
+    BUFFERS_IN_FLIGHT.store(config.buffers_in_flight, Ordering::Release);
+    CHECK_PROGRESS.store(config.check_progress, Ordering::Release);
     EMULATOR.store(config.emulator, Ordering::Release);
     EMULATOR_CLOCK.store(config.emulator_clock, Ordering::Release);
 }
@@ -443,6 +469,9 @@ mod tests {
                 "EmuCalibrateGPUClock",
                 settings::REAL_TIME_RUNLIST,
                 settings::REAL_TIME_LIMIT,
+                settings::BUFFERS_IN_FLIGHT,
+                settings::CHECK_PROGRESS,
+                settings::TRACKING_ARRAY,
             ]);
         let Some(which) = names
             .into_iter()
@@ -455,7 +484,8 @@ mod tests {
         p.kind = if key as usize == 1 { 3 } else { 5 };
         p.len = if key as usize == 1 { 3 } else { 4 };
         let value = [
-            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101, 5, 0x102, 0x10001,
+            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101, 5, 0x102,
+            0x10001, 47, 0x100, 37,
         ][which];
         p.data[..4].copy_from_slice(&value.to_le_bytes());
         unsafe {
@@ -502,6 +532,8 @@ mod tests {
         let cfg = preemption();
         assert!(emulator());
         assert!(emulator_clock());
+        assert_eq!(BUFFERS_IN_FLIGHT.swap(32, Ordering::AcqRel), 32);
+        assert_eq!(CHECK_PROGRESS.swap(1, Ordering::AcqRel), 0);
         assert_eq!(RUNLIST.enabled(), 2);
         assert_eq!(RUNLIST.limit_ms(), 0x10001);
         RUNLIST.initialize(settings::Runlist::default());
@@ -543,7 +575,7 @@ mod tests {
         EVENTS.with(|s| {
             let mut expected = std::vec![(5, 284)];
             // Descriptor order, independent of the test's value indices.
-            for i in [13, 14, 7, 12, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0] {
+            for i in [13, 14, 15, 7, 12, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0, 16] {
                 expected.extend([
                     (1, 0x20019),
                     (3, 1),
@@ -615,5 +647,35 @@ mod tests {
                 EVENTS.with(|s| assert!(s.take().is_empty()));
             }
         });
+    }
+
+    #[test]
+    fn tracking_reads_both_device_values_even_after_a_failed_open() {
+        let _lock = SETTINGS_LOCK.lock().unwrap();
+        let mut text = [65u16];
+        let path = UnicodeString {
+            length: 2,
+            maximum_length: 2,
+            buffer: text.as_mut_ptr(),
+        };
+        for (build, pdo, open, key) in [(25849, 1, 2, 2), (25850, 1, 7, 3), (25850, 2, 7, 0)] {
+            let os = Windows {
+                major: 10,
+                minor: 0,
+                build,
+            };
+            let cfg = unsafe { tracking(os, pdo as *mut DeviceObject, &path) };
+            assert_eq!(cfg.in_flight, 32);
+            assert_eq!(cfg.depth, if key == 0 { 32 } else { 37 });
+            assert!(cfg.extended);
+            let mut events = Vec::new();
+            for i in [15, 17] {
+                events.push((open, KEY_READ));
+                if key != 0 {
+                    events.extend([(3, key), (6, i), (4, key)]);
+                }
+            }
+            EVENTS.with(|s| assert_eq!(s.take(), events));
+        }
     }
 }

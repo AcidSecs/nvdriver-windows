@@ -4,6 +4,30 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 UTC · 706 tracking size follow-up to 705a,c
+
+Stock 621.01, boot 20261218-131628 healthy after both passive observations. See parity.md §8 for the ordinal survey and findings. The candidate after dc7cc3e7 uses the 32/64 default, actual registry overrides and configured lane depth. Windows trial706 passed 6/6, 422 core unit and 273 miniport tests. Matched all defined stock cases in the offline comparison. No custom driver load. Check Git and the host handoff for final validation and commit. Continue with independent paging-channel activation and the missing production surface and provider ownership. No evidence yet tying the slot difference to node 2 fence 49, or resolving node 0.
+
+---
+
+## 2026-12-20 03:20:08 UTC · 705c passive stock tracking depth by ordinal
+
+Verified main dc7cc3e7fb47960881f82643aede710e055208ef, gate705 6/6, 271 offline miniport callbacks. Guest boot 20261218-131628, 621.01 stock GB202, MTT 1080p, audio disabled. Reuse the read-only controller and mapping checks. For up to 16 stable, qualified CE prefixes on the validated channel, compare the two PB and two GP record positions to mapped work under matching sequence, ordinal and member. Check the tracking row, published cursor, observed USERD and independent namespace conditions. Check the common limit, in-flight setting, tracking size, selector, and the 17 member-zero capacity fields against the active allocation predicates. Retain ordinal counts and predicates only. No workload launch, driver installation, device writes, or settings changes. Timeout 72 seconds and check guest health on return.
+
+---
+
+## 2026-12-20 03:17:00 UTC · 705b passive stock tracking depth by ordinal
+
+Verified main dc7cc3e7fb47960881f82643aede710e055208ef, gate705 6/6, 271 offline miniport callbacks. Guest boot 20261218-131628, 621.01 stock GB202, MTT 1080p, audio disabled. Reuse the read-only controller and mapping checks. For up to 16 stable, qualified CE prefixes on the validated channel, compare the two PB and two GP record positions to mapped work under matching sequence, ordinal and member. Check the tracking row, published cursor, observed USERD and independent namespace conditions. Check the common limit, in-flight setting, tracking size, selector, and the 17 member-zero capacity fields against the active allocation predicates. Retain ordinal counts and predicates only. No workload launch, driver installation, device writes, or settings changes. Timeout 72 seconds and check guest health on return.
+
+---
+
+## 2026-12-20 03:15:04 UTC · 705a passive stock paging record comparison
+
+Verified main dc7cc3e7fb47960881f82643aede710e055208ef, gate705 6/6, 271 offline miniport callbacks. Guest boot 20261218-131628, 621.01 stock GB202, MTT 1080p, audio disabled. Reuse the read-only controller and mapping checks. For up to 16 stable, qualified CE prefixes on the validated channel, compare the two PB and two GP record positions to mapped work under matching sequence, ordinal and member. Check the tracking row, published cursor, observed USERD and independent namespace conditions. Retain counts and predicates only. No workload launch, driver installation, device writes, or settings changes. Timeout 72 seconds and check guest health on return.
+
+---
+
 ## 2026-12-20 02:35:28 UTC · 700d stock occupied child rejection and independent GB202 responder
 
 Verified main 798f8c37c8f134119c88c35efd4c50c7f57fba8a. Windows gate700 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe 616284b5c2d931d1fb6de9a57cd57db9e70f2053c1acadba99f4947aa7f93bed. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
