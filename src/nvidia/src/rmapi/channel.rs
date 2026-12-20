@@ -5,6 +5,8 @@ use super::{allocation, engines, RmServer};
 use crate::gpu::inventory::Binding;
 use nv_win_abi::NvStatus;
 
+pub mod list;
+
 pub const GET_CLASS_ENGINE_ID: u32 = 0x906f_0101;
 const SOFTWARE: u32 = 0x95a6_f500;
 

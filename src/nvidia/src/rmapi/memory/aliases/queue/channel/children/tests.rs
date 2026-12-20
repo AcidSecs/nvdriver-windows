@@ -2,6 +2,7 @@ use super::super::{submission, userd, Auxiliary, Queue, Scratch};
 use super::*;
 use crate::{
     mmu::activation::Handles,
+    rmapi::channel::list,
     rmapi::memory::aliases::buffer::{Buffer, Source},
     scheduler::geometry::Ordinary,
 };
@@ -54,7 +55,26 @@ impl userd::Provider for Fixture {
         panic!()
     }
 }
+impl list::Directory for Fixture {
+    fn resolve(&mut self, h: u32) -> Option<list::Identity> {
+        assert_eq!(h, ROOT);
+        (self.fail != list::COMMAND).then_some(list::Identity {
+            channel: 71,
+            namespace: 13,
+        })
+    }
+    fn include_namespace(&self) -> bool {
+        false
+    }
+    fn list_diagnostic(&mut self, _: u32, _: u32) {
+        panic!()
+    }
+}
 impl Services for Fixture {
+    fn directory(&mut self, client: u32, device: u32) -> Option<&mut dyn list::Directory> {
+        assert_eq!((client, device), (211, 221));
+        Some(self)
+    }
     type Block = Vec<u8>;
     fn allocate(&mut self, _: &Channel, k: Scratch) -> Option<Vec<u8>> {
         Some(std::vec![0;k.size()])
@@ -62,8 +82,13 @@ impl Services for Fixture {
     fn discard(&mut self, _: &Channel, _: Scratch, _: Vec<u8>) {}
     fn channel(&mut self, _: &Channel, op: ChannelCall<'_>) -> NvStatus {
         match op {
-            ChannelCall::Create { packet, .. } => self.calls.push(word(packet, 12)),
-            ChannelCall::Lookup { output, .. } => *output = 71,
+            ChannelCall::Create {
+                packet, parameters, ..
+            } => {
+                self.calls.push(word(packet, 12));
+                put(parameters, 0x8c, 123);
+            }
+            ChannelCall::Lookup { .. } => panic!("duplicate channel query"),
             ChannelCall::Control {
                 packet, parameters, ..
             } => {
@@ -160,7 +185,7 @@ impl Provider for Fixture {
         NvStatus::OK
     }
 }
-fn start(p: &mut Fixture) -> Channel {
+fn attempt(p: &mut Fixture) -> (Channel, Result<(), super::super::Error>) {
     let sizing = Ordinary {
         active: true,
         role: 0x1d,
@@ -210,7 +235,7 @@ fn start(p: &mut Fixture) -> Channel {
             ..Default::default()
         },
     );
-    c.activate(
+    let result = c.activate(
         p,
         None,
         Config {
@@ -225,9 +250,29 @@ fn start(p: &mut Fixture) -> Channel {
             kind: 4,
             version: 0x2500,
         },
-    )
-    .unwrap();
-    c
+    );
+    (c, result)
+}
+
+fn start(p: &mut Fixture) -> Channel {
+    let (channel, result) = attempt(p);
+    result.unwrap();
+    assert_eq!((channel.id, channel.class_output), (71, 123));
+    channel
+}
+
+#[test]
+fn missing_device_resource_keeps_the_allocated_class_for_withdrawal() {
+    let mut p = Fixture {
+        fail: list::COMMAND,
+        ..Default::default()
+    };
+    let (mut c, result) = attempt(&mut p);
+    assert_eq!(result, Err(super::super::Error::Identity));
+    assert_eq!((c.handle, c.class_output, c.id), (ROOT, 123, u32::MAX));
+    assert_eq!(c.queue().index(), Some(0));
+    assert_eq!(c.attach_children(&mut p, SETUP), Err(Error::Ownership));
+    assert_eq!(p.calls, [0xca6f]);
 }
 
 #[test]

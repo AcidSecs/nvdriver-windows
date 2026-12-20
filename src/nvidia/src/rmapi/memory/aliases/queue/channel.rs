@@ -2,6 +2,7 @@
 //! requested handle, class output, and channel-list result are distinct.
 use super::super::userd;
 use super::{free_packet, transition, Access, Directory, NvStatus, Queue, Storage};
+use crate::rmapi::channel::list;
 use crate::rmapi::memory::{allocation_object, class_packet, context, put, word};
 
 pub mod activation;
@@ -124,6 +125,11 @@ pub enum Call<'a> {
 /// must stay fixed across moves of the provider's owning token.
 pub trait Services: userd::Provider {
     type Block: AsMut<[u8]>;
+    /// Return the pinned local Device directory if this provider owns
+    /// its CPU channel resources. Otherwise use the private RM transport.
+    fn directory(&mut self, _client: u32, _device: u32) -> Option<&mut dyn list::Directory> {
+        None
+    }
     fn allocate(&mut self, channel: &Channel, kind: Scratch) -> Option<Self::Block>;
     fn discard(&mut self, channel: &Channel, kind: Scratch, block: Self::Block);
     fn channel(&mut self, channel: &Channel, op: Call<'_>) -> NvStatus;
@@ -334,31 +340,45 @@ impl Channel {
         }
         let source = self.queue.source.channel;
         let mut out = u32::MAX;
+        let status = match p.directory(source.client, source.device) {
+            Some(directory) => list::query(
+                directory,
+                1,
+                core::slice::from_ref(&self.handle),
+                core::slice::from_mut(&mut out),
+            ),
+            None => self.transport_lookup(p, &mut out),
+        };
+        if status == NvStatus::OK {
+            self.id = out;
+        } else {
+            p.channel(self, Call::ControlFailure(status));
+        }
+    }
+
+    #[inline(never)]
+    fn transport_lookup(&self, p: &mut impl Services, out: &mut u32) -> NvStatus {
+        let source = self.queue.source.channel;
         let mut params = [0; 24];
         put(&mut params, 0, 1);
         pointer(&mut params, 8, &self.handle);
-        pointer(&mut params, 16, &out);
+        pointer(&mut params, 16, out);
         let mut b = [0; 32];
         put(&mut b, 0, source.client);
         put(&mut b, 4, source.device);
-        put(&mut b, 8, 0x80170d);
+        put(&mut b, 8, list::COMMAND);
         pointer(&mut b, 16, &params);
         put(&mut b, 24, 24);
         put(&mut b, 28, NvStatus::NOT_SUPPORTED.0);
-        let st = p.channel(
+        p.channel(
             self,
             Call::Lookup {
                 packet: &mut b,
                 context: &context(0),
                 parameters: &params,
-                output: &mut out,
+                output: out,
             },
-        );
-        if st == NvStatus::OK {
-            self.id = out;
-        } else {
-            p.channel(self, Call::ControlFailure(st));
-        }
+        )
     }
     fn parent(&self) -> u32 {
         let parent = self.auxiliary.parent;

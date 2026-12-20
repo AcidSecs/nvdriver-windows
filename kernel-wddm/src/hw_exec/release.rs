@@ -151,7 +151,7 @@ impl HwChannel {
         }
         self.owner = Owner::Empty;
         self.work_submit_token = 0;
-        self.cid = 0;
+        self.class_output = 0;
         self.main_ctx_va = 0;
         self.patch_ctx_va = 0;
         self.instance_dma.take();

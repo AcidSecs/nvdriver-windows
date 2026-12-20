@@ -285,7 +285,9 @@ pub struct HwChannel {
     pub twod_handle: u32,
     pub copy_handle: u32,
     pub work_submit_token: u32,
-    pub cid: u32,
+    /// CA6F reply +8C. This value is separate from the host Device
+    /// channel list and must never be used as a completion signal.
+    pub class_output: u32,
     pub gp_put: u32,
     pub gpfifo_va: u64,
     pub fence_pb_va: u64,
@@ -1860,12 +1862,12 @@ impl HwExecManager {
             &mut self.rpc_buf[..0x178],
         );
         let st_ch = res_ch.status().0;
-        let cid = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
+        let class_output = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
         klog::record(
             b"HwCh",
             u64::from(context_handle),
             u64::from(chan_h),
-            u64::from(cid),
+            u64::from(class_output),
             u64::from(st_ch),
         );
         let ch = &mut self.channels[ch_idx];
@@ -1877,7 +1879,7 @@ impl HwExecManager {
         if res_ch != AllocReceipt::Accepted {
             return None;
         }
-        ch.cid = cid;
+        ch.class_output = class_output;
         ch.owner = if service.is_some() {
             release::Owner::Registered { device }
         } else {
