@@ -1063,6 +1063,254 @@ fn paging_surface_rejects_a_different_directory_owner_before_allocation() {
     backing::expect("CMOAFLUD");
 }
 
+#[test]
+fn production_paging_provider_acquires_maps_submits_and_tears_down() {
+    use crate::dma::physical::tests as backing;
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::fifo::NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL;
+    use nv_win_core::gpu::gsp_rpc::{FreePayload, RmAllocHeader, RmControlHeader};
+    use nv_win_core::rmapi::engines::EngineInventory;
+    use nv_win_core::scheduler::copy::primary::Failure;
+    use nv_win_core::wddm_state::{PagingQueueKind, PAGING_NODE};
+
+    let before = crate::host::pool_balance();
+    let mut f = Fixture::with_bar(0x1000000);
+    let mut msg_slot = 0u32;
+    let push_reply = |f: &mut Fixture, msg_slot: &mut u32, function: u32, payload: &[u8]| {
+        let mut rpc = RpcHeader::request(function, payload.len() as u32, *msg_slot, 0);
+        rpc.rpc_result = 0;
+        pack_message_620(
+            f.page(*msg_slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            payload,
+            false,
+            None,
+        )
+        .unwrap();
+        *msg_slot += 1;
+        crate::host::script_reply_tail(Some(*msg_slot));
+    };
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.r620_engines = Some(EngineInventory::from_compact_mask([0x6202, 0]).unwrap());
+    s.ready = true;
+
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    hw.physical = backing::provider();
+    for (slot, handle) in [(0usize, 345u32), (1usize, 346u32)] {
+        bound_directory(&mut hw.vaspaces[slot], handle);
+        hw.vaspaces[slot].kmd_pd1_dma =
+            unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+        hw.vaspaces[slot].kmd_pd0_dma = Some(private_pd0());
+    }
+
+    let kind = PagingQueueKind::from_policy(true, false);
+    // Without discovered GR-copy associations, channel_engine cannot resolve PAGING_NODE.
+    assert_eq!(
+        unsafe { hw.ensure_paging_surface(0, s, kind) },
+        Err(Failure::Unsupported)
+    );
+    assert!(hw.adapter_scheduler_dma().is_none());
+    backing::expect("");
+
+    let mut inventory = EngineInventory::from_compact_mask([0x6202, 0]).unwrap();
+    inventory.discover_associations(|_, p| {
+        if p[8] == 0 {
+            p[12] = 1;
+            p[16] = 9;
+        }
+        Ok(NvStatus::OK)
+    });
+    s.r620_engines = Some(inventory);
+    unsafe { hw.ensure_paging_surface(0, s, kind) }.unwrap();
+    backing::expect("CMOA");
+
+    // Verify adapter-wide scheduler (9 nodes, selected ordinal 5) and padding aliases.
+    let sched_ptr = hw.adapter_scheduler_dma().unwrap().as_ptr();
+    let pad_ptr = hw.adapter_padding_dma().unwrap().as_ptr();
+    assert_eq!(hw.adapter_scheduler_dma().unwrap().size(), 65536);
+    assert_eq!(hw.adapter_padding_dma().unwrap().size(), 0x2000);
+    // 9-node table: d[0] completion at 5*32 = 0xa0, d[2] gate at 288+144+5*16 = 0x200.
+    assert_eq!(
+        unsafe { sched_ptr.add(0xa0).cast::<u32>().read_volatile() },
+        0
+    );
+    assert_eq!(
+        unsafe { sched_ptr.add(0x200).cast::<u32>().read_volatile() },
+        0xfeed
+    );
+    assert_eq!(
+        unsafe { pad_ptr.add(0x1f60).cast::<u32>().read_volatile() },
+        0x2001_0002
+    );
+    // PD0[200] holds the 16 scheduler pages (0..16) and 2 padding pages (32..34).
+    let leaf0 = hw.vaspaces[0].kmd_gr_pts[200].as_ref().unwrap();
+    let ptes0 = unsafe { core::slice::from_raw_parts(leaf0.as_ptr().cast::<u64>(), 512) };
+    assert!(ptes0[0..16].iter().all(|&p| p & 1 != 0));
+    assert!(ptes0[16..32].iter().all(|&p| p == 0));
+    assert!(ptes0[32..34].iter().all(|&p| p & 1 != 0));
+    assert!(ptes0[34..].iter().all(|&p| p == 0));
+
+    // Modify another row's gate (node 0 gate at 288+144 = 0x1b0); idempotent call preserves it.
+    unsafe {
+        hw.adapter_scheduler_dma()
+            .unwrap()
+            .as_ptr()
+            .cast_mut()
+            .add(0x1b0)
+            .cast::<u32>()
+            .write_volatile(0xf00d);
+    }
+    unsafe { hw.ensure_paging_surface(0, s, kind) }.unwrap();
+    assert_eq!(
+        unsafe { sched_ptr.add(0x1b0).cast::<u32>().read_volatile() },
+        0xf00d
+    );
+    backing::expect("CMOA");
+
+    // Enqueue standard GSP replies for one paging channel creation.
+    let push_create = |f: &mut Fixture, msg_slot: &mut u32, group: u32, enable_status: u32| {
+        let ch = group + 1;
+        for i in 0..5u32 {
+            let mut body = [0u8; 64];
+            let (function, len) = if i < 3 {
+                let h = RmAllocHeader {
+                    client: 123,
+                    parent: if i == 0 { 234 } else { group + i - 1 },
+                    object: group + i,
+                    class: [0xa06c, 0xca6f, 0xcab5][i as usize],
+                    status: 0,
+                    params_size: 0,
+                };
+                (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
+            } else if i == 3 {
+                let h = RmControlHeader::request(123, ch, 0xc36f0108, 4, 0);
+                (
+                    func::GSP_RM_CONTROL,
+                    h.encode(&0x400d0007u32.to_le_bytes(), &mut body).unwrap(),
+                )
+            } else {
+                let mut h = RmControlHeader::request(123, group, 0xa06c0101, 3, 0);
+                h.status = enable_status;
+                (
+                    func::GSP_RM_CONTROL,
+                    h.encode(&[1, 0, 0], &mut body).unwrap(),
+                )
+            };
+            push_reply(f, msg_slot, function, &body[..len]);
+        }
+    };
+
+    let group0 = hw.next_rm_handle;
+    push_create(&mut f, &mut msg_slot, group0, 0);
+    f.bar.write32(BELL, 0);
+    let idx0 = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, PAGING_NODE, 0, 0) }.unwrap();
+    assert_eq!(idx0, 0);
+    assert!(hw.channels[0].ready);
+    assert!(hw.channels[0].primary_bound());
+    assert_eq!(f.bar.read32(BELL), 0x400d0007);
+    let mapping0 = hw.queue_mapping(0).unwrap();
+    let pb0 =
+        unsafe { core::slice::from_raw_parts(mapping0.as_ptr().add(0x20080).cast::<u32>(), 4) };
+    assert_eq!(pb0, &[0x20018000, 0xcab5, 0x2001a000, 1]);
+
+    // Receipt reads only node 5 completion (0xa0), ignoring other rows.
+    assert_eq!(hw.channels[0].primary_receipt(), Some(0));
+    unsafe {
+        sched_ptr
+            .cast_mut()
+            .add(0x180)
+            .cast::<u32>()
+            .write_volatile(7);
+    }
+    assert_eq!(hw.channels[0].primary_receipt(), Some(0));
+    unsafe {
+        sched_ptr
+            .cast_mut()
+            .add(0xa0)
+            .cast::<u32>()
+            .write_volatile(3);
+    }
+    assert_eq!(hw.channels[0].primary_receipt(), Some(3));
+
+    // A second VA cannot install while a paging channel is still live.
+    assert_eq!(
+        unsafe { hw.ensure_paging_surface(1, s, kind) },
+        Err(Failure::Ownership)
+    );
+
+    // Cleanly release channel 0 (STOP, FREE copy, local 5080 release, FREE channel, FREE group).
+    let push_release = |f: &mut Fixture, msg_slot: &mut u32, group: u32| {
+        let mut body = [0u8; 64];
+        let stop = RmControlHeader::request(123, group + 1, 0xa06f0112, 1, 0);
+        let n = stop.encode(&[0], &mut body).unwrap();
+        push_reply(f, msg_slot, func::GSP_RM_CONTROL, &body[..n]);
+        for (parent, object) in [(group + 1, group + 2), (group, group + 1), (234, group)] {
+            let n = FreePayload {
+                client: 123,
+                parent,
+                object,
+                status: 0,
+            }
+            .encode(&mut body)
+            .unwrap();
+            push_reply(f, msg_slot, func::FREE, &body[..n]);
+        }
+    };
+    push_release(&mut f, &mut msg_slot, group0);
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    assert!(!hw.channels[0].in_use);
+
+    // Second VA now installs, reusing adapter backing without reseeding gate 0x1b0.
+    unsafe { hw.ensure_paging_surface(1, s, kind) }.unwrap();
+    assert_eq!(hw.adapter_scheduler_dma().unwrap().as_ptr(), sched_ptr);
+    assert_eq!(hw.adapter_padding_dma().unwrap().as_ptr(), pad_ptr);
+    assert_eq!(
+        unsafe { sched_ptr.add(0x1b0).cast::<u32>().read_volatile() },
+        0xf00d
+    );
+
+    // Failed group enable on VA 1 retains cold tracking seed and blocks readiness.
+    let group1 = hw.next_rm_handle;
+    push_create(&mut f, &mut msg_slot, group1, 0x56);
+    f.bar.write32(BELL, 0);
+    assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 12, PAGING_NODE, 1, 0) }.is_none());
+    // VA 0 still holds slot 0 until reclaimed, so VA 1 allocates channel slot 1.
+    assert!(!hw.channels[0].in_use);
+    assert!(hw.channels[1].in_use);
+    assert!(!hw.channels[1].ready);
+    assert!(hw.channels[1].primary_bound());
+    assert_eq!(f.bar.read32(BELL), 0);
+    let mapping1 = hw.queue_mapping(1).unwrap();
+    assert_eq!(
+        unsafe { mapping1.as_ptr().add(0x20040).cast::<u32>().read_volatile() },
+        u32::MAX
+    );
+
+    // Full teardown releases channel 1 and both VA directories, then drops adapter provider.
+    push_release(&mut f, &mut msg_slot, group1);
+    for va_h in [345u32, 346u32] {
+        let mut body = [0u8; 64];
+        let n = FreePayload {
+            client: 123,
+            parent: 234,
+            object: va_h,
+            status: 0,
+        }
+        .encode(&mut body)
+        .unwrap();
+        push_reply(&mut f, &mut msg_slot, func::FREE, &body[..n]);
+    }
+    assert!(unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+    crate::host::script_reply_tail(None);
+    drop(f);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
 fn check_provider(mdl: bool, closed: bool) {
     use crate::dma::physical::tests as backing;
     if mdl {

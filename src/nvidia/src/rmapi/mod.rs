@@ -2175,7 +2175,7 @@ const NODES: [EngineNode; NODE_COUNT] = {
 /// The compact GB202 software profile has capabilities 25 and 50.
 /// Derive paging from the same order as the UMD and public metadata.
 /// Adding a preferred descriptor changes the lookup before fallback.
-pub(crate) const PAGING: crate::scheduler::query::Paging = {
+pub const PAGING: crate::scheduler::query::Paging = {
     let mut i = 0;
     let mut roles = [0; NODES.len()];
     let mut preferred = u32::MAX;

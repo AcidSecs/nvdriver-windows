@@ -865,6 +865,10 @@ impl super::HwExecManager {
 pub trait Children {
     fn create(&mut self, client: u32, parent: u32, class: u32)
         -> Result<u32, nv_win_abi::NvStatus>;
+    fn register_copy(&mut self, _client: u32, _parent: u32, _handle: u32) -> bool {
+        true
+    }
+    fn unregister_copy(&mut self, _client: u32, _parent: u32, _handle: u32) {}
     fn query(
         &mut self,
         client: u32,
@@ -919,11 +923,26 @@ impl Source {
         if copy == 0 || copy == objects.software || objects.bindings.software.is_none() {
             return false;
         }
+        let Self::Live { client, view, .. } = self else {
+            return false;
+        };
+        if !unsafe { view.children.as_mut() }.register_copy(*client, parent, copy) {
+            return false;
+        }
         let Some(ce) = self.word(parent, copy, 0xcab5) else {
             return false;
         };
         objects.bindings.copy = Some(ce);
         true
+    }
+    pub(super) fn unregister_copy(&mut self, client: u32, parent: u32, copy: u32) {
+        if let Self::Live {
+            client: c, view, ..
+        } = self
+            && *c == client
+        {
+            unsafe { view.children.as_mut() }.unregister_copy(client, parent, copy);
+        }
     }
     fn word(&mut self, parent: u32, handle: u32, class: u32) -> Option<u32> {
         let Self::Live { client, view, .. } = self else {
@@ -1086,6 +1105,7 @@ impl HwChannel {
             ) {
                 return false;
             }
+            va.paging.unregister_copy(client, parent, self.copy_handle);
             self.copy_handle = 0;
         }
         if !va.paging.free_software(self) {
@@ -1107,5 +1127,344 @@ impl HwChannel {
         self.tsg_handle = 0;
         self.owner = super::release::Owner::Empty;
         true
+    }
+}
+
+const SERVICE_CAPS: u64 = (1 << 25) | (1 << 43) | (1 << 45);
+const SCHEDULER_BYTES: usize = 65536;
+const SOFTWARE_HANDLE: u32 = 0xff1f_e010;
+pub(super) const KMD_SCHEDULER_VA_BASE: u64 = 0x0000_00ff_f900_0000;
+pub(super) const KMD_PADDING_VA_BASE: u64 = 0x0000_00ff_f902_0000;
+
+/// Local physical-GB202 RM child table for the dedicated paging channel
+/// (`5080` and `906f0101`). Uses the verified `rmapi::channel` cursor
+/// and registration rules without forwarding local classes to GSP.
+struct LocalChildren {
+    client: u32,
+    engines: nv_win_core::rmapi::engines::EngineInventory,
+    route: nv_win_core::rmapi::channel::Route,
+    cursor: nv_win_core::rmapi::channel::Cursor,
+    software: Option<(u32, u32, nv_win_core::rmapi::channel::Object)>,
+    copy: Option<(u32, u32, nv_win_core::rmapi::channel::Object)>,
+}
+
+impl LocalChildren {
+    fn new(
+        client: u32,
+        engines: nv_win_core::rmapi::engines::EngineInventory,
+        engine_id: u32,
+    ) -> Result<Self, Failure> {
+        let route = nv_win_core::rmapi::channel::Route::group(engine_id)
+            .map_err(|_| Failure::Unsupported)?;
+        route
+            .registration(0x5080, &engines)
+            .map_err(|_| Failure::Unsupported)?;
+        route
+            .registration(0xcab5, &engines)
+            .map_err(|_| Failure::Unsupported)?;
+        Ok(Self {
+            client,
+            engines,
+            route,
+            cursor: nv_win_core::rmapi::channel::Cursor::NEW,
+            software: None,
+            copy: None,
+        })
+    }
+
+    fn matches(&self, client: u32, engine_id: u32) -> bool {
+        self.client == client
+            && nv_win_core::rmapi::channel::Route::group(engine_id).ok() == Some(self.route)
+    }
+}
+
+impl Children for LocalChildren {
+    fn create(
+        &mut self,
+        client: u32,
+        parent: u32,
+        class: u32,
+    ) -> Result<u32, nv_win_abi::NvStatus> {
+        use nv_win_abi::NvStatus;
+        if client != self.client || parent == 0 || class != 0x5080 || self.software.is_some() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let reg = self.route.registration(0x5080, &self.engines)?;
+        let obj = self.cursor.assign(reg, |_| false)?;
+        self.software = Some((parent, SOFTWARE_HANDLE, obj));
+        Ok(SOFTWARE_HANDLE)
+    }
+
+    fn register_copy(&mut self, client: u32, parent: u32, handle: u32) -> bool {
+        if client != self.client || parent == 0 || handle == 0 || self.copy.is_some() {
+            return false;
+        }
+        if !self
+            .software
+            .is_some_and(|(p, h, _)| p == parent && h != handle)
+        {
+            return false;
+        }
+        let Ok(reg) = self.route.registration(0xcab5, &self.engines) else {
+            return false;
+        };
+        let Ok(obj) = self.cursor.assign(reg, |_| false) else {
+            return false;
+        };
+        self.copy = Some((parent, handle, obj));
+        true
+    }
+
+    fn unregister_copy(&mut self, client: u32, parent: u32, handle: u32) {
+        if self
+            .copy
+            .is_some_and(|(p, h, _)| client == self.client && p == parent && h == handle)
+        {
+            self.copy = None;
+        }
+    }
+
+    fn query(
+        &mut self,
+        client: u32,
+        parent: u32,
+        command: u32,
+        params: &mut [u8; 16],
+    ) -> nv_win_abi::NvStatus {
+        use nv_win_abi::NvStatus;
+        if client != self.client
+            || parent == 0
+            || command != nv_win_core::rmapi::channel::GET_CLASS_ENGINE_ID
+        {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        nv_win_core::rmapi::channel::query(client, params, |h| {
+            if let Some((p, sh, obj)) = self.software
+                && p == parent
+                && sh == h
+            {
+                return Some(obj);
+            }
+            if let Some((p, ch, obj)) = self.copy
+                && p == parent
+                && ch == h
+            {
+                return Some(obj);
+            }
+            None
+        })
+    }
+
+    fn release(&mut self, client: u32, parent: u32, handle: u32) -> nv_win_abi::NvStatus {
+        use nv_win_abi::NvStatus;
+        if self
+            .software
+            .is_some_and(|(p, h, _)| client == self.client && p == parent && h == handle)
+        {
+            self.software = None;
+            if self.copy.is_some_and(|(p, _, _)| p == parent) {
+                self.copy = None;
+            }
+            return NvStatus::OK;
+        }
+        NvStatus::OBJECT_NOT_FOUND
+    }
+}
+
+struct AdapterSurface {
+    scheduler_dma: DmaAllocation,
+    padding_dma: DmaAllocation,
+    table: SchedulerTable,
+    padding: Padding,
+    children: LocalChildren,
+}
+
+/// Pinned adapter-wide backing for the dedicated paging service.
+/// Zero-initialized `HwExecManager` holds `None`. Allocated once per
+/// cold adapter and dropped only after every channel and VA directory
+/// has been released in `HwExecManager::teardown_and_free`.
+#[repr(transparent)]
+pub(super) struct Provider(Option<NonNull<AdapterSurface>>);
+
+impl Provider {
+    #[inline(never)]
+    unsafe fn ensure(
+        &mut self,
+        client: u32,
+        engines: nv_win_core::rmapi::engines::EngineInventory,
+        engine_id: u32,
+    ) -> Result<&mut AdapterSurface, Failure> {
+        if let Some(mut ptr) = self.0 {
+            let surface = unsafe { ptr.as_mut() };
+            return if surface.children.matches(client, engine_id) {
+                Ok(surface)
+            } else {
+                Err(Failure::Ownership)
+            };
+        }
+        let children = LocalChildren::new(client, engines, engine_id)?;
+        let mut scheduler_dma =
+            unsafe { DmaAllocation::alloc_coherent(SCHEDULER_BYTES, super::DEFAULT_DMA_MAX_PHYS) }
+                .ok_or(Failure::Mapping)?;
+        let mut padding_dma =
+            unsafe { DmaAllocation::alloc_coherent(PAD_BYTES, super::DEFAULT_DMA_MAX_PHYS) }
+                .ok_or(Failure::Mapping)?;
+        let mut layout = Layout::default();
+        layout
+            .initialize(
+                nv_win_core::scheduler::semaphore::Topology {
+                    nodes: nv_win_core::wddm_state::SCHEDULER_NODES,
+                    engines: 1,
+                    members: 1,
+                },
+                16384,
+                SERVICE_CAPS,
+                None,
+            )
+            .map_err(|_| Failure::Mapping)?;
+        let sched_cpu = NonNull::new(scheduler_dma.as_mut_ptr()).ok_or(Failure::Mapping)?;
+        let table = unsafe {
+            SchedulerTable::initialize_cold(
+                layout,
+                nv_win_core::rmapi::PAGING,
+                sched_cpu,
+                scheduler_dma.size(),
+            )?
+        };
+        let pad_cpu = NonNull::new(padding_dma.as_mut_ptr()).ok_or(Failure::Mapping)?;
+        let padding = unsafe { Padding::initialize_cold(pad_cpu, padding_dma.size())? };
+        let raw = unsafe {
+            super::ExAllocatePool2(
+                super::POOL_FLAG_NON_PAGED,
+                core::mem::size_of::<AdapterSurface>(),
+                super::NVWIN_POOL_TAG,
+            )
+        };
+        let mut ptr = NonNull::new(raw.cast::<AdapterSurface>()).ok_or(Failure::Mapping)?;
+        unsafe {
+            ptr.as_ptr().write(AdapterSurface {
+                scheduler_dma,
+                padding_dma,
+                table,
+                padding,
+                children,
+            });
+        }
+        self.0 = Some(ptr);
+        Ok(unsafe { ptr.as_mut() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scheduler_dma(&self) -> Option<&DmaAllocation> {
+        self.0.map(|p| unsafe { &p.as_ref().scheduler_dma })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn padding_dma(&self) -> Option<&DmaAllocation> {
+        self.0.map(|p| unsafe { &p.as_ref().padding_dma })
+    }
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.0.take() {
+            unsafe {
+                ptr::drop_in_place(ptr.as_ptr());
+                super::ExFreePoolWithTag(ptr.as_ptr().cast(), super::NVWIN_POOL_TAG);
+            }
+        }
+    }
+}
+
+impl super::HwExecManager {
+    /// Provision the adapter's pinned scheduler/padding aliases and local
+    /// RM child provider for a bound VA space before `ensure_channel_live`.
+    /// Idempotent for a VA space that already has a live surface. Never
+    /// reseeds adapter cold stores or falls back to private DMA on error.
+    /// # Safety
+    /// PASSIVE_LEVEL, under the exclusive GSP/execution manager lock.
+    #[inline(never)]
+    pub unsafe fn ensure_paging_surface(
+        &mut self,
+        va_idx: usize,
+        gsp: &super::GspRuntimeSession,
+        page_kind: PagingQueueKind,
+    ) -> Result<(), Failure> {
+        let client = gsp.static_info.internal_client;
+        let device = gsp.static_info.internal_device;
+        if !gsp.ready || client == 0 || device == 0 {
+            return Err(Failure::Ownership);
+        }
+        let va = self.vaspaces.get(va_idx).ok_or(Failure::Ownership)?;
+        if !va.attached() || !va.owned_by(client, device) {
+            return Err(Failure::Ownership);
+        }
+        let va_h = va.gsp_vaspace_handle;
+        if va.paging.get(client, va_h).is_some() {
+            return Ok(());
+        }
+        let engines = gsp.r620_engines.ok_or(Failure::Unsupported)?;
+        let Some(nv_win_core::rmapi::ChannelEngine::Copy(engine_id)) =
+            nv_win_core::rmapi::channel_engine(PAGING_NODE, Some(&engines))
+        else {
+            return Err(Failure::Unsupported);
+        };
+        let Some((flags, 0)) = nv_win_core::rmapi::schedule_descriptor(PAGING_NODE) else {
+            return Err(Failure::Unsupported);
+        };
+        let surface = unsafe { self.paging_provider.ensure(client, engines, engine_id)? };
+        let sched_span = super::Span::dma(KMD_SCHEDULER_VA_BASE, &surface.scheduler_dma)
+            .ok_or(Failure::Mapping)?;
+        let pad_span =
+            super::Span::dma(KMD_PADDING_VA_BASE, &surface.padding_dma).ok_or(Failure::Mapping)?;
+        let scheduler = surface.table.clone();
+        let padding = unsafe {
+            surface
+                .padding
+                .mapped_at(client, device, va_h, KMD_PADDING_VA_BASE)?
+        };
+        let children: NonNull<dyn Children> = NonNull::from(&mut surface.children);
+        if !self.vaspaces[va_idx].paging_aliases_mapped {
+            unsafe {
+                self.vaspaces[va_idx]
+                    .map_private(&[sched_span, pad_span])
+                    .ok_or(Failure::Mapping)?;
+            }
+            self.vaspaces[va_idx].paging_aliases_mapped = true;
+        }
+        let view = Surface {
+            children,
+            engine: nv_win_core::scheduler::copy::Engine {
+                role: 0x1d,
+                class: 0xcab5,
+                flags,
+                preferred: true,
+                bits: SERVICE_CAPS,
+                cap66: true,
+            },
+            channel: nv_win_core::scheduler::copy::Channel {
+                node: scheduler.paging.ordinal,
+                member: 0,
+                flags: 0xed,
+                registered_base: KMD_SCHEDULER_VA_BASE,
+                mapped_bytes: SCHEDULER_BYTES as u64,
+                reserved_target: KMD_PADDING_VA_BASE,
+                reserved_count: 96,
+                tracking_base: None,
+            },
+            scheduler,
+            padding,
+        };
+        unsafe { self.install_paging_surface(va_idx, client, device, view, page_kind) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adapter_scheduler_dma(&self) -> Option<&DmaAllocation> {
+        self.paging_provider.scheduler_dma()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adapter_padding_dma(&self) -> Option<&DmaAllocation> {
+        self.paging_provider.padding_dma()
     }
 }

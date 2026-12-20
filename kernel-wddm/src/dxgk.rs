@@ -4565,6 +4565,10 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 pde,
             )?
         };
+        if node_ord == nv_win_core::wddm_state::PAGING_NODE {
+            let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(true, false);
+            unsafe { hw.ensure_paging_surface(idx, gsp, kind).ok()? };
+        }
         let ch = unsafe {
             hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, idx, members)
         }?;

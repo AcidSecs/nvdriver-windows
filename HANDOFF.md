@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 16:47 UTC · 712 · production pinned paging surface provider validated
+
+- Implemented pinned `primary::Provider` (`AdapterSurface` + `LocalChildren`) in `HwExecManager`, per-VA coherent GPU aliases at `0xff_f900_0000` / `0xff_f902_0000` (`PD0[200]`), and `ensure_paging_surface` wired into `dxgk_ddi_set_root_page_table` for `PAGING_NODE`.
+- Verified REA 1025 (`provider1025.out`), `hostcheck 712a`, `suite711 712a`, `wirecheck613 712` (17 tests) and Windows `trial712` 6/6 (430 core, 275 miniport, largest stack 1,000 B, 0 SIMD).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal712`, push to `main`, run `gate712`, then investigate shared-FIFO head-of-line blocking in `service_deferred_submissions` (`dxgk.rs`) and recovery/teardown reconciliation (2472 incident class).
+
+---
+
 ## 2026-12-20 16:33 UTC · 711 · physical paging selector binding validated
 
 - Synced guest and lab mirrors cleanly to `46a78ebb648ae3fb3a16d81f1ff4f6db402a8acf` (`fresh711` 6/6).

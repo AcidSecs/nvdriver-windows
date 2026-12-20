@@ -175,6 +175,7 @@ const NV_MEMORY_CACHED: u32 = 0;
 pub struct HwVaSpace {
     paging: primary::Source,
     paging_backing: primary::Backing,
+    paging_aliases_mapped: bool,
     pub in_use: bool,
     pub root_pd2_pa: u64,
     pub root_ap: Aperture,
@@ -327,6 +328,7 @@ pub struct HwChannel {
 pub struct HwExecManager {
     pub indices: indices::Indices,
     pub(crate) physical: crate::dma::physical::Callbacks,
+    paging_provider: primary::Provider,
     gr_partners: GrPartners,
     pub next_rm_handle: u32,
     last_producer: [Cache; GP_LANES],
@@ -1557,6 +1559,7 @@ impl HwExecManager {
         va.auxiliary.fill(0);
         va.paging_backing.retire();
         va.paging = primary::Source::Absent;
+        va.paging_aliases_mapped = false;
         va.global_gr_vas = [0; GR_GLOBAL_COUNT];
         va.next_gr_va = KMD_GR_VA_BASE;
         va.in_use = false;
