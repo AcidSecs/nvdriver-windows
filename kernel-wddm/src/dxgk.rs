@@ -5049,13 +5049,23 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         // `nvwgf2umx.dll` (`+0x1ed79c -> +0x1ef110`) allocates the separate
         // GPU-resident GPFIFO ring (`h20`) instead of clamping inline
         // private-data GPFIFO capacity to `(0x354 - 0x354) >> 6 == 0`.
-        let engine_flags = if (arg.flags & 4) != 0 && (descriptor & 0x1_0000) != 0 {
+        let virtual_node = (arg.flags & 4) != 0 && (descriptor & 0x1_0000) != 0;
+        let engine_flags = if virtual_node {
             descriptor | 0x80
         } else {
             descriptor
         };
         let channel_value =
             context::channel_gpfifo_limit(engine_flags, crate::hw_exec::GPFIFO_ENTRIES);
+        // 141925f70 (`ctxresolve.out:68`): `+0xD90` (`provider_value`) supplies
+        // the device's reserved GPU VA base; `nvwgf2umx.dll` (`+0x1eeaaa`,
+        // `vtable+0x620`) forwards it to `nvrtum64.dll` (`+0x534df`), which
+        // aborts `CreateStateObject` initialization if zero.
+        let provider_value = if virtual_node {
+            crate::hw_exec::KMD_GR_VA_BASE
+        } else {
+            0
+        };
         context::write_private_channel(
             p,
             Some(context::ChannelInfo {
@@ -5065,7 +5075,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
                 channel_flags: 0,
                 engine_flags,
                 role: request.class,
-                provider_value: 0,
+                provider_value,
                 role_value: 0,
                 channel_value,
             }),

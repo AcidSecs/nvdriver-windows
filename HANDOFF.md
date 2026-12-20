@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 19:42 UTC · 730 · Populate CreateContext private +0xD90 reserved GPU VA base for nvrtum64 CreateStateObject (build 20.0.16.2481)
+
+- Live VFIO test of `20.0.16.2480` (`fcb1d5a`) passed cold boot (`LogonUI=0`, 0 TDRs, 0 `dwm.exe` crashes), `D3D11CreateDevice(HARDWARE)` (`S_OK`), `D3D12CreateDevice` (`S_OK`), and Untitled Goose Game D3D11 (`60.00 FPS avg`, `60.47 med`, `53.04 1% low`, `P0 66 W, 29% GPU-Util`).
+- Both D3D12 titles (Togges, Cyberpunk 2077) crashed at the exact same instruction inside `nvrtum64.dll` (`D3D12Core!CDevice::CreateStateObject -> nvrtum64!rtcGetVersion+0x534df -> +0x125d0ab`). Live `cdb.exe` analysis proved `nvwgf2umx!NVAPI_Thunk+0x2944b0` (`vtable+0x620`) reads `[rax+318h]` (loaded from `CreateContext` private `+0xD90` `provider_value`, stock `141925f70` in `ctxresolve.out:68`), which was `0`, causing `nvrtum64` init to abort and crash in its error destructor.
+- Wired `crate::hw_exec::KMD_GR_VA_BASE` (`0x0000_00ff_e000_0000`) into `provider_value` (`+0xD90`) for virtual-capable contexts in `dxgk_ddi_create_context`, updated `private_creation_never_manufactures_channel_identifiers`, and bumped INF to `20.0.16.2481`.
+- Next: run `hostcheck`, `suite711 730`, sync to `win10`, `wirecheck613 730`, `validate goal730` (6/6), push to `main`, install `20.0.16.2481` live on `win10`, and test Cyberpunk 2077 + Togges D3D12!
+
+---
+
 ## 2026-12-20 19:22 UTC · 729 · Set engine_flags bit 7 (+0xD80 = 1) on virtual-capable CreateContext for resident GPU GPFIFO (build 20.0.16.2480)
 
 - Live `cdb.exe` trace on `20.0.16.2479` (`be8ea9a`) confirmed `+0xDAC` (`[rbx+7Ch] = 0x180`) reached `nvwgf2umx.dll`, while `nvwgf2umx+0x1f6966` allocates only the `0x354`-byte `NVDA` header for Graphics 3D (`[rbx+2E4h] == 0`). Because `engine_flags` bit 7 (`+0xD80 = 0`) was clear, `nvwgf2umx+0x1ed79c` skipped `nvwgf2umx+0x1ef110` (separate GPU-resident GPFIFO buffer `h20`), leaving `[rbx+78h] = (0x354 - 0x354) >> 6 == 0`.

@@ -2221,6 +2221,7 @@ fn private_creation_never_manufactures_channel_identifiers() {
         let mut expected = ordinary_payload();
         expected[0xd70..0xd98].fill(0);
         expected[0xd80..0xd84].copy_from_slice(&1u32.to_le_bytes());
+        expected[0xd90..0xd98].copy_from_slice(&0x0000_00ff_e000_0000u64.to_le_bytes());
         // 0xd98..0xdac is preserved untouched by 1418d9f30.
         expected[0xdac..0xdb0].copy_from_slice(&0x8000u32.to_le_bytes());
         expected[0xdb0..0xdb4].fill(0xff);
