@@ -10,6 +10,7 @@ pub mod geometry;
 pub mod indexed;
 pub mod indices;
 pub mod matrix;
+pub mod monitored_fence;
 pub mod prepare;
 pub mod publication;
 pub mod push;

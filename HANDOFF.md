@@ -4,6 +4,17 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:47 UTC · 721 · Y08/Y09 SignalMonitoredFence packet encoder, 44-byte capacity gate, page-boundary padding, and CPU-write removal
+
+- Completed REA 1031 (`monfence1031.out`, `14188f9e0`, `14190dc60`, `140e1ea30`, `140e1ebd0`) establishing exact 621.01 `SignalMonitoredFence` validation, 44-byte minimum DMA capacity (`floor(dma_size / 4) > 10`), 6 mode × width packet encodings (modes 1/2/3/4 × 32/64-bit via capability `wide_signal`), post-cursor page-boundary 8-byte zero padding, `dma_size`/`private_data+4` accounting, and absence of CPU-side fence writes.
+- Added pure `#![no_std]` `src/nvidia/src/scheduler/monitored_fence.rs` and `rmapi::monitored_fence_mode(ordinal)` (role-derived, no hardcoded ordinals).
+- Stored `fence_mode` on `WddmHwQueueWrapper` and updated `dxgk_ddi_signal_monitored_fence` in `kernel-wddm/src/dxgk.rs`, removing the bogus CPU-side `monitored_fence_cpu_va` write.
+- Reproduced red (`red721.log`) and verified `hostcheck` (438 core unit, 280 miniport) and `suite711 goal721`.
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal721`, push to `main`, run `gate721`, then proceed to live VFIO custom-driver pre-flight verification & bring-up testing (or next parity fix if any blocker appears).
+
+---
+
 ## 2026-12-20 17:40 UTC · 720 · Fix 0x2080_9064 stride/layout, add 0x2080_9001/0x2080_9004, wire ClockTelemetry into RmServer
 
 - Fixed `0x2080_9064` (`NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS_INFO`) in `src/nvidia/src/rmapi/controls.rs` from guessed stride `0x18` to verified REA 1030 (`clocks1030.out`) stride `0x10` (`+0` public selector `1/4/8`, `+4` mapped RM selector `0x1000`/`0x10`/`0x100000`, `+8` flags, `+c` scaling factor `100`).

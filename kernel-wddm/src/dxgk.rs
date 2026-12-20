@@ -384,6 +384,7 @@ struct WddmProcessWrapper {
 struct WddmHwQueueWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
+    fence_mode: nv_win_core::scheduler::monitored_fence::Mode,
 }
 
 /// Subset of WDDM `DXGK_START_INFO` handed to `DxgkDdiStartDevice`.
@@ -4688,6 +4689,7 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         let w = raw.cast::<WddmHwQueueWrapper>();
         (*w).adapter = cw.adapter;
         (*w).handle = handle;
+        (*w).fence_mode = nv_win_core::rmapi::monitored_fence_mode(cw.node_ordinal);
         arg.h_hw_queue = raw;
     }
     NtStatus::SUCCESS.raw()
@@ -4780,38 +4782,59 @@ unsafe extern "system" fn dxgk_ddi_signal_monitored_fence(
             arg.p_dma_buffer as u64,
         );
     }
-    if !arg.p_dma_buffer.is_null() && arg.monitored_fence_gpu_va != 0 {
-        if arg.dma_size < 32 {
-            // STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER
-            return 0xC01E_0001u32 as i32;
+    // 621.01 14190ddad: only KernelSubmissionType 0, 1, 2 are valid.
+    match arg.kernel_submission_type {
+        0 => {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            let _ = ctx
+                .wddm_state
+                .signal_monitored_fence(arg.monitored_fence_value);
+            NtStatus::SUCCESS.raw()
         }
-        let ptr = arg.p_dma_buffer.cast::<u32>();
-        unsafe {
-            core::ptr::write_volatile(ptr.add(0), 0x2005_0017);
-            core::ptr::write_volatile(ptr.add(1), arg.monitored_fence_gpu_va as u32);
-            core::ptr::write_volatile(ptr.add(2), (arg.monitored_fence_gpu_va >> 32) as u32);
-            core::ptr::write_volatile(ptr.add(3), arg.monitored_fence_value as u32);
-            core::ptr::write_volatile(ptr.add(4), (arg.monitored_fence_value >> 32) as u32);
-            core::ptr::write_volatile(ptr.add(5), 0x0110_0001);
-            core::ptr::write_volatile(ptr.add(6), 0x2001_0008);
-            core::ptr::write_volatile(ptr.add(7), 0);
-            arg.p_dma_buffer = ptr.add(8).cast();
-        }
-    } else if !arg.monitored_fence_cpu_va.is_null() {
-        unsafe {
-            core::ptr::write_volatile(
-                arg.monitored_fence_cpu_va.cast::<u64>(),
+        1 | 2 => {
+            // 14190de6a..de84: require floor(dma_size / 4) > 10 (>= 44 bytes).
+            if !nv_win_core::scheduler::monitored_fence::has_sufficient_dma(arg.dma_size) {
+                return 0xC01E_0001u32 as i32; // STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER
+            }
+            if arg.p_dma_buffer.is_null() {
+                return NtStatus::INVALID_PARAMETER.raw();
+            }
+            let qw = unsafe { &*arg.h_hw_queue.cast::<WddmHwQueueWrapper>() };
+            let mut words = [0u32; nv_win_core::scheduler::monitored_fence::MAX_DWORDS];
+            let count = nv_win_core::scheduler::monitored_fence::encode(
+                qw.fence_mode,
+                ctx.preemption_caps.wide_signal,
+                arg.monitored_fence_gpu_va,
                 arg.monitored_fence_value,
+                arg.p_dma_buffer as usize,
+                &mut words,
             );
+            let ptr = arg.p_dma_buffer.cast::<u32>();
+            for (i, &w) in words[..count].iter().enumerate() {
+                unsafe {
+                    core::ptr::write_volatile(ptr.add(i), w);
+                }
+            }
+            let consumed = (count * 4) as u32;
+            arg.p_dma_buffer = unsafe { ptr.add(count).cast() };
+            arg.dma_size = arg.dma_size.saturating_sub(consumed);
+            if !arg.p_dma_buffer_private_data.is_null() && arg.dma_buffer_private_data_size >= 8 {
+                let priv_ptr = arg.p_dma_buffer_private_data.cast::<u32>();
+                unsafe {
+                    let prev = core::ptr::read_volatile(priv_ptr.add(1));
+                    core::ptr::write_volatile(priv_ptr.add(1), prev.wrapping_add(consumed));
+                }
+            }
+            {
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                let _ = ctx
+                    .wddm_state
+                    .signal_monitored_fence(arg.monitored_fence_value);
+            }
+            NtStatus::SUCCESS.raw()
         }
+        _ => NtStatus::INVALID_PARAMETER.raw(),
     }
-    {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx
-            .wddm_state
-            .signal_monitored_fence(arg.monitored_fence_value);
-    }
-    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_get_standard_allocation_driver_data(
