@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:17 UTC · 716 · UMDRIVERPRIVATE A24/A26 memory size projections validated
+
+- Completed REA 1026 (`memsize1026.out`, A12) and REA 1027 (`memsize1027.out`, A24/A26).
+- Added `MemorySizes::write` in `src/nvidia/src/rmapi/mod.rs` implementing A24 guarded difference and A26 unconditional low-DWORD projections (`+bcc4`, `+bcc8`, `+bccc`, `+bcd0`) without saturation, plus boundary unit tests.
+- Verified `hostcheck 716a` (431 core unit), `suite711 716a`, and `wirecheck613 716` (17 tests).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal716`, push to `main`, run `gate716`, then continue parity sweep (milestone 717).
+
+---
+
 ## 2026-12-20 17:12 UTC · 715 · pending_channel_dma primary_busy guard validated
 
 - Reproduced (`red715.log`) and fixed `pending_channel_dma` (`kernel-wddm/src/dxgk.rs`) to check `HwChannel::primary_busy()` (`kernel-wddm/src/hw_exec/primary.rs`) so `ResetEngine` and `ResetFromTimeout` cannot treat a `primary_bound()` channel with a live partial prefix publication as idle.

@@ -1915,23 +1915,19 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
             _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
         };
-        out[0xb968..0xb970].copy_from_slice(&vram_bytes.to_le_bytes());
-        // Dedicated/BAR1 & system/GART memory budget in bytes (`nvoglv64.dll` `0x180a7fd67`
-        // checks `[rax + 0xB9B0]` = `UMDRIVERPRIVATE[+0xB978]` against SysMem alloc size).
-        // 0x14195701b reads segment-manager vslot +0xf0 (S+0x640).
-        // The UMD receives one preliminary budget in bytes. The two
-        // selectors at +0x4c and +0x50 report the merged size in MiB.
         let sysmem_budget = if single_gb202 && capabilities::gb202(identity) {
             system_aperture_budget(system_memory_bytes).unwrap_or(0)
         } else {
             16u64 << 30
         };
-        out[0xb970..0xb978].copy_from_slice(&vram_bytes.to_le_bytes());
-        out[0xb978..0xb980].copy_from_slice(&sysmem_budget.to_le_bytes());
-        if single_gb202 && capabilities::gb202(identity) {
-            // 0x14195704b reads the same vslot and keeps the low DWORD.
-            out[0xbccc..0xbcd0].copy_from_slice(&(sysmem_budget as u32).to_le_bytes());
+        MemorySizes {
+            local_total: vram_bytes,
+            local_base: vram_bytes,
+            local_reserved: 0,
+            aperture_budget: sysmem_budget,
+            limit_minus_one: None,
         }
+        .write(out);
         if single_gb202 {
             write_engine_attachments(&mut out[0x1cdb..0x3df2], engines);
         } else {
@@ -2473,6 +2469,42 @@ pub fn fill_segment_header(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x14..0x18].copy_from_slice(&crate::paging::DMA_SIZE.to_le_bytes());
     out[0x18..0x1c].copy_from_slice(&(crate::paging::PRIVATE_SIZE as u32).to_le_bytes());
     Ok(())
+}
+
+/// 621.01 141956cad..141956daf (A24) and 141957045..141957075 (A26).
+/// Writes the four QWORD memory sizes at +b968/+b970/+b978/+b980 and
+/// projects their low DWORDs into +bcc4/+bcc8/+bccc/+bcd0 without saturation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemorySizes {
+    pub local_total: u64,
+    pub local_base: u64,
+    pub local_reserved: u64,
+    pub aperture_budget: u64,
+    /// Optional `adapter+0xd548` source; when present, `+b980` stores
+    /// `value.wrapping_add(1)` and `+bcd0` stores its low DWORD.
+    pub limit_minus_one: Option<u64>,
+}
+
+impl MemorySizes {
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        let local_available = if self.local_base > self.local_reserved {
+            self.local_base.wrapping_sub(self.local_reserved)
+        } else {
+            0
+        };
+        let extra = self.limit_minus_one.map_or(0, |v| v.wrapping_add(1));
+        out[0xb968..0xb970].copy_from_slice(&self.local_total.to_le_bytes());
+        out[0xb970..0xb978].copy_from_slice(&local_available.to_le_bytes());
+        out[0xb978..0xb980].copy_from_slice(&self.aperture_budget.to_le_bytes());
+        out[0xb980..0xb988].copy_from_slice(&extra.to_le_bytes());
+        out[0xbcc4..0xbcc8].copy_from_slice(&(self.local_total as u32).to_le_bytes());
+        out[0xbcc8..0xbccc].copy_from_slice(&(local_available as u32).to_le_bytes());
+        out[0xbccc..0xbcd0].copy_from_slice(&(self.aperture_budget as u32).to_le_bytes());
+        out[0xbcd0..0xbcd4].copy_from_slice(&(extra as u32).to_le_bytes());
+    }
 }
 
 // 621.01 0x1419b3620, 0x1419b69b8. Apply the floor before page
@@ -4113,7 +4145,53 @@ mod tests {
             assert_eq!(full[0x54..0x58], [0; 4]);
             assert_eq!(full[0xb978..0xb980], (expected / 2).to_le_bytes());
             assert_eq!(full[0xbccc..0xbcd0], ((expected / 2) as u32).to_le_bytes());
+            assert_eq!(
+                full[0xbcc4..0xbcc8],
+                ((32_607u64 << 20) as u32).to_le_bytes()
+            );
+            assert_eq!(
+                full[0xbcc8..0xbccc],
+                ((32_607u64 << 20) as u32).to_le_bytes()
+            );
         }
+    }
+
+    #[test]
+    fn memory_sizes_project_low_dwords_and_guard_differences() {
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        // 4 GiB boundary truncation and guarded difference X <= Y -> 0.
+        MemorySizes {
+            local_total: (1u64 << 32) - 1,
+            local_base: 100,
+            local_reserved: 100,
+            aperture_budget: 1u64 << 32,
+            limit_minus_one: Some(u64::MAX),
+        }
+        .write(&mut out);
+        assert_eq!(out[0xb968..0xb970], ((1u64 << 32) - 1).to_le_bytes());
+        assert_eq!(out[0xb970..0xb978], 0u64.to_le_bytes());
+        assert_eq!(out[0xb978..0xb980], (1u64 << 32).to_le_bytes());
+        assert_eq!(out[0xb980..0xb988], 0u64.to_le_bytes());
+        assert_eq!(out[0xbcc4..0xbcc8], 0xffff_ffffu32.to_le_bytes());
+        assert_eq!(out[0xbcc8..0xbccc], 0u32.to_le_bytes());
+        assert_eq!(out[0xbccc..0xbcd0], 0u32.to_le_bytes());
+        assert_eq!(out[0xbcd0..0xbcd4], 0u32.to_le_bytes());
+
+        // 4 GiB + 1 truncation, X > Y difference, and non-wrapping +1 at +b980.
+        MemorySizes {
+            local_total: 32_607u64 << 20,
+            local_base: (1u64 << 32) + 50,
+            local_reserved: 49,
+            aperture_budget: (1u64 << 32) + 1,
+            limit_minus_one: Some(0x1_0000_0000u64),
+        }
+        .write(&mut out);
+        assert_eq!(out[0xb970..0xb978], ((1u64 << 32) + 1).to_le_bytes());
+        assert_eq!(out[0xb980..0xb988], 0x1_0000_0001u64.to_le_bytes());
+        assert_eq!(out[0xbcc4..0xbcc8], 0xf5f0_0000u32.to_le_bytes());
+        assert_eq!(out[0xbcc8..0xbccc], 1u32.to_le_bytes());
+        assert_eq!(out[0xbccc..0xbcd0], 1u32.to_le_bytes());
+        assert_eq!(out[0xbcd0..0xbcd4], 1u32.to_le_bytes());
     }
 
     #[test]
