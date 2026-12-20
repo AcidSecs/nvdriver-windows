@@ -152,4 +152,33 @@ impl WddmState {
             },
         })
     }
+
+    /// 141996e8c..141996ef8 (REA 1032): when the target process has no bound
+    /// PDB yet, fall back to a global TLB invalidate (`root: None`) on the
+    /// system paging channel rather than returning `STATUS_INVALID_PARAMETER`.
+    #[inline(never)]
+    pub fn channel_flush_global(&mut self, system: u32) -> Option<ChannelFlush<'_>> {
+        if self.system_context() != Some(system) {
+            return None;
+        }
+        let c = self.contexts.iter_mut().find(|c| {
+            c.in_use && c.handle == system && c.system && c.node_ordinal == PAGING_NODE
+        })?;
+        let b = c.directory.as_mut()?;
+        if c.root_pa != b.installed.pd2 {
+            return None;
+        }
+        Some(ChannelFlush {
+            directories: 1u64 << b.installed.slot,
+            flush: Flush {
+                generation: 0x1b0,
+                extended: true,
+                invalidate_flag: true,
+                root: None,
+                start: 0,
+                end: 0,
+                channel: &mut b.channel,
+            },
+        })
+    }
 }

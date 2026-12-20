@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 18:10 UTC · 723 · Fix BugCheck 0x10E (0xB, 0xC000000D) in FlushGpuVaTlb via REA 1032 global-invalidate fallback (build 20.0.16.2474)
+
+- Live VFIO test of `20.0.16.2473` (`9fc79c3`) hit `BugCheck 0x10E (0xB, ..., 0xC000000D, ...)` in `dxgmms2!VIDMM_GLOBAL::CompleteBuildPagingBufferIteration` <- `VIDMM_GLOBAL::FlushGpuVaTlb` (`C:\Windows\Minidump\122026-3453-01.dmp`), diagnosed safely via transient no-GPU `win10-diag` without resetting or touching the RTX 5090. Cleanly uninstalled `nvdriver_wddm.inf` and restored `win10` to healthy stock `621.01` (`oem68.inf`).
+- Completed REA 1032 (`flushtlb1032.out`, `141995cc0`, `141996e70`): proved stock `DXGK_OPERATION_FLUSH_TLB` has **no `STATUS_INVALID_PARAMETER` return path** and falls through to global TLB invalidate (`[0, 0, 0x281 | 0x20, 0x48000000]`) when the target process PDB is absent (`141996eea..ef8`).
+- Added `WddmState::channel_flush_global` (`src/nvidia/src/wddm_state/directory.rs`), updated `page_table::flush` (`kernel-wddm/src/dxgk/page_table.rs`) to fall back to `channel_flush_global` when `target_directory` is absent and to a 0-byte `STATUS_SUCCESS` (`FlshPre` klog) if the system paging context has no installed directory yet, and added `PgSurf` klog diagnostic on `ensure_paging_surface` failure in `dxgk_ddi_set_root_page_table`.
+- Added `flush_tlb_falls_back_to_global_invalidate_and_handles_unbound_system_root` in `tests/miniport/contracts.rs` and bumped INF to `20.0.16.2474`.
+- Next: validate `goal723` 6/6, push to `main`, run `gate723`, then package/sign `20.0.16.2474` and run a clean VFIO bring-up test (staging `nvdriver_wddm.inf` without hot-switch or cleanly booting into `2474`).
+
+---
+
 ## 2026-12-20 17:55 UTC · 722 · Pre-flight log for live VFIO bring-up of build 20.0.16.2473
 
 - Bumped `packaging/inf/nvdriver_wddm.inf` `DriverVer` to `12/20/2026,20.0.16.2473` (includes Milestones 711–721: physical paging selector binding, production pinned paging surface provider & local RM children, shared-FIFO head-of-line unblocking for discarded/rejected primary & ordinary items, `pending_channel_dma` `primary_busy()` guard, UMDRIVERPRIVATE A01/A02/A18/A24/A26/A27/A30/A35, `0x2080_9064`/`9001`/`9004` fix, and Y08/Y09 `SignalMonitoredFence` exact packet encoder + 44-byte gate + page-boundary padding + CPU-write removal).

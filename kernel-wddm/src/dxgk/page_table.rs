@@ -250,15 +250,30 @@ pub(super) unsafe fn flush(
     unsafe {
         build_dma_with(ctx, arg, |ctx, id, packet, dma, private| {
             let _guard = ctx.state_lock.lock_raise_to_dpc();
-            let command = ctx
-                .wddm_state
-                .channel_flush(
-                    handle,
-                    request.h_process as usize,
-                    request.start_virtual_address,
-                    request.end_virtual_address,
-                )
-                .ok_or(paging::Error::Invalid)?;
+            let command = match ctx.wddm_state.channel_flush(
+                handle,
+                request.h_process as usize,
+                request.start_virtual_address,
+                request.end_virtual_address,
+            ) {
+                Some(cmd) => cmd,
+                None => match ctx.wddm_state.channel_flush_global(handle) {
+                    Some(cmd) => cmd,
+                    None => {
+                        // System paging context has no installed directory yet (e.g.
+                        // before first SetRootPageTable). Never return INVALID_PARAMETER
+                        // to VIDMM_GLOBAL::FlushGpuVaTlb, which bugchecks 0x10E (0xB).
+                        klog::record(
+                            b"FlshPre",
+                            u64::from(handle),
+                            request.h_process as u64,
+                            request.start_virtual_address,
+                            request.end_virtual_address,
+                        );
+                        return Ok((0, ()));
+                    }
+                },
+            };
             let n = ctx
                 .paging_batches
                 .flush_channel(id, packet, command, dma, private)?;

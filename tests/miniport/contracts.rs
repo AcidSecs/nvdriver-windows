@@ -5795,14 +5795,10 @@ fn flush_only_spends_a_token_after_admission_and_keeps_it_on_rebind() {
         let mut page = PagingBytes([0xcccccccc; 1024]);
         let mut private = [0xa5; paging::PRIVATE_SIZE];
         let mut q = build_args(&mut page, &mut private, &mut c, 12);
-        for wrong in [0, token + 1] {
-            q.payload[2] = wrong as u64;
-            assert_eq!(
-                build_paging_callback(ctx, &mut q),
-                NtStatus::INVALID_PARAMETER.raw()
-            );
-            assert!(private.iter().all(|&v| v == 0xa5));
-        }
+        // REA 1032 (141996e8c..ef8): missing target PDB falls back to global
+        // invalidate ([0, 0, 0x2a1, 0x48000000]) instead of INVALID_PARAMETER,
+        // while insufficient DMA (< 164 B) still returns 0xC01E0001 without
+        // spending a tracking token.
         q.payload[2] = token as u64;
         q.dma_size = 160;
         assert_eq!(build_paging_callback(ctx, &mut q), 0xc01e0001u32 as i32);
@@ -5828,11 +5824,10 @@ fn flush_only_spends_a_token_after_admission_and_keeps_it_on_rebind() {
         assert_eq!(ctx.paging_batches.directories(), 0);
         ctx.wddm_state.release_process(token).unwrap();
         q.p_dma_buffer = page.0.as_mut_ptr().cast();
-        assert_eq!(
-            build_paging_callback(ctx, &mut q),
-            NtStatus::INVALID_PARAMETER.raw()
-        );
-        assert_eq!(ctx.paging_batches.directories(), 0);
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        // Released process has no PDB -> global invalidate referencing only the paging slot (3).
+        assert_eq!(page.0[13..17], [0, 0, 0x0000_02a1, 0x4800_0000]);
+        assert_eq!(ctx.paging_batches.directories(), 1 << 3);
     });
 }
 
@@ -5972,5 +5967,38 @@ fn calibration_uses_the_inclusive_bound_and_preserves_flags() {
         crate::host::set_irql(2);
         sample(ctx, 0, 104, 0x100000008, hz);
         crate::host::set_irql(0);
+    });
+}
+
+#[test]
+fn flush_tlb_falls_back_to_global_invalidate_and_handles_unbound_system_root() {
+    with_adapter(|ctx| {
+        let mut owner = 0usize;
+        let token = from_mut(&mut owner) as usize;
+        let (mut c, _) = paging_owners(ctx, token);
+        let mut page = PagingBytes([0xcccccccc; 1024]);
+        let mut private = [0xa5; paging::PRIVATE_SIZE];
+
+        // 1. Unbound target process (token = 0 or unknown) falls back to 621.01
+        //    global invalidate ([0, 0, 0x2a1, 0x4800_0000]) per REA 1032.
+        let mut q = build_args(&mut page, &mut private, &mut c, 12);
+        q.payload[2] = 0;
+        q.dma_size = 164;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(page.0[13..17], [0, 0, 0x0000_02a1, 0x4800_0000]);
+
+        // 2. When the system paging context itself has no installed directory yet,
+        //    FlushTlb returns STATUS_SUCCESS (0 bytes) instead of INVALID_PARAMETER
+        //    so dxgmms2!VIDMM_GLOBAL::FlushGpuVaTlb does not BugCheck 0x10E (0xB).
+        ctx.wddm_state.withdraw_context_root(c.handle);
+        let mut page2 = PagingBytes([0xdddddddd; 1024]);
+        let mut private2 = [0x5a; paging::PRIVATE_SIZE];
+        let mut q2 = build_args(&mut page2, &mut private2, &mut c, 12);
+        q2.payload[2] = token as u64;
+        q2.dma_size = 164;
+        let before = q2.p_dma_buffer;
+        assert_eq!(build_paging_callback(ctx, &mut q2), 0);
+        assert_eq!(q2.p_dma_buffer, before);
+        assert_eq!(page2.0[0], 0xdddddddd);
     });
 }
