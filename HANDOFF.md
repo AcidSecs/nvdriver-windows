@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 16:51 UTC · 713 · shared-FIFO head-of-line unblocking validated
+
+- Reproduced (`red713.log`) and fixed shared-FIFO head-of-line wedging in `service_deferred_submissions` (`kernel-wddm/src/dxgk.rs`) when a discarded/reset node-0 record or permanently rejected `primary_bound` item sits ahead of unrelated paging work, while preserving transient `RingError::Pending` credit-stall retry.
+- Added `discarded_node_zero_submission_does_not_block_paging_fifo` and `permanently_rejected_primary_item_does_not_wedge_subsequent_paging` in `tests/miniport/primary.rs`.
+- Verified `hostcheck 713a`, `suite711 713a`, `wirecheck613 713` (17 tests) and Windows `trial713` 6/6 (430 core, 277 miniport, largest stack 1,000 B, 0 SIMD).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal713`, push to `main`, run `gate713`, then continue offline audit of remaining 2472 / recovery / 94 split-read divergences and subsystem sweep.
+
+---
+
 ## 2026-12-20 16:47 UTC · 712 · production pinned paging surface provider validated
 
 - Implemented pinned `primary::Provider` (`AdapterSurface` + `LocalChildren`) in `HwExecManager`, per-VA coherent GPU aliases at `0xff_f900_0000` / `0xff_f902_0000` (`PD0[200]`), and `ensure_paging_surface` wired into `dxgk_ddi_set_root_page_table` for `PAGING_NODE`.

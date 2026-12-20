@@ -414,6 +414,89 @@ fn fill_group_and_measured_receipt() {
 }
 
 #[test]
+fn discarded_node_zero_submission_does_not_block_paging_fifo() {
+    with_primary(|ctx, c, table, lane| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        // Simulate a node-0 item queued at d3d_q[0] whose tracking record was
+        // already discarded (e.g. by ResetEngine) before the consumer ran.
+        let slot0 = &mut ctx.d3d_q[0];
+        *slot0 = unsafe { core::mem::zeroed() };
+        slot0.kind = scheduler::SUBMIT;
+        slot0.ch = 999;
+        slot0.node_ord = 0;
+        slot0.eng_ord = 0;
+        slot0.fence_id = 1;
+        slot0.ticket = 1;
+        ctx.lanes[0].queued.store(1, Ordering::Release);
+        ctx.d3d_q_tail.store(1, Ordering::Release);
+
+        // Enqueue an unrelated 84-byte paging fill behind it at d3d_q[1].
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, c, &mut private, 49), 0);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
+
+        // Consumer must discard the dead node-0 head without fabricating any
+        // node-0 completion, and immediately issue the paging fill behind it.
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        assert_eq!(ctx.lanes[0].queued.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.bar0_map.read32(BELL), 11);
+        let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+        assert_eq!(ch.gp_put, 100);
+        assert!(trace.packets.is_empty());
+
+        // Real receipt at node-12 completion offset 0x180 retires fence 49.
+        inject(table, 0x180, 1);
+        unsafe {
+            service_deferred_submissions(ctx);
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(trace.packets.len(), 1);
+        assert_eq!(&trace.packets[0][..4], &[1, 49, NODE, 0]);
+        assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 49);
+    });
+}
+
+#[test]
+fn permanently_rejected_primary_item_does_not_wedge_subsequent_paging() {
+    with_primary(|ctx, c, table, lane| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        // Enqueue two paging fills; corrupt the first slot's indexed flag so
+        // the primary_bound branch permanently rejects it.
+        let mut p1 = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, c, &mut p1, 49), 0);
+        ctx.d3d_q[0].indexed = true;
+        let mut p2 = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, c, &mut p2, 50), 0);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
+
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        assert_eq!(ctx.lanes[lane].queued.load(Ordering::Acquire), 0);
+        // The permanently rejected first record is consumed without fabricating
+        // completion; the second submission behind it is still issued, and
+        // same-lane retirement refuses to skip past the rejected predecessor.
+        assert!(ctx.tracking[lane].record(ctx.d3d_q[0].ticket).is_none());
+        let second = ctx.tracking[lane].record(ctx.d3d_q[1].ticket).unwrap();
+        assert!(second.issued);
+        assert_eq!(ctx.bar0_map.read32(BELL), 11);
+        assert!(trace.packets.is_empty());
+        assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 48);
+
+        inject(table, 0x180, 2);
+        unsafe {
+            service_deferred_submissions(ctx);
+            service_deferred_submissions(ctx);
+        }
+        assert!(trace.packets.is_empty());
+        assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 48);
+    });
+}
+
+#[test]
 fn legacy_dispatch_replaces_indexed_identity_on_the_physical_lane_only() {
     use nv_win_core::{scheduler::publication::Cache, wddm_state::GP_PRODUCER};
     for (defer, work, present) in [

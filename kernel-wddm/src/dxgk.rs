@@ -6238,6 +6238,22 @@ unsafe extern "system" fn sync_completion_window(data: Pvoid) -> u8 {
     1
 }
 
+fn dec_queued(lane: &SchedulerLane) {
+    loop {
+        let cur = lane.queued.load(Ordering::Acquire);
+        let Some(next) = cur.checked_sub(1) else {
+            break;
+        };
+        if lane
+            .queued
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
 #[inline(never)]
 fn retire_submissions(
     target: CompletionTarget<'_>,
@@ -6343,7 +6359,9 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
             any_pending = true;
             let item = &ctx.d3d_q[scheduler::dispatch_slot(head)];
             let Some(i) = gp_lane(item.node_ord, item.eng_ord) else {
-                break;
+                ctx.d3d_q_head
+                    .store(head.wrapping_add(1), Ordering::Release);
+                continue;
             };
             let lane = &ctx.lanes[i];
             match scheduler::dispatch(!ctx.hw_exec.is_null(), true, false, item.kind) {
@@ -6362,7 +6380,10 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                     let (withdrawn, primary) = {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let Some(r) = ctx.tracking[i].record(item.ticket) else {
-                            break;
+                            dec_queued(lane);
+                            ctx.d3d_q_head
+                                .store(head.wrapping_add(1), Ordering::Release);
+                            continue;
                         };
                         (
                             r.withdrawn,
@@ -6395,7 +6416,14 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                 || item.eng_ord != 0
                                 || item.node_ord != nv_win_core::wddm_state::PAGING_NODE
                             {
-                                break;
+                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                                if let Some(record) = ctx.tracking[i].record(item.ticket) {
+                                    record.reject_builder();
+                                }
+                                dec_queued(lane);
+                                ctx.d3d_q_head
+                                    .store(head.wrapping_add(1), Ordering::Release);
+                                continue;
                             }
                             let ch = &mut hw.channels[ch_idx];
                             let channel = ch.chan_handle;
@@ -6405,23 +6433,34 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                 descriptors: inline,
                             };
                             // A credit stall can occur after the prefix PUT.
-                            // Retain both the queue item and producer phase.
-                            if ch
-                                .issue_primary(&mut ctx.bar0_map, request, |write| {
+                            // Retain both the queue item and producer phase only
+                            // on transient Pending; permanent builder errors must
+                            // consume the slot without fabricating completion.
+                            match ch.issue_primary(&mut ctx.bar0_map, request, |write| {
+                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                                ctx.tracking[i].write_primary(
+                                    item.ticket,
+                                    item.sequence,
+                                    channel,
+                                    write,
+                                    scheduler_ticks,
+                                )
+                            }) {
+                                Ok(()) => Some(false),
+                                Err(scheduler::copy::primary::Failure::Ring(
+                                    scheduler::ring::RingError::Pending,
+                                )) => break,
+                                Err(_) => {
                                     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                    ctx.tracking[i].write_primary(
-                                        item.ticket,
-                                        item.sequence,
-                                        channel,
-                                        write,
-                                        scheduler_ticks,
-                                    )
-                                })
-                                .is_err()
-                            {
-                                break;
+                                    if let Some(record) = ctx.tracking[i].record(item.ticket) {
+                                        record.reject_builder();
+                                    }
+                                    dec_queued(lane);
+                                    ctx.d3d_q_head
+                                        .store(head.wrapping_add(1), Ordering::Release);
+                                    continue;
+                                }
                             }
-                            Some(false)
                         } else {
                             // group_ready checks every required binding before any
                             // PUT. Capacity and staging failures here precede launch.
@@ -6519,10 +6558,8 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                             }
                         } else if let Some(record) = records.record(item.ticket) {
                             record.check_channel(false, !withdrawn);
-                        } else {
-                            break;
                         }
-                        lane.queued.fetch_sub(1, Ordering::AcqRel);
+                        dec_queued(lane);
                     }
                 }
             }
