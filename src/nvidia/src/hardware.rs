@@ -604,6 +604,15 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
     ),
 ];
 
+/// Extracts `(vendor_id, device_id, subsys_vendor_id, subsys_device_id)` from a
+/// 256-byte PCI Type 0 configuration space snapshot (`offsets 0x00..0x04` and `0x2C..0x30`).
+pub const fn pci_config_header_ids(header: &[u8; 256]) -> (u16, u16, u16, u16) {
+    let vendor_id = u16::from_le_bytes([header[0x00], header[0x01]]);
+    let device_id = u16::from_le_bytes([header[0x02], header[0x03]]);
+    let subsys_vendor_id = u16::from_le_bytes([header[0x2c], header[0x2d]]);
+    let subsys_device_id = u16::from_le_bytes([header[0x2e], header[0x2f]]);
+    (vendor_id, device_id, subsys_vendor_id, subsys_device_id)
+}
 /// Looks up a PCI `(vendor, device)` pair in the static admission + CMP unlock tables.
 pub fn admit_pci_device(vendor: u16, device: u16) -> Option<&'static Product> {
     if vendor != NVIDIA_PCI_VENDOR_ID {
@@ -671,5 +680,15 @@ mod tests {
         assert!(admit_pci_device(0x1af4, 0x1050).is_none()); // VirtIO GPU
         assert!(admit_pci_device(0x1002, 0x13c0).is_none()); // AMD iGPU
         assert!(!pci_admitted(0x02, 0x00, 0x10de, 0x2b85)); // non-display PCI class
+
+        let mut cfg = [0u8; 256];
+        cfg[0x00..0x02].copy_from_slice(&0x10deu16.to_le_bytes());
+        cfg[0x02..0x04].copy_from_slice(&0x2c05u16.to_le_bytes());
+        cfg[0x2c..0x2e].copy_from_slice(&0x1462u16.to_le_bytes());
+        cfg[0x2e..0x30].copy_from_slice(&0x5310u16.to_le_bytes());
+        assert_eq!(
+            pci_config_header_ids(&cfg),
+            (0x10de, 0x2c05, 0x1462, 0x5310)
+        );
     }
 }

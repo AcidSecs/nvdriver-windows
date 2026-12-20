@@ -2431,6 +2431,15 @@ unsafe fn start_runtime(
         u64::from(identity.boot_id.chip_id),
         u64::from(identity.arch_family as u32),
     );
+    let (pci_vendor, pci_device, pci_sub_vendor, pci_sub_device) =
+        nv_win_core::hardware::pci_config_header_ids(&ctx.pci_snapshot.config);
+    klog::record(
+        b"ProbePci",
+        u64::from(pci_vendor),
+        u64::from(pci_device),
+        u64::from(pci_sub_vendor),
+        u64::from(pci_sub_device),
+    );
 
     unsafe {
         DbgPrintEx(
