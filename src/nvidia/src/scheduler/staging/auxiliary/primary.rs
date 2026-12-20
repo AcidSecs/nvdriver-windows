@@ -70,11 +70,6 @@ fn report(io: &mut impl Report, why: Failure) {
     io.diagnostic();
 }
 
-const MASK: u64 = 0xff_ffff_ffff;
-pub(super) fn decode(word: u64) -> (u64, u32) {
-    (word & MASK, ((word >> 42) as u32) * 4)
-}
-
 /// E0DD70 is a source check. The driver's own GP and PB storage may
 /// be inside the excluded interval.
 fn valid<'a>(io: &mut impl Device<'a>, address: u64) -> bool {
@@ -82,7 +77,7 @@ fn valid<'a>(io: &mut impl Device<'a>, address: u64) -> bool {
     let why =
         if address >= base && address <= base.wrapping_sub(1).wrapping_add(io.process_extent()) {
             Failure::PrivateAddress(address)
-        } else if address > MASK {
+        } else if address > ring::ADDRESS_MASK {
             Failure::AddressLimit(address)
         } else {
             return true;
@@ -202,7 +197,7 @@ impl<'a, T: Transfer> Primary<'a, T> {
             self.offset = 0;
             return Ok(Step::Read);
         }
-        let (address, bytes) = decode(io.packed(segment.first.wrapping_add(self.offset))?);
+        let (address, bytes) = ring::decode(io.packed(segment.first.wrapping_add(self.offset))?);
         if !valid(io, address) || (bytes != 0 && !valid(io, address + u64::from(bytes) - 1)) {
             report(io, Failure::Packed { address, bytes });
             return Ok(REJECT);

@@ -12,6 +12,14 @@ pub enum RingError {
     Pending,
 }
 
+pub(super) const ADDRESS_MASK: u64 = 0xff_ffff_ffff;
+
+/// Packed ranges in E37C80 and E38120 use DWORD counts. The two tag
+/// bits are independent of both the address and the count.
+pub(super) fn decode(word: u64) -> (u64, u32) {
+    (word & ADDRESS_MASK, ((word >> 42) as u32) * 4)
+}
+
 /// 140e2ff30 and 140e30840. The WDDM writer packs all 22 length bits.
 /// This is the wire calculation following range selection and validation.
 /// It does not validate addresses, grant access or accept a WAIT flag.

@@ -383,6 +383,7 @@ mod primary {
                     cursor: 28
                 }
             );
+            assert_eq!(io.loads, WORK, "GET {get}");
             assert_eq!(io.pb.len(), 2);
             let count = |f: fn(&Event) -> bool| io.sink.operations.iter().filter(|e| f(e)).count();
             assert_eq!(count(|e| matches!(e, Event::Slot(..))), 102);
@@ -390,6 +391,54 @@ mod primary {
             assert_eq!(count(|e| matches!(e, Event::Fence)), 3);
         }
     }
+    #[test]
+    fn stalled_insert_keeps_the_first_loaded_word() {
+        let (b, l) = bind();
+        let mut q = Producer::new(b, 0, 16384, 0).unwrap();
+        let mut io = Memory::default();
+        // The reserve leaves only one free slot. E2FF30 must wait.
+        io.sink.polls = vec![99; 4];
+        let request = Request {
+            descriptors: &[0x540000400003],
+            ..REQ
+        };
+        assert_eq!(
+            q.submit(&l, request, &mut io, || true),
+            Err(Failure::Ring(RingError::Pending))
+        );
+        assert_eq!(q.position().staged, 98);
+        assert_eq!(io.loads, request.descriptors);
+        io.sink.polls.clear();
+        // Model a changed backing word on the same owned queue record.
+        let changed = Request {
+            descriptors: &[0x540000408803],
+            ..request
+        };
+        assert_eq!(q.submit(&l, changed, &mut io, || panic!()), Ok((98, 99)));
+        assert_eq!(io.loads, request.descriptors);
+        assert!(io
+            .sink
+            .operations
+            .contains(&Event::Slot(98, GpEntry(0x540000400000))));
+    }
+
+    #[test]
+    fn selected_zero_length_does_not_consume_a_slot() {
+        let (b, l) = bind();
+        let mut q = Producer::new(b, 0, 16384, 0).unwrap();
+        let mut io = Memory::default();
+        let request = Request {
+            descriptors: &[0x400003, 0x540000400003],
+            ..REQ
+        };
+        assert_eq!(q.submit(&l, request, &mut io, || true), Ok((98, 99)));
+        assert_eq!(io.loads, request.descriptors);
+        assert!(io
+            .sink
+            .operations
+            .contains(&Event::Slot(98, GpEntry(0x540000400000))));
+    }
+
     #[test]
     fn bad_mapping_or_missing_owner_cannot_publish() {
         let (mut b, l) = bind();

@@ -2,11 +2,12 @@
 //! command stream from the selected engine, mappings and private record.
 //! It does not impersonate an executing GPU or acknowledge a fence.
 use super::{
-    ring::{pack, Controller, Event, Interval, Ring, RingError},
+    ring::{decode, pack, Controller, Event, Interval, Ring, RingError},
     semaphore::Layout,
 };
 use crate::channels::GpEntry;
 
+pub mod ordinary;
 pub mod primary;
 
 #[derive(Clone, Copy)]
@@ -328,6 +329,7 @@ enum Next {
     Control,
     Reserve,
     Work,
+    Insert(GpEntry),
 }
 
 struct Body {
@@ -366,12 +368,34 @@ impl Body {
             self.first = ring.staged();
             self.next = Next::Work;
         }
-        while let Some(entry) = read(io, self.index) {
+        loop {
+            // E2FF30 samples GET after packing. A retry inside this
+            // loop must not read the mapped descriptor or fence again.
+            let entry = if let Next::Insert(entry) = self.next {
+                entry
+            } else {
+                let Some(raw) = read(io, self.index) else {
+                    break;
+                };
+                let entry = if direct {
+                    raw // E2FE60 chunks were already encoded by Interval.
+                } else {
+                    let (address, bytes) = decode(raw.0);
+                    if bytes == 0 {
+                        self.index += 1;
+                        continue;
+                    }
+                    pack(address, bytes)
+                };
+                self.next = Next::Insert(entry);
+                entry
+            };
             ring.append(io, entry)?;
             if direct {
                 ring.publish(io);
             }
             self.index += 1;
+            self.next = Next::Work;
         }
         self.last = ring.staged();
         Ok(())

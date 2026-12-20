@@ -166,7 +166,7 @@ impl Secondary {
                 Read if self.index >= io.entries(self.member) => Tail,
                 Read => {
                     let (address, bytes) =
-                        primary::decode(io.read(self.first + u64::from(self.index))?);
+                        ring::decode(io.read(self.first + u64::from(self.index))?);
                     Insert(address, bytes)
                 }
                 Insert(address, bytes) => {
