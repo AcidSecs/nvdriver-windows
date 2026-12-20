@@ -275,6 +275,15 @@ impl Layout {
             .map(|o| o.completion)
     }
 
+    /// DFB680 uses member coordinates independently of the engine count.
+    pub fn gate_offset(&self, node: u32, member: u32, mapped_bytes: u64) -> Option<u64> {
+        if !self.addressable || node >= self.shape.nodes || member >= self.shape.members {
+            return None;
+        }
+        let rank = node * self.shape.members + member;
+        self.descriptors[2].byte_offset(rank, mapped_bytes.min(u64::from(self.capacity_bytes())))
+    }
+
     /// 140dfb7d0 uses the engine dimension. The other three selectors
     /// use members. Guard each coordinate before flattening so an invalid
     /// column cannot alias a valid row on the next node.
@@ -296,7 +305,7 @@ impl Layout {
         Some(Offsets {
             completion: d[0].byte_offset(x, span)?,
             preemption: d[1].byte_offset(y, span)?,
-            gate: d[2].byte_offset(y, span)?,
+            gate: self.gate_offset(node, member, span)?,
             early: d[3].byte_offset(y, span)?,
         })
     }

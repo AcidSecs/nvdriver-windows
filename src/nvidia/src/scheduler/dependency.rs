@@ -8,6 +8,8 @@ use super::{
     SubmissionRecord,
 };
 
+pub mod worker;
+
 const LIMIT: usize = 32;
 
 /// Opaque identities in the scheduler's mapping. The target and extra
