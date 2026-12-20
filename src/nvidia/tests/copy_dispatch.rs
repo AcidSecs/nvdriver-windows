@@ -236,6 +236,50 @@ mod primary {
         descriptors: &WORK,
     };
     #[test]
+    fn record_writes_survive_each_credit_stall_once() {
+        use nv_win_core::scheduler::copy::primary::Write::*;
+        for get in [1, 2, 3, 97, 99, 100, 101, 102] {
+            let (b, l) = bind();
+            let mut q = Producer::new(b, 0, 0, 0).unwrap();
+            let mut io = Memory::default();
+            io.sink.polls = vec![get; 8];
+            let mut writes = Vec::new();
+            assert_eq!(
+                q.submit_recorded(&l, REQ, &mut io, |w| {
+                    writes.push(w);
+                    true
+                }),
+                Err(Failure::Ring(RingError::Pending))
+            );
+            if get == 99 {
+                assert_eq!(writes, [PushStart(0), First(98), First(98), Last(98)]);
+            }
+            io.sink.polls.clear();
+            assert_eq!(
+                q.submit_recorded(&l, REQ, &mut io, |w| {
+                    writes.push(w);
+                    true
+                }),
+                Ok((98, 101))
+            );
+            assert_eq!(
+                writes,
+                [
+                    PushStart(0),
+                    First(98),
+                    First(98),
+                    Last(98),
+                    Last(99),
+                    Last(100),
+                    PushEnd(22),
+                    Last(101)
+                ],
+                "GET {get}"
+            );
+        }
+    }
+
+    #[test]
     fn physical_fit_and_reservation_warning_are_independent() {
         for usable in [119, 120, 121, 295, 296] {
             let (mut b, l) = bind();

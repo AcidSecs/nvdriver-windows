@@ -305,8 +305,14 @@ impl Issue<'_> {
                         Work::Descriptors(gp) => (gp, false),
                         Work::Direct(gp) => (gp, true),
                     };
-                    self.body
-                        .transfer(m, ring, io, direct, |_, i| list.get(i).copied())?;
+                    self.body.transfer(
+                        m,
+                        ring,
+                        io,
+                        direct,
+                        |_, i| list.get(i).copied(),
+                        |_| true,
+                    )?;
                     // E30A90 before translating the pending CE packet.
                     io.issue(Event::Fence);
                     self.stage = Stage::Suffix;
@@ -358,6 +364,7 @@ impl Body {
         io: &mut C,
         direct: bool,
         mut read: impl FnMut(&mut C, usize) -> Option<GpEntry>,
+        mut record: impl FnMut(primary::Write) -> bool,
     ) -> Result<(), RingError> {
         if matches!(self.next, Next::Control) {
             ring.append(io, GpEntry(1 << 63))?;
@@ -366,6 +373,13 @@ impl Body {
         if matches!(self.next, Next::Reserve) {
             ring.reserve(io, m.target, m.count)?;
             self.first = ring.staged();
+            // E5884B samples the cursor after E30130. The counted
+            // E37C80 path samples again before the first descriptor.
+            if !record(primary::Write::First(self.first))
+                || (!direct && !record(primary::Write::First(self.first)))
+            {
+                return Err(RingError::InvalidCursor);
+            }
             self.next = Next::Work;
         }
         loop {
@@ -381,6 +395,9 @@ impl Body {
                     raw // E2FE60 chunks were already encoded by Interval.
                 } else {
                     let (address, bytes) = decode(raw.0);
+                    if !record(primary::Write::Last(ring.staged())) {
+                        return Err(RingError::InvalidCursor);
+                    }
                     if bytes == 0 {
                         self.index += 1;
                         continue;

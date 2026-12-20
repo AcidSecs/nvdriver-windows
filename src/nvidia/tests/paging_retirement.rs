@@ -180,3 +180,27 @@ fn directory_slots_survive_observation_and_processed_publication_until_cleanup()
     lane.cleanup(1, |_, _| {});
     assert_eq!(lane.directories(), 0);
 }
+
+#[test]
+fn paging_position_writes_require_the_same_live_issue() {
+    use nv_win_core::scheduler::copy::primary::Write::*;
+    let mut t = Tracking::new();
+    let ticket = t.accept(command(1, 49, 1)).unwrap();
+    let unexpected = || panic!("repeated clock sample");
+    assert!(!t.write_primary(ticket, 1, 0, First(98), unexpected));
+    assert!(!t.write_primary(ticket, 1, 7, First(98), unexpected));
+    assert!(!t.write_primary(ticket, 2, 7, PushStart(4), unexpected));
+    assert!(t.write_primary(ticket, 1, 7, PushStart(4), || 123));
+    assert!(!t.write_primary(ticket, 1, 7, PushStart(7), unexpected));
+    assert!(!t.write_primary(ticket, 1, 8, Last(1), unexpected));
+    assert!(t.write_primary(ticket, 1, 7, First(99), unexpected));
+    assert!(t.write_primary(ticket, 1, 7, Last(100), unexpected));
+    assert!(t.end_issue(ticket, false));
+    assert!(!t.write_primary(ticket, 1, 7, Last(101), unexpected));
+    let r = t.front().unwrap();
+    assert_eq!(
+        (r.issue_ticks, r.work.push_start, r.work.first, r.work.last),
+        (123, 4, 99, 100)
+    );
+    assert!(!r.finished);
+}

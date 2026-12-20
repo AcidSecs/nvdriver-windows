@@ -255,6 +255,9 @@ impl WddmAdapterContext {
             assert_eq!(gp[99], 0x540000400000);
             assert_eq!(gp[100], (24u64 << 40) | (pb + 104));
             assert_eq!(gp[101], 0);
+            let work = self.tracking[lane].front().unwrap().work;
+            assert_eq!((work.push_start, work.push_end), (4, 26));
+            assert_eq!((work.first, work.last), (99, 100));
             assert_eq!(ch.gp_put, 101);
             assert_eq!(
                 sample(ch.userd_dma.as_ref().unwrap(), USERD_GP_PUT as usize),
@@ -318,6 +321,9 @@ fn fill_group_and_measured_receipt() {
         let gp = unsafe {
             core::slice::from_raw_parts(ch.gpfifo_dma.as_ref().unwrap().as_ptr().cast::<u64>(), 100)
         };
+        let work = ctx.tracking[lane].front().unwrap().work;
+        assert_eq!((work.push_start, work.push_end), (0, 22));
+        assert_eq!((work.first, work.last), (98, 99));
         assert_eq!(&gp[..2], &[0x580020000080, 1 << 63]);
         assert_eq!(&gp[2..98], &[0x40015000000; 96]);
         assert_eq!(&gp[98..], &[0x540000400000, 0x1800200000d8]);
@@ -481,6 +487,7 @@ fn a_partial_publication_is_pinned_and_resumes_once() {
         assert!(ctx.tracking[lane].unresolved_dma());
         let first = ctx.tracking[lane].front().unwrap();
         assert!(!first.issued && !first.finished && first.channel == 7);
+        assert_eq!(first.work, Default::default());
         let time = first.issue_ticks;
         let pair = |ctx: &WddmAdapterContext| unsafe { (*ctx.hw_exec).cached_pair(lane) };
         assert_eq!(pair(ctx), Default::default());
@@ -502,6 +509,8 @@ fn a_partial_publication_is_pinned_and_resumes_once() {
         let first = ctx.tracking[lane].front().unwrap();
         assert!(first.issued && !first.finished);
         assert_eq!(first.issue_ticks, time);
+        assert_eq!((first.work.push_start, first.work.push_end), (0, 22));
+        assert_eq!((first.work.first, first.work.last), (98, 99));
         let accepted = nv_win_core::scheduler::publication::Cache {
             owner: c.device,
             context: c.handle,

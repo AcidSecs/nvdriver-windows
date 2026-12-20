@@ -10,7 +10,7 @@ use crate::dma::physical;
 use core::ptr::{self, NonNull};
 use nv_win_core::{
     scheduler::{
-        copy::primary::{Binding, Device, Failure, Producer, Request},
+        copy::primary::{Binding, Device, Failure, Producer, Request, Write},
         geometry::{Geometry, Ordinary, HEADER, ROWS},
         push::Writer,
         ring::{Controller, Event, Get},
@@ -289,7 +289,7 @@ impl HwChannel {
         &mut self,
         bar: &mut MappedBar0,
         request: Request<'_>,
-        begin: impl FnOnce() -> bool,
+        record: impl FnMut(Write) -> bool,
     ) -> Result<(), Failure> {
         let owner = self.identity();
         if !self.ready || !self.primary_owner() || !bar.contains32(BELL) {
@@ -314,7 +314,9 @@ impl HwChannel {
             bar,
             token: &self.work_submit_token,
         };
-        let result = q.producer.submit(&q.layout, request, &mut io, begin);
+        let result = q
+            .producer
+            .submit_recorded(&q.layout, request, &mut io, record);
         // A prefix can already have been published on a credit stall.
         self.gp_put = q.producer.position().published;
         result.map(|_| ())

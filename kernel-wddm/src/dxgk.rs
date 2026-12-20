@@ -6383,12 +6383,14 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                             // A credit stall can occur after the prefix PUT.
                             // Retain both the queue item and producer phase.
                             if ch
-                                .issue_primary(&mut ctx.bar0_map, request, || {
-                                    issue_record(
-                                        &ctx.state_lock,
-                                        &mut ctx.tracking[i],
+                                .issue_primary(&mut ctx.bar0_map, request, |write| {
+                                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                                    ctx.tracking[i].write_primary(
                                         item.ticket,
+                                        item.sequence,
                                         channel,
+                                        write,
+                                        scheduler_ticks,
                                     )
                                 })
                                 .is_err()

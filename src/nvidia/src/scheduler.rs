@@ -273,6 +273,8 @@ pub const HOLD: u32 = 0x400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubmissionRecord {
+    /// Ordinary registered paging positions. These never grant progress.
+    pub work: copy::primary::Cursors,
     pub sequence: u32,
     pub fence: u32,
     pub context: u32,
@@ -300,6 +302,12 @@ pub struct SubmissionRecord {
 impl SubmissionRecord {
     pub const fn new(sequence: u32, fence: u32, context: u32, private_present: bool) -> Self {
         Self {
+            work: copy::primary::Cursors {
+                push_start: 0,
+                push_end: 0,
+                first: 0,
+                last: 0,
+            },
             sequence,
             fence,
             context,
@@ -442,6 +450,45 @@ impl Tracking {
         record.channel = channel;
         record.issue_ticks = ticks;
         self.state.issued_fence = record.fence;
+        true
+    }
+
+    /// The dispatch owner holds the channel across submissions and
+    /// serializes these short record mutations against reset and retire.
+    /// The first PB sample claims the record. A resumed insertion must
+    /// still refer to that same channel and sequence.
+    pub fn write_primary(
+        &mut self,
+        ticket: u32,
+        sequence: u32,
+        channel: u32,
+        write: copy::primary::Write,
+        ticks: impl FnOnce() -> u64,
+    ) -> bool {
+        let Some(record) = self.record(ticket) else {
+            return false;
+        };
+        if channel == 0
+            || record.sequence != sequence
+            || record.paging.is_none()
+            || record.private_kind != 0
+            || record.issued
+            || record.withdrawn
+            || record.flags & (ABORTED | REJECTED) != 0
+        {
+            return false;
+        }
+        if matches!(write, copy::primary::Write::PushStart(_)) {
+            if record.channel != 0 {
+                return false;
+            }
+            record.work.apply(write);
+            return self.begin_issue(ticket, channel, ticks());
+        }
+        if record.channel != channel {
+            return false;
+        }
+        record.work.apply(write);
         true
     }
 

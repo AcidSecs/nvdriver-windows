@@ -27,6 +27,36 @@ pub struct Position {
     pub cursor: u32,
 }
 
+/// R.48 and R.50 are DWORD offsets from the pinned CPU PB base in this
+/// representation. R.58 and R.5C are staged GP slots, independent of PUT.
+/// During a wait the last slot can still be the pending insertion.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursors {
+    pub push_start: u32,
+    pub push_end: u32,
+    pub first: u32,
+    pub last: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Write {
+    PushStart(u32),
+    PushEnd(u32),
+    First(u32),
+    Last(u32),
+}
+
+impl Cursors {
+    pub fn apply(&mut self, write: Write) {
+        match write {
+            Write::PushStart(value) => self.push_start = value,
+            Write::PushEnd(value) => self.push_end = value,
+            Write::First(value) => self.first = value,
+            Write::Last(value) => self.last = value,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// Adapter FIFO identity. Different from both scheduler sequence
@@ -53,6 +83,7 @@ impl From<RingError> for Failure {
 enum Phase {
     Prefix,
     Work,
+    Completion,
     Suffix,
 }
 
@@ -148,6 +179,23 @@ impl Producer {
         io: &mut impl Device,
         begin: impl FnOnce() -> bool,
     ) -> Result<(u32, u32), Failure> {
+        let mut begin = Some(begin);
+        self.submit_recorded(layout, r, io, |write| {
+            !matches!(write, Write::PushStart(_)) || begin.take().is_some_and(|claim| claim())
+        })
+    }
+
+    /// The record owner claims the ticket on PushStart, and must retain
+    /// it through the final flush. A rejected write means ownership was
+    /// lost. Only RingError::Pending may be retried.
+    #[inline(never)]
+    pub fn submit_recorded(
+        &mut self,
+        layout: &Layout,
+        r: Request<'_>,
+        io: &mut impl Device,
+        mut record: impl FnMut(Write) -> bool,
+    ) -> Result<(u32, u32), Failure> {
         let b = &self.binding;
         if let Some(p) = self.pending.as_ref() {
             if p.ticket != r.ticket || p.sequence != r.sequence || p.len != r.descriptors.len() {
@@ -175,7 +223,7 @@ impl Producer {
                     &mut self.words,
                 )
                 .map_err(|_| Failure::Mapping)?;
-            if !begin() {
+            if !record(Write::PushStart(self.pb.cursor())) {
                 return Err(Failure::Ownership);
             }
             let prefix = message.prefix as usize;
@@ -198,10 +246,20 @@ impl Producer {
             p.phase = Phase::Work;
         }
         if matches!(p.phase, Phase::Work) {
-            p.body
-                .transfer(&p.message, &mut self.ring, io, false, |dev, i| {
-                    r.descriptors.get(i).map(|d| GpEntry(dev.descriptor(d)))
-                })?;
+            p.body.transfer(
+                &p.message,
+                &mut self.ring,
+                io,
+                false,
+                |dev, i| r.descriptors.get(i).map(|d| GpEntry(dev.descriptor(d))),
+                &mut record,
+            )?;
+            if !record(Write::PushEnd(self.pb.cursor())) {
+                return Err(Failure::Ownership);
+            }
+            p.phase = Phase::Completion;
+        }
+        if matches!(p.phase, Phase::Completion) {
             // 140e548dd..54ac3 emits the CE release after work.
             let (n, m) = p.message.lengths();
             self.pb.append(
@@ -210,6 +268,11 @@ impl Producer {
                 m,
                 &self.words[n as usize..(n + m) as usize],
             )?;
+            // E58B9C precedes the separate E30A90 publication. Only
+            // the counted, non-runlist paging branch is admitted here.
+            if !record(Write::Last(self.ring.staged())) {
+                return Err(Failure::Ownership);
+            }
             p.phase = Phase::Suffix;
         }
         self.pb.flush(&mut self.ring, io)?;
