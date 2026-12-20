@@ -66,9 +66,9 @@ pub struct Membership {
 }
 
 impl Membership {
-    fn contains(self, a: &Adapter) -> bool {
+    pub(super) fn contains(self, policy: super::Policy) -> bool {
         self.matches[usize::from(self.alternate)]
-            || self.matches[usize::from(!a.special())]
+            || self.matches[usize::from(!policy.special())]
             || self.matches[2]
             || self.matches[3]
     }
@@ -168,7 +168,7 @@ impl Buffer {
                 if st != NvStatus::OK {
                     return Err(Failure::Provider(st));
                 }
-                if !member.contains(adapter) && device_present && source.flags & 4 != 0 {
+                if !member.contains(adapter.policy) && device_present && source.flags & 4 != 0 {
                     p.buffer(self, 0, Call::Diagnostic);
                 }
                 self.register(p, 0, source.target(), bytes, p.channel_state())?;
@@ -1004,6 +1004,168 @@ mod tests {
                     [(11, 11), (12, 12), (13, 13), (11, 21), (12, 22), (13, 23)]
                 );
             }
+        }
+    }
+    use crate::scheduler::matrix::Fields;
+    use physical::activation::{Activation, Decision, Error as ActivationError};
+
+    #[test]
+    fn activation_visits_selected_members_and_preserves_unrelated_flags() {
+        let (mut a, _, _) = setup(0);
+        let mut fields = Fields {
+            flags: 0x1021,
+            ..Default::default()
+        };
+        // Both selectors point to the second table. A hit only in
+        // the first must not suppress promotion.
+        let mut members = [Membership {
+            alternate: true,
+            matches: [true, false, false, false],
+        }; 2];
+        let d = fields.activation(a.policy, &members, 0x1020e, 13).unwrap();
+        assert_eq!(
+            d,
+            Decision {
+                member: false,
+                bypass: false
+            }
+        );
+        assert_eq!(fields.flags, 0x1061);
+        fields.flags = 0x1021;
+        a.policy.capabilities = 1 << 53;
+        a.policy.global_enabled = true;
+        assert!(
+            fields
+                .activation(a.policy, &members, 0x1020e, 13)
+                .unwrap()
+                .member
+        );
+        assert_eq!(fields.flags, 0x1021);
+        members[0].matches = [false; 4];
+        members[1].matches = [false, false, false, true];
+        assert!(fields.activation(a.policy, &members, 0, 0).unwrap().member);
+        fields.flags = 0x421;
+        fields.activation(a.policy, &[], 0x4000, 13).unwrap();
+        assert_eq!(fields.flags, 0x421);
+        fields.flags = 0x420;
+        fields.activation(a.policy, &[], 0x4000, 13).unwrap();
+        assert_eq!(fields.flags, 0x460);
+        assert_eq!(
+            fields.activation(a.policy, &[Membership::default(); 9], 0, 13),
+            Err(ActivationError::Members)
+        );
+    }
+
+    #[derive(Default)]
+    struct SingleToken {
+        stop: bool,
+        calls: u32,
+        frees: u32,
+    }
+    impl physical::token::Provider for SingleToken {
+        fn state(&self) -> (u8, u8) {
+            (0, 0)
+        }
+        fn issue(&mut self, _: &physical::Auxiliary, op: physical::token::Call<'_>) -> NvStatus {
+            use physical::token::Call as Action;
+            match op {
+                Action::Allocate(b) => {
+                    assert_eq!(word(b, 0), 31);
+                    self.calls += 1;
+                    if self.stop {
+                        return NvStatus(0x51);
+                    }
+                    b[24..32].copy_from_slice(&0x123000u64.to_le_bytes());
+                }
+                Action::Alias(b) => {
+                    assert_eq!(word(b, 0), 31);
+                    self.calls += 1;
+                }
+                Action::Free(b) => {
+                    assert_eq!(word(b, 4), 31 + self.frees);
+                    self.frees += 1;
+                }
+                Action::Diagnostic => (),
+                Action::Duplicate(_) => panic!(),
+            }
+            NvStatus::OK
+        }
+    }
+
+    #[test]
+    fn activation_retains_each_acquisition_until_explicit_retirement() {
+        for stage in 0..5 {
+            let (mut a, mut d, s) = setup(0);
+            a.flags_3b6c = 8;
+            a.policy.capabilities = (1 << 43) | (1 << 63);
+            let mut request = request(s, false);
+            if stage == 1 {
+                request.sizing.descriptor_flags |= 0x80000;
+            }
+            let mut fields = Fields {
+                client: 31,
+                flags: if stage == 1 { 0x0100_1021 } else { 0x1824 },
+                ..Default::default()
+            };
+            let mut aux = physical::Auxiliary::default();
+            let mut tokens = SingleToken {
+                stop: stage == 2,
+                ..Default::default()
+            };
+            let mut storage = Lab {
+                missing: u32::from(stage == 3),
+                ..Default::default()
+            };
+            let activation = Activation {
+                engine: if stage == 0 { 0 } else { 13 },
+                members: &[Membership::default()],
+                fields: &mut fields,
+                auxiliary: &mut aux,
+            };
+            let (queue, status) = activation.prepare(
+                request,
+                &a,
+                Route::Private(&mut d),
+                &mut tokens,
+                &mut storage,
+            );
+            if stage < 2 {
+                assert!(status.unwrap().bypass);
+                assert!(queue.is_none());
+                assert_eq!((tokens.calls, storage.calls), (0, 0));
+                if stage == 1 {
+                    assert_eq!(fields.flags, 0x0100_1061);
+                }
+                continue;
+            }
+            if stage == 2 {
+                assert!(matches!(
+                    status,
+                    Err(ActivationError::Token(physical::token::Failure::Backing(
+                        0,
+                        Some(NvStatus(0x51))
+                    )))
+                ));
+                assert!(queue.is_none());
+                assert_eq!((tokens.calls, storage.calls), (1, 0));
+                continue;
+            }
+            let mut q = queue.unwrap();
+            assert_eq!((tokens.calls, storage.calls), (2, 1));
+            if stage == 3 {
+                assert_eq!(
+                    status,
+                    Err(ActivationError::Queue(queue::Error::MissingCpu))
+                );
+            } else {
+                assert!(!status.unwrap().bypass);
+                assert!(q.geometry.is_some());
+            }
+            assert_eq!(aux.mapped, 0x123018);
+            q.retire(&mut storage, Some(&mut d), &mut Table::empty());
+            assert_eq!((storage.releases, d.occupied(), tokens.frees), (1, 0, 0));
+            aux.withdraw_token(&mut tokens, &[s.channel]).unwrap();
+            assert_eq!((tokens.frees, aux.memory, aux.notification), (2, 0, 0));
         }
     }
 }

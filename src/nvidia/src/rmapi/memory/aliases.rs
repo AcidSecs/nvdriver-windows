@@ -120,10 +120,13 @@ pub struct Adapter {
     pub sources: Sources,
 }
 
-impl Adapter {
-    fn special(&self) -> bool {
-        self.policy.capabilities & (1 << 53) != 0 && self.policy.global_enabled
+impl Policy {
+    fn special(self) -> bool {
+        self.capabilities & (1 << 53) != 0 && self.global_enabled
     }
+}
+
+impl Adapter {
     fn control_enabled(&self) -> bool {
         self.policy.capabilities & (1 << 61) != 0
     }
@@ -304,7 +307,7 @@ impl<S: Services> Session<'_, S> {
     fn secondary(&mut self, members: bool) -> Result {
         let a = self.adapter;
         if self.owner.cache.secondary == 0
-            && !(a.policy.adapter_enabled && a.special())
+            && !(a.policy.adapter_enabled && a.policy.special())
             && !matches!(a.kind, 4 | 5)
             && a.flags_19ec & 0x80 == 0
         {
@@ -413,7 +416,7 @@ impl<S: Services> Session<'_, S> {
                 },
             )?;
             self.owner.cache.handles[2] = 0;
-            if a.flags_3b6c & 0x20 != 0 && !a.special() {
+            if a.flags_3b6c & 0x20 != 0 && !a.policy.special() {
                 self.pad(2, a.sources.optional)?;
             }
         }

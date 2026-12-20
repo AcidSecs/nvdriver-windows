@@ -4,6 +4,7 @@ use super::super::userd;
 use super::{free_packet, transition, Access, Directory, NvStatus, Queue, Storage};
 use crate::rmapi::memory::{allocation_object, class_packet, context, put, word};
 
+pub mod activation;
 pub mod children;
 mod cpu;
 pub mod group;

@@ -138,7 +138,7 @@ impl Owner {
         if d.flags & 0x200 != 0
             || matches!(d.role, 0x18 | 0x24)
             || a.flags_3b6c & 32 == 0
-            || a.special()
+            || a.policy.special()
         {
             return Ok(());
         }

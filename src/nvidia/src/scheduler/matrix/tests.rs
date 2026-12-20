@@ -107,8 +107,20 @@ impl Service for Adapter {
         true
     }
     fn activate(&mut self, _: &Table, h: &Owner) -> bool {
-        if !self.private {
-            self.fields(h).flags |= 0x40;
+        use crate::rmapi::memory::{aliases::buffer::Membership, Policy};
+        let flags = self.descriptor(h.0.node).flags;
+        let policy = Policy {
+            capabilities: 0,
+            global_enabled: false,
+            adapter_enabled: false,
+        };
+        let members = [Membership::default(); 2];
+        let decision = self
+            .fields(h)
+            .activation(policy, &members, flags, 13)
+            .unwrap();
+        if decision.bypass {
+            return true;
         }
         self.fields(h).flags_360 |= 16;
         self.count += 1;
