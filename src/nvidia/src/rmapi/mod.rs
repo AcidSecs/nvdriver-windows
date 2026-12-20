@@ -2555,6 +2555,64 @@ impl PrivateSelectors {
         out[0xcc8c..0xcc90].copy_from_slice(&self.v3f8_raw.to_le_bytes());
         out[0xcde8..0xcdec].copy_from_slice(&self.final_selector().to_le_bytes());
     }
+
+    /// 621.01 141952252..28d: post-helper override for adapter types 4 and 5
+    /// on the full 0xcdf8 reply. Clears bit 22 of +189f and zeroes +cc8c while
+    /// preserving +cc90.
+    pub fn apply_adapter_type_override(adapter_type: u32, out: &mut [u8]) {
+        if out.len() != UMDRIVERPRIVATE_SIZE_621 || !matches!(adapter_type, 4 | 5) {
+            return;
+        }
+        let flags = u32::from_le_bytes(out[0x189f..0x18a3].try_into().unwrap());
+        out[0x189f..0x18a3].copy_from_slice(&(flags & !0x0040_0000).to_le_bytes());
+        out[0xcc8c..0xcc90].copy_from_slice(&0u32.to_le_bytes());
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A18 (`14195636c..47b`, `14195791b..9e2`) conditional
+/// flag block at `+0x7c53`, `+0x7c57`, and `+0x7c5b..+0x7c6f`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConditionalFlags {
+    pub model_d564: u32,
+    pub request_flags24: u32,
+}
+
+impl ConditionalFlags {
+    pub const fn pair(self) -> (u32, u32) {
+        let ccc8 = if self.model_d564 >= 0x2200 && (self.request_flags24 & 1) != 0 {
+            1
+        } else {
+            0
+        };
+        let cccc = if self.model_d564 >= 0x2400 {
+            (self.request_flags24 >> 1) & 1
+        } else {
+            0
+        };
+        (ccc8, cccc)
+    }
+
+    pub fn write(
+        self,
+        out: &mut [u8],
+        provider: Option<impl FnOnce(bool) -> (u32, u32, u8, [u8; 20])>,
+    ) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        let (ccc8, cccc) = self.pair();
+        out[0xccc8..0xcccc].copy_from_slice(&ccc8.to_le_bytes());
+        out[0xcccc..0xccd0].copy_from_slice(&cccc.to_le_bytes());
+        out[0x7c53..0x7c6f].fill(0);
+        let Some(query) = provider else {
+            return;
+        };
+        let (value_7c53, t, r, record) = query(ccc8 != 0 || cccc != 0);
+        out[0x7c53..0x7c57].copy_from_slice(&value_7c53.to_le_bytes());
+        let flags = u32::from(t == 1) | (u32::from(r) << 1);
+        out[0x7c57..0x7c5b].copy_from_slice(&flags.to_le_bytes());
+        out[0x7c5b..0x7c6f].copy_from_slice(&record);
+    }
 }
 
 // 621.01 0x1419b3620, 0x1419b69b8. Apply the floor before page
@@ -4289,6 +4347,72 @@ mod tests {
             sel.write(&mut out);
             assert_eq!(out[0xcde8..0xcdec], expected.to_le_bytes());
         }
+
+        // A30 late clear: only adapter types 4 and 5 clear +189f bit 22 and +cc8c.
+        out[0x189f..0x18a3].copy_from_slice(&0x0640_0600u32.to_le_bytes());
+        enabled.write(&mut out);
+        PrivateSelectors::apply_adapter_type_override(1, &mut out);
+        assert_eq!(out[0x189f..0x18a3], 0x0640_0600u32.to_le_bytes());
+        assert_eq!(out[0xcc8c..0xcc90], 7u32.to_le_bytes());
+        assert_eq!(out[0xcc90..0xcc94], 1u32.to_le_bytes());
+        for adapter_type in [4u32, 5u32] {
+            out[0x189f..0x18a3].copy_from_slice(&0x0640_0600u32.to_le_bytes());
+            enabled.write(&mut out);
+            PrivateSelectors::apply_adapter_type_override(adapter_type, &mut out);
+            assert_eq!(out[0x189f..0x18a3], 0x0600_0600u32.to_le_bytes());
+            assert_eq!(out[0xcc8c..0xcc90], 0u32.to_le_bytes());
+            assert_eq!(out[0xcc90..0xcc94], 1u32.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn conditional_flags_a18_match_thresholds_and_bit_composition() {
+        let mut out = vec![0xffu8; UMDRIVERPRIVATE_SIZE_621];
+        // Null global pointer zeroes +7c53/+7c57/+7c5b..+7c6f.
+        ConditionalFlags {
+            model_d564: 0x21ff,
+            request_flags24: 3,
+        }
+        .write(&mut out, None::<fn(bool) -> (u32, u32, u8, [u8; 20])>);
+        assert_eq!(out[0xccc8..0xcccc], 0u32.to_le_bytes());
+        assert_eq!(out[0xcccc..0xccd0], 0u32.to_le_bytes());
+        assert!(out[0x7c53..0x7c6f].iter().all(|&b| b == 0));
+
+        // 0x2200 enables +ccc8 only; t == 2 does not set bit 0; r = 3 shifts raw << 1.
+        let mut saw_b = false;
+        ConditionalFlags {
+            model_d564: 0x23ff,
+            request_flags24: 3,
+        }
+        .write(
+            &mut out,
+            Some(|b| {
+                saw_b = b;
+                (0xabcd, 2, 3, [0x5a; 20])
+            }),
+        );
+        assert!(saw_b);
+        assert_eq!(out[0xccc8..0xcccc], 1u32.to_le_bytes());
+        assert_eq!(out[0xcccc..0xccd0], 0u32.to_le_bytes());
+        assert_eq!(out[0x7c53..0x7c57], 0xabcdu32.to_le_bytes());
+        assert_eq!(out[0x7c57..0x7c5b], 6u32.to_le_bytes());
+        assert_eq!(&out[0x7c5b..0x7c6f], &[0x5a; 20]);
+
+        // 0x2400 enables +cccc; t == 1 sets bit 0.
+        ConditionalFlags {
+            model_d564: 0x2400,
+            request_flags24: 2,
+        }
+        .write(
+            &mut out,
+            Some(|b: bool| {
+                assert!(b);
+                (9, 1, 1, [0x11; 20])
+            }),
+        );
+        assert_eq!(out[0xccc8..0xcccc], 0u32.to_le_bytes());
+        assert_eq!(out[0xcccc..0xccd0], 1u32.to_le_bytes());
+        assert_eq!(out[0x7c57..0x7c5b], 3u32.to_le_bytes());
     }
 
     #[test]

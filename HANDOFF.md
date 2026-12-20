@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:28 UTC · 718 · UMDRIVERPRIVATE A18 conditional flags and A30 late clear validated
+
+- Completed REA 1029 (`flags1029.out`) for A18 (`+7c53`/`+7c57`/`+7c5b`) and A30 late clear (`141952252..28d`).
+- Added `PrivateSelectors::apply_adapter_type_override` and `ConditionalFlags` in `src/nvidia/src/rmapi/mod.rs` with unit tests.
+- Verified `hostcheck 718a` (433 core unit), `suite711 718a`, and `wirecheck613 718` (17 tests).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal718`, push to `main`, run `gate718`, then run REA 1030 (`clocks1030`) for A01/A02 dynamic clocks and performance rows (milestone 719).
+
+---
+
 ## 2026-12-20 17:22 UTC · 717 · UMDRIVERPRIVATE A27/A30/A35 selectors validated
 
 - Completed REA 1028 (`selectors1028.out`) for A27 (`+bcd8`/`+bce0`/`+bce4`), A30 (`+cc8c`/`+cc90`), and A35 (`+cde8`).
