@@ -2977,7 +2977,10 @@ fn pending_channel_dma(hw: Option<&HwExecManager>, pair: Option<(u32, u32)>) -> 
         {
             return false;
         }
-        if ch.submitted_fence.load(Ordering::Acquire) != ch.notified_fence.load(Ordering::Acquire) {
+        if ch.primary_busy()
+            || ch.submitted_fence.load(Ordering::Acquire)
+                != ch.notified_fence.load(Ordering::Acquire)
+        {
             return true;
         }
         ch.siblings.iter().any(|s| {

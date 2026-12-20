@@ -580,6 +580,35 @@ fn unmappable_node_zero_submission_does_not_block_paging_fifo() {
 }
 
 #[test]
+fn partial_primary_publication_blocks_software_reset() {
+    with_primary(|ctx, c, _table, lane| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, c, &mut private, 49), 0);
+        // Stall after prefix PUT so producer.busy() is true.
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        inject(ch.gpfifo_dma.as_mut().unwrap(), 0x20040, 5);
+        unsafe { service_deferred_submissions(ctx) };
+        let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+        assert_eq!(ch.gp_put, 1);
+        // Even if tracking records were cleared separately, pending_channel_dma
+        // must still observe the live partial primary publication and block
+        // ResetFromTimeout from discarding FIFO state.
+        ctx.tracking[lane].discard();
+        assert!(!ctx.tracking[lane].unresolved_dma());
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
+    });
+}
+
+#[test]
 fn legacy_dispatch_replaces_indexed_identity_on_the_physical_lane_only() {
     use nv_win_core::{scheduler::publication::Cache, wddm_state::GP_PRODUCER};
     for (defer, work, present) in [

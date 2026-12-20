@@ -103,6 +103,9 @@ impl HwChannel {
     pub(crate) fn primary_bound(&self) -> bool {
         matches!(self.primary, Queue::Registered(_))
     }
+    pub(crate) fn primary_busy(&self) -> bool {
+        matches!(&self.primary, Queue::Registered(q) if q.producer.busy())
+    }
     fn identity(&self) -> (u32, u32, u32) {
         (self.rm_client, self.chan_handle, self.context_handle)
     }

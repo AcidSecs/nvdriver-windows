@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:12 UTC · 715 · pending_channel_dma primary_busy guard validated
+
+- Reproduced (`red715.log`) and fixed `pending_channel_dma` (`kernel-wddm/src/dxgk.rs`) to check `HwChannel::primary_busy()` (`kernel-wddm/src/hw_exec/primary.rs`) so `ResetEngine` and `ResetFromTimeout` cannot treat a `primary_bound()` channel with a live partial prefix publication as idle.
+- Added `partial_primary_publication_blocks_software_reset` in `tests/miniport/primary.rs`.
+- Verified `hostcheck 715a`, `suite711 715a`, `wirecheck613 715` (17 tests) and Windows `trial715` 6/6 (430 core, 279 miniport, largest stack 1,000 B, 0 SIMD).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal715`, push to `main`, run `gate715`, then REA A24/A26 memory size & truncation fields (`141956cd6` / `141957052`) and A12 GR context header (`141955c60`) in `UMDRIVERPRIVATE` (milestone 716).
+
+---
+
 ## 2026-12-20 17:09 UTC · 714 · ordinary-channel Readiness split and FIFO unblocking validated
 
 - Reproduced (`red714.log`) and fixed ordinary-channel shared-FIFO wedging when `stage_group` / `submit_d3d_async` or per-submission `group_readiness` (`Readiness::Rejected`) permanently fails on node 0 ahead of unrelated paging work, while preserving `Readiness::Busy` backpressure retry.
