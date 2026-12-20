@@ -4569,25 +4569,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 pde,
             )?
         };
-        if node_ord == nv_win_core::wddm_state::PAGING_NODE {
-            let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(true, false);
-            if let Err(err) = unsafe { hw.ensure_paging_surface(idx, gsp, kind) } {
-                let code = match err {
-                    nv_win_core::scheduler::copy::primary::Failure::Mapping => 1u64,
-                    nv_win_core::scheduler::copy::primary::Failure::Unsupported => 2,
-                    nv_win_core::scheduler::copy::primary::Failure::Ownership => 3,
-                    nv_win_core::scheduler::copy::primary::Failure::Ring(_) => 4,
-                };
-                klog::record(
-                    b"PgSurf",
-                    u64::from(ctx_h),
-                    idx as u64,
-                    code,
-                    u64::from(gsp.r620_engines.is_some()),
-                );
-                return None;
-            }
-        }
+        // Keep the registered primary_bound paging path off on live silicon until
+        // 0x5080 (NV50_DEFERRED_API_CLASS) and 0x906f0101 (GET_CLASS_ENGINE_ID)
+        // are backed by real GSP-RM allocations rather than LocalChildren
+        // (start_service binds subchannel 5 with local handle 1, which hangs
+        // Node 5 on real GB202 PBDMA: 2474/2475 WATCHDOG 0x141).
         let ch = unsafe {
             hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, idx, members)
         }?;

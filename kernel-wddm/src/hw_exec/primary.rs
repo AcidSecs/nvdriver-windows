@@ -1396,6 +1396,7 @@ impl super::HwExecManager {
     /// reseeds adapter cold stores or falls back to private DMA on error.
     /// # Safety
     /// PASSIVE_LEVEL, under the exclusive GSP/execution manager lock.
+    #[allow(dead_code)]
     #[inline(never)]
     pub unsafe fn ensure_paging_surface(
         &mut self,

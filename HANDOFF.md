@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 18:27 UTC · 725 · Gate unregistered LocalChildren primary_bound off live SetRootPageTable (build 20.0.16.2476)
+
+- Live VFIO test of `20.0.16.2475` (`948b33b`) still hit `VIDEO_ENGINE_TIMEOUT_DETECTED (0x141)` on Node 5 (`PAGING_NODE`).
+- Root cause: `ensure_paging_surface` (Milestone 712) uses `LocalChildren` to answer `0x5080` (`NV50_DEFERRED_API_CLASS`) and `0x906f0101` (`GET_CLASS_ENGINE_ID`) locally without allocating `0x5080` on real GSP-RM; `start_service` then emits `0x2001_a000, 1` (subchannel 5 bind to fabricated handle `1`), wedging real GB202 PBDMA on Node 5.
+- Gated `ensure_paging_surface` off on the live `dxgk_ddi_set_root_page_table` path until `0x5080`/`0x906f0101` are forwarded to real GSP-RM, keeping `Provider`, `ensure_paging_surface`, and all 711–724 tests and fixes intact. Bumped INF to `20.0.16.2476`.
+- Next: uninstall `2475` via `win10-diag`, restore stock `621.01`, validate `goal725` 6/6, push to `main`, `gate725`, and test `20.0.16.2476` live on `win10`.
+
+---
+
 ## 2026-12-20 18:22 UTC · 724 · Flush GB202 FB/MMU/L2-SysMem before primary_bound doorbell (build 20.0.16.2475)
 
 - Live VFIO test of `20.0.16.2474` (`202a5c2`) cleared the `FlushGpuVaTlb` `0x10E` bugcheck and reached `VIDEO_ENGINE_TIMEOUT_DETECTED (0x141)` on Node 5 (`PAGING_NODE`, `WATCHDOG-20261220-1310.dmp` / `1311.dmp`, followed by `0x116` `VIDEO_TDR_FAILURE`). Cleanly restored `win10` to stock `621.01` (`oem68.inf`) via transient no-GPU `win10-diag`.
