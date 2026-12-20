@@ -1,6 +1,7 @@
 //! Lower the per-process resources to the RM messages beneath 14191F300.
 //! All offsets refer to the private caller buffers seen by the RM entry
 //! points, not to any firmware headers.
+use super::registration::{Call, Rows};
 use super::{rm_class, Handles, NvStatus, Request};
 
 /// The provider writes response bytes in place and returns the dispatched
@@ -20,6 +21,10 @@ pub trait Transport: Sized {
     /// including rollback. Only used for more than one client row.
     fn synchronized<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T;
     fn send(&mut self, message: Message<'_>) -> NvStatus;
+    /// When diagnostics are observational the packet status is unchanged.
+    fn registration_diagnostic(&mut self, _extent: u64, status: Option<NvStatus>) -> NvStatus {
+        status.unwrap_or(NvStatus::OK)
+    }
 }
 
 /// The adapter's one-member calls have no group rollback or secondary lock.
@@ -116,9 +121,36 @@ pub(in crate::rmapi) fn free(
     result
 }
 
+impl<T: Transport> Rows for T {
+    fn transition_state(&self) -> (u8, u8) {
+        self.adapter_state()
+    }
+    fn issue(&mut self, extent: u64, call: Call<'_>) -> NvStatus {
+        match call {
+            Call::Auxiliary(b) => self.send(Message::Auxiliary(b)),
+            Call::Map(b) => self.send(Message::Map(b)),
+            Call::Free(b) => self.send(Message::Free(b)),
+            Call::Diagnostic(st) => self.registration_diagnostic(extent, st),
+        }
+    }
+}
+
+// E34B30. Preserve the original creation result through all rollback
+// attempts, including diagnostics on failed releases.
+fn rollback(p: &mut impl Rows, rows: &[Handles], handle: u32, alias: bool, extent: u64) {
+    for row in rows.iter().rev() {
+        let parent = if alias { row.client } else { row.device };
+        let mut b = free_packet(row.client, parent, handle);
+        let status = p.issue(extent, Call::Free(&mut b));
+        if status != NvStatus::OK {
+            p.issue(extent, Call::Diagnostic(Some(status)));
+        }
+    }
+}
+
 // 14195E3C0. Adapter rejection occurs before extent invalidation.
-fn auxiliary(
-    p: &mut impl Transport,
+pub(super) fn auxiliary(
+    p: &mut impl Rows,
     rows: &[Handles],
     handle: u32,
     class: u32,
@@ -126,12 +158,16 @@ fn auxiliary(
     extent: &mut u64,
 ) -> Option<NvStatus> {
     // 14195E404. The system-memory class has its own allocator.
-    if class == 0x3e {
+    if class == 0x3e || rows.is_empty() {
+        p.issue(*extent, Call::Diagnostic(None));
         return None;
     }
     let mut secondary = 0;
     for (i, row) in rows.iter().enumerate() {
-        let status = if blocked(p) {
+        if handle == 0 {
+            p.issue(*extent, Call::Diagnostic(None));
+        }
+        let status = if transition(p.transition_state()) {
             None
         } else {
             let mut b = [0; 44];
@@ -139,16 +175,21 @@ fn auxiliary(
             set64(&mut b, 24, secondary);
             set64(&mut b, 32, *extent);
             set(&mut b, 40, PENDING);
-            let status = p.send(Message::Auxiliary(&mut b));
+            let status = p.issue(*extent, Call::Auxiliary(&mut b));
             if status == NvStatus::OK {
                 secondary = wide(&b, 24);
                 *extent = wide(&b, 32);
                 continue;
             }
+            secondary = 0;
             *extent = 0;
-            Some(status)
+            let checked = p.issue(*extent, Call::Diagnostic(Some(status)));
+            if checked == NvStatus::OK {
+                continue;
+            }
+            Some(checked)
         };
-        free(p, rows[..i].iter().rev().copied(), handle, false);
+        rollback(p, &rows[..i], handle, false, *extent);
         return status;
     }
     OK
@@ -170,8 +211,8 @@ pub(in crate::rmapi) fn map_packet(
 
 // 14195E100. The alias is passed by value. Its parent during teardown
 // is the client even though the map request itself contains zero.
-fn map(
-    p: &mut impl Transport,
+pub(super) fn map(
+    p: &mut impl Rows,
     rows: &[Handles],
     alias: u32,
     flags: u32,
@@ -179,14 +220,22 @@ fn map(
     extent: u64,
 ) -> Option<NvStatus> {
     for (i, row) in rows.iter().enumerate() {
-        let status = if blocked(p) {
+        let status = if transition(p.transition_state()) {
             None
         } else {
+            if alias == 0 || source == 0 || extent == 0 {
+                p.issue(extent, Call::Diagnostic(None));
+            }
             let mut b = map_packet(row.client, alias, flags, source, extent);
-            Some(p.send(Message::Map(&mut b)))
+            let result = p.issue(extent, Call::Map(&mut b));
+            if result == NvStatus::OK {
+                OK
+            } else {
+                Some(p.issue(extent, Call::Diagnostic(Some(result))))
+            }
         };
         if status != OK {
-            free(p, rows[..i].iter().rev().copied(), alias, true);
+            rollback(p, &rows[..i], alias, true, extent);
             return status;
         }
     }

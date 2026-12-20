@@ -305,6 +305,7 @@ impl Objects {
 
 #[cfg(test)]
 mod tests {
+    mod registration;
     use super::*;
     use crate::scheduler::matrix::{Fields, Slot};
 
