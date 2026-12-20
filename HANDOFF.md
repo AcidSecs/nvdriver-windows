@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:55 UTC · 722 · Pre-flight log for live VFIO bring-up of build 20.0.16.2473
+
+- Bumped `packaging/inf/nvdriver_wddm.inf` `DriverVer` to `12/20/2026,20.0.16.2473` (includes Milestones 711–721: physical paging selector binding, production pinned paging surface provider & local RM children, shared-FIFO head-of-line unblocking for discarded/rejected primary & ordinary items, `pending_channel_dma` `primary_busy()` guard, UMDRIVERPRIVATE A01/A02/A18/A24/A26/A27/A30/A35, `0x2080_9064`/`9001`/`9004` fix, and Y08/Y09 `SignalMonitoredFence` exact packet encoder + 44-byte gate + page-boundary padding + CPU-write removal).
+- Verified guest VFIO pre-flight on `win10`: `SecureBoot: False`, `testsigning: Yes`, `VBS: 0`, `MTT Virtual Display Driver` (`oem75.inf`, `1920x1080`, OK), stock `NVIDIA GeForce RTX 5090` (`oem68.inf`, `32.0.16.2101`, `PCI\VEN_10DE&DEV_2B85&SUBSYS_176119DA&REV_A1\4&253C4BB5&0&0015`, OK), `Audiosrv: Stopped / Disabled`, `nvrdptest` console 1 Active (`LogonUI: 0`), `CN=nvdriver-windows Test Signing` cert present (`79C3D85E73F49167B12C12177BBB24FE9DA85C58`).
+- No guest REA agents running. Proceeding to package (`-StageHostUmdData -Sign`), install `20.0.16.2473`, verify desktop/klog/0-TDR health, and run live diagnostics & benchmarks.
+
+---
+
 ## 2026-12-20 17:47 UTC · 721 · Y08/Y09 SignalMonitoredFence packet encoder, 44-byte capacity gate, page-boundary padding, and CPU-write removal
 
 - Completed REA 1031 (`monfence1031.out`, `14188f9e0`, `14190dc60`, `140e1ea30`, `140e1ebd0`) establishing exact 621.01 `SignalMonitoredFence` validation, 44-byte minimum DMA capacity (`floor(dma_size / 4) > 10`), 6 mode × width packet encodings (modes 1/2/3/4 × 32/64-bit via capability `wide_signal`), post-cursor page-boundary 8-byte zero padding, `dma_size`/`private_data+4` accounting, and absence of CPU-side fence writes.
