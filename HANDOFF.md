@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 18:50 UTC · 727 · Stop slamming 32 KiB raw WDDM DMA buffer into GPFIFO on empty NVDA D3dNo20 submissions (build 20.0.16.2478)
+
+- Live VFIO test of `20.0.16.2477` (`1e7f3fe`) **resolved Node 5 (`PAGING_NODE`) completely**: `install_driver.ps1` and `nvidia-smi` succeeded (`29C, P0, 44W/575W, 32607 MiB`), and live `\\.\NvAdminDevice` `klog` captured the exact Node 0 failure:
+  - `D3dNo20 a=0 b=1 c=1 d=0` (Node 0, fence 1, `NVDA` private data with `h18=1, h20=0`)
+  - `GspRc a=1 b=1 c=0x20` (`ROBUST_CHANNEL_PBDMA_ERROR` on channel 1 / Node 0)
+  - `HwHung` with `HwSgp = 0x0080000004004000` (32 KiB raw WDDM DMA buffer at `0x0400_4000` slammed into Node 0 GPFIFO, `GP_GET=0, GP_PUT=5`).
+- Root cause: `dxgk_ddi_submit_command_virtual` (`dxgk.rs:5935`) fell through to encoding `arg.dma_buffer_virtual_address` / `arg.dma_buffer_size` as a raw pushbuffer even when `kind == 1` (`NVDA` UMD submission with `h20 == 0` and no inline GP entries).
+- Guarded the raw DMA buffer fallback and non-empty reject with `kind != 1` so empty `NVDA` submissions (`D3dNo20`/`SubOth`) never slam non-pushbuffer WDDM DMA memory into the GB202 host engine, and bumped INF to `20.0.16.2478`.
+- Next: verify `hostcheck 727a`, `suite711 goal727`, `wirecheck613 727`, `validate goal727` (6/6), push to `main`, `gate727`, and test `20.0.16.2478` live on `win10`.
+
+---
+
 ## 2026-12-20 18:36 UTC · 726 · Allocate PAGING_NODE channel with kernel privilege flags for MEM_OP_C/D TLB invalidation (build 20.0.16.2477)
 
 - Live VFIO cold boot of `20.0.16.2476` (`69daed3`) still timed out on Node 5 (`PAGING_NODE`, `WATCHDOG-20261220-1328.dmp`, `122026-4562-01.dmp`). Restored `win10` cleanly to stock `621.01` via `win10-diag`.

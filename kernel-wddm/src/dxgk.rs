@@ -5927,6 +5927,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         }
     }
     if !paging_dma
+        && kind != 1
         && gp_count == 0
         && d3d_gp_count == 0
         && !d3d_has_extra
@@ -5958,7 +5959,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         contextless: arg.flags & 0x40 != 0,
     };
     let has_work = paging_dma || d3d_gp_count > 0 || d3d_has_extra || gp_count > 0;
-    if !has_work && arg.dma_buffer_size != 0 {
+    if !has_work && kind != 1 && arg.dma_buffer_size != 0 {
         // A nonempty unrepresentable input is not an ordering marker.
         return NtStatus::INVALID_PARAMETER.raw();
     }
