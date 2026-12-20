@@ -13,6 +13,7 @@ use nv_win_core::{
         copy::primary::{Binding, Device, Failure, Producer, Request, Write},
         geometry::{Geometry, Ordinary, HEADER, ROWS},
         push::Writer,
+        query::Paging,
         ring::{Controller, Event, Get},
         semaphore::Layout,
         TRACKING_LIMIT,
@@ -53,6 +54,7 @@ fn paging_geometry(engine: nv_win_core::scheduler::copy::Engine, slots: u32) -> 
 pub struct Registration {
     pub binding: Binding,
     pub layout: Layout,
+    pub paging: Paging,
     pub cpu: NonNull<u8>,
     pub bytes: usize,
     pub padding: PaddingAlias,
@@ -186,7 +188,7 @@ impl HwChannel {
         if self.primary_bound() || !self.primary_owner() {
             return Err(Failure::Ownership);
         }
-        if reg.padding.client != self.rm_client {
+        if reg.padding.client != self.rm_client || c.node != reg.paging.ordinal {
             return Err(Failure::Ownership);
         }
         if b.engine.role != 0x1d
@@ -232,6 +234,7 @@ impl HwChannel {
             &c,
             b.engine.bits,
             &reg.layout,
+            reg.paging,
             reg.cpu,
             reg.bytes,
             reg.padding,
@@ -488,10 +491,14 @@ fn check_surface(
     c: &nv_win_core::scheduler::copy::Channel,
     caps: u64,
     layout: &Layout,
+    paging: Paging,
     cpu: NonNull<u8>,
     bytes: usize,
     padding: PaddingAlias,
 ) -> Result<nv_win_core::scheduler::semaphore::Offsets, Failure> {
+    if c.node != paging.ordinal {
+        return Err(Failure::Ownership);
+    }
     let cpu_start = cpu.as_ptr().addr();
     let pad_start = padding.cpu.as_ptr().addr();
     let cpu_end = cpu_start.checked_add(bytes).ok_or(Failure::Mapping)?;
@@ -595,6 +602,7 @@ pub struct PaddingAlias {
 #[derive(Clone)]
 pub struct SchedulerTable {
     layout: Layout,
+    paging: Paging,
     cpu: NonNull<u8>,
     bytes: usize,
 }
@@ -610,10 +618,14 @@ impl SchedulerTable {
     #[inline(never)]
     pub unsafe fn initialize_cold(
         layout: Layout,
+        paging: Paging,
         cpu: NonNull<u8>,
         bytes: usize,
     ) -> Result<Self, Failure> {
-        if cpu.as_ptr().addr() & 3 != 0 || bytes > isize::MAX as usize {
+        if cpu.as_ptr().addr() & 3 != 0
+            || bytes > isize::MAX as usize
+            || layout.offsets(paging.ordinal, 0, 0, bytes as u64).is_none()
+        {
             return Err(Failure::Mapping);
         }
         layout
@@ -627,7 +639,12 @@ impl SchedulerTable {
                 };
             })
             .ok_or(Failure::Mapping)?;
-        Ok(Self { layout, cpu, bytes })
+        Ok(Self {
+            layout,
+            paging,
+            cpu,
+            bytes,
+        })
     }
 }
 
@@ -675,6 +692,7 @@ impl super::HwExecManager {
         let va = self.vaspaces.get_mut(index).ok_or(Failure::Ownership)?;
         if !va.attached()
             || !va.owned_by(client, device)
+            || view.channel.node != view.scheduler.paging.ordinal
             || (
                 view.padding.client,
                 view.padding.device,
@@ -710,6 +728,7 @@ impl super::HwExecManager {
             &channel,
             engine.bits,
             &table.layout,
+            table.paging,
             table.cpu,
             table.bytes,
             view.padding,
@@ -768,6 +787,7 @@ impl Surface {
         let reg = Registration {
             binding,
             layout: self.scheduler.layout.clone(),
+            paging: self.scheduler.paging,
             cpu: self.scheduler.cpu,
             bytes: self.scheduler.bytes,
             padding: self.padding,

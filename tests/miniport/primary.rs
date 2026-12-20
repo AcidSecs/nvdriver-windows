@@ -11,6 +11,7 @@ use nv_win_core::{
     fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL, USERD_GP_PUT},
     scheduler::{
         copy::{primary::Binding, Channel, Engine},
+        query::Paging,
         semaphore::{Layout, Topology},
     },
     wddm_state::PAGING_NODE as NODE,
@@ -153,9 +154,34 @@ fn with_primary(
             .unwrap();
         assert_eq!(sample(&table, 0x3f0), 0xfeed);
         let mut pad = dma(0x2000);
+        let paging = Paging::select(&[0x1d; 17], 12, engine.bits, 0x3200).unwrap();
+        // Reject both in-range (including compact logical ordinal 5)
+        // and out-of-range physical nodes before cold tracking_init.
+        for wrong in [NODE, 2, 16, 17, u32::MAX] {
+            let mut bad_binding = b;
+            bad_binding.channel.node = wrong;
+            let reg = Registration {
+                binding: bad_binding,
+                layout: layout.clone(),
+                paging,
+                cpu: core::ptr::NonNull::new(table.as_mut_ptr()).unwrap(),
+                bytes: table.size(),
+                padding: test_pad(&mut pad, b.channel.reserved_target).unwrap(),
+                rows: 4,
+                channel_flags: 0x1826,
+            };
+            assert_eq!(
+                unsafe { ch.bind_primary(reg, Start::Cold) },
+                Err(nv_win_core::scheduler::copy::primary::Failure::Ownership),
+                "bind_primary physical node {wrong}"
+            );
+            assert!(!ch.primary_bound());
+            assert_eq!(sample(ch.gpfifo_dma.as_ref().unwrap(), 0x20040), 0);
+        }
         let reg = Registration {
             binding: b,
             layout,
+            paging,
             cpu: core::ptr::NonNull::new(table.as_mut_ptr()).unwrap(),
             bytes: table.size(),
             padding: test_pad(&mut pad, b.channel.reserved_target).unwrap(),
@@ -280,8 +306,14 @@ impl WddmAdapterContext {
         assert_eq!(sample(table, 0x200), 0);
         assert!(trace.packets.is_empty());
         // Synthetic device observations. Gate, early progress, a stale
-        // receipt, and the OS fence must never retire this submission.
-        for (offset, value) in [(0x640, 1), (0x200, u32::MAX), (0x200, 49)] {
+        // receipt on another row, and the OS fence must never retire this.
+        for (offset, value) in [
+            (0x0a0, 1),
+            (0x180, 1),
+            (0x640, 1),
+            (0x200, u32::MAX),
+            (0x200, 49),
+        ] {
             inject(table, offset, value);
             unsafe { service_deferred_submissions(self) };
             assert!(trace.packets.is_empty());
@@ -346,8 +378,10 @@ fn fill_group_and_measured_receipt() {
         );
         assert_eq!(sample(table, 0x180), 0);
         assert!(trace.packets.is_empty());
-        // Early progress, gate, OS fence, stale, and ahead of the record.
+        // Early progress, gate, another row's receipt, OS fence, stale, and ahead.
         for (offset, value) in [
+            (0x0a0, 1),
+            (0x200, 1),
             (0x500, 1),
             (0x3f0, 0xfeed),
             (0x180, 49),
@@ -624,9 +658,17 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
         a.first,
     );
     ch.gp_put = a.first;
+    let roles = [0x1d; 32];
+    let paging = Paging::select(
+        &roles[..a.topology.nodes as usize],
+        a.channel.node,
+        a.engine.bits,
+        0x3200,
+    )?;
     let reg = Registration {
         binding: b,
         layout,
+        paging,
         cpu: core::ptr::NonNull::new(storage.as_mut_ptr()).unwrap(),
         bytes: storage.size(),
         padding,

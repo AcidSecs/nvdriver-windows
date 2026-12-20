@@ -711,16 +711,21 @@ fn cold_scheduler(table: &mut DmaAllocation) -> crate::hw_exec::primary::Schedul
     scheduler_with_caps(table, SERVICE_CAPS)
 }
 
-fn scheduler_with_caps(
+fn scheduler_with_profile(
     table: &mut DmaAllocation,
+    nodes: u32,
+    preferred: u32,
     caps: u64,
 ) -> crate::hw_exec::primary::SchedulerTable {
-    use nv_win_core::scheduler::semaphore::{Layout, Topology};
+    use nv_win_core::scheduler::{
+        query::Paging,
+        semaphore::{Layout, Topology},
+    };
     let mut layout = Layout::default();
     layout
         .initialize(
             Topology {
-                nodes: 21,
+                nodes,
                 engines: 1,
                 members: 1,
             },
@@ -729,9 +734,20 @@ fn scheduler_with_caps(
             None,
         )
         .unwrap();
+    let roles = [0x1d; 32];
+    let paging = Paging::select(&roles[..nodes as usize], preferred, caps, 0x3200).unwrap();
     let cpu = core::ptr::NonNull::new(table.as_mut_ptr()).unwrap();
-    unsafe { crate::hw_exec::primary::SchedulerTable::initialize_cold(layout, cpu, table.size()) }
-        .unwrap()
+    unsafe {
+        crate::hw_exec::primary::SchedulerTable::initialize_cold(layout, paging, cpu, table.size())
+    }
+    .unwrap()
+}
+
+fn scheduler_with_caps(
+    table: &mut DmaAllocation,
+    caps: u64,
+) -> crate::hw_exec::primary::SchedulerTable {
+    scheduler_with_profile(table, 21, 16, caps)
 }
 
 fn paging_view(
@@ -910,6 +926,79 @@ fn paging_surface_rejects_a_different_directory_owner_before_allocation() {
     );
     backing::expect("");
     let scheduler = cold_scheduler(&mut table);
+    // Out-of-range physical selection must fail before any cold stores.
+    {
+        use nv_win_core::scheduler::{
+            query::Paging,
+            semaphore::{Layout, Topology},
+        };
+        let mut untouched =
+            unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+        unsafe { untouched.as_mut_ptr().write_bytes(0x5a, untouched.size()) };
+        let mut layout = Layout::default();
+        layout
+            .initialize(
+                Topology {
+                    nodes: 17,
+                    engines: 1,
+                    members: 1,
+                },
+                16384,
+                SERVICE_CAPS,
+                None,
+            )
+            .unwrap();
+        let paging21 = Paging::select(&[0x1d; 21], 17, SERVICE_CAPS, 0x3200).unwrap();
+        let cpu = core::ptr::NonNull::new(untouched.as_mut_ptr()).unwrap();
+        assert!(matches!(
+            unsafe {
+                crate::hw_exec::primary::SchedulerTable::initialize_cold(
+                    layout,
+                    paging21,
+                    cpu,
+                    untouched.size(),
+                )
+            },
+            Err(Failure::Mapping)
+        ));
+        assert!(unsafe { untouched.as_bytes() }.iter().all(|&b| b == 0x5a));
+    }
+    // 21 physical nodes, preferred 16. A row inside this allocation can
+    // belong to another engine, including the compact logical ordinal.
+    for node in [
+        nv_win_core::wddm_state::PAGING_NODE,
+        2,
+        12,
+        15,
+        17,
+        21,
+        u32::MAX,
+    ] {
+        let mut view = paging_view(s, &mut owner, scheduler.clone());
+        view.channel.node = node;
+        assert_eq!(
+            unsafe { hw.install_paging_surface(0, 123, 234, view, kind) },
+            Err(Failure::Ownership),
+            "physical node {node}"
+        );
+        assert!(hw.queue_mapping(0).is_none());
+        backing::expect("");
+    }
+    // 17 physical nodes, preferred 12: reject compact logical 5 and 21-node 16.
+    let mut table17 =
+        unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let scheduler17 = scheduler_with_profile(&mut table17, 17, 12, SERVICE_CAPS);
+    for node in [nv_win_core::wddm_state::PAGING_NODE, 2, 11, 16, 17] {
+        let mut view = paging_view(s, &mut owner, scheduler17.clone());
+        view.channel.node = node;
+        assert_eq!(
+            unsafe { hw.install_paging_surface(0, 123, 234, view, kind) },
+            Err(Failure::Ownership),
+            "17-node physical node {node}"
+        );
+        assert!(hw.queue_mapping(0).is_none());
+        backing::expect("");
+    }
     // The repeated descriptor starts at offset zero of a separate
     // 8 KiB object. A shifted target still passes alignment checks.
     let mut shifted = paging_view(s, &mut owner, scheduler.clone());

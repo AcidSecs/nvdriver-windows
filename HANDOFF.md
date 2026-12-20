@@ -4,6 +4,52 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 16:33 UTC · 711 · physical paging selector binding validated
+
+- Synced guest and lab mirrors cleanly to `46a78ebb648ae3fb3a16d81f1ff4f6db402a8acf` (`fresh711` 6/6).
+- Bound the dedicated paging service (`SchedulerTable`, `Registration`, `install_paging_surface`, `bind_primary_in`, `check_surface`) to the independent `Paging` selector before allocation, cold stores, tracking seed or publication.
+- Verified `check711.py` (1,797 pairs: 83 preferred, 1,714 fallback), `hostcheck 711a`, `suite711 711a`, `wirecheck613 711` (17 tests) and Windows `trial711` 6/6 (430 core, 274 miniport, max frame 1,000 B, 0 SIMD).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal711`, push to `main`, run `gate711`, then investigate the production pinned scheduler/padding alias provider and RM child ownership for `SetRoot` -> `ensure_channel_live`.
+
+---
+
+## 2026-12-20 16:02:37 UTC · 711 transfer checkpoint, one failing host regression
+
+### Checkout, running driver and pending edits
+
+The next task is **711, binding the dedicated paging service to the correct physical scheduler row**. The regression fails on the last validated code. No 711 implementation exists yet. Read the 711 entries at the end of §8 of `parity.md` and the host handoff before editing.
+
+- Guest `win10`, checkout `C:/Users/Eric/nvdriver-windows`, branch `main`. HEAD and last validated local build are `5ac478f90ed254c94da3769b18053c144cc8a746`. This commit was pushed. Windows trial710, goal710 and gate710 passed all six gates, 430 core unit tests, 274 miniport tests and maximum checked frame 1,000 bytes. The wire probe passed 17 separate tests. Host strict checks and release suite 710b passed.
+- **Upstream moved after validation.** At the 16:01 UTC fetch, `origin/main` was `46a78ebb648ae3fb3a16d81f1ff4f6db402a8acf`, three commits ahead, zero local commits ahead. New commits are 33836d3 (hardware IDs and INF), 7afca85 (local GSP image tests) and 46a78eb (USB4 report). No merge or revalidation of these commits yet. Recheck before synchronizing. Preserve all working changes.
+- Guest tracked edits are `HANDOFF.md` and `parity.md`, including 710a,b evidence and 711 findings. Guest `goal-prompt.md` is intentionally untracked. Both prompt copies match SHA256 `54df8e5c2132721e772a807331f3db072c7f88bb3ce5efed20ed64a039802d1d`. The only source edit is the **host-only failing regression** in `mission/live/tests/miniport/gsp.rs`. The guest test file remains at the validated version. Backups and patch are under `/home/eric/nvdriver-lab/mission/resume711`. No agent or validation job is outstanding.
+- Rechecked the running stock 621.01 driver, 32.0.16.2101, boot `20261218-131628`, SHA256 `3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4`. MTT 1920×1080, audio disabled, no new alerts. No new custom-driver installation or guest reboot. 710a,b matched nine memory rejection requests and four heap conflicts on stock. These probes cover admission.
+
+### What to resume
+
+1. The dedicated registered branch at `kernel-wddm/src/hw_exec/primary.rs` accepts the preferred Boolean separately from the physical channel node. In the 21-node table, selector 16, changing the supplied physical node to compact WDDM ordinal 5 wrongly succeeded. This would use completion byte offset A0h instead of 200h. Keep the current logical paging lane 5/9 separate from the physical slot 12/17 on the observed default boot and 16/21 on the software boot. Historical 2472 had logical paging 2/5. Do not hardcode any one of these ordinals as a generic fix.
+2. The 711 stock PE exercise varies only the preferred selector and test channel in deliberately uniform role-1D tables. Of 1,797 pairs, 83 equal pairs used subchannel 4, all 1,714 unequal pairs took the controlled fallback to 3. E4BA64 compares H.50 against T.3058 with capability 25, and roles B through 10 have a distinct fallback. REA 1024 shows that the completion reader uses the context node and resolved virtual engine. There is no proof that every 1D channel is the preferred one or that member always equals engine.
+3. Proposed next change, subject to verification, is to carry the independent physical selection with the pinned scheduler table. Check the channel against that selection at dedicated installation and binding before allocation, cold stores or any publish. Keep receipt and packet offsets tied to that same validated row. Verify both physical profiles, invalid and in-range mismatches, no allocation on rejection, no gate reseed on reuse, and stale receipts on another row. Keep ordinary and redirected roles separate. The PE proved subchannel selection. Returning an ownership error from this dedicated provider is a local guard.
+4. The production path still needs a pinned provider for scheduler and padding aliases, actual RM child ownership and channel identity. The only `install_paging_surface` callers are tests. SetRoot binds the VA and calls `ensure_channel_live` with the source initially absent. Do not substitute private DMA or manufacture an enable to reach registered submission. Check acquisition, publication, interrupt, failed enable, release and recovery end to end.
+
+### Incident and remaining scope
+
+Build 2472 on 8ef0907 had node 0 fences (sent, completed, processed) = (1,0,0), followed by node 2 (49,48,48). The second timeout followed a successfully accepted paging submission at GPUVA 400000h, 84 bytes, non-null context and private pointer, private size zero, flags 1. Its original bytes and proof of GPU execution are absent. The 84-byte fill in the fixture is synthetic. Investigate the shared FIFO and both incidents offline before considering a custom load. PUT, doorbell, reset, preemption acknowledgment and a returned success do not prove GPU completion. A separate 94 synthetic late-sentinel divergences remain open. The full sweep of 403 ranges, WDDM, HAGS, GSP, interrupts, power, D3D11/12, live gameplay and controlled four-game comparisons, optimization and README are unfinished.
+
+---
+
+## 2026-12-20 09:01:59 UTC · 710b stock occupied child rejection and independent GB202 responder
+
+Verified main 5ac478f90ed254c94da3769b18053c144cc8a746. Windows gate710 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size handle conflict checks in live-wire-probe b13d2ce15b80476ae8e7c8860274fedf82a10bf43170ff1e793fec2246934cd9. Temporary private client hierarchy with automatic FREE. Request op 2 with an already occupied child as the requested handle. Four parent cases restricted to the test hierarchy and zero. Require nonzero stock status and verify automatic client release. Compare replies against the CPU shadow, retaining only the mismatched offsets and statuses. No request for a free handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
+## 2026-12-20 09:01:47 UTC · 710a stock mapping and memory rejection and independent GB202 responder
+
+Verified main 5ac478f90ed254c94da3769b18053c144cc8a746. Windows gate710 all six passed. 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, boot 20261218-131628 with default HAGS, MTT 1080p and audio disabled. Fixed-size memory admission checks in live-wire-probe b13d2ce15b80476ae8e7c8860274fedf82a10bf43170ff1e793fec2246934cd9. New private client, Device and Subdevice with automatic FREE. 0A and 22 use occupied Subdevice handle, 3E with no initial map. CPU and GPU map and unmap use only absent children in this new hierarchy with zero addresses. 0B and 1D request only the occupied child. 1D uses a missing memory object and 1E names two missing handles. Require failures and compare stock and shadow payloads, retain statuses and offset differences only. No allocation request for an unused handle, no new driver, settings or games. 20 s probe deadline. Stop on setup or health errors.
+
+---
+
 ## 2026-12-20 08:55:44 UTC · 709b passive stock channel membership and tracking survey
 
 Verified main d1d9c032e32a3d6e790839f3b27fc5a6ddf7178f, gate709 6/6, 273 offline miniport callbacks. Guest boot 20261218-131628, 621.01 stock GB202, MTT 1080p, audio disabled. Reuse the read-only controller and mapping checks. For up to 16 stable, qualified CE prefixes on the validated channel, compare the two PB and two GP record positions to mapped work under matching sequence, ordinal and member. Check the tracking row, published cursor, observed USERD and independent namespace conditions. Check the common limit, in-flight setting, tracking size, selector, and the 17 member-zero capacity fields against the active allocation predicates. 707a precondition excluded. For the ordinary X.2C8 target linked to its owner, with C60 checked independently, and the selected matrix channel compare four adapter table identities, the two selectors, flags, engine, virtual +10 and presence of a class handle. Compare the list result, reserved index, class output, registered USERD slot and inline work word through equality and mask checks only. Compare H.52, client counts, ownership of class records at H.308 and H.2F8, CPU views and GP and PB owner identities for both channels. Correct the USERD field to H.248 and include the series in the summary. Check 64 consecutive pairs of the verified tracking row in stable idle state, preserving aggregate counts. Recheck both entries and reservation bits. Retain ordinal counts, flags and predicates only. No workload launch, driver installation, device writes, or settings changes. Timeout 72 seconds and check guest health on return.
