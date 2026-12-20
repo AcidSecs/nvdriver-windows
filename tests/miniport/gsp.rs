@@ -1644,8 +1644,18 @@ fn run_copy_attempt(
             (176128, true, 43)
         );
         assert!(ch.fence_pb_dma.is_none() && ch.sem_dma.is_none());
+        // E30480 initializes the cold queue before the group request.
+        // A denied enable retains this view without admitting submissions.
+        let bytes = unsafe { core::slice::from_raw_parts(gp.as_ptr(), gp.size()) };
+        if asked {
+            assert_eq!(&bytes[0x20040..0x20044], &u32::MAX.to_le_bytes());
+        }
+        assert_eq!(ch.primary_bound(), asked);
+        if !enabled {
+            assert_eq!(ch.primary_receipt(), None);
+            assert_eq!(&bytes[..8], &[0; 8]);
+        }
         if enabled {
-            let bytes = unsafe { core::slice::from_raw_parts(gp.as_ptr(), gp.size()) };
             let put = unsafe {
                 ch.userd_dma
                     .as_ref()
@@ -1660,7 +1670,6 @@ fn run_copy_attempt(
                 u64::from_le_bytes(bytes[..8].try_into().unwrap()),
                 (16u64 << 40) | (ch.fence_pb_va + 128)
             );
-            assert_eq!(&bytes[0x20040..0x20044], &u32::MAX.to_le_bytes());
             for (i, w) in [0x20018000u32, 0xcab5, 0x2001a000, 1].iter().enumerate() {
                 let at = 0x20080 + i * 4;
                 assert_eq!(&bytes[at..at + 4], &w.to_le_bytes());
@@ -2025,6 +2034,15 @@ fn grouped_copy_obtains_a_submit_token_before_its_single_schedule() {
         copy_enable_attempt(0x56, 0, service, 0, false);
         copy_enable_attempt(0, 0, service, 0, false);
         copy_enable_attempt(0, 0x400d_0007, service, 0, false);
+    }
+}
+
+#[test]
+fn rejected_group_retires_cold_registered_queue_without_publication() {
+    for mdl in [false, true] {
+        let before = crate::host::pool_balance();
+        copy_attempt(0, 0x400d0007, true, 0, false, Some(ReleaseCase::Clean), mdl);
+        assert_eq!(crate::host::pool_balance(), before);
     }
 }
 

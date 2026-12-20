@@ -1986,24 +1986,24 @@ impl HwExecManager {
         // reachable for teardown while RM could still hold references.
         let complete = route != nv_win_core::rmapi::ChannelEngine::Graphics
             || u32::from(num_siblings) == members.count_ones();
-        let enabled = primary_token.is_some()
-            && complete
-            && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         let ch = &mut self.channels[ch_idx];
-        ch.ready = enabled && service.is_none();
-        let work_submit_token = primary_token.unwrap_or(0);
-        ch.work_submit_token = work_submit_token;
+        ch.ready = false;
+        ch.work_submit_token = primary_token.unwrap_or(0);
         ch.num_siblings = num_siblings;
 
+        // 14197F960 calls E30480 before 1982310. Resolve the registered
+        // views and seed tracking before the group can start. The cold
+        // producer stays owned but unavailable if direct enable fails.
+        let provisioned = primary_token.is_some() && complete;
+        if provisioned && service.is_some() {
+            let va = &self.vaspaces[va_idx];
+            let view = va.paging.get(client, va_h)?;
+            unsafe { view.attach(ch, va.paging_backing.get()?).ok()? };
+        }
+        let enabled = provisioned && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         if service.is_some() {
-            ch.ready = false;
-            let view = self.vaspaces[va_idx].paging.get(client, va_h)?;
             if !enabled {
                 return None;
-            }
-            unsafe {
-                view.attach(ch, self.vaspaces[va_idx].paging_backing.get()?)
-                    .ok()?;
             }
             flush_tlb_gb202(bar0);
             ch.start_service(bar0, engine_type, objects).ok()?;
@@ -2011,6 +2011,7 @@ impl HwExecManager {
             gsp.drain_events_to_klog(bar0);
             return Some(ch_idx);
         }
+        ch.ready = enabled;
         if ch.ready {
             // Pre-bind standard NVIDIA WDDM subchannels via SET_OBJECT (method 0x0000) in the
             // reserved init slot of fence_pb_dma (+0xF80, 128 B), then run the 0x55aa WFI self-test.
