@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 17:34 UTC · 719 · UMDRIVERPRIVATE A01/A02 clock and performance-row serializer validated
+
+- Completed REA 1030 (`clocks1030.out`) for A01 (`+a8/+ac/+b0`) and A02 (`+b4..+d7`) in `14194e550` and `141956654..6c5`.
+- Added `DomainClockInput` and `ClockTelemetry` in `src/nvidia/src/rmapi/mod.rs` with unit tests.
+- Verified `hostcheck 719a` (434 core unit), `suite711 719a`, and `wirecheck613 719` (17 tests).
+- Running guest remains stock 621.01 (`32.0.16.2101`, boot `20261218-131628`, MTT 1080p, audio disabled, no new alerts). No custom driver load.
+- Next: validate `goal719`, push to `main`, run `gate719`, then wire live GSP-RM clock/perf queries (`20809009`/`20809064`/`20809004`/`2080a028`/`2080a026`) or continue parity sweep (milestone 720).
+
+---
+
 ## 2026-12-20 17:28 UTC · 718 · UMDRIVERPRIVATE A18 conditional flags and A30 late clear validated
 
 - Completed REA 1029 (`flags1029.out`) for A18 (`+7c53`/`+7c57`/`+7c5b`) and A30 late clear (`141952252..28d`).

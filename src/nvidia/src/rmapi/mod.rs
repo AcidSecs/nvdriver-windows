@@ -2615,6 +2615,70 @@ impl ConditionalFlags {
     }
 }
 
+/// 621.01 UMDRIVERPRIVATE A01 (`+a8/+ac/+b0`) and A02 (`+b4..+d7`) clock and
+/// performance-row serializer (`14194e550`, `141956654..1419566c5`).
+/// Index 0 = public selector 1, index 1 = public selector 4, index 2 = public selector 8.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DomainClockInput {
+    pub enabled: bool,
+    /// Scaling factor from `0x2080_9064` (`+0xc`); applied as `floor(raw * factor / 100)`.
+    pub factor: u32,
+    /// Current clock (kHz) from snapshot (already scaled) or RM (`20801037`/`20809004`).
+    pub current_raw: u32,
+    pub current_from_snapshot: bool,
+    /// Raw performance rows 1 and 2 from `0x2080_a028`.
+    pub row1_raw: u32,
+    pub row2_raw: u32,
+    /// Optional raw row 3 from `0x2080_a026`; `None` falls back to `row1_raw` (`14194f789`).
+    pub row3_raw: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClockTelemetry {
+    pub domains: [DomainClockInput; 3],
+    /// Optional selector-4 cap from `0x2080_a06e` (`u32::MAX` = uncapped).
+    pub selector4_cap: u32,
+}
+
+impl ClockTelemetry {
+    const fn scale(raw: u32, factor: u32) -> u32 {
+        ((raw as u64).wrapping_mul(factor as u64) / 100) as u32
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < 0x00d8 {
+            return;
+        }
+        for (idx, d) in self.domains.iter().enumerate() {
+            let off = idx * 4;
+            if !d.enabled {
+                for base in [0x00a8, 0x00b4, 0x00c0, 0x00cc] {
+                    out[base + off..base + off + 4].copy_from_slice(&0u32.to_le_bytes());
+                }
+                continue;
+            }
+            let current = if d.current_from_snapshot {
+                d.current_raw
+            } else {
+                Self::scale(d.current_raw, d.factor)
+            };
+            let cap = if idx == 1 {
+                self.selector4_cap
+            } else {
+                u32::MAX
+            };
+            let r1 = Self::scale(d.row1_raw.min(cap), d.factor);
+            let r2 = Self::scale(d.row2_raw.min(cap), d.factor);
+            let r3 = Self::scale(d.row3_raw.unwrap_or(d.row1_raw).min(cap), d.factor);
+            // 141956657..1419566c5 writes +a8 -> +b4 -> +c0 -> +cc per selector.
+            out[0x00a8 + off..0x00ac + off].copy_from_slice(&current.to_le_bytes());
+            out[0x00b4 + off..0x00b8 + off].copy_from_slice(&r1.to_le_bytes());
+            out[0x00c0 + off..0x00c4 + off].copy_from_slice(&r2.to_le_bytes());
+            out[0x00cc + off..0x00d0 + off].copy_from_slice(&r3.to_le_bytes());
+        }
+    }
+}
+
 // 621.01 0x1419b3620, 0x1419b69b8. Apply the floor before page
 // alignment. A missing physical memory sample cannot establish a budget.
 fn system_aperture_budget(system_bytes: u64) -> Option<u64> {
@@ -4413,6 +4477,62 @@ mod tests {
         assert_eq!(out[0xccc8..0xcccc], 0u32.to_le_bytes());
         assert_eq!(out[0xcccc..0xccd0], 1u32.to_le_bytes());
         assert_eq!(out[0x7c57..0x7c5b], 3u32.to_le_bytes());
+    }
+
+    #[test]
+    fn clock_telemetry_a01_a02_scales_caps_and_falls_back_row3() {
+        let mut out = vec![0xffu8; 0x00d8];
+        ClockTelemetry {
+            domains: [
+                // Selector 1: snapshot bypasses scaling; row3 falls back to row1.
+                DomainClockInput {
+                    enabled: true,
+                    factor: 150,
+                    current_raw: 195_000,
+                    current_from_snapshot: true,
+                    row1_raw: 2_000_000,
+                    row2_raw: 2_400_001,
+                    row3_raw: None,
+                },
+                // Selector 4: RM path scales; selector4_cap clamps all 3 rows before scaling.
+                DomainClockInput {
+                    enabled: true,
+                    factor: 200,
+                    current_raw: 202_500,
+                    current_from_snapshot: false,
+                    row1_raw: 7_500_000,
+                    row2_raw: 6_000_000,
+                    row3_raw: Some(8_000_000),
+                },
+                // Selector 8: disabled -> all four outputs zeroed.
+                DomainClockInput {
+                    enabled: false,
+                    factor: 100,
+                    current_raw: 600_000,
+                    current_from_snapshot: false,
+                    row1_raw: 1_950_000,
+                    row2_raw: 1_950_000,
+                    row3_raw: Some(1_950_000),
+                },
+            ],
+            selector4_cap: 7_000_000,
+        }
+        .write(&mut out);
+
+        // Selector 1 (+a8, +b4, +c0, +cc)
+        assert_eq!(out[0x00a8..0x00ac], 195_000u32.to_le_bytes());
+        assert_eq!(out[0x00b4..0x00b8], 3_000_000u32.to_le_bytes());
+        assert_eq!(out[0x00c0..0x00c4], 3_600_001u32.to_le_bytes());
+        assert_eq!(out[0x00cc..0x00d0], 3_000_000u32.to_le_bytes());
+        // Selector 4 (+ac, +b8, +c4, +d0)
+        assert_eq!(out[0x00ac..0x00b0], 405_000u32.to_le_bytes());
+        assert_eq!(out[0x00b8..0x00bc], 14_000_000u32.to_le_bytes());
+        assert_eq!(out[0x00c4..0x00c8], 12_000_000u32.to_le_bytes());
+        assert_eq!(out[0x00d0..0x00d4], 14_000_000u32.to_le_bytes());
+        // Selector 8 (+b0, +bc, +c8, +d4)
+        for off in [0x00b0, 0x00bc, 0x00c8, 0x00d4] {
+            assert_eq!(out[off..off + 4], 0u32.to_le_bytes());
+        }
     }
 
     #[test]
