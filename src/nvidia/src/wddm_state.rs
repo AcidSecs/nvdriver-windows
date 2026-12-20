@@ -40,6 +40,20 @@ pub fn user_channel_flags(scheduling: u32) -> (u32, u32) {
     )
 }
 
+/// Kernel paging channel flags (`flags+0x14` bit 5 = `PRIVILEGED_CHANNEL`,
+/// `internalFlags+0xfc` bits 1:0 = `2` KERNEL per REA 1033 `1402b63cd..e1`
+/// and `open-gpu-kernel-modules`) required for `MEM_OP_C/D` TLB invalidation.
+pub fn kernel_channel_flags(scheduling: u32) -> (u32, u32) {
+    const PRIVILEGED: u32 = 1 << 5;
+    const NO_ERROR_NOTIFIER: u32 = 1 << 2;
+    const NO_ECC_NOTIFIER: u32 = 1 << 4;
+    const PRIVILEGE_KERNEL: u32 = 2;
+    (
+        scheduling | PRIVILEGED,
+        NO_ERROR_NOTIFIER | NO_ECC_NOTIFIER | PRIVILEGE_KERNEL,
+    )
+}
+
 /// Two disjoint sets of physical copy IDs in the low availability word.
 pub(crate) const COPY_ENGINES: u64 = 0x3ff0_0000_0007_fe00;
 
@@ -2484,6 +2498,10 @@ mod tests {
                 assert_eq!(inner & 3, 0);
                 assert_eq!(inner, 0x14);
             }
+            let (k_outer, k_inner) = kernel_channel_flags(flags);
+            assert_eq!(k_outer, flags | (1 << 5));
+            assert_eq!(k_inner & 3, 2);
+            assert_eq!(k_inner, 0x16);
         }
     }
     #[test]

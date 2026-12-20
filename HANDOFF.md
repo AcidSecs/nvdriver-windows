@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 18:36 UTC · 726 · Allocate PAGING_NODE channel with kernel privilege flags for MEM_OP_C/D TLB invalidation (build 20.0.16.2477)
+
+- Live VFIO cold boot of `20.0.16.2476` (`69daed3`) still timed out on Node 5 (`PAGING_NODE`, `WATCHDOG-20261220-1328.dmp`, `122026-4562-01.dmp`). Restored `win10` cleanly to stock `621.01` via `win10-diag`.
+- Root cause: `ensure_channel_live` (`hw_exec.rs:1869`) allocated the `PAGING_NODE` channel with `user_channel_flags(0)` (unprivileged user channel: `PRIVILEGED` bit 5 cleared, `internalFlags[1:0] = 0`), while `DXGK_OPERATION_FLUSH_TLB` (`page_table::flush`) emits `0x2004_800a` (`MEM_OP_A/B/C/D` MMU TLB invalidate), which requires a kernel-privileged channel on Blackwell `GB202`.
+- Completed REA 1033 (`privch1033.out`, `1402b63cd..e1`), added `kernel_channel_flags(0)` (`flags | 0x20`, `internalFlags = 0x16`) in `src/nvidia/src/wddm_state.rs`, wired it for `node_ordinal == PAGING_NODE` in `kernel-wddm/src/hw_exec.rs`, and bumped INF to `20.0.16.2477`.
+- Next: verify `hostcheck 726a`, `suite711 goal726`, `wirecheck613 726`, `validate goal726` (6/6), push to `main`, `gate726`, and test `20.0.16.2477` live on `win10`.
+
+---
+
 ## 2026-12-20 18:27 UTC · 725 · Gate unregistered LocalChildren primary_bound off live SetRootPageTable (build 20.0.16.2476)
 
 - Live VFIO test of `20.0.16.2475` (`948b33b`) still hit `VIDEO_ENGINE_TIMEOUT_DETECTED (0x141)` on Node 5 (`PAGING_NODE`).

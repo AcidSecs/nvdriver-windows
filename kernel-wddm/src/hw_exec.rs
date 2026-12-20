@@ -35,8 +35,9 @@ use nv_win_core::mmu::{encode_dual_pde0_v3, encode_pde_v3, Aperture, K4, V3_PDE_
 use nv_win_core::scheduler::publication::{Cache, Source};
 use nv_win_core::wddm_state::{
     descriptor_route, gp_completion_offset, gp_fits, gp_progress, gp_slot_retired, gp_sync_offset,
-    gr_page_entry, split_gp_prefix, user_channel_flags, GpRoute, GpSync, GrBufferSpec, GrObjects,
-    GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT,
+    gr_page_entry, kernel_channel_flags, split_gp_prefix, user_channel_flags, GpRoute, GpSync,
+    GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES, GP_PRODUCER,
+    GR_GLOBAL_COUNT,
 };
 use private::Span;
 
@@ -1866,7 +1867,11 @@ impl HwExecManager {
         write_mem_desc(&mut self.rpc_buf, 0xb0, userd_dma.phys_addr(), 0x200);
         write_mem_desc(&mut self.rpc_buf, 0xc8, instance_dma.phys_addr(), 0x200);
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
-        let (flags, internal) = user_channel_flags(0);
+        let (flags, internal) = if node_ordinal == nv_win_core::wddm_state::PAGING_NODE {
+            kernel_channel_flags(0)
+        } else {
+            user_channel_flags(0)
+        };
         self.rpc_buf[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
         self.rpc_buf[0xfc..0x100].copy_from_slice(&internal.to_le_bytes());
 
