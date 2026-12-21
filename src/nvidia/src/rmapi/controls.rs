@@ -149,6 +149,25 @@ struct ChipSpecs {
 fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
+        // GB203 bring-up: RTX PRO 4000 Blackwell (10de:2c34). Chip id 0x1b3 is
+        // shared with other GB203 boards; this entry describes the PRO 4000:
+        // usable framebuffer 0x5_f930_0000 bytes (24467 MiB, read from the live
+        // card), 192-bit memory bus, 8960 CUDA cores = 70 SMs (public spec sheet).
+        ArchFamily::Blackwell2 if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => {
+            ChipSpecs {
+                name: b"NVIDIA RTX PRO 4000 Blackwell\0",
+                short_name: b"GB203-A\0",
+                pci_device_id: 0x2c34,
+                vram_mb: 24_467,
+                bus_width_bits: 192,
+                sm_count: 70,
+                max_threads_per_sm: 1536,
+                cc_major: 12,
+                pcie_gen: 5,
+                pcie_lanes: 16,
+                uses_gsp: true,
+            }
+        }
         ArchFamily::Blackwell2 => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
@@ -529,13 +548,18 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
-    let bar0_mb: u32 = if specs.pci_device_id == 0x2b85 {
+    let bar0_mb: u32 = if matches!(specs.pci_device_id, 0x2b85 | 0x2c34) {
         64
     } else {
         16
     };
     let bar0_bytes = u64::from(bar0_mb) << 20;
-    let bar1_mb = specs.vram_mb;
+    // The PRO 4000 Blackwell keeps a 32 GiB BAR1 in front of 24 GB of memory.
+    let bar1_mb = if specs.pci_device_id == 0x2c34 {
+        32 * 1024
+    } else {
+        specs.vram_mb
+    };
     let bar1_bytes = u64::from(bar1_mb) << 20;
     let bar2_mb: u32 = 32;
     let bar2_bytes = u64::from(bar2_mb) << 20;

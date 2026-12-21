@@ -722,6 +722,9 @@ impl RmServer {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
+            _ if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => {
+                b"NVIDIA RTX PRO 4000 Blackwell\0"
+            }
             _ => b"NVIDIA GeForce RTX 5090\0",
         };
         let n = name.len().min(64);
@@ -1976,6 +1979,8 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
+            // GB203 RTX PRO 4000 Blackwell: usable framebuffer read from the live card.
+            _ if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => 0x5_f930_0000,
             _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
         };
         let sysmem_budget = if single_gb202 && capabilities::gb202(identity) {
@@ -2058,6 +2063,9 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
+            _ if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => {
+                b"NVIDIA RTX PRO 4000 Blackwell"
+            }
             _ => b"NVIDIA GeForce RTX 5090",
         };
         for (i, &b) in name.iter().take(63).enumerate() {
