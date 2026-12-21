@@ -2568,11 +2568,6 @@ impl HwExecManager {
                             ptr::read_volatile(u.as_ptr().add(USERD_GP_GET as usize).cast::<u32>())
                         };
                         diag_chram_point(bar0, ch.work_submit_token, 3, rd(userd));
-                        let dl = now_us().saturating_add(3_000);
-                        while now_us() < dl {
-                            core::hint::spin_loop();
-                        }
-                        diag_chram_point(bar0, ch.work_submit_token, 4, rd(userd));
                     }
                 }
             }
