@@ -129,6 +129,206 @@ const BAR0_L2_SYSMEM_INVALIDATE_COMPLETED: u32 = 0x00b8_0f14;
 /// MMU TLB invalidation.
 static PT_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+// ---- Bring-up diagnostic: FIFO device info (runlist / channel RAM register bases) ----
+// Source of the layout: NVIDIA open-gpu-kernel-modules ctrl2080fifo.h
+// (NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE) and engine_info.h (ENGINE_INFO_TYPE order).
+const DIAG_FIFO_SLOTS: usize = 32;
+static DIAG_FIFO_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static DIAG_FIFO_BUF_BUSY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static mut DIAG_FIFO_BUF: [u8; 12 + 32 * 108] = [0; 12 + 32 * 108];
+const DIAG_ZERO: AtomicU32 = AtomicU32::new(0);
+const DIAG_NONE: AtomicU32 = AtomicU32::new(u32::MAX);
+static DIAG_RL_ID: [AtomicU32; DIAG_FIFO_SLOTS] = [DIAG_NONE; DIAG_FIFO_SLOTS];
+static DIAG_RL_BASE: [AtomicU32; DIAG_FIFO_SLOTS] = [DIAG_ZERO; DIAG_FIFO_SLOTS];
+static DIAG_CHRAM_A: [AtomicU32; DIAG_FIFO_SLOTS] = [DIAG_ZERO; DIAG_FIFO_SLOTS];
+static DIAG_CHRAM_B: [AtomicU32; DIAG_FIFO_SLOTS] = [DIAG_ZERO; DIAG_FIFO_SLOTS];
+
+/// Ask GSP-RM once for the FIFO device info table, log it, and remember the
+/// register bases per runlist so the stall logger can read channel state.
+#[inline(never)]
+pub fn diag_fifo_table(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
+    if DIAG_FIFO_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if DIAG_FIFO_BUF_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let client = gsp.static_info.internal_client;
+    let subdevice = gsp.internal_subdevice;
+    // The number of engineData words differs between RM branches. Try each.
+    for words in [18usize, 17, 16] {
+        let entry = (words + 5) * 4 + 16;
+        let total = 12 + 32 * entry;
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(DIAG_FIFO_BUF).cast::<u8>(), total)
+        };
+        buf.fill(0);
+        let result = gsp.forward_rm_control_obj_live(bar0, client, subdevice, 0x2080_1112, buf);
+        let status = match result {
+            Ok(s) => s.0,
+            Err(e) => 0x8000_0000 | e.0,
+        };
+        let rd = |off: usize| u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let count = rd(4).min(32) as usize;
+        klog::record(
+            b"FifoT",
+            words as u64,
+            u64::from(status),
+            count as u64,
+            u64::from(buf[8]),
+        );
+        if status != 0 {
+            continue;
+        }
+        let mut i = 0usize;
+        while i < count {
+            let e = 12 + i * entry;
+            let w = |k: usize| rd(e + k * 4);
+            klog::record(
+                b"FifoE",
+                u64::from(w(2)) | (u64::from(w(3)) << 16) | ((i as u64) << 24),
+                u64::from(w(11)),
+                u64::from(w(14)),
+                u64::from(w(15)),
+            );
+            if i < DIAG_FIFO_SLOTS {
+                DIAG_RL_BASE[i].store(w(11), Ordering::Release);
+                DIAG_CHRAM_A[i].store(w(14), Ordering::Release);
+                DIAG_CHRAM_B[i].store(w(15), Ordering::Release);
+                DIAG_RL_ID[i].store(w(3), Ordering::Release);
+            }
+            // Full raw row for graphics (RM_ENGINE_TYPE_GR0 = 1).
+            if w(2) == 1 {
+                let mut k = 0usize;
+                while k < words + 5 {
+                    let g = |j: usize| if k + j < words + 5 { u64::from(w(k + j)) } else { 0 };
+                    klog::record(b"FifoG", g(0), g(1), g(2), g(3));
+                    k += 4;
+                }
+            }
+            i += 1;
+        }
+        break;
+    }
+    DIAG_FIFO_BUF_BUSY.store(false, Ordering::Release);
+}
+
+/// Bring-up diagnostic: one CHRAM read for the channel named by `token`.
+pub fn diag_chram_point(bar0: &mut impl MmioAccess, token: u32, stage: u32, extra: u32) {
+    let runlist = (token >> 16) & 0x7f;
+    let chid = token & 0xfff;
+    let mut i = 0usize;
+    while i < DIAG_FIFO_SLOTS {
+        if DIAG_RL_ID[i].load(Ordering::Acquire) == runlist {
+            let ca = DIAG_CHRAM_A[i].load(Ordering::Acquire);
+            if ca >= 0x1000 && ca < 0x0100_0000 && ca & 3 == 0 {
+                klog::record(
+                    b"HwChP",
+                    u64::from(bar0.read32(ca + chid * 4)),
+                    u64::from(stage),
+                    u64::from(token),
+                    u64::from(extra),
+                );
+            }
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// Bring-up diagnostic: dump the non-zero rows of the first `words` 32-bit
+/// words of a channel instance block (RAMFC lives at offset 0).
+///
+/// # Safety
+/// `inst` must point to at least `words * 4` readable bytes.
+pub unsafe fn diag_ramfc(inst: *const u8, words: usize, stage: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let p = inst.cast::<u32>();
+    let mut row = 0usize;
+    while row * 4 + 3 < words {
+        let w = unsafe {
+            [
+                ptr::read_volatile(p.add(row * 4)),
+                ptr::read_volatile(p.add(row * 4 + 1)),
+                ptr::read_volatile(p.add(row * 4 + 2)),
+                ptr::read_volatile(p.add(row * 4 + 3)),
+            ]
+        };
+        if w != [0, 0, 0, 0] {
+            let off = row * 16;
+            let tag = [
+                b'F',
+                b'c',
+                stage,
+                b'_',
+                HEX[(off >> 8) & 0xf],
+                HEX[(off >> 4) & 0xf],
+                HEX[off & 0xf],
+            ];
+            klog::record(
+                &tag,
+                u64::from(w[0]),
+                u64::from(w[1]),
+                u64::from(w[2]),
+                u64::from(w[3]),
+            );
+        }
+        row += 1;
+    }
+}
+
+/// Stall-time dump for one channel, by its work submit token.
+/// NV_CHRAM_CHANNEL bits (gb202 dev_runlist.h): 1 ENABLE, 2 NEXT, 3 BUSY, 4 PBDMA_FAULTED,
+/// 5 ENG_FAULTED, 6 ON_PBDMA, 7 ON_ENG, 8 PENDING, 9 CTX_RELOAD, 10 PBDMA_BUSY, 11 ENG_BUSY,
+/// 12 ACQUIRE_FAIL. NV_RUNLIST_PREEMPT is at runlist base + 0x014.
+#[inline(never)]
+pub fn diag_fifo_stall(bar0: &mut impl MmioAccess, token: u32) {
+    let runlist = (token >> 16) & 0x7f;
+    let chid = token & 0xfff;
+    let plausible = |v: u32| v >= 0x1000 && v < 0x0100_0000 && v & 3 == 0;
+    let mut i = 0usize;
+    while i < DIAG_FIFO_SLOTS {
+        if DIAG_RL_ID[i].load(Ordering::Acquire) == runlist {
+            let rl = DIAG_RL_BASE[i].load(Ordering::Acquire);
+            let ca = DIAG_CHRAM_A[i].load(Ordering::Acquire);
+            let cb = DIAG_CHRAM_B[i].load(Ordering::Acquire);
+            let va = if plausible(ca) { bar0.read32(ca + chid * 4) } else { 0xdead_0000 };
+            let vb = if plausible(cb) { bar0.read32(cb + chid * 4) } else { 0xdead_0000 };
+            klog::record(
+                b"HwChram",
+                u64::from(va),
+                u64::from(vb),
+                u64::from(ca),
+                u64::from(cb),
+            );
+            if plausible(rl) {
+                let mut off = 0u32;
+                while off < 0x40 {
+                    klog::record(
+                        b"HwRl",
+                        u64::from(bar0.read32(rl + off)),
+                        u64::from(bar0.read32(rl + off + 4)),
+                        u64::from(bar0.read32(rl + off + 8)),
+                        u64::from(bar0.read32(rl + off + 12)),
+                    );
+                    off += 0x10;
+                }
+                klog::record(
+                    b"HwRlI",
+                    u64::from(bar0.read32(rl + 0x100)),
+                    u64::from(bar0.read32(rl + 0x104)),
+                    u64::from(bar0.read32(rl + 0x108)),
+                    u64::from(rl),
+                );
+            }
+            return;
+        }
+        i += 1;
+    }
+    klog::record(b"HwChram", 0xdead_ffff, u64::from(runlist), u64::from(chid), 0);
+}
+
 #[inline]
 pub fn mark_pt_dirty() {
     PT_DIRTY.store(true, Ordering::Release);
@@ -1471,8 +1671,23 @@ impl HwExecManager {
             options,
         };
         let client = gsp.static_info.internal_client;
-        let status = schedule
-            .issue(|obj, cmd, p| gsp.forward_rm_control_obj_live(bar0, client, obj, cmd, p));
+        let status = schedule.issue(|obj, cmd, p| {
+            let r = gsp.forward_rm_control_obj_live(bar0, client, obj, cmd, p);
+            klog::record(
+                b"HwEn",
+                u64::from(obj),
+                u64::from(cmd),
+                u64::from(p[0]) | (u64::from(p[1]) << 8) | (u64::from(p[2]) << 16),
+                match r {
+                    Ok(s) => u64::from(s.0),
+                    Err(e) => u64::from(0x8000_0000 | e.0),
+                },
+            );
+            r
+        });
+        if status.is_none() {
+            klog::record(b"HwEn", u64::from(group), 0, u64::from(descriptor), 0xffff_ffff);
+        }
         // This provider submits to firmware directly. A failed or absent
         // enable is no evidence of runnable hardware. Retain ownership.
         matches!(status, Some(Ok(NvStatus::OK)))
@@ -2223,6 +2438,7 @@ impl HwExecManager {
             u64::from(engine_type),
         );
         ch.num_siblings = num_siblings;
+        diag_fifo_table(gsp, bar0);
 
         // 14197F960 calls E30480 before 1982310. Resolve the registered
         // views and seed tracking before the group can start. The cold
@@ -2233,7 +2449,13 @@ impl HwExecManager {
             let view = va.paging.get(client, va_h)?;
             unsafe { view.attach(ch, va.paging_backing.get()?).ok()? };
         }
+        if engine_type == 1 {
+            diag_chram_point(bar0, ch.work_submit_token, 0, 0);
+        }
         let enabled = provisioned && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
+        if engine_type == 1 {
+            diag_chram_point(bar0, ch.work_submit_token, 1, 0);
+        }
         if service.is_some() {
             if !enabled {
                 return None;
@@ -2336,7 +2558,22 @@ impl HwExecManager {
                         );
                     }
                     fence(Ordering::SeqCst);
+                    let diag = engine_type == 1;
+                    if diag {
+                        diag_chram_point(bar0, ch.work_submit_token, 2, put);
+                    }
                     bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                    if diag {
+                        let rd = |u: &DmaAllocation| unsafe {
+                            ptr::read_volatile(u.as_ptr().add(USERD_GP_GET as usize).cast::<u32>())
+                        };
+                        diag_chram_point(bar0, ch.work_submit_token, 3, rd(userd));
+                        let dl = now_us().saturating_add(3_000);
+                        while now_us() < dl {
+                            core::hint::spin_loop();
+                        }
+                        diag_chram_point(bar0, ch.work_submit_token, 4, rd(userd));
+                    }
                 }
             }
             gsp.drain_events_to_klog(bar0);
@@ -2788,6 +3025,131 @@ impl HwExecManager {
         v
     }
 
+    /// Bring-up diagnostic: dump the pushbuffer named by a stalled GP entry.
+    #[inline(never)]
+    pub unsafe fn diag_dump_pb(&self, ch_idx: usize, gp: u64, bar1_pa: u64, bar1_size: u64) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let lo = gp as u32;
+        let hi = (gp >> 32) as u32;
+        let va = u64::from(lo & !3) | (u64::from(hi & 0xff) << 32);
+        let words = ((hi >> 10) & 0x1f_ffff) as usize;
+        let walked = unsafe { self.walk_va_to_pa(ch_idx, va & !4095, bar1_pa, bar1_size) };
+        let (pa, ap) = match walked {
+            Ok(v) => v,
+            Err(e) => {
+                klog::record(b"HwPbW", 0xdead_0000 | u64::from(e), 0, va & 0xffff_ffff, va >> 32);
+                return;
+            }
+        };
+        klog::record(b"HwPbW", pa & 0xffff_ffff, pa >> 32, ap, words as u64);
+        let hpa = match ap {
+            2 | 3 => pa,
+            1 if bar1_pa != 0 && pa < bar1_size => bar1_pa + pa,
+            _ => return,
+        };
+        if hpa == 0 {
+            return;
+        }
+        let p = unsafe { crate::nt::MmMapIoSpaceEx(hpa, 0x1000, crate::nt::PAGE_READWRITE) };
+        if p.is_null() {
+            return;
+        }
+        let base = (va & 0xfff) as usize / 4;
+        let limit = core::cmp::min(words, 1024 - base).min(272);
+        let q = p.cast::<u32>();
+        let mut sem_va = 0u64;
+        let mut row = 0usize;
+        while row * 4 < limit {
+            let mut w = [0u32; 4];
+            let mut k = 0usize;
+            while k < 4 && row * 4 + k < limit {
+                w[k] = unsafe { ptr::read_volatile(q.add(base + row * 4 + k)) };
+                k += 1;
+            }
+            let mut k2 = 0usize;
+            while k2 < 3 {
+                if sem_va == 0 && (w[k2] & 0xffff_1fff) == 0x2005_0017 {
+                    sem_va = u64::from(w[k2 + 1]);
+                }
+                k2 += 1;
+            }
+            if false && w != [0, 0, 0, 0] && !(w[0] == 0x2001_2092 && w[2] == 0x2001_2092) {
+                let off = row * 16;
+                let tag = [
+                    b'P',
+                    b'b',
+                    b'_',
+                    HEX[(off >> 8) & 0xf],
+                    HEX[(off >> 4) & 0xf],
+                    HEX[off & 0xf],
+                ];
+                klog::record(
+                    &tag,
+                    u64::from(w[0]),
+                    u64::from(w[1]),
+                    u64::from(w[2]),
+                    u64::from(w[3]),
+                );
+            }
+            row += 1;
+        }
+        unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
+        if sem_va >= 0x40 {
+            // First semaphore the stream waits on: show the 8 slots around it.
+            let first = sem_va - 0x40;
+            match unsafe { self.walk_va_to_pa(ch_idx, first & !4095, bar1_pa, bar1_size) } {
+                Ok((spa, sap)) => {
+                    klog::record(b"HwSemW", spa & 0xffff_ffff, spa >> 32, sap, first);
+                    let shpa = match sap {
+                        2 | 3 => spa,
+                        1 if bar1_pa != 0 && spa < bar1_size => bar1_pa + spa,
+                        _ => 0,
+                    };
+                    let so = (first & 0xfff) as usize;
+                    if shpa != 0 && so + 8 * 0x40 <= 0x1000 {
+                        let sp = unsafe {
+                            crate::nt::MmMapIoSpaceEx(shpa, 0x1000, crate::nt::PAGE_READWRITE)
+                        };
+                        if !sp.is_null() {
+                            let rd = |i: usize| unsafe {
+                                u64::from(ptr::read_volatile(
+                                    sp.cast::<u8>().add(so + i * 0x40).cast::<u32>(),
+                                ))
+                            };
+                            klog::record(b"HwSemV", rd(0), rd(1), rd(2), rd(3));
+                            klog::record(b"HwSemV", rd(4), rd(5), rd(6), rd(7));
+                            unsafe { crate::nt::MmUnmapIoSpace(sp, 0x1000) };
+                        }
+                    }
+                }
+                Err(e) => klog::record(b"HwSemW", 0xdead_0000 | u64::from(e), 0, 0, first),
+            }
+        }
+        // Sibling channels of this group: CHRAM, token, GP_PUT, own semaphore.
+        let mut si = 0usize;
+        while si < GR0_SIBLING_COUNT {
+            let sib = &self.channels[ch_idx].siblings[si];
+            if sib.chan_handle != 0 {
+                let cur = {
+                    let v = sib.sem_cpu_va.load(Ordering::Acquire);
+                    if v != 0 {
+                        (unsafe { ptr::read_volatile(v as *const u64) }) as u32
+                    } else {
+                        0xdead_dead
+                    }
+                };
+                klog::record(
+                    b"HwSib",
+                    si as u64 | (u64::from(sib.ready) << 8),
+                    u64::from(sib.work_submit_token),
+                    u64::from(sib.gp_put),
+                    u64::from(cur),
+                );
+            }
+            si += 1;
+        }
+    }
+
     #[inline(never)]
     pub unsafe fn walk_va_to_pa(
         &self,
@@ -3143,7 +3505,39 @@ impl HwExecManager {
             return None;
         }
         let (prefix, setup) = split_gp_prefix(pre_gp, indexed);
+        // GB203 bring-up (build 2526): standalone inline auxiliaries. No resident
+        // list (gp_va == 0), not indexed, and a split table: sub_counts[0] main
+        // entries first, then sub_counts[s] entries for auxiliary channel s - 1.
+        let inline_aux = gp_va == 0 && !indexed && sub_n > 0;
+        let (setup, aux_all) = if inline_aux {
+            setup.split_at((sub_counts[0] as usize).min(setup.len()))
+        } else {
+            (setup, &[][..])
+        };
+        let aux_lim = if inline_aux { sub_n.min(GP_CHANNELS) } else { 0 };
+        let sub_n = if inline_aux { 0 } else { sub_n };
         let lim = sub_n.min(GP_CHANNELS);
+        {
+            static D3D_SUB_LOGS: AtomicU32 = AtomicU32::new(0);
+            if D3D_SUB_LOGS.fetch_add(1, Ordering::AcqRel) < 6 {
+                let pack = |from: usize| {
+                    let mut v = 0u64;
+                    let mut k = 0usize;
+                    while k < 4 {
+                        v |= u64::from(sub_counts[from + k].min(0xff)) << (k * 8);
+                        k += 1;
+                    }
+                    v
+                };
+                klog::record(
+                    b"D3dSub",
+                    u64::from(gp_count) | ((ch_idx as u64) << 16) | ((pre_gp.len() as u64) << 24),
+                    (sub_n as u64) | (u64::from(indexed) << 8) | ((lane as u64) << 16),
+                    pack(0),
+                    pack(4),
+                );
+            }
+        }
         let ch = &self.channels[ch_idx];
         let sync = if indexed {
             GpSync::producer(
@@ -3199,6 +3593,21 @@ impl HwExecManager {
                 unsafe {
                     self.ring_sibling_slice(bar0, ch_idx, sib_idx, &[], fence_id, acquire, sc)
                 };
+            }
+        }
+        {
+            let mut rest = aux_all;
+            for s in 1..aux_lim {
+                let n = (sub_counts[s] as usize).min(rest.len());
+                let (mine, tail) = rest.split_at(n);
+                rest = tail;
+                if n > 0 {
+                    any_sib_rang = true;
+                    self.channels[ch_idx].siblings[s - 1].arm_fence(fence_id);
+                    unsafe {
+                        self.ring_sibling_slice(bar0, ch_idx, s - 1, mine, fence_id, None, 0)
+                    };
+                }
             }
         }
         if let Some(gate) = acquire {
