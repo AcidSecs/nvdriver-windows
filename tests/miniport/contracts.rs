@@ -598,13 +598,10 @@ fn segment_provider_exports_the_coherent_aperture_before_bar1() {
             assert_eq!(segment_query(ctx, 11, &mut h), 0);
             let flags = |off| u32::from_le_bytes(desc[off..off + 4].try_into().unwrap());
             assert_eq!(flags(0) & 0x180095, 0x100091);
-            assert_eq!(flags(stride) & 0x180095, 0x080004);
+            assert_eq!(flags(stride) & 0x180095, 0x080000);
             assert_eq!(&h[0x10..0x14], &1u32.to_le_bytes());
             assert_eq!(&desc[0x28..0x30], &[0; 8]);
-            assert_eq!(
-                &desc[stride + 0x28..stride + 0x30],
-                &ctx.adapter.bar1.physical_address.to_le_bytes()
-            );
+            assert_eq!(&desc[stride + 0x28..stride + 0x30], &[0; 8]);
             assert!(desc[stride * 2..].iter().all(|&v| v == 0xa5));
         }
     });
@@ -1047,13 +1044,10 @@ fn legacy_segment_exports_use_fixed_layouts_without_a_stride_field() {
             assert_eq!(segment_query(ctx, kind, &mut header), 0);
             assert_eq!(&header[0x10..0x14], &1u32.to_le_bytes());
             assert_eq!(table[flags], 0x91);
-            assert_eq!(table[stride + flags], 4);
+            assert_eq!(table[stride + flags], 0);
             assert_eq!(&table[base + 0x18..base + 0x1c], &[0; 4]);
             assert_eq!(&table[base + 0x20..base + 0x28], &[0x55; 8]);
-            assert_eq!(
-                &table[stride + base + 8..stride + base + 16],
-                &ctx.adapter.bar1.physical_address.to_le_bytes()
-            );
+            assert_eq!(&table[stride + base + 8..stride + base + 16], &[0; 8]);
             assert!(table[2 * stride..].iter().all(|&b| b == 0x55));
         }
     });
@@ -2221,7 +2215,7 @@ fn private_creation_never_manufactures_channel_identifiers() {
         let mut expected = ordinary_payload();
         expected[0xd70..0xd98].fill(0);
         expected[0xd80..0xd84].copy_from_slice(&1u32.to_le_bytes());
-        expected[0xd90..0xd98].copy_from_slice(&0x0000_00ff_e000_0000u64.to_le_bytes());
+        expected[0xd90..0xd98].copy_from_slice(&0x0000_00ff_f900_0000u64.to_le_bytes());
         // 0xd98..0xdac is preserved untouched by 1418d9f30.
         expected[0xdac..0xdb0].copy_from_slice(&0x8000u32.to_le_bytes());
         expected[0xdb0..0xdb4].fill(0xff);

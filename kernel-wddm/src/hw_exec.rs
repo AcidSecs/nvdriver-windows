@@ -50,6 +50,7 @@ pub const MAX_HW_CHANNELS: usize = 64;
 /// - `0x0000_00ff_e400_0000..0x0000_00ff_f400_0000` (256 MiB): 64 x 4 MiB fixed per-channel `MAIN` + `PATCH`
 /// - `0x0000_00ff_f400_0000..0x0000_00ff_f800_0000` (64 MiB): 512 pooled 128 KiB auxiliary channel ranges
 /// - `0x0000_00ff_f800_0000..0x0000_00ff_f900_0000` (16 MiB): 64 x 256 KiB primary GP slots
+/// - `0x0000_00ff_f900_0000..0x0000_00ff_f901_0000` (64 KiB): dedicated per-VASpace UMD provider scratch (`+0xD90`)
 /// - `0x0000_00ff_ff80_0000..0x0000_0100_0000_0000` (8 MiB): 64 x 128 KiB private fence and semaphore slots
 pub const KMD_VA_BASE: u64 = 0x0000_00ff_ff80_0000;
 const KMD_WINDOW_END: u64 = 0x0000_0100_0000_0000;
@@ -59,6 +60,8 @@ const KMD_CH_GR_STRIDE: u64 = 0x0040_0000; // 4 MiB per channel (>= 0x377000 + 0
 const KMD_SIB_VA_BASE: u64 = 0x0000_00ff_f400_0000;
 const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000;
 const KMD_PRIM_GP_VA_BASE: u64 = 0x0000_00ff_f800_0000;
+pub const KMD_UMD_PROVIDER_VA_BASE: u64 = 0x0000_00ff_f900_0000;
+const KMD_UMD_PROVIDER_BYTES: usize = 0x1_0000;
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
 fn primary_gp_base(slot: usize) -> u64 {
@@ -190,6 +193,8 @@ pub struct HwVaSpace {
     pub kmd_pd1_dma: Option<DmaAllocation>,
     pub kmd_pd0_dma: Option<DmaAllocation>,
     pub kmd_pt_dma: Option<DmaAllocation>,
+    /// Dedicated 64 KiB UMD provider scratch backing mapped at `KMD_UMD_PROVIDER_VA_BASE`.
+    pub umd_provider_dma: Option<DmaAllocation>,
     // Fixed private aliases remain reserved for the directory lifetime.
     private: [Option<private::Reservation>; MAX_HW_CHANNELS],
     auxiliary: [u64; AUX_VA_COUNT / 64],
@@ -576,6 +581,9 @@ impl HwExecManager {
         let mut kmd_pd1 = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let mut kmd_pd0 = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let kmd_pt = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+        let umd_provider =
+            unsafe { DmaAllocation::alloc_coherent(KMD_UMD_PROVIDER_BYTES, DEFAULT_DMA_MAX_PHYS)? };
+        let umd_span = Span::dma(KMD_UMD_PROVIDER_VA_BASE, &umd_provider)?;
 
         fill_invalid_pdes_4k(&mut pd4, false);
         fill_invalid_pdes_4k(&mut pd3, false);
@@ -601,7 +609,21 @@ impl HwExecManager {
         va.kmd_pd1_dma = Some(kmd_pd1);
         va.kmd_pd0_dma = Some(kmd_pd0);
         va.kmd_pt_dma = Some(kmd_pt);
+        va.umd_provider_dma = Some(umd_provider);
         va.next_gr_va = KMD_GR_VA_BASE;
+        if unsafe { va.map_private(&[umd_span]) }.is_none() {
+            va.pd4_dma.take();
+            va.pd3_dma.take();
+            va.kmd_pd1_dma.take();
+            va.kmd_pd0_dma.take();
+            va.kmd_pt_dma.take();
+            va.umd_provider_dma.take();
+            for pt in &mut va.kmd_gr_pts {
+                pt.take();
+            }
+            va.root_pd2_pa = 0;
+            return None;
+        }
         va.in_use = true;
         Some(idx)
     }
@@ -1564,6 +1586,7 @@ impl HwExecManager {
         va.kmd_pd1_dma.take();
         va.kmd_pd0_dma.take();
         va.kmd_pt_dma.take();
+        va.umd_provider_dma.take();
         for pt in &mut va.kmd_gr_pts {
             pt.take();
         }

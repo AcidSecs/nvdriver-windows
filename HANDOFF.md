@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 21:05 UTC · 731 · Isolate +0xD90 UMD provider scratch VA and disable unmapped BAR1 CpuVisible on local VRAM segment (build 20.0.16.2486)
+
+- Live VFIO visual verification on `20.0.16.2481` (`4dab541`) revealed that while D3D11 `FLIP_DISCARD` (Wobbly Life, Togges `-dx11`, 1920x1080 shader+texture+CB) and D3D12 `ClearRenderTargetView` / `DrawInstanced` without `UPLOAD` heap rendered pixel-perfectly, D3D12 games (Togges `-dx12`, Cyberpunk 2077) rendered solid black (`#000000`).
+- Isolated a 1-second D3D12 reproducer (`D3D12_HEAP_TYPE_UPLOAD` -> `CopyBufferRegion` -> `DEFAULT` -> `READBACK`): immediate CPU `Map()` read/write on `D3D12_HEAP_TYPE_UPLOAD` returned `0xBAD0AC00` (GB202 unmapped virtualized BAR1 poison), proving VidMm was mapping `UPLOAD` buffers directly onto Segment 1 (`LOCAL`) via `bar1_phys` (`CpuVisible = 1`) without BAR1 PTE programming (`DxgkDdiMapCpuHostAperture`).
+- Also isolated `CreateContext` private `+0xD90` (`provider_value`) from `KMD_GR_VA_BASE` (`0x0000_00ff_e000_0000`, which holds live GPU-global GR context buffers) onto a dedicated per-VASpace 64 KiB mapped scratch page at `KMD_UMD_PROVIDER_VA_BASE` (`0x0000_00ff_f900_0000`) in `kernel-wddm/src/hw_exec.rs` and `dxgk.rs`.
+- Passed `0` for `bar1_phys` in `fill_segment_descriptor4` / `fill_legacy_segment` (`kernel-wddm/src/dxgk.rs:3122`) while keeping `bar.size` for the full local VRAM capacity so VidMm clears `CpuVisible` on `LOCAL` and routes `D3D12_HEAP_TYPE_UPLOAD` to Segment 2 (`APERTURE`, CacheCoherent SysMem), updated `tests/miniport/contracts.rs`, and bumped INF to `20.0.16.2486`.
+- Live RTX 5090 verification on `20.0.16.2486` (cold boot `LogonUI=0`, 0 TDRs, 0 `GspRc`):
+  - `D3D12_HEAP_TYPE_UPLOAD -> CopyBufferRegion -> DEFAULT -> READBACK`: bit-exact `[0x11, 0x22, 0x33, 0x44, 0xde, 0xad, 0xbe, 0xef]` on both `DIRECT` and `COPY` queues.
+  - **Togges (`-dx12`)**, **Cyberpunk 2077 2.51 (D3D12)**, and **Wobbly Life (D3D11)** all render crisp full color!
+- All gates passed: `hostcheck` (438 core unit), `suite711 731` (281 miniport callbacks + full differential replay), `wirecheck613 731` (17/17), Windows `validate_all.ps1` (6/6, `largest_stack <= 1024 B`, `0 SIMD`).
+- Next: investigate Untitled Goose Game D3D11 (`DXGI_SWAP_EFFECT_DISCARD` legacy Blt present), then run matched 4-game baselines and start the `perf/backlog.md` optimization loop toward `> 2.0×` stock FPS!
+
+---
+
 ## 2026-12-20 19:42 UTC · 730 · Populate CreateContext private +0xD90 reserved GPU VA base for nvrtum64 CreateStateObject (build 20.0.16.2481)
 
 - Live VFIO test of `20.0.16.2480` (`fcb1d5a`) passed cold boot (`LogonUI=0`, 0 TDRs, 0 `dwm.exe` crashes), `D3D11CreateDevice(HARDWARE)` (`S_OK`), `D3D12CreateDevice` (`S_OK`), and Untitled Goose Game D3D11 (`60.00 FPS avg`, `60.47 med`, `53.04 1% low`, `P0 66 W, 29% GPU-Util`).

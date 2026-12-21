@@ -3120,19 +3120,18 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         let aperture =
             coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
         let bar = ctx.adapter.bar1;
+        // GB202 BAR1 is virtualized behind GSP-RM BAR1 page tables and is not
+        // flat-mapped 1:1 to VRAM; exposing `bar.physical_address` as a direct
+        // `CpuVisible` segment without `DxgkDdiMapCpuHostAperture` causes CPU
+        // mappings (e.g. `D3D12_HEAP_TYPE_UPLOAD`) to hit unmapped BAR1
+        // (`0xBAD0AC00`) and silently drop writes. Keep `bar.size` for the
+        // local VRAM segment capacity while passing `0` for direct CPU base.
         for i in 0..segments::COUNT {
             let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
             let result = if modern {
-                fill_segment_descriptor4(i, bar.physical_address, bar.size, aperture, d)
+                fill_segment_descriptor4(i, 0, bar.size, aperture, d)
             } else {
-                fill_legacy_segment(
-                    i,
-                    bar.physical_address,
-                    bar.size,
-                    aperture,
-                    q.r#type == 5,
-                    d,
-                )
+                fill_legacy_segment(i, 0, bar.size, aperture, q.r#type == 5, d)
             };
             if let Err(status) = result {
                 return NtStatus::from_nv_status(status).raw();
@@ -5058,11 +5057,12 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         let channel_value =
             context::channel_gpfifo_limit(engine_flags, crate::hw_exec::GPFIFO_ENTRIES);
         // 141925f70 (`ctxresolve.out:68`): `+0xD90` (`provider_value`) supplies
-        // the device's reserved GPU VA base; `nvwgf2umx.dll` (`+0x1eeaaa`,
+        // a dedicated reserved GPU VA base (isolated from KMD's own GR context
+        // buffers at `KMD_GR_VA_BASE`); `nvwgf2umx.dll` (`+0x1eeaaa`,
         // `vtable+0x620`) forwards it to `nvrtum64.dll` (`+0x534df`), which
         // aborts `CreateStateObject` initialization if zero.
         let provider_value = if virtual_node {
-            crate::hw_exec::KMD_GR_VA_BASE
+            crate::hw_exec::KMD_UMD_PROVIDER_VA_BASE
         } else {
             0
         };
