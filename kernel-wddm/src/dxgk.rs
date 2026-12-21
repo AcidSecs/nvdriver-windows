@@ -4562,7 +4562,10 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                 } else {
                     let since = ch.pending_since_us.load(Ordering::Acquire);
                     if now_us.saturating_sub(since) > 500_000
-                        && ch.hung_logged.swap(1, Ordering::AcqRel) == 0
+                        && ch
+                            .hung_logged
+                            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
                     {
                         klog::record(
                             b"HwHung",
@@ -4658,8 +4661,55 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                             u64::from(bar.read32(0x0010_0e2c)),
                         );
                         if !session.is_null() {
-                            unsafe { (*session).drain_async_events(bar) };
+                            unsafe { (*session).drain_events_to_klog(bar) };
                         }
+                    } else if now_us.saturating_sub(since) > 4_000_000
+                        && ch
+                            .hung_logged
+                            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        // Bring-up diagnostic: a second look four seconds into the
+                        // stall, with any GSP event (Xid text, RC, MMU fault) logged.
+                        let (gget, gput) = if let Some(ref ud) = ch.userd_dma {
+                            let up = ud.as_ptr().cast::<u32>();
+                            unsafe {
+                                (
+                                    core::ptr::read_volatile(up.add(0x88 / 4)),
+                                    core::ptr::read_volatile(up.add(0x8c / 4)),
+                                )
+                            }
+                        } else {
+                            (0, 0)
+                        };
+                        klog::record(
+                            b"HwHung2",
+                            u64::from(ch.node_ordinal),
+                            u64::from(gget),
+                            u64::from(gput),
+                            u64::from(ch.work_submit_token),
+                        );
+                        if !session.is_null() {
+                            unsafe { (*session).drain_events_to_klog(bar) };
+                        }
+                        // Bring-up aid, only reached after a four second stall: publish the
+                        // stalled fences from the CPU so the waiters are released and the
+                        // process can be stopped without freezing the desktop. The work was
+                        // NOT executed; results of that process are invalid.
+                        unsafe { core::ptr::write_volatile(sem_va as *mut u64, u64::from(sub)) };
+                        let mut rs = 0usize;
+                        while rs < ch.siblings.len() {
+                            if let Some(t) = ch.siblings[rs].submitted_fence.load(Ordering::Acquire) {
+                                let sv = ch.siblings[rs].sem_cpu_va.load(Ordering::Acquire);
+                                if sv != 0 {
+                                    unsafe {
+                                        core::ptr::write_volatile(sv as *mut u64, u64::from(t))
+                                    };
+                                }
+                            }
+                            rs += 1;
+                        }
+                        klog::record(b"HwRel", u64::from(ch.node_ordinal), u64::from(sub), 0, 0);
                     }
                 }
             }

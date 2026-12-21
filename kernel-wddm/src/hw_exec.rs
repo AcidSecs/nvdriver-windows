@@ -2215,6 +2215,13 @@ impl HwExecManager {
         let ch = &mut self.channels[ch_idx];
         ch.ready = false;
         ch.work_submit_token = primary_token.unwrap_or(0);
+        klog::record(
+            b"HwTok",
+            u64::from(ch.work_submit_token),
+            gpfifo_va & 0xffff_ffff,
+            gpfifo_va >> 32,
+            u64::from(engine_type),
+        );
         ch.num_siblings = num_siblings;
 
         // 14197F960 calls E30480 before 1982310. Resolve the registered
