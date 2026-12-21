@@ -355,6 +355,10 @@ impl RmServer {
         }
     }
 
+    pub const fn vram_total(&self) -> u64 {
+        self.vram_total
+    }
+
     fn has_client(&self, h_client: u32) -> bool {
         h_client != 0 && self.clients.iter().any(|c| c.handle == h_client)
     }
