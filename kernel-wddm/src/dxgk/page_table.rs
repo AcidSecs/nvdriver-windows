@@ -213,7 +213,18 @@ pub(super) unsafe fn apply(
             Some(nv_win_core::mmu::update::Placement {
                 kind: 6,
                 alternate_kind: 6,
-                cache: 4,
+                // GB203 bring-up (build 2537): system-memory leaves must use the
+                // coherent aperture (2) when Windows sets CacheCoherent. With
+                // masks == 0 the encoder downgraded every such leaf to the
+                // non-coherent aperture (3), so GPU DMA skipped the CPU cache
+                // snoop on bare-metal Intel: device-to-host copies were hidden
+                // or overwritten by stale cache lines and host-to-device copies
+                // read RAM before the CPU had written its lines back (corrupt
+                // model weights). Per-allocation cache attributes are not
+                // tracked here, so take the safe encoding for every allocation:
+                // coherent (masks bit 6) and not GPU-cached (cache == 0).
+                cache: 0,
+                masks: 0x40,
                 ..nv_win_core::mmu::update::Placement::default()
             })
         } else {
