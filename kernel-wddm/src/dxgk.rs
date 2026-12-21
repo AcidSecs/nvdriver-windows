@@ -3309,9 +3309,13 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 // Private data is delivered in the output buffer. The full
                 // writer at 0x1419560f1 expects zero separate input bytes.
+                // NVIDIA display devices not bound to this driver (stock driver beside
+                // us) own the first slots of the user-mode adapter table.
+                let foreign = crate::pci::bus::inventory::nvidia_displays()
+                    .saturating_sub(LIVE_ADAPTER_COUNT.load(Ordering::Acquire));
                 match ctx.rm_server.write_private_with_runlist(
                     ctx.adapter.identity,
-                    1,
+                    1 + foreign,
                     &driver_settings::RUNLIST,
                     out,
                 ) {
@@ -7355,6 +7359,96 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt(
     }
 }
 
+/// KMD_QUERY_REGISTRY (0x0100_0003, 0x240 B). Layout measured against stock 621.47 on an
+/// RTX 4060: +0x34 kind, +0x38 UTF-16 value name, +0x138 reply byte length, +0x13c reply
+/// UTF-16 text. Kind 1 returns the driver key path, kind 2 a REG_SZ value of that key.
+unsafe fn registry_query_answer(pdo: *mut DeviceObject, buf: &[u8]) -> Option<(u32, [u8; 0x104])> {
+    if buf.len() < 0x240 || pdo.is_null() {
+        return None;
+    }
+    if u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap()) != 0x0100_0003 {
+        return None;
+    }
+    if unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
+        return None;
+    }
+    let mut out = [0u8; 0x104];
+    match u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap()) {
+        1 => {
+            const PREFIX: &[u8] = b"@REGISTRY@MACHINE@SYSTEM@CurrentControlSet@Control@Class@";
+            let mut n = 0;
+            for &c in PREFIX {
+                out[n] = if c == b'@' { 0x5c } else { c };
+                n += 2;
+            }
+            let mut used = 0u32;
+            // DevicePropertyDriverKeyName = 7.
+            let st = unsafe {
+                crate::nt::IoGetDeviceProperty(
+                    pdo,
+                    7,
+                    (out.len() - n) as u32,
+                    out[n..].as_mut_ptr().cast(),
+                    &mut used,
+                )
+            };
+            if st != 0 || used < 2 || used as usize > out.len() - n {
+                return None;
+            }
+            Some((n as u32 + used, out))
+        }
+        2 => {
+            let mut name = [0u16; 0x80];
+            let mut count = 0;
+            while count < 0x7f {
+                let at = 0x38 + count * 2;
+                let c = u16::from_le_bytes([buf[at], buf[at + 1]]);
+                if c == 0 {
+                    break;
+                }
+                name[count] = c;
+                count += 1;
+            }
+            if count == 0 {
+                return None;
+            }
+            let us = UnicodeString {
+                length: (count * 2) as u16,
+                maximum_length: (count * 2) as u16,
+                buffer: name.as_mut_ptr(),
+            };
+            let mut key: Handle = core::ptr::null_mut();
+            // PLUGPLAY_REGKEY_DRIVER = 2, KEY_READ = 0x20019.
+            let st = unsafe { crate::nt::IoOpenDeviceRegistryKey(pdo, 2, 0x0002_0019, &mut key) };
+            if st < 0 || key.is_null() {
+                return None;
+            }
+            // KEY_VALUE_PARTIAL_INFORMATION: title index, type, data length, data.
+            let mut info = [0u32; 3 + 0x41];
+            let mut used = 0u32;
+            let st = unsafe {
+                crate::nt::ZwQueryValueKey(
+                    key,
+                    &us,
+                    2,
+                    info.as_mut_ptr().cast(),
+                    core::mem::size_of_val(&info) as u32,
+                    &mut used,
+                )
+            };
+            unsafe { crate::nt::ZwClose(key) };
+            let len = info[2] as usize;
+            if st != 0 || info[1] != 1 || len == 0 || len > out.len() {
+                return None;
+            }
+            let bytes = unsafe { core::slice::from_raw_parts(info[3..].as_ptr().cast::<u8>(), len) };
+            out[..len].copy_from_slice(bytes);
+            Some((len as u32, out))
+        }
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
@@ -7397,6 +7491,9 @@ unsafe extern "system" fn dxgk_ddi_escape(
         Ok(false) => return NtStatus::SUCCESS.raw(),
         Ok(true) => {}
     }
+    // GB203 bring-up (build 2543): stock answers KMD_QUERY_REGISTRY (0x0100_0003) from the
+    // adapter's driver key. Read it here at PASSIVE_LEVEL; patch the reply after dispatch.
+    let reg_answer = unsafe { registry_query_answer(ctx.physical_device_object, buf) };
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
     // before raising to DISPATCH_LEVEL (for both RM_CONTROL 0x0500_0024 and RM_CONTROL_INLINE 0x0500_002b).
     if buf.len() >= 0x50 {
@@ -7712,6 +7809,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
             dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf)
         }
     };
+    if let (Ok(_), Some((len, data))) = (&res, &reg_answer) {
+        let len = *len as usize;
+        buf[0x138..0x13c].copy_from_slice(&(len as u32).to_le_bytes());
+        buf[0x13c..0x13c + len].copy_from_slice(&data[..len]);
+    }
     if let Err(nv_err) = res {
         klog::record(
             b"DgkEsErr",

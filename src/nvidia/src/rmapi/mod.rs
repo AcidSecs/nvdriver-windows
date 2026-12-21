@@ -980,9 +980,29 @@ impl RmServer {
             controls::cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS
                 | controls::cmd::NV0080_CTRL_CMD_DMA_GET_CAPS
         ) {
+            // GB203 bring-up (build 2542): nvoglv64.dll sends this with client 0 and the
+            // kernel-owned device handle 0xff02_0000; answer from the implicit space.
+            if h_client == 0 {
+                return dma::control(identity, cmd, params, None);
+            }
             return dma::control(identity, cmd, params, Some((self, h_client, h_object)));
         }
         if cmd == channel::GET_CLASS_ENGINE_ID && capabilities::gb202(identity) {
+            // GB203 bring-up (build 2543): nvoglv64.dll asks about the kernel-owned
+            // channel 0xff04_0000 with client 0. Stock 621.47 answers
+            // [handle, class, class, 1] for its three fixed children.
+            if h_client == 0 && h_object == 0xff04_0000 && params.len() == 16 {
+                let class: u32 = match u32::from_le_bytes(params[0..4].try_into().unwrap()) {
+                    0xff1f_e026 => 0xce97,
+                    0xff1f_e02c => 0x902d,
+                    0xff1f_e01a => 0xa140,
+                    _ => return NvStatus::OBJECT_NOT_FOUND,
+                };
+                params[4..8].copy_from_slice(&class.to_le_bytes());
+                params[8..12].copy_from_slice(&class.to_le_bytes());
+                params[12..16].copy_from_slice(&1u32.to_le_bytes());
+                return NvStatus::OK;
+            }
             return self.channel_binding(h_client, h_object, params);
         }
         if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
@@ -1714,6 +1734,9 @@ pub fn fill_umdriver_private_with_inventory(
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
                 crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
                 crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
+                // GB203 RTX PRO 4000 Blackwell (build 2544): report the real PCI
+                // device so the UMD matches it against the registry MatchingDeviceId.
+                _ if id.boot_id.chip_id == 0x1b3 => 0x2c34u32,
                 _ => 0x2b85u32,
             };
             (
@@ -1818,13 +1841,17 @@ pub fn fill_umdriver_private_with_inventory(
 
     // `+0x001C` is the 0-based WDDM GPU adapter index (`0..31`), used directly by
     // `nvoglv64.dll` (`DrvPresentBuffers+0xaf50`) to index its 32-entry adapter table.
+    // The caller passes a 1-based id that already skips NVIDIA adapters owned by another
+    // driver: a slot shared with a stock-driver card makes nvoglv64.dll mix the two up.
     let gpu_instance = adapter_id.saturating_sub(1).min(31);
     out[UMDRIVERPRIVATE_OFF_ADAPTER_ID..UMDRIVERPRIVATE_OFF_ADAPTER_ID + 4]
         .copy_from_slice(&gpu_instance.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
+        .copy_from_slice(
+            &(if pci_dev_id == 0x2c34 { 0x2052_1028u32 } else { 0x1761_19dau32 }).to_le_bytes(),
+        );
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -1866,7 +1893,7 @@ pub fn fill_umdriver_private_with_inventory(
     // The live 621.01 GB202 profile is a single physical device with no
     // linked GPU group. Keep the legacy 582 format and other chips separate.
     let single_gb202 = out.len() == UMDRIVERPRIVATE_SIZE_621
-        && (arch_id, impl_id, pci_dev_id) == (0x1b0, 2, 0x2b85);
+        && matches!((arch_id, impl_id, pci_dev_id), (0x1b0, 2, 0x2b85) | (0x1b0, 3, 0x2c34));
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         // Cached `NV2080_CTRL_GR_INFO[63]` table at `+0x01EB..+0x03E3` (63 * 8B `(index, data)`),
         // read directly by `nvoglv64.dll` (`0x180a79e0d`) to serve `NV2080_CTRL_CMD_GR_GET_INFO`.
@@ -1895,6 +1922,7 @@ pub fn fill_umdriver_private_with_inventory(
                 Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
+                _ if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => 0x017e_4c00,
                 _ => capabilities::GB202_RAM_KIB,
             };
             for i in 0..FB_CACHE_COUNT {

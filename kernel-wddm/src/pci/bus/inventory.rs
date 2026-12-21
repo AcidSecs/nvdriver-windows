@@ -27,6 +27,17 @@ static SELECTED: AtomicU64 = AtomicU64::new(0);
 // the kernel stack, and publish only the immutable four-word selection.
 static mut INVENTORY: Inventory = Inventory::EMPTY;
 
+/// NVIDIA display-class PCI functions seen by the DriverEntry scan.
+pub(crate) fn nvidia_displays() -> u32 {
+    // SAFETY: written only by the serialized DriverEntry scan, read-only afterwards.
+    let inventory = unsafe { &*(&raw const INVENTORY) };
+    inventory
+        .displays()
+        .iter()
+        .filter(|d| d.config[0] == 0xde && d.config[1] == 0x10)
+        .count() as u32
+}
+
 pub(crate) fn bridge() -> Bridge {
     let b = SELECTED.load(Ordering::Acquire);
     Bridge {
