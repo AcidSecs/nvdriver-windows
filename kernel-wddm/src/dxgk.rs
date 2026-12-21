@@ -2227,6 +2227,80 @@ fn configure_tracking(ctx: &mut WddmAdapterContext, config: scheduler::TrackingC
     })
 }
 
+type DxgkCbWriteDeviceSpaceFn =
+    unsafe extern "system" fn(Handle, u32, Pvoid, u32, u32, *mut u32) -> NtStatusRaw;
+
+/// Sets PCI Command Memory Space Enable through `DxgkCbWriteDeviceSpace`,
+/// but only in the narrow case `pci_cfg::memory_decode_fix` accepts: every
+/// memory BAR already programmed with a range Windows assigned, and only the
+/// I/O BAR left without a resource. Logs `PrbCfg` (Vendor/Device,
+/// Command/Status), then `PrbMemNo` (reason, BAR index) or `PrbMemEn`
+/// (status, old, new Command, bytes written). Returns true when it wrote, so
+/// the caller re-captures the header.
+///
+/// # Safety
+/// StartDevice at PASSIVE_LEVEL after the DXGK interface and PCI snapshot
+/// are captured and the resources decoded.
+#[inline(never)]
+unsafe fn ensure_memory_decode(ctx: &WddmAdapterContext) -> bool {
+    use nv_win_core::gpu::pci_cfg::{memory_decode_fix, Decision};
+    let mut header = [0u8; 64];
+    header.copy_from_slice(&ctx.pci_snapshot.config[..64]);
+    let id = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let cmd_status = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    klog::record(b"PrbCfg", u64::from(id), u64::from(cmd_status), 0, 0);
+    let mut assigned = [0u64; 6];
+    let mut n = 0;
+    for i in 0..assigned.len() {
+        let bar = ctx.resources.memory(i);
+        if bar.size != 0 {
+            assigned[n] = bar.physical_address;
+            n += 1;
+        }
+    }
+    let (ports, _) = ctx.resources.attributes();
+    let new_cmd = match memory_decode_fix(&header, &assigned[..n], ports != 0) {
+        Decision::AlreadyOn => return false,
+        Decision::Refuse(why, bar) => {
+            klog::record(
+                b"PrbMemNo",
+                why as u64,
+                u64::from(bar),
+                u64::from(ports),
+                n as u64,
+            );
+            return false;
+        }
+        Decision::Enable(cmd) => cmd,
+    };
+    let write = ctx.dxgk_interface.dxgk_cb_write_device_space;
+    if write.is_null() {
+        return false;
+    }
+    let write_fn: DxgkCbWriteDeviceSpaceFn = unsafe { core::mem::transmute(write) };
+    let mut value = new_cmd;
+    let mut written = 0u32;
+    // DXGK_WHICHSPACE_CONFIG = 0; only the 16-bit Command register.
+    let st = unsafe {
+        write_fn(
+            ctx.dxgk_interface.device_handle,
+            0,
+            core::ptr::from_mut(&mut value).cast(),
+            0x04,
+            2,
+            &mut written,
+        )
+    };
+    klog::record(
+        b"PrbMemEn",
+        u64::from(st as u32),
+        u64::from(cmd_status & 0xffff),
+        u64::from(new_cmd),
+        u64::from(written),
+    );
+    st >= 0 && written == 2
+}
+
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -2334,6 +2408,16 @@ unsafe fn start_runtime(
     }
     if let Err(err) = unsafe { ctx.resources.decode() } {
         return err.raw();
+    }
+    // An RTX 5090 behind a USB4/Thunderbolt bridge reaches StartDevice with
+    // its BARs programmed but Memory Space Enable clear (Command 0x0404),
+    // because the bridge forwards no I/O space for its I/O BAR. Every BAR0
+    // read is then all ones and the probe fails with Code 43 (#100).
+    if unsafe { ensure_memory_decode(ctx) } {
+        let st = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
+        if st < 0 {
+            return st;
+        }
     }
     let bar0 = ctx.resources.memory(0);
     let bar1 = ctx.resources.memory(1);
