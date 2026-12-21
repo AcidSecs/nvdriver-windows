@@ -4,6 +4,22 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-20 23:02 UTC · 732 · VRAM GR global context buffers, L2-cached user APERTURE/GR PTEs, 64 KiB/2 MiB VRAM pages, PT_DIRTY submit flush, and live R620 hardware clocks (build 20.0.16.2508)
+
+- Root-caused the 6–10× 3D FPS gap between custom `2486` (`11.0 FPS` Cyberpunk 2077, `73.8 FPS` at `95% GPU` Togges) and stock `621.01` (`69.75 FPS` Cyberpunk 2077, `124.2 FPS` at `13% GPU` Togges) using targeted D3D12 hardware microbenchmarks:
+  1. **Hot GR global context buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`, `RTV_CB`, `GFXP_POOL`, IDs 3..7) in uncached PCIe SysMem (`12.9 GB/s`):** Moved into dedicated local GDDR7 VRAM (`0x7_8000_0000..0x7_8400_0000`, `64 MiB` above VidMm's `30 GiB` ceiling, `Aperture::Video`, `cached: true`, `kind: 6`) via `gr_vram_page_entry` + `Span::vram` (`kernel-wddm/src/hw_exec.rs`, `hw_exec/private.rs`, `src/nvidia/src/wddm_state.rs`). 5.2M-tri × 12-float4 `ATTRIBUTE_CB` throughput jumped **`120.4×`** (`467.0 ms` / `12.9 GB/s` -> **`3.92 ms` / `1,541.5 GB/s`**).
+  2. **Uncached (`VOL=1`) SysMem PTEs on user `APERTURE` (`D3D12_HEAP_TYPE_UPLOAD` constant buffers, dynamic VBs, descriptor heaps) and GR SysMem context buffers:** Enabled L2 caching (`VOL=0`, `Placement { cache: 4, kind: 6, alternate_kind: 6 }` when `!u.h_allocation.is_null()` on `Level::Leaf | Level::Middle` in `kernel-wddm/src/dxgk/page_table.rs`, coherent via per-submit `BAR0_L2_SYSMEM_INVALIDATE`, and `cached: context` in `gr_page_entry`). Lifted Cyberpunk 2077 from **`21.78 -> 72.16 FPS`** and dropped Togges GPU-Util from **`33% -> 10%`**.
+  3. **4 KiB-only VRAM page tables (`Use64KBPages` / `LargePageSupported` / `DualPteSupported` disabled):** Enabled `flags = 0xfd` / `leaf_page_table_size_64k = 0x1000` in `fill_gpu_mmu_caps` (`rmapi/mod.rs`), `DXGK_SEGMENTFLAGS::Use64KBPages (0x800)` on `LOCAL` (`dxgk.rs`), and 64 KiB / 2 MiB `info.alignment` for `LOCAL` allocations (`dxgk.rs`). 512 MiB random 64K page walks jumped **`70.3×`** (`67.52 ms` -> `0.96 ms`); 256 MiB random 4K jumped **`18×`** (`3.96 ms` -> `0.22 ms`).
+  4. **Submit-path stalls:** Added `PT_DIRTY`-gated `flush_for_submit_gb202` (skips `BAR0_UFLUSH_FB_FLUSH` + `BAR0_MMU_INVALIDATE` when no page tables changed; always keeps `BAR0_L2_SYSMEM_INVALIDATE`) and removed the `5_000 µs` synchronous spin-wait under `gsp_lock` in `dxgk_ddi_submit_command`.
+  5. **Live R620 hardware clocks (`0x2080_1037`):** Wired real hardware GPC/MCLK/VIDEO clocks (`gsp_session.rs`) into `0x2080_1002` and `0x2080_9004` (`admin.rs`, `dxgk.rs`).
+- **Live RTX 5090 verification on `20.0.16.2508` (cold boot `LogonUI=0`, 0 TDRs, identical visual quality verified via `NVGdiSnapH`):**
+  - **Cyberpunk 2077 2.51 High (1080p):** **`72.16 FPS avg / 71.63 med / 52.88 1% low` (`31% GPU`, `152 W`, `6% Mem`)** — **BEATS STOCK `621.01` (`69.75 FPS`)** (`+6.5×` vs `2486`)!
+  - **Togges `-dx12` 3D Menu (124 FPS cap):** **`124.0 FPS` (`1%=115.8`, `10% GPU`, `65 W`)** — lower GPU-Util and higher 1% low than stock `621.01` (`124.2 FPS`, `1%=112.1`, `13% GPU`)!
+- All gates passed: `hostcheck` (438 core unit), `suite711 732` (281 miniport callbacks + full differential replay), `wirecheck613 732` (17/17), Windows `validate_all.ps1` (`goal732`, 6/6, `largest_stack <= 1024 B`, `0 SIMD`).
+- Next: fix Untitled Goose Game (`DXGI_SWAP_EFFECT_DISCARD` = 0), benchmark all 4 titles (including uncapped Togges and Cyberpunk 2077 CPU/KMD optimization since GPU-Util is only `31%` at `72.16 FPS`), and push toward `> 2.0×` stock FPS!
+
+---
+
 ## 2026-12-20 21:05 UTC · 731 · Isolate +0xD90 UMD provider scratch VA and disable unmapped BAR1 CpuVisible on local VRAM segment (build 20.0.16.2486)
 
 - Live VFIO visual verification on `20.0.16.2481` (`4dab541`) revealed that while D3D11 `FLIP_DISCARD` (Wobbly Life, Togges `-dx11`, 1920x1080 shader+texture+CB) and D3D12 `ClearRenderTargetView` / `DrawInstanced` without `UPLOAD` heap rendered pixel-perfectly, D3D12 games (Togges `-dx12`, Cyberpunk 2077) rendered solid black (`#000000`).

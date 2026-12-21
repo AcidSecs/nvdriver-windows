@@ -35,9 +35,9 @@ use nv_win_core::mmu::{encode_dual_pde0_v3, encode_pde_v3, Aperture, K4, V3_PDE_
 use nv_win_core::scheduler::publication::{Cache, Source};
 use nv_win_core::wddm_state::{
     descriptor_route, gp_completion_offset, gp_fits, gp_progress, gp_slot_retired, gp_sync_offset,
-    gr_page_entry, kernel_channel_flags, split_gp_prefix, user_channel_flags, GpRoute, GpSync,
-    GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole, GP_CHANNELS, GP_LANES, GP_PRODUCER,
-    GR_GLOBAL_COUNT,
+    gr_page_entry, gr_vram_page_entry, kernel_channel_flags, split_gp_prefix, user_channel_flags,
+    GpRoute, GpSync, GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole, GP_CHANNELS,
+    GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT,
 };
 use private::Span;
 
@@ -124,8 +124,45 @@ const BAR0_L2_SYSMEM_INVALIDATE_COMPLETED: u32 = 0x00b8_0f14;
 
 /// Delegated GB202 flush sequence. The poll bounds limit CPU work.
 /// Returning from this function does not certify hardware retirement.
+/// Set whenever any CPU-virtual page table, private KMD mapping, or VASpace
+/// root changes; cleared when `flush_tlb_gb202` performs a full `ALL_PDB | ALL_VA`
+/// MMU TLB invalidation.
+static PT_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+#[inline]
+pub fn mark_pt_dirty() {
+    PT_DIRTY.store(true, Ordering::Release);
+}
+
+/// Invalidates SysMem lines in the GB202 L2 cache without nuking the MMU TLB
+/// when no page tables have changed since the last full `flush_tlb_gb202`.
+#[inline(never)]
+pub fn flush_l2_sysmem_gb202(bar0: &mut impl MmioAccess) {
+    fence(Ordering::SeqCst);
+    let wait = nv_win_core::mmu::progress::Progress::new(bar0.read32(BAR0_L2_SYSMEM_INVALIDATE));
+    for _ in 0..50_000 {
+        if !wait.pending(bar0.read32(BAR0_L2_SYSMEM_INVALIDATE_COMPLETED)) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    fence(Ordering::SeqCst);
+}
+
+/// Flushes full MMU TLB + L2 SysMem when page tables changed (`PT_DIRTY`),
+/// otherwise only invalidates L2 SysMem lines for CPU-written SysMem pushbuffers.
+#[inline(never)]
+pub fn flush_for_submit_gb202(bar0: &mut impl MmioAccess) {
+    if PT_DIRTY.swap(false, Ordering::AcqRel) {
+        flush_tlb_gb202(bar0);
+    } else {
+        flush_l2_sysmem_gb202(bar0);
+    }
+}
+
 #[inline(never)]
 pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
+    PT_DIRTY.store(false, Ordering::Release);
     fence(Ordering::SeqCst);
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
     bar0.write32(BAR0_UFLUSH_FB_FLUSH, 1);
@@ -226,16 +263,24 @@ pub struct GrGlobalCtx {
     pub patch_size: usize,
     pub specs: [GrBufferSpec; GR_GLOBAL_COUNT],
     pub bufs: [Option<DmaAllocation>; GR_GLOBAL_COUNT],
+    pub vram_pa: [u64; GR_GLOBAL_COUNT],
 }
 
 impl GrGlobalCtx {
     fn backing(&self, index: usize) -> Option<(u64, u64)> {
-        let d = self.bufs[index].as_ref()?;
         let spec = self.specs[index];
+        if self.vram_pa[index] != 0 {
+            return Some((self.vram_pa[index], spec.size as u64));
+        }
+        let d = self.bufs[index].as_ref()?;
         Some((
             spec.aligned_base(d.phys_addr(), d.size())?,
             spec.size as u64,
         ))
+    }
+
+    fn is_vram(&self, index: usize) -> bool {
+        self.vram_pa[index] != 0
     }
 
     fn ready(&self) -> bool {
@@ -740,6 +785,7 @@ impl HwExecManager {
         phys_base: u64,
         size: usize,
         alignment: usize,
+        is_vram: bool,
     ) -> Option<u64> {
         let aligned = size.checked_add(0xfff)? & !0xfff;
         let mask = alignment.max(65536) as u64 - 1;
@@ -747,7 +793,11 @@ impl HwExecManager {
         if va_start.checked_add(aligned as u64)? > KMD_CH_GR_VA_BASE {
             return None;
         }
-        let span = Span::new(va_start, phys_base, aligned)?;
+        let span = if is_vram {
+            Span::vram(va_start, phys_base, aligned)?
+        } else {
+            Span::new(va_start, phys_base, aligned)?
+        };
         unsafe { self.vaspaces[va_idx].map_private(&[span])? };
         self.vaspaces[va_idx].next_gr_va = va_start + aligned as u64;
         Some(va_start)
@@ -818,9 +868,25 @@ impl HwExecManager {
             specs[6].size as u64,
             specs[6].alignment as u64,
         );
+        // Place hot GPU-only global GR rendering buffers (indices 0..5 = IDs 3..7:
+        // BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL) in dedicated local
+        // GDDR7 VRAM above the 30 GiB VidMm ceiling (0x7_8000_0000..0x7_8400_0000).
+        let mut vram_cursor: u64 = 0x0000_0007_8000_0000;
+        let vram_end: u64 = 0x0000_0007_8400_0000;
+        let specs = self.gr_global.specs;
         for (i, spec) in specs.iter().enumerate() {
             if spec.size == 0 {
                 continue;
+            }
+            if i < 5 {
+                let align = (spec.alignment.max(65536) as u64) - 1;
+                let base = (vram_cursor + align) & !align;
+                let sz = (spec.size as u64 + 0xfff) & !0xfff;
+                if base.checked_add(sz).is_some_and(|e| e <= vram_end) {
+                    self.gr_global.vram_pa[i] = base;
+                    vram_cursor = base + sz;
+                    continue;
+                }
             }
             let Some(len) = spec.allocation_size() else {
                 return false;
@@ -871,8 +937,10 @@ impl HwExecManager {
             if self.vaspaces[va_idx].global_gr_vas[g] == 0 {
                 if let Some((pa, sz)) = self.gr_global.backing(g) {
                     let alignment = self.gr_global.specs[g].alignment;
-                    self.vaspaces[va_idx].global_gr_vas[g] =
-                        unsafe { self.alloc_and_map_gr_va(va_idx, pa, sz as usize, alignment)? };
+                    let is_vram = self.gr_global.is_vram(g);
+                    self.vaspaces[va_idx].global_gr_vas[g] = unsafe {
+                        self.alloc_and_map_gr_va(va_idx, pa, sz as usize, alignment, is_vram)?
+                    };
                 }
             }
             g += 1;
@@ -2963,7 +3031,7 @@ impl HwExecManager {
         // scheduler's prefix is still queued here, independent of main.
         let has_main = gp_count != 0 || (lim > 0 && sub_counts[0] != 0) || !setup.is_empty();
         if has_main || lim > 0 {
-            flush_tlb_gb202(bar0);
+            flush_for_submit_gb202(bar0);
         }
         // GPFIFO entries include legitimate all-zero CA6F NOPs. Copy
         // the exact range once, into reserved slots beyond visible PUT.

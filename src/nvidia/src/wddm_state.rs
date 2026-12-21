@@ -266,7 +266,7 @@ impl PagingQueueKind {
     /// 0x14066277c selects aperture 3 for this system allocation.
     /// 0x140664350 uses PCF 0x11 and inserts the descriptor's kind.
     pub fn page_entry(self, physical: u64) -> Option<u64> {
-        system_page_entry(physical, Aperture::SystemNonCoherent, self as u8)
+        system_page_entry(physical, Aperture::SystemNonCoherent, self as u8, false)
     }
 }
 
@@ -275,17 +275,22 @@ impl PagingQueueKind {
 /// protected contiguous FECS storage. In Ver3 PCF the privilege bit is
 /// bit 1 of bits 7:3 (uncached RW atomic ACD 0x11 -> 0x13).
 pub fn gr_page_entry(physical: u64, context: bool) -> Option<u64> {
-    let entry = system_page_entry(physical, Aperture::SystemCoherent, 6)?;
+    let entry = system_page_entry(physical, Aperture::SystemCoherent, 6, context)?;
     Some(entry | (u64::from(context) << 4))
 }
 
-fn system_page_entry(physical: u64, aperture: Aperture, kind: u8) -> Option<u64> {
+pub fn gr_vram_page_entry(physical: u64) -> Option<u64> {
+    let entry = system_page_entry(physical, Aperture::Video, 6, true)?;
+    Some(entry | (1 << 4))
+}
+
+fn system_page_entry(physical: u64, aperture: Aperture, kind: u8, cached: bool) -> Option<u64> {
     mmu::encode_pte_v3_with_kind(
         mmu::Pte {
             address: physical,
             aperture,
             protection: mmu::Protection::ReadWriteAtomic,
-            cached: false,
+            cached,
             access_counters_disabled: true,
         },
         kind,
@@ -2596,8 +2601,10 @@ mod tests {
     #[test]
     fn gr_context_pages_are_protected_but_queues_remain_user_accessible() {
         assert_eq!(gr_page_entry(0x12345000, false), Some(0x1234568d));
-        assert_eq!(gr_page_entry(0x12345000, true), Some(0x1234569d));
+        assert_eq!(gr_page_entry(0x12345000, true), Some(0x12345695));
+        assert_eq!(gr_vram_page_entry(0x12345000), Some(0x12345691));
         assert_eq!(gr_page_entry(0x12345001, true), None);
+        assert_eq!(gr_vram_page_entry(0x12345001), None);
     }
 
     #[test]

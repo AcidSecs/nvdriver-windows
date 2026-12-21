@@ -1977,6 +1977,9 @@ impl GspRuntimeSession {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
+        if cmd == 0x2080_9004 && params.len() >= 8 {
+            return self.query_clocks_9004_via_1037(bar0, params);
+        }
         let target_obj = match cmd >> 16 {
             0x0080 => self.static_info.internal_device,
             0x2080 => self.internal_subdevice,
@@ -1989,6 +1992,54 @@ impl GspRuntimeSession {
             cmd,
             params,
         )
+    }
+
+    /// Translates `0x2080_9004` (`NV2080_CTRL_CMD_CLK_GET_INFO_V2`, stride `0x30`) to
+    /// R620 `0x2080_1037` (`0x1788` B, REA 1030 `clocks1030.out:37`) so live hardware
+    /// GPC/MCLK/VIDEO frequencies are reported directly from GSP-RM.
+    #[inline(never)]
+    fn query_clocks_9004_via_1037(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        const CLK_1037_SIZE: usize = 0x1788;
+        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, CLK_1037_SIZE, NVWIN_POOL_TAG) };
+        if raw.is_null() {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        let buf = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), CLK_1037_SIZE) };
+        zero_bytes(buf);
+        buf[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        let res = self.forward_rm_control_obj_live(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            0x2080_1037,
+            buf,
+        );
+        if matches!(res, Ok(NvStatus::OK)) {
+            let gpc_khz = u32::from_le_bytes(buf[0x20..0x24].try_into().unwrap());
+            let mclk_khz = u32::from_le_bytes(buf[0x24..0x28].try_into().unwrap());
+            let vid_khz = u32::from_le_bytes(buf[0x28..0x2c].try_into().unwrap());
+            let count = u32::from_le_bytes(params[4..8].try_into().unwrap()).min(32) as usize;
+            for i in 0..count {
+                let base = 8 + i * 0x30;
+                if base + 0x30 > params.len() {
+                    break;
+                }
+                let rm_dom = u32::from_le_bytes(params[base + 4..base + 8].try_into().unwrap());
+                let freq = match rm_dom {
+                    0x0000_0001 | 0x0000_1000 => gpc_khz,
+                    0x0000_0010 => mclk_khz,
+                    0x0010_0000 => vid_khz,
+                    _ => 0,
+                };
+                params[base + 8..base + 12].copy_from_slice(&freq.to_le_bytes());
+            }
+        }
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        res
     }
 
     /// Allocates an RM object live on RTX 5090 GSP-RM (`func::GSP_RM_ALLOC = 0x67`, `RmAllocHeader`).

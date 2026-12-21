@@ -2523,8 +2523,8 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             .enumerate()
         {
             let expected = match index + i {
-                page @ 0..=512 => 0x169d + page as u64 * 4096,
-                528 => 0x169d,
+                page @ 0..=512 => 0x1695 + page as u64 * 4096,
+                528 => 0x1695,
                 _ => 0,
             };
             assert_eq!(u64::from_le_bytes(*bytes), expected);

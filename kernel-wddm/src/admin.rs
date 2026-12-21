@@ -291,6 +291,29 @@ unsafe fn handle_admin_rm_control_nvos54(
         buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         return Ok(hdr.size as usize);
     }
+    let mut clk_v2_raw: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut clk_v2_len: usize = 0;
+    let mut clk_info_user_ptr: u64 = 0;
+    let mut clk_info_count: usize = 0;
+    if req.cmd == 0x2080_1002 && !bounce_raw.is_null() && psize >= 16 {
+        let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
+        let cnt = u32::from_le_bytes(bslice[0x04..0x08].try_into().unwrap()) as usize;
+        let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
+        if cnt > 0 && cnt <= 32 && ptr != 0 {
+            const CLK_1037_SIZE: usize = 0x1788;
+            let vp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, CLK_1037_SIZE, NVWIN_POOL_TAG) };
+            if !vp.is_null() {
+                let vslice =
+                    unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
+                vslice.fill(0);
+                vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+                clk_info_user_ptr = ptr;
+                clk_info_count = cnt;
+                clk_v2_raw = vp;
+                clk_v2_len = CLK_1037_SIZE;
+            }
+        }
+    }
     if req.cmd == 0x2080_1802 && !bounce_raw.is_null() && psize >= 16 {
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
         let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
@@ -340,6 +363,12 @@ unsafe fn handle_admin_rm_control_nvos54(
                 .forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
                 .unwrap_or_else(|status| status);
             nv_win_core::rmapi::controls::finish_bus_info(st, ctx.rm_server.gpu_id(), vslice)
+        } else if !clk_v2_raw.is_null() && !ctx.gsp_session.is_null() {
+            let vslice =
+                unsafe { core::slice::from_raw_parts_mut(clk_v2_raw.cast::<u8>(), clk_v2_len) };
+            let gsp = unsafe { &mut *ctx.gsp_session };
+            gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1037, vslice)
+                .unwrap_or_else(|status| status)
         } else {
             // The shared forwarding predicate below also keeps the R620
             // identity provider (2080014ah) on the same path as KMT escapes.
@@ -417,6 +446,32 @@ unsafe fn handle_admin_rm_control_nvos54(
         unsafe { ExFreePoolWithTag(bus_v2_raw, NVWIN_POOL_TAG) };
     }
 
+    if !clk_v2_raw.is_null() {
+        if rm_st == NvStatus::OK && clk_info_user_ptr != 0 && clk_info_count > 0 {
+            let vslice =
+                unsafe { core::slice::from_raw_parts(clk_v2_raw.cast::<u8>(), clk_v2_len) };
+            let gpc_khz = u32::from_le_bytes(vslice[0x20..0x24].try_into().unwrap());
+            let mclk_khz = u32::from_le_bytes(vslice[0x24..0x28].try_into().unwrap());
+            let vid_khz = u32::from_le_bytes(vslice[0x28..0x2c].try_into().unwrap());
+            let mut entry = [0u8; 28];
+            for i in 0..clk_info_count {
+                let ea = clk_info_user_ptr.wrapping_add((i * 28) as u64);
+                if unsafe { copy_from_user(ea, &mut entry) } {
+                    let dom = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+                    let freq_khz = match dom {
+                        0x0000_0020 | 0x0000_0040 => mclk_khz,
+                        0x0000_0001 | 0x0000_0080 | 0x0001_0000 => gpc_khz,
+                        _ => vid_khz,
+                    };
+                    entry[8..12].copy_from_slice(&freq_khz.to_le_bytes());
+                    entry[12..16].copy_from_slice(&freq_khz.to_le_bytes());
+                    let _ = unsafe { copy_to_user(ea, &entry) };
+                }
+            }
+        }
+        unsafe { ExFreePoolWithTag(clk_v2_raw, NVWIN_POOL_TAG) };
+    }
+
     if !bounce_raw.is_null() {
         if rm_st == NvStatus::OK {
             let slice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
@@ -439,28 +494,6 @@ unsafe fn handle_admin_rm_control_nvos54(
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
                     let _ = unsafe { copy_to_user(p_name, b"NVIDIA GeForce RTX 5090\0") };
-                }
-            } else if req.cmd == 0x2080_1002 && psize >= 16 {
-                // NV2080_CTRL_CMD_CLK_GET_INFO: +0x00 flags, +0x04 listSize, +0x08 NvP64 list
-                // Each NV2080_CTRL_CLK_INFO entry is 28 bytes (+0x04 domain, +0x08 actualFreq, +0x0c targetFreq).
-                let cnt = u32::from_le_bytes(slice[0x04..0x08].try_into().unwrap()) as usize;
-                let uptr = u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap());
-                if cnt > 0 && cnt <= 32 && uptr != 0 {
-                    let mut entry = [0u8; 28];
-                    for i in 0..cnt {
-                        let ea = uptr.wrapping_add((i * 28) as u64);
-                        if unsafe { copy_from_user(ea, &mut entry) } {
-                            let dom = u32::from_le_bytes(entry[0x04..0x08].try_into().unwrap());
-                            let freq_khz: u32 = match dom {
-                                0x0000_0020 | 0x0000_0040 => 14_000_000, // MCLK (GDDR7)
-                                0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000, // GPC/SYS
-                                _ => 1_500_000,
-                            };
-                            entry[0x08..0x0c].copy_from_slice(&freq_khz.to_le_bytes());
-                            entry[0x0c..0x10].copy_from_slice(&freq_khz.to_le_bytes());
-                            let _ = unsafe { copy_to_user(ea, &entry) };
-                        }
-                    }
                 }
             }
             let _ = unsafe { copy_to_user(req.params, slice) };

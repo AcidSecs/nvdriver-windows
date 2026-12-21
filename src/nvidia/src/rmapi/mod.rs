@@ -2044,11 +2044,12 @@ pub fn fill_gpu_mmu_caps(
         // run on the CPU. Require VidMm to suspend every context sharing
         // the address space while changing translations (WDK bit 5).
         // ReadOnly | ZeroInPte | ExplicitInvalidation | CacheCoherent
-        // | PageTableUpdateRequireAddressSpaceIdle.
-        flags: 0x3d,
+        // | PageTableUpdateRequireAddressSpaceIdle | LargePageSupported (2 MiB)
+        // | DualPteSupported (64 KiB).
+        flags: 0xfd,
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
         va_bit_count: 47,
-        leaf_page_table_size_64k: 0,
+        leaf_page_table_size_64k: 0x1000,
         page_table_level_count: 4,
         legacy_behaviors: 0,
     };
@@ -2750,7 +2751,8 @@ fn segment_description(
         }
         segments::LOCAL => {
             let visible = bar1_phys != 0 && bar1_size >= 1 << 20;
-            let flags = 0x0008_0000 | if visible { 4 } else { 0 };
+            // LocalBudgetGroup (0x0008_0000) | Use64KBPages (0x0000_0800)
+            let flags = 0x0008_0800 | if visible { 4 } else { 0 };
             (
                 flags,
                 segments::local_bytes(bar1_size),
@@ -4253,8 +4255,8 @@ mod tests {
         fill_gpu_mmu_caps(Some(gb202), &mut mmu_raw).unwrap();
         let mmu_gb = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
         assert_eq!(mmu_gb.page_table_update_mode, 0);
-        assert_eq!(mmu_gb.flags, 0x3d);
-        assert_eq!(mmu_gb.leaf_page_table_size_64k, 0);
+        assert_eq!(mmu_gb.flags, 0xfd);
+        assert_eq!(mmu_gb.leaf_page_table_size_64k, 0x1000);
         assert_eq!(
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
             (47, 4)

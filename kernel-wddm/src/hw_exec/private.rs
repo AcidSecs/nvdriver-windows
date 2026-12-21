@@ -3,10 +3,10 @@
 //! result (621.01 140664766, 140665230). Keep mapped DMA until its
 //! directory is released, even when channel rollback succeeds first.
 use super::{
-    encode_dual_pde0_v3, fence, gr_page_entry, Aperture, DmaAllocation, ExAllocatePool2,
-    ExFreePoolWithTag, HwChannel, HwVaSpace, Ordering, AUX_VA_COUNT, DEFAULT_DMA_MAX_PHYS,
-    GR0_SIBLING_COUNT, K4, KMD_GR_VA_BASE, KMD_SIB_SLOT_STRIDE, KMD_SIB_VA_BASE, KMD_WINDOW_END,
-    NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    encode_dual_pde0_v3, fence, gr_page_entry, gr_vram_page_entry, Aperture, DmaAllocation,
+    ExAllocatePool2, ExFreePoolWithTag, HwChannel, HwVaSpace, Ordering, AUX_VA_COUNT,
+    DEFAULT_DMA_MAX_PHYS, GR0_SIBLING_COUNT, K4, KMD_GR_VA_BASE, KMD_SIB_SLOT_STRIDE,
+    KMD_SIB_VA_BASE, KMD_WINDOW_END, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use core::{ptr, ptr::NonNull};
 
@@ -80,6 +80,25 @@ pub(super) struct Span {
 impl Span {
     pub(super) fn dma(start: u64, dma: &DmaAllocation) -> Option<Self> {
         Self::new(start, dma.phys_addr(), dma.size())
+    }
+
+    pub(super) fn vram(start: u64, phys: u64, bytes: usize) -> Option<Self> {
+        let len = bytes as u64;
+        let end = start.checked_add(len)?;
+        if len == 0
+            || (start | len) & (K4 - 1) != 0
+            || phys == 0
+            || start < KMD_GR_VA_BASE
+            || end > KMD_SIB_VA_BASE
+        {
+            return None;
+        }
+        let first = gr_vram_page_entry(phys)?;
+        let last = len - K4;
+        if first.checked_add(last)? != gr_vram_page_entry(phys.checked_add(last)?)? {
+            return None;
+        }
+        Some(Self { start, end, first })
     }
 
     pub(super) fn new(start: u64, phys: u64, bytes: usize) -> Option<Self> {
@@ -238,8 +257,8 @@ mod tests {
             assert!(Span::new(start, phys, size).is_none());
         }
         for (start, flags) in [
-            (KMD_GR_VA_BASE, 0x69d),
-            (KMD_SIB_VA_BASE - K4, 0x69d),
+            (KMD_GR_VA_BASE, 0x695),
+            (KMD_SIB_VA_BASE - K4, 0x695),
             (KMD_SIB_VA_BASE, 0x68d),
             (KMD_WINDOW_END - K4, 0x68d),
         ] {
@@ -249,5 +268,10 @@ mod tests {
                 (start, start + K4, last_pa | flags)
             );
         }
+        let vram = Span::vram(KMD_GR_VA_BASE, 0x7_8000_0000, 4096).unwrap();
+        assert_eq!(
+            (vram.start, vram.end, vram.first),
+            (KMD_GR_VA_BASE, KMD_GR_VA_BASE + K4, 0x7_8000_0691)
+        );
     }
 }

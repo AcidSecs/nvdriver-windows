@@ -208,13 +208,30 @@ pub(super) unsafe fn apply(
     };
     // fill_page_table_level_desc currently publishes 4096 bytes for every
     // level. The 44-bit OS root spans multiple hardware pages on stock.
+    let alloc_placement =
+        if !u.h_allocation.is_null() && (level == Level::Middle || level == Level::Leaf) {
+            Some(nv_win_core::mmu::update::Placement {
+                kind: 6,
+                alternate_kind: 6,
+                cache: 4,
+                ..nv_win_core::mmu::update::Placement::default()
+            })
+        } else {
+            None
+        };
     let result = request
-        .write(&mut tables, 4096 / size_of::<u64>(), policy, None)
+        .write(
+            &mut tables,
+            4096 / size_of::<u64>(),
+            policy,
+            alloc_placement,
+        )
         .map_err(|e| match e {
             Error::Bounds => NtStatus::INVALID_PARAMETER,
             Error::MissingAllocation => NtStatus::NOT_SUPPORTED,
         })?;
     core::sync::atomic::fence(Ordering::SeqCst);
+    crate::hw_exec::mark_pt_dirty();
     arg.multipass_offset = result.progress;
     Ok(())
 }
