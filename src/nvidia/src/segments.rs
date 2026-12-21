@@ -35,15 +35,34 @@ pub const fn local_bytes(bar1_bytes: u64) -> u64 {
     }
 }
 
+/// First framebuffer byte the driver keeps for itself (the 64 MiB GR buffer
+/// window starts here); everything below may back the local segment.
+///
+/// GB202 (32 GiB) keeps its 30 GiB profile. Smaller boards use
+/// `align_down(fb_length - 256 MiB, 64 MiB)`. Measured on GB203 (RTX PRO 4000
+/// Blackwell, fb_length 24467 MiB) with `NV2080_CTRL_CMD_FB_GET_INFO_V2`:
+/// HEAP_SIZE 24369.4 MiB, VISTA_RESERVED_HEAP_SIZE 48 MiB, GSP-RM's own free
+/// region based at 24322 MiB. The firmware area therefore starts 145.6 MiB
+/// below fb_length; this limit (24192 MiB) plus the 64 MiB GR window ends at
+/// 24256 MiB, 65 MiB below it.
+pub const fn client_top(fb_bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    if fb_bytes >= 31 * GIB {
+        (fb_bytes & !(GIB - 1)) - GIB
+    } else {
+        (fb_bytes - 256 * MIB) & !(64 * MIB - 1)
+    }
+}
+
 /// BAR1 extent that may back the local segment when the framebuffer is
-/// smaller than BAR1 (GB203: 24 GiB behind a 32 GiB BAR1). Keeps the same
-/// top-of-memory exclusion as the 32 GiB GB202 profile, where it yields 30 GiB.
+/// smaller than BAR1 (GB203: 24 GiB behind a 32 GiB BAR1).
 pub const fn local_span(bar1_bytes: u64, fb_bytes: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     if fb_bytes < 2 * GIB {
         return bar1_bytes;
     }
-    let cap = (fb_bytes & !(GIB - 1)) - GIB;
+    let cap = client_top(fb_bytes);
     if bar1_bytes > cap {
         cap
     } else {
