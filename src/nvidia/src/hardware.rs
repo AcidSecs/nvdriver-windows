@@ -356,6 +356,12 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
+    p(
+        0x2584,
+        "NVIDIA GeForce RTX 3050",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     // --- Ada Lovelace (AD102 / AD103 / AD104 / AD106 / AD107) ---
     p(
         0x2684,
@@ -486,6 +492,12 @@ pub const PRODUCTS: &[Product] = &[
     p(
         0x2c05,
         "NVIDIA GeForce RTX 5070 Ti",
+        ArchFamily::Blackwell2,
+        Route::FirmwarePolicy,
+    ),
+    p(
+        0x2c34,
+        "NVIDIA RTX PRO 4000 Blackwell",
         ArchFamily::Blackwell2,
         Route::FirmwarePolicy,
     ),
