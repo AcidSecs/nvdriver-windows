@@ -7441,15 +7441,18 @@ unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid)
 }
 
 unsafe extern "system" fn dxgk_ddi_query_current_fence(adapter: Pvoid, args: Pvoid) -> NtStatusRaw {
+    // 621.01 141884550..141884818: null adapter, null query, and negative
+    // internal helper statuses (including invalid node/engine) are absorbed
+    // into STATUS_SUCCESS without modifying query.current_fence.
     if adapter.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &*adapter.cast::<WddmAdapterContext>() };
     let query = unsafe { &mut *args.cast::<QueryCurrentFence>() };
     // 621.01 0x140e39572..0x140e3971e selects (node, engine). The
     // current topology exposes one physical adapter, hence engine 0.
     let Some(index) = scheduler_node(query.node_ordinal, query.engine_ordinal) else {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::SUCCESS.raw();
     };
     query.current_fence = ctx.lanes[index * 8].completed.load(Ordering::Acquire);
     NtStatus::SUCCESS.raw()
@@ -7709,7 +7712,53 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
     unsafe { clock::calibrate(ctx, node_ordinal, engine_ordinal, clock_calibration.cast()) }
 }
 
-unsafe extern "system" fn dxgk_ddi_set_stable_power_state(_adapter: Pvoid, _args: Pvoid) {}
+unsafe extern "system" fn dxgk_ddi_set_stable_power_state(adapter: Pvoid, args: Pvoid) {
+    if adapter.is_null() || args.is_null() {
+        return;
+    }
+    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+    if ctx.adapter.lifecycle != nv_win_core::gpu::AdapterLifecycle::Started {
+        return;
+    }
+    // 621.01 141889316..325: only u32(args+0) == 1 enables; all other values disable.
+    let raw_enable = unsafe { *args.cast::<u32>() };
+    let enable = raw_enable == 1;
+    let mut payload = nv_win_core::wddm_state::WddmState::stable_power_payload(enable);
+    let has_live_gsp = {
+        let _owner = GspLockGuard::acquire(&ctx.gsp_lock);
+        if let Some(gsp) = unsafe { ctx.gsp_session.as_mut() }
+            && gsp.ready
+        {
+            if enable {
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                ctx.wddm_state.stable_power_state = true;
+            }
+            let ok = matches!(
+                gsp.forward_rm_control_live(
+                    &mut ctx.bar0_map,
+                    nv_win_core::wddm_state::WddmState::RM_CTRL_STABLE_POWER_STATE,
+                    &mut payload,
+                ),
+                Ok(nv_win_abi::NvStatus::OK)
+            );
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            if enable && !ok {
+                ctx.wddm_state.stable_power_state = false;
+            } else if !enable && ok {
+                ctx.wddm_state.stable_power_state = false;
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if !has_live_gsp {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _ = ctx
+            .wddm_state
+            .set_stable_power_state(raw_enable, 0, |_, _| true);
+    }
+}
 
 unsafe extern "system" fn dxgk_ddi_notify_acpi_event(
     _adapter: Pvoid,

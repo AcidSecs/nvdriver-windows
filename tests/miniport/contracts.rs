@@ -6365,3 +6365,69 @@ fn fresh_channel_does_not_falsely_retire_zero_or_high_half_fence() {
         });
     }
 }
+
+#[test]
+fn set_stable_power_state_validates_guards_and_only_one_enables() {
+    // Null adapter or null args are safe no-ops.
+    let mut arg = 1u32;
+    unsafe { dxgk_ddi_set_stable_power_state(null_mut(), from_mut(&mut arg).cast()) };
+    with_adapter(|ctx| {
+        unsafe { dxgk_ddi_set_stable_power_state(from_mut(ctx).cast(), null_mut()) };
+        // Unstarted adapter ignores enable requests.
+        unsafe { dxgk_ddi_set_stable_power_state(from_mut(ctx).cast(), from_mut(&mut arg).cast()) };
+        assert!(!ctx.wddm_state.stable_power_state);
+        // Started adapter enables only for raw == 1; 2, u32::MAX, and 0 all disable.
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        unsafe { dxgk_ddi_set_stable_power_state(from_mut(ctx).cast(), from_mut(&mut arg).cast()) };
+        assert!(ctx.wddm_state.stable_power_state);
+        for disable_val in [2u32, u32::MAX, 0u32] {
+            arg = 1;
+            unsafe {
+                dxgk_ddi_set_stable_power_state(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            };
+            assert!(ctx.wddm_state.stable_power_state);
+            arg = disable_val;
+            unsafe {
+                dxgk_ddi_set_stable_power_state(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            };
+            assert!(
+                !ctx.wddm_state.stable_power_state,
+                "raw value {disable_val:#x} must disable stable power state"
+            );
+        }
+    });
+}
+
+#[test]
+fn query_current_fence_absorbs_invalid_arguments_and_preserves_output() {
+    let mut query = QueryCurrentFence {
+        current_fence: 0x1234_5678,
+        node_ordinal: 0,
+        engine_ordinal: 0,
+    };
+    assert_eq!(
+        unsafe { dxgk_ddi_query_current_fence(null_mut(), from_mut(&mut query).cast()) },
+        0
+    );
+    assert_eq!(query.current_fence, 0x1234_5678);
+    with_adapter(|ctx| {
+        assert_eq!(
+            unsafe { dxgk_ddi_query_current_fence(from_mut(ctx).cast(), null_mut()) },
+            0
+        );
+        for (node, engine) in [(99u32, 0u32), (0, 1), (u32::MAX, u32::MAX)] {
+            let mut bad = QueryCurrentFence {
+                current_fence: 0xdead_beef,
+                node_ordinal: node,
+                engine_ordinal: engine,
+            };
+            assert_eq!(
+                unsafe {
+                    dxgk_ddi_query_current_fence(from_mut(ctx).cast(), from_mut(&mut bad).cast())
+                },
+                0
+            );
+            assert_eq!(bad.current_fence, 0xdead_beef);
+        }
+    });
+}
