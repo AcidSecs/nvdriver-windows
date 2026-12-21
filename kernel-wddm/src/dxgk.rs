@@ -1208,7 +1208,8 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_get_node_metadata:
         Option<unsafe extern "system" fn(Pvoid, u32, Pvoid) -> NtStatusRaw>,
     /// `+0x2a0` (slot 84): `DxgkDdiSetPowerPState`
-    pub _reserved_2a0: Pvoid,
+    pub dxgk_ddi_set_power_p_state:
+        Option<unsafe extern "system" fn(Pvoid, u32, u32) -> NtStatusRaw>,
     /// `+0x2a8` (slot 85): `DxgkDdiControlInterrupt2` (8-byte struct passed by value in `RDX`)
     pub dxgk_ddi_control_interrupt2:
         Option<unsafe extern "system" fn(Pvoid, DxgkArgControlInterrupt2) -> NtStatusRaw>,
@@ -1430,6 +1431,7 @@ const _: () = {
             dxgk_ddi_power_runtime_control_request
         ) == 0x280
     );
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_set_power_p_state) == 0x2a0);
     assert!(
         offset_of!(
             DriverInitializationData,
@@ -1673,6 +1675,7 @@ impl DriverInitializationData {
             table.dxgk_ddi_set_power_component_f_state = Some(dxgk_ddi_set_power_component_f_state);
             table.dxgk_ddi_power_runtime_control_request =
                 Some(dxgk_ddi_power_runtime_control_request);
+            table.dxgk_ddi_set_power_p_state = Some(dxgk_ddi_set_power_p_state);
             table.dxgk_ddi_query_dependent_engine_group =
                 Some(dxgk_ddi_query_dependent_engine_group);
             table.dxgk_ddi_query_engine_status = Some(dxgk_ddi_query_engine_status);
@@ -7574,6 +7577,16 @@ unsafe extern "system" fn dxgk_ddi_power_runtime_control_request(
         guid,
         |_| {},
     ) as NtStatusRaw
+}
+
+/// IRQL: <= DISPATCH_LEVEL (WDK `DxgkDdiSetPowerPState`).
+/// 621.01 P18 (`14197cc40`): unconditional `STATUS_SUCCESS` with no argument rejection.
+unsafe extern "system" fn dxgk_ddi_set_power_p_state(
+    _adapter: Pvoid,
+    _component_index: u32,
+    _requested_p_state: u32,
+) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_stop_device_and_release_post_display_ownership(

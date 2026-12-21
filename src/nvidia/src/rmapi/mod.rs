@@ -140,6 +140,8 @@ pub struct RmServer {
     control_storage: Option<ControlStorage>,
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
+    base_private: Option<BasePrivateFields>,
+    process_policy: Option<ProcessPolicy>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
@@ -173,6 +175,8 @@ impl RmServer {
             control_storage: Some(Self::standalone_storage),
             clocks: None,
             wide_memory: None,
+            base_private: None,
+            process_policy: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             heap_owners: [const { None }; MAX_OBJECTS],
@@ -194,6 +198,8 @@ impl RmServer {
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
+        self.base_private = None;
+        self.process_policy = None;
     }
 
     /// Set once for the lifetime of a kernel owner, outside control dispatch.
@@ -317,6 +323,12 @@ impl RmServer {
         if let Some(wide_memory) = self.wide_memory {
             wide_memory.write(out);
         }
+        if let Some(base_private) = self.base_private {
+            base_private.write(out);
+        }
+        if let Some(process_policy) = self.process_policy {
+            process_policy.write(out);
+        }
         Ok(())
     }
 
@@ -334,6 +346,22 @@ impl RmServer {
 
     pub fn wide_memory(&self) -> Option<WideMemoryFields> {
         self.wide_memory
+    }
+
+    pub fn set_base_private(&mut self, base_private: Option<BasePrivateFields>) {
+        self.base_private = base_private;
+    }
+
+    pub fn base_private(&self) -> Option<BasePrivateFields> {
+        self.base_private
+    }
+
+    pub fn set_process_policy(&mut self, process_policy: Option<ProcessPolicy>) {
+        self.process_policy = process_policy;
+    }
+
+    pub fn process_policy(&self) -> Option<ProcessPolicy> {
+        self.process_policy
     }
 
     pub fn set_cpu_info(&mut self, cpu: cpu::CpuInfo) {
@@ -2705,6 +2733,228 @@ impl PreNodePair {
             out[0x731f..0x7323].copy_from_slice(&lo.to_le_bytes());
             out[0x7323..0x7327].copy_from_slice(&hi.to_le_bytes());
         }
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A28/A29 (`141976050`, `141957328..457`):
+/// lazy cached descriptor payload (`+0xbce8` length DWORD, `+0xbcec..+0xcc8a` `0xf9e`-byte
+/// capacity). Keeps zero vendor data; models exact lazy-init, oversize/alloc/fetch failure
+/// cleanup, zero-length preservation, and bounded copy/zeroing semantics with synthetic buffers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CachedPrivateBlob {
+    pub populated: bool,
+    pub len: u32,
+}
+
+impl CachedPrivateBlob {
+    pub const LEN_OFFSET: usize = 0xbce8;
+    pub const DATA_OFFSET: usize = 0xbcec;
+    pub const MAX_LEN: usize = 0x0f9e;
+    pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
+
+    /// `141976050`: lazily queries size, validates `<= 0xf9e`, allocates, and fetches payload.
+    /// Idempotent when `self.populated` is already true. Cleans up and clears `len = 0` on
+    /// oversize, allocation failure, or fetch failure.
+    pub fn populate(
+        &mut self,
+        backing: &mut [u8],
+        query_size: impl FnOnce() -> Result<u32, u32>,
+        alloc_ok: bool,
+        fetch: impl FnOnce(&mut [u8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        if self.populated {
+            return Ok(());
+        }
+        let size = query_size()?;
+        if size as usize > Self::MAX_LEN || size as usize > backing.len() || !alloc_ok {
+            self.len = 0;
+            return Err(Self::STATUS_INSUFFICIENT_RESOURCES);
+        }
+        if let Err(err) = fetch(&mut backing[..size as usize]) {
+            self.populated = false;
+            self.len = 0;
+            return Err(err);
+        }
+        self.populated = true;
+        self.len = size;
+        Ok(())
+    }
+
+    /// `141957328..457`: publishes length at `+0xbce8` and payload at `+0xbcec..+0xcc8a`.
+    /// Skips publication if `!self.populated`. When `self.len == 0`, leaves `+0xbcec..`
+    /// untouched. When `self.len > 0xf9e` or `backing` is shorter, zeroes all `0xf9e` bytes.
+    pub fn publish(self, backing: Option<&[u8]>, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 || !self.populated {
+            return;
+        }
+        out[Self::LEN_OFFSET..Self::LEN_OFFSET + 4].copy_from_slice(&self.len.to_le_bytes());
+        let len = self.len as usize;
+        if len == 0 {
+            return;
+        }
+        let dst = &mut out[Self::DATA_OFFSET..Self::DATA_OFFSET + Self::MAX_LEN];
+        match backing {
+            Some(src) if len <= Self::MAX_LEN && len <= src.len() => {
+                dst[..len].copy_from_slice(&src[..len]);
+            }
+            _ => {
+                dst.fill(0);
+            }
+        }
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A20 (`141975c6c..ca5`):
+/// reads registry key `EnableGR1374` (`14195a0e0`), defaulting to `0` on negative status,
+/// and updates bit 0 of `u32[reply + 0x7d47]` (`process_table + 0xd8`) while preserving bits `1..=31`.
+/// When `has_process_owner` (`adapter + 0x930 != 0`) is false, leaves `reply + 0x7d47` untouched.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProcessPolicy {
+    pub has_process_owner: bool,
+    pub query_status: i32,
+    pub enable_gr1374_raw: u32,
+}
+
+impl ProcessPolicy {
+    pub const OFFSET: usize = 0x7d47;
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 || !self.has_process_owner {
+            return;
+        }
+        let effective = if self.query_status >= 0 {
+            self.enable_gr1374_raw
+        } else {
+            0
+        };
+        let cur = u32::from_le_bytes([
+            out[Self::OFFSET],
+            out[Self::OFFSET + 1],
+            out[Self::OFFSET + 2],
+            out[Self::OFFSET + 3],
+        ]);
+        let next = (cur & !1) | u32::from(effective != 0);
+        out[Self::OFFSET..Self::OFFSET + 4].copy_from_slice(&next.to_le_bytes());
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A21/A22 (`1419579e7..ad0`) display source & record enumeration:
+/// - Skips all callbacks when `display_present` is false.
+/// - Invokes `enumerate_sources(&mut out[0x9e4b..0xadcf])`, reads count at `+0xadcb`, clamps to `0..=16`.
+/// - For each `i in 0..count.min(16)`, copies key `u32[+0x9e5b + i * 0xf8]` into
+///   `u32[+0x7d4b + i * 0x210]` and invokes `expand_record(i, &mut out[+0x7d4b + i * 0x210..+0x210])`,
+///   continuing across partial failures.
+/// - Unconditionally invokes `finalize(&mut out[0xaddb..])` even when `count == 0`.
+pub struct DisplayPrivateEnumeration;
+
+impl DisplayPrivateEnumeration {
+    pub const MAX_RECORDS: usize = 16;
+    pub const DEST_BASE: usize = 0x7d4b;
+    pub const DEST_STRIDE: usize = 0x210;
+    pub const SRC_BASE: usize = 0x9e4b;
+    pub const SRC_KEY_BASE: usize = 0x9e5b;
+    pub const SRC_STRIDE: usize = 0xf8;
+    pub const COUNT_OFFSET: usize = 0xadcb;
+    pub const FINAL_OFFSET: usize = 0xaddb;
+
+    pub fn run(
+        display_present: bool,
+        out: &mut [u8],
+        mut enumerate_sources: impl FnMut(&mut [u8]) -> bool,
+        mut expand_record: impl FnMut(usize, &mut [u8]) -> bool,
+        mut finalize: impl FnMut(&mut [u8]),
+    ) -> usize {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 || !display_present {
+            return 0;
+        }
+        let _ = enumerate_sources(&mut out[Self::SRC_BASE..Self::COUNT_OFFSET + 4]);
+        let raw_count = u32::from_le_bytes([
+            out[Self::COUNT_OFFSET],
+            out[Self::COUNT_OFFSET + 1],
+            out[Self::COUNT_OFFSET + 2],
+            out[Self::COUNT_OFFSET + 3],
+        ]) as usize;
+        let count = raw_count.min(Self::MAX_RECORDS);
+        for i in 0..count {
+            let key_off = Self::SRC_KEY_BASE + i * Self::SRC_STRIDE;
+            let dst_off = Self::DEST_BASE + i * Self::DEST_STRIDE;
+            let key = [
+                out[key_off],
+                out[key_off + 1],
+                out[key_off + 2],
+                out[key_off + 3],
+            ];
+            out[dst_off..dst_off + 4].copy_from_slice(&key);
+            let _ = expand_record(i, &mut out[dst_off..dst_off + Self::DEST_STRIDE]);
+        }
+        finalize(&mut out[Self::FINAL_OFFSET..]);
+        count
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A03/A06/A07 base serializer (`141950510`, destination `reply + 0x20`):
+/// - `14195066a..682`: splits `cache+0x1824` into `reply+0x00ec` (`& !0xf`) and `reply+0x00f0` (`& 0xf`).
+/// - `141950756..76c`, `141950d0b..ed1`: merges selected bits from `cache+0x04`, `cache+0x1874`,
+///   `cache+0x1878`, and `cache+0x188c` into `reply+0x189f` (`dst+0x187f`) and `reply+0x18b7`
+///   (`dst+0x1897`), preserving untouched bits, and writes `reply+0x18af`/`reply+0x18b3`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BasePrivateFields {
+    pub cache_1824: u32,
+    pub flags_04: u32,
+    pub flags_1874: u32,
+    pub byte_1878: u8,
+    pub byte_188c: u8,
+}
+
+impl BasePrivateFields {
+    const MASK_189F_FROM_04_SHR5: u32 = 0x0000_00fc; // bits 2,3,4,5,6,7
+    const MASK_189F_FROM_04_SHL5: u32 = 0x1e00_0000; // bits 25,26,27,28
+
+    /// Computes the merged DWORD at `reply+0x189f` (`dst+0x187f`), preserving untouched bits.
+    pub const fn merge_189f(self, existing: u32) -> u32 {
+        let mut v = existing;
+        // bits 0..=1 from cache+0x1874
+        v = (v & !0x3) | (self.flags_1874 & 0x3);
+        // bits 2..=7 from flags_04 >> 5
+        v = (v & !Self::MASK_189F_FROM_04_SHR5)
+            | ((self.flags_04 >> 5) & Self::MASK_189F_FROM_04_SHR5);
+        // bit 8 from byte_188c bit 0
+        v = (v & !0x100) | (((self.byte_188c as u32) << 8) & 0x100);
+        // bit 9 from flags_04 >> 4
+        v = (v & !0x200) | ((self.flags_04 >> 4) & 0x200);
+        // bit 14 from byte_1878 != 0
+        v = if self.byte_1878 != 0 {
+            v | 0x4000
+        } else {
+            v & !0x4000
+        };
+        // bit 19 from flags_04 << 3
+        v = (v & !0x8_0000) | ((self.flags_04 << 3) & 0x8_0000);
+        // bit 21 from flags_04 << 4
+        v = (v & !0x20_0000) | ((self.flags_04 << 4) & 0x20_0000);
+        // bits 25..=28 from flags_04 << 5
+        v = (v & !Self::MASK_189F_FROM_04_SHL5)
+            | ((self.flags_04 << 5) & Self::MASK_189F_FROM_04_SHL5);
+        v
+    }
+
+    /// Computes the merged DWORD at `reply+0x18b7` (`dst+0x1897`), preserving untouched bits.
+    pub const fn merge_18b7(self, existing: u32) -> u32 {
+        (existing & !0xe) | ((self.flags_04 >> 3) & 0xe)
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        out[0x00ec..0x00f0].copy_from_slice(&(self.cache_1824 & !0xf).to_le_bytes());
+        out[0x00f0..0x00f4].copy_from_slice(&(self.cache_1824 & 0xf).to_le_bytes());
+        let cur_189f = u32::from_le_bytes([out[0x189f], out[0x18a0], out[0x18a1], out[0x18a2]]);
+        out[0x189f..0x18a3].copy_from_slice(&self.merge_189f(cur_189f).to_le_bytes());
+        out[0x18af..0x18b3].copy_from_slice(&(self.flags_04 & 1).to_le_bytes());
+        out[0x18b3..0x18b7].copy_from_slice(&((self.flags_04 >> 2) & 1).to_le_bytes());
+        let cur_18b7 = u32::from_le_bytes([out[0x18b7], out[0x18b8], out[0x18b9], out[0x18ba]]);
+        out[0x18b7..0x18bb].copy_from_slice(&self.merge_18b7(cur_18b7).to_le_bytes());
     }
 }
 
@@ -5744,6 +5994,345 @@ mod tests {
 
         srv.init_zeroed();
         assert!(srv.wide_memory().is_none());
+    }
+
+    #[test]
+    fn base_private_fields_match_a03_split_and_a06_a07_bitfield_merges() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let fields = BasePrivateFields {
+            cache_1824: 0x1234_567b,
+            flags_04: 0x00ff_ffff,
+            flags_1874: 0x2,
+            byte_1878: 7,
+            byte_188c: 1,
+        };
+        let mut baseline = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(None, 1, &mut baseline).unwrap();
+        let pre_189f = u32::from_le_bytes([
+            baseline[0x189f],
+            baseline[0x18a0],
+            baseline[0x18a1],
+            baseline[0x18a2],
+        ]);
+        let pre_18b7 = u32::from_le_bytes([
+            baseline[0x18b7],
+            baseline[0x18b8],
+            baseline[0x18b9],
+            baseline[0x18ba],
+        ]);
+
+        srv.set_base_private(Some(fields));
+        assert_eq!(srv.base_private(), Some(fields));
+
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(None, 1, &mut out).unwrap();
+        assert_eq!(out[0x00ec..0x00f0], 0x1234_5670u32.to_le_bytes());
+        assert_eq!(out[0x00f0..0x00f4], 0x0000_000bu32.to_le_bytes());
+        assert_eq!(out[0x18af..0x18b3], 1u32.to_le_bytes());
+        assert_eq!(out[0x18b3..0x18b7], 1u32.to_le_bytes());
+        assert_eq!(
+            out[0x189f..0x18a3],
+            fields.merge_189f(pre_189f).to_le_bytes()
+        );
+        assert_eq!(
+            out[0x18b7..0x18bb],
+            fields.merge_18b7(pre_18b7).to_le_bytes()
+        );
+
+        // Independent one-bit-at-a-time mapping assertions (verified against 141950d0b..ed1):
+        // flags_1874 bits 0..1 -> +0x189f bits 0..1
+        assert_eq!(
+            BasePrivateFields {
+                flags_1874: 0x1,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_0001
+        );
+        assert_eq!(
+            BasePrivateFields {
+                flags_1874: 0x2,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_0002
+        );
+        // flags_04 >> 5 -> +0x189f bits 2..7 (src bits 7..12)
+        for src_bit in 7u32..=12 {
+            let expected = 1u32 << (src_bit - 5);
+            assert_eq!(
+                BasePrivateFields {
+                    flags_04: 1u32 << src_bit,
+                    ..Default::default()
+                }
+                .merge_189f(0),
+                expected
+            );
+        }
+        // byte_188c bit 0 -> +0x189f bit 8; flags_04 bit 13 -> bit 9; byte_1878 != 0 -> bit 14
+        assert_eq!(
+            BasePrivateFields {
+                byte_188c: 1,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_0100
+        );
+        assert_eq!(
+            BasePrivateFields {
+                flags_04: 1 << 13,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_0200
+        );
+        assert_eq!(
+            BasePrivateFields {
+                byte_1878: 7,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_4000
+        );
+        // flags_04 bit 16 -> +0x189f bit 19; bit 17 -> bit 21; bits 20..23 -> bits 25..28
+        for (src_bit, dst_bit) in [(16, 19), (17, 21), (20, 25), (21, 26), (22, 27), (23, 28)] {
+            assert_eq!(
+                BasePrivateFields {
+                    flags_04: 1u32 << src_bit,
+                    ..Default::default()
+                }
+                .merge_189f(0),
+                1u32 << dst_bit
+            );
+        }
+        // flags_04 >> 3 -> +0x18b7 bits 1..3 (src bits 4..6)
+        for (src_bit, dst_bit) in [(4, 1), (5, 2), (6, 3)] {
+            assert_eq!(
+                BasePrivateFields {
+                    flags_04: 1u32 << src_bit,
+                    ..Default::default()
+                }
+                .merge_18b7(0),
+                1u32 << dst_bit
+            );
+        }
+
+        // Verify untouched bits in +0x189f and +0x18b7 are preserved.
+        let untouched_189f = 0xe1d7_bc00u32;
+        assert_eq!(
+            BasePrivateFields::default().merge_189f(untouched_189f),
+            untouched_189f
+        );
+        assert_eq!(
+            BasePrivateFields::default().merge_18b7(0xffff_fff1),
+            0xffff_fff1
+        );
+
+        srv.init_zeroed();
+        assert!(srv.base_private().is_none());
+    }
+
+    #[test]
+    fn process_policy_and_display_enumeration_match_a20_a21_a22_contracts() {
+        // A20: preserves bits 1..31, defaults to 0 on negative status, skips when owner absent.
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        out[ProcessPolicy::OFFSET..ProcessPolicy::OFFSET + 4]
+            .copy_from_slice(&0xaaaa_aaa0u32.to_le_bytes());
+        ProcessPolicy {
+            has_process_owner: false,
+            query_status: 0,
+            enable_gr1374_raw: 1,
+        }
+        .write(&mut out);
+        assert_eq!(
+            out[ProcessPolicy::OFFSET..ProcessPolicy::OFFSET + 4],
+            0xaaaa_aaa0u32.to_le_bytes()
+        );
+        ProcessPolicy {
+            has_process_owner: true,
+            query_status: 0,
+            enable_gr1374_raw: 5,
+        }
+        .write(&mut out);
+        assert_eq!(
+            out[ProcessPolicy::OFFSET..ProcessPolicy::OFFSET + 4],
+            0xaaaa_aaa1u32.to_le_bytes()
+        );
+        ProcessPolicy {
+            has_process_owner: true,
+            query_status: -1,
+            enable_gr1374_raw: 1,
+        }
+        .write(&mut out);
+        assert_eq!(
+            out[ProcessPolicy::OFFSET..ProcessPolicy::OFFSET + 4],
+            0xaaaa_aaa0u32.to_le_bytes()
+        );
+
+        // RmServer wiring for A20.
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        srv.set_process_policy(Some(ProcessPolicy {
+            has_process_owner: true,
+            query_status: 0,
+            enable_gr1374_raw: 1,
+        }));
+        srv.write_private(None, 1, &mut out).unwrap();
+        assert_eq!(out[ProcessPolicy::OFFSET] & 1, 1);
+        srv.init_zeroed();
+        assert!(srv.process_policy().is_none());
+
+        // A21/A22: null display skips all callbacks.
+        assert_eq!(
+            DisplayPrivateEnumeration::run(
+                false,
+                &mut out,
+                |_| panic!(),
+                |_, _| panic!(),
+                |_| panic!()
+            ),
+            0
+        );
+        // Zero count still invokes finalize at +0xaddb.
+        let mut finalized = false;
+        assert_eq!(
+            DisplayPrivateEnumeration::run(
+                true,
+                &mut out,
+                |src| {
+                    let c_off = DisplayPrivateEnumeration::COUNT_OFFSET
+                        - DisplayPrivateEnumeration::SRC_BASE;
+                    src[c_off..c_off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    true
+                },
+                |_, _| panic!(),
+                |tail| {
+                    tail[0] = 0x77;
+                    finalized = true;
+                }
+            ),
+            0
+        );
+        assert!(finalized);
+        assert_eq!(out[DisplayPrivateEnumeration::FINAL_OFFSET], 0x77);
+
+        // Count > 16 clamps to 16; partial failure on record 1 continues to record 2..15.
+        let mut expanded = 0usize;
+        let count = DisplayPrivateEnumeration::run(
+            true,
+            &mut out,
+            |src| {
+                for i in 0..16usize {
+                    let k = 0x10 + i * DisplayPrivateEnumeration::SRC_STRIDE;
+                    src[k..k + 4].copy_from_slice(&(0x100u32 + i as u32).to_le_bytes());
+                }
+                let c_off =
+                    DisplayPrivateEnumeration::COUNT_OFFSET - DisplayPrivateEnumeration::SRC_BASE;
+                src[c_off..c_off + 4].copy_from_slice(&20u32.to_le_bytes());
+                true
+            },
+            |i, rec| {
+                expanded += 1;
+                let key = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+                assert_eq!(key, 0x100 + i as u32);
+                rec[4] = i as u8;
+                i != 1 // fail record 1, must still expand 2..15
+            },
+            |_| {},
+        );
+        assert_eq!(count, 16);
+        assert_eq!(expanded, 16);
+        assert_eq!(
+            out[DisplayPrivateEnumeration::DEST_BASE + 15 * 0x210 + 4],
+            15
+        );
+    }
+
+    #[test]
+    fn cached_private_blob_matches_a28_a29_lazy_init_bounds_and_failure_cleanup() {
+        let mut backing = vec![0u8; CachedPrivateBlob::MAX_LEN];
+        let mut blob = CachedPrivateBlob::default();
+        let mut out = vec![0xa5u8; UMDRIVERPRIVATE_SIZE_621];
+
+        // Unpopulated blob skips both length and payload writes.
+        blob.publish(Some(&backing), &mut out);
+        assert_eq!(out[CachedPrivateBlob::LEN_OFFSET], 0xa5);
+
+        // Size query failure propagates status and leaves unpopulated.
+        assert_eq!(
+            blob.populate(&mut backing, || Err(0xC01E_051D), true, |_| panic!()),
+            Err(0xC01E_051D)
+        );
+        assert!(!blob.populated);
+
+        // Oversize (> 0xf9e) and allocation failure return STATUS_INSUFFICIENT_RESOURCES.
+        assert_eq!(
+            blob.populate(
+                &mut backing,
+                || Ok((CachedPrivateBlob::MAX_LEN + 1) as u32),
+                true,
+                |_| panic!()
+            ),
+            Err(CachedPrivateBlob::STATUS_INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!(
+            blob.populate(&mut backing, || Ok(16), false, |_| panic!()),
+            Err(CachedPrivateBlob::STATUS_INSUFFICIENT_RESOURCES)
+        );
+
+        // Fetch failure cleans up populated/len and propagates status.
+        assert_eq!(
+            blob.populate(&mut backing, || Ok(16), true, |_| Err(0xC01E_051E)),
+            Err(0xC01E_051E)
+        );
+        assert!(!blob.populated);
+        assert_eq!(blob.len, 0);
+
+        // Successful synthetic populate + idempotent second call.
+        blob.populate(
+            &mut backing,
+            || Ok(6),
+            true,
+            |dst| {
+                dst.copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+                Ok(())
+            },
+        )
+        .unwrap();
+        blob.populate(&mut backing, || panic!(), false, |_| panic!())
+            .unwrap();
+        blob.publish(Some(&backing), &mut out);
+        assert_eq!(
+            out[CachedPrivateBlob::LEN_OFFSET..CachedPrivateBlob::LEN_OFFSET + 4],
+            6u32.to_le_bytes()
+        );
+        assert_eq!(
+            &out[CachedPrivateBlob::DATA_OFFSET..CachedPrivateBlob::DATA_OFFSET + 6],
+            &[1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(out[CachedPrivateBlob::DATA_OFFSET + 6], 0xa5);
+
+        // Zero-length populated blob writes 0 length and leaves payload untouched.
+        let zero_blob = CachedPrivateBlob {
+            populated: true,
+            len: 0,
+        };
+        zero_blob.publish(Some(&backing), &mut out);
+        assert_eq!(
+            out[CachedPrivateBlob::LEN_OFFSET..CachedPrivateBlob::LEN_OFFSET + 4],
+            0u32.to_le_bytes()
+        );
+        assert_eq!(out[CachedPrivateBlob::DATA_OFFSET], 1);
+
+        // Missing backing or oversize length zeroes all 0xf9e payload bytes.
+        let bad_blob = CachedPrivateBlob {
+            populated: true,
+            len: (CachedPrivateBlob::MAX_LEN + 1) as u32,
+        };
+        bad_blob.publish(Some(&backing), &mut out);
+        assert!(out[CachedPrivateBlob::DATA_OFFSET
+            ..CachedPrivateBlob::DATA_OFFSET + CachedPrivateBlob::MAX_LEN]
+            .iter()
+            .all(|&b| b == 0));
     }
 }
 
