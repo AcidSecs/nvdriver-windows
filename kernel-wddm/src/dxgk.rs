@@ -2610,7 +2610,7 @@ unsafe fn start_runtime(
             // after CE class filtering. Preserve the per-association
             // status for local 906F0101 and reuse the WDDM selection in
             // channel construction. Both belong to this adapter attach.
-            if identity.boot_id.chip_id == 0x1b2 && status == nv_win_abi::NvStatus::OK {
+            if matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3) && status == nv_win_abi::NvStatus::OK {
                 ctx.rm_server.engines.discover_associations(|cmd, p| {
                     gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
                 });
