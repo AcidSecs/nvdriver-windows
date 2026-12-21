@@ -1163,7 +1163,8 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_query_vid_pn_hw_capability:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x238` (slot 71): `DxgkDdiSetPowerComponentFState`
-    pub _reserved_238: Pvoid,
+    pub dxgk_ddi_set_power_component_f_state:
+        Option<unsafe extern "system" fn(Pvoid, u32, u32) -> NtStatusRaw>,
     /// `+0x240` (slot 72): `DxgkDdiQueryDependentEngineGroup`
     pub dxgk_ddi_query_dependent_engine_group:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
@@ -1184,8 +1185,22 @@ pub struct DriverInitializationData {
         Option<unsafe extern "system" fn(Pvoid, Pvoid, u32, u32, u32, u32, u32)>,
     /// `+0x270` (slot 78): `DxgkDdiCancelCommand`
     pub dxgk_ddi_cancel_command: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x278..+0x288`: `GetChildContainerId`, `PowerRuntimeControlRequest`, `SetVidPnMpo` (3 slots)
-    pub _reserved_278_290: [Pvoid; 3],
+    /// `+0x278` (slot 79): `GetChildContainerId`
+    pub _reserved_278: Pvoid,
+    /// `+0x280` (slot 80): `DxgkDdiPowerRuntimeControlRequest`
+    pub dxgk_ddi_power_runtime_control_request: Option<
+        unsafe extern "system" fn(
+            Pvoid,
+            *const [u8; 16],
+            Pvoid,
+            usize,
+            Pvoid,
+            usize,
+            *mut usize,
+        ) -> NtStatusRaw,
+    >,
+    /// `+0x288` (slot 81): `SetVidPnSourceAddressWithMultiPlaneOverlay`
+    pub _reserved_288: Pvoid,
     /// `+0x290` (slot 82): `DxgkDdiNotifySurpriseRemoval`
     pub dxgk_ddi_notify_surprise_removal:
         Option<unsafe extern "system" fn(Pvoid, u32) -> NtStatusRaw>,
@@ -1402,6 +1417,18 @@ const _: () = {
             DriverInitializationData,
             dxgk_ddi_query_vid_pn_hw_capability
         ) == 0x230
+    );
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_set_power_component_f_state
+        ) == 0x238
+    );
+    assert!(
+        offset_of!(
+            DriverInitializationData,
+            dxgk_ddi_power_runtime_control_request
+        ) == 0x280
     );
     assert!(
         offset_of!(
@@ -1643,6 +1670,9 @@ impl DriverInitializationData {
             table.dxgk_ddi_create_context = Some(dxgk_ddi_create_context);
             table.dxgk_ddi_destroy_context = Some(dxgk_ddi_destroy_context);
             table.dxgk_ddi_query_vid_pn_hw_capability = Some(dxgk_ddi_query_vid_pn_hw_capability);
+            table.dxgk_ddi_set_power_component_f_state = Some(dxgk_ddi_set_power_component_f_state);
+            table.dxgk_ddi_power_runtime_control_request =
+                Some(dxgk_ddi_power_runtime_control_request);
             table.dxgk_ddi_query_dependent_engine_group =
                 Some(dxgk_ddi_query_dependent_engine_group);
             table.dxgk_ddi_query_engine_status = Some(dxgk_ddi_query_engine_status);
@@ -3210,6 +3240,29 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         }
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
+                        }
+                        if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+                            let fields = {
+                                // SAFETY: QueryAdapterInfo runs at PASSIVE_LEVEL; lock_raise_to_dpc
+                                // serializes the snapshot with Map/UnmapCpuHostAperture.
+                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                                if ctx.rm_server.wide_memory().is_none() {
+                                    Some(nv_win_core::rmapi::WideMemoryFields {
+                                        cap36: false,
+                                        p_flag: false,
+                                        q_val: ctx.rm_server.system_memory_bytes,
+                                        field_4650: ctx.rm_server.vram_total(),
+                                        segment_v230: ctx.rm_server.vram_total(),
+                                        field_d010: ctx.wddm_state.cpu_aperture_mapped_bytes(),
+                                        field_3c88: 0,
+                                    })
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(fields) = fields {
+                                fields.write(out);
+                            }
                         }
                         NtStatus::SUCCESS.raw()
                     }
@@ -7483,6 +7536,44 @@ unsafe extern "system" fn dxgk_ddi_query_vid_pn_hw_capability(
 ) -> NtStatusRaw {
     klog::record(b"VidPnHW", 0, 0, 0, 0);
     NtStatus::SUCCESS.raw()
+}
+
+/// IRQL: <= DISPATCH_LEVEL (WDK `DxgkDdiSetPowerComponentFState`).
+/// 621.01 P16 (`140e49070 -> 140e2ea70`): power-component F-state transition.
+unsafe extern "system" fn dxgk_ddi_set_power_component_f_state(
+    adapter: Pvoid,
+    component_index: u32,
+    f_state: u32,
+) -> NtStatusRaw {
+    nv_win_core::wddm_state::PowerComponentRuntime::default().set_f_state(
+        !adapter.is_null(),
+        component_index,
+        f_state,
+        |_, _| {},
+    ) as NtStatusRaw
+}
+
+/// IRQL: <= DISPATCH_LEVEL (WDK `DxgkDdiPowerRuntimeControlRequest`).
+/// 621.01 P17 (`14197b9c0 -> 1418afd00`): power-runtime GUID control request.
+unsafe extern "system" fn dxgk_ddi_power_runtime_control_request(
+    adapter: Pvoid,
+    power_control_code: *const [u8; 16],
+    _in_buffer: Pvoid,
+    _in_buffer_size: usize,
+    _out_buffer: Pvoid,
+    _out_buffer_size: usize,
+    _bytes_returned: *mut usize,
+) -> NtStatusRaw {
+    let guid = if power_control_code.is_null() {
+        None
+    } else {
+        Some(unsafe { power_control_code.read_unaligned() })
+    };
+    nv_win_core::wddm_state::PowerComponentRuntime::default().control_request(
+        !adapter.is_null(),
+        guid,
+        |_| {},
+    ) as NtStatusRaw
 }
 
 unsafe extern "system" fn dxgk_ddi_stop_device_and_release_post_display_ownership(

@@ -139,6 +139,7 @@ pub struct RmServer {
     registration: identity::Registration,
     control_storage: Option<ControlStorage>,
     clocks: Option<ClockTelemetry>,
+    wide_memory: Option<WideMemoryFields>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
@@ -171,6 +172,7 @@ impl RmServer {
             registration: identity::Registration::active(0x0100),
             control_storage: Some(Self::standalone_storage),
             clocks: None,
+            wide_memory: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             heap_owners: [const { None }; MAX_OBJECTS],
@@ -191,6 +193,7 @@ impl RmServer {
         self.vram_used = 0;
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
+        self.wide_memory = None;
     }
 
     /// Set once for the lifetime of a kernel owner, outside control dispatch.
@@ -311,6 +314,9 @@ impl RmServer {
         if let Some(clocks) = self.clocks {
             clocks.write(out);
         }
+        if let Some(wide_memory) = self.wide_memory {
+            wide_memory.write(out);
+        }
         Ok(())
     }
 
@@ -320,6 +326,14 @@ impl RmServer {
 
     pub fn clock_telemetry(&self) -> Option<ClockTelemetry> {
         self.clocks
+    }
+
+    pub fn set_wide_memory(&mut self, wide_memory: Option<WideMemoryFields>) {
+        self.wide_memory = wide_memory;
+    }
+
+    pub fn wide_memory(&self) -> Option<WideMemoryFields> {
+        self.wide_memory
     }
 
     pub fn set_cpu_info(&mut self, cpu: cpu::CpuInfo) {
@@ -339,6 +353,10 @@ impl RmServer {
         if bytes != 0 {
             self.vram_total = bytes;
         }
+    }
+
+    pub const fn vram_total(&self) -> u64 {
+        self.vram_total
     }
 
     fn has_client(&self, h_client: u32) -> bool {
@@ -2687,6 +2705,65 @@ impl PreNodePair {
             out[0x731f..0x7323].copy_from_slice(&lo.to_le_bytes());
             out[0x7323..0x7327].copy_from_slice(&hi.to_le_bytes());
         }
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A34 (`1419563a0..3e2`, `141956da8..feb`):
+/// unconditional 64-bit fields at `+0xcdd0`, `+0xcdd8`, `+0xcde0` plus
+/// cap-bit-36-gated `+0xb988` (`min(candidate, align_up(floor(q * 20 / 100), 1 MiB))`)
+/// and `+0xb990` (`if p_flag { q } else { 0 }`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WideMemoryFields {
+    pub cap36: bool,
+    pub p_flag: bool,
+    pub q_val: u64,
+    pub field_4650: u64,
+    pub segment_v230: u64,
+    pub field_d010: u64,
+    pub field_3c88: u64,
+}
+
+impl WideMemoryFields {
+    /// `141956e62..f79`: `align_up(floor((q * 20 mod 2^64) / 100), 0x10_0000)`.
+    pub const fn aligned_cap(q_val: u64) -> u64 {
+        let raw = q_val.wrapping_mul(20) / 100;
+        raw.wrapping_add(0x000f_ffff) & !0x000f_ffff
+    }
+
+    pub const fn b988(self) -> u64 {
+        if !self.cap36 {
+            return 0;
+        }
+        let candidate = if self.p_flag {
+            self.q_val
+        } else {
+            self.field_4650.wrapping_sub(self.segment_v230)
+        };
+        let cap = Self::aligned_cap(self.q_val);
+        if candidate < cap {
+            candidate
+        } else {
+            cap
+        }
+    }
+
+    pub const fn b990(self) -> u64 {
+        if self.p_flag {
+            self.q_val
+        } else {
+            0
+        }
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        out[0xb988..0xb990].copy_from_slice(&self.b988().to_le_bytes());
+        out[0xb990..0xb998].copy_from_slice(&self.b990().to_le_bytes());
+        out[0xcdd0..0xcdd8].copy_from_slice(&self.segment_v230.to_le_bytes());
+        out[0xcdd8..0xcde0].copy_from_slice(&self.field_d010.to_le_bytes());
+        out[0xcde0..0xcde8].copy_from_slice(&self.field_3c88.to_le_bytes());
     }
 }
 
@@ -5564,6 +5641,109 @@ mod tests {
             650
         );
         assert_eq!(adp_buf[0x34], 0);
+    }
+
+    #[test]
+    fn wide_memory_fields_match_a34_cap_alignment_and_unconditional_stores() {
+        let mut out = vec![0xffu8; UMDRIVERPRIVATE_SIZE_621];
+        // cap36 clear zeroes +b988 while writing unconditional +cdd0/+cdd8/+cde0.
+        WideMemoryFields {
+            cap36: false,
+            p_flag: true,
+            q_val: 100 << 20,
+            field_4650: 50 << 20,
+            segment_v230: 0x1122_3344_5566_7788,
+            field_d010: 0x99aa_bbcc_ddee_ff00,
+            field_3c88: 0x0102_0304_0506_0708,
+        }
+        .write(&mut out);
+        assert_eq!(
+            u64::from_le_bytes(out[0xb988..0xb990].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xb990..0xb998].try_into().unwrap()),
+            100 << 20
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xcdd0..0xcdd8].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xcdd8..0xcde0].try_into().unwrap()),
+            0x99aa_bbcc_ddee_ff00
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xcde0..0xcde8].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+
+        // Unaligned candidate < aligned cap is preserved unaligned.
+        let q = (10 << 20) + 5; // 20% = 2 MiB + 1 -> align_up(1 MiB) = 3 MiB
+        assert_eq!(WideMemoryFields::aligned_cap(q), 3 << 20);
+        let unaligned_cand = (2 << 20) + 0x1234;
+        let w = WideMemoryFields {
+            cap36: true,
+            p_flag: false,
+            q_val: q,
+            field_4650: unaligned_cand + 0x4000,
+            segment_v230: 0x4000,
+            field_d010: 0,
+            field_3c88: 0,
+        };
+        assert_eq!(w.b988(), unaligned_cand);
+        assert_eq!(w.b990(), 0);
+
+        // Candidate >= cap clamps to aligned cap; q == 0 yields 0.
+        assert_eq!(
+            WideMemoryFields {
+                cap36: true,
+                p_flag: true,
+                q_val: q,
+                ..Default::default()
+            }
+            .b988(),
+            3 << 20
+        );
+        assert_eq!(
+            WideMemoryFields {
+                cap36: true,
+                p_flag: false,
+                q_val: 0,
+                field_4650: 100,
+                segment_v230: 200, // wrapping underflow still >= 0 cap -> 0
+                ..Default::default()
+            }
+            .b988(),
+            0
+        );
+    }
+
+    #[test]
+    fn rm_server_publishes_wide_memory_fields_in_private_buffer() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let fields = WideMemoryFields {
+            cap36: true,
+            p_flag: true,
+            q_val: 0x0000_0001_0000_0000,
+            field_4650: 0x0000_0008_0000_0000,
+            segment_v230: 0x0000_0007_f000_0000,
+            field_d010: 0x0000_0000_0100_0000,
+            field_3c88: 0x0000_0000_0020_0000,
+        };
+        srv.set_wide_memory(Some(fields));
+        assert_eq!(srv.wide_memory(), Some(fields));
+
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(None, 1, &mut out).unwrap();
+        assert_eq!(out[0xb988..0xb990], fields.b988().to_le_bytes());
+        assert_eq!(out[0xb990..0xb998], fields.b990().to_le_bytes());
+        assert_eq!(out[0xcdd0..0xcdd8], fields.segment_v230.to_le_bytes());
+        assert_eq!(out[0xcdd8..0xcde0], fields.field_d010.to_le_bytes());
+        assert_eq!(out[0xcde0..0xcde8], fields.field_3c88.to_le_bytes());
+
+        srv.init_zeroed();
+        assert!(srv.wide_memory().is_none());
     }
 }
 
