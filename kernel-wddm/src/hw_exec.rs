@@ -975,8 +975,17 @@ impl HwExecManager {
         // Place hot GPU-only global GR rendering buffers (indices 0..5 = IDs 3..7:
         // BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL) in dedicated local
         // GDDR7 VRAM above the 30 GiB VidMm ceiling (0x7_8000_0000..0x7_8400_0000).
-        let mut vram_cursor: u64 = 0x0000_0007_8000_0000;
-        let vram_end: u64 = 0x0000_0007_8400_0000;
+        // Boards with less memory (GB203, 24 GiB) use the same window just
+        // above their own local segment limit instead of the fixed 30 GiB.
+        let fb = gsp.static_info.fb_length;
+        let vram_base: u64 = if fb >= 2 << 30 {
+            (fb & !((1u64 << 30) - 1)) - (1 << 30)
+        } else {
+            0x0000_0007_8000_0000
+        };
+        klog::record_u64x2(b"GrVram", vram_base, fb);
+        let mut vram_cursor: u64 = vram_base;
+        let vram_end: u64 = vram_base + 0x0400_0000;
         let specs = self.gr_global.specs;
         for (i, spec) in specs.iter().enumerate() {
             if spec.size == 0 {

@@ -35,6 +35,22 @@ pub const fn local_bytes(bar1_bytes: u64) -> u64 {
     }
 }
 
+/// BAR1 extent that may back the local segment when the framebuffer is
+/// smaller than BAR1 (GB203: 24 GiB behind a 32 GiB BAR1). Keeps the same
+/// top-of-memory exclusion as the 32 GiB GB202 profile, where it yields 30 GiB.
+pub const fn local_span(bar1_bytes: u64, fb_bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    if fb_bytes < 2 * GIB {
+        return bar1_bytes;
+    }
+    let cap = (fb_bytes & !(GIB - 1)) - GIB;
+    if bar1_bytes > cap {
+        cap
+    } else {
+        bar1_bytes
+    }
+}
+
 pub const fn aperture_bytes(measured: Option<u64>) -> u64 {
     match measured {
         Some(bytes) => bytes,

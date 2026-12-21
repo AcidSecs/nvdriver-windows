@@ -3253,6 +3253,7 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         let aperture =
             coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
         let bar = ctx.adapter.bar1;
+        let local_span = segments::local_span(bar.size, ctx.rm_server.vram_total());
         // GB202 BAR1 is virtualized behind GSP-RM BAR1 page tables and is not
         // flat-mapped 1:1 to VRAM; exposing `bar.physical_address` as a direct
         // `CpuVisible` segment without `DxgkDdiMapCpuHostAperture` causes CPU
@@ -3262,9 +3263,9 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         for i in 0..segments::COUNT {
             let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
             let result = if modern {
-                fill_segment_descriptor4(i, 0, bar.size, aperture, d)
+                fill_segment_descriptor4(i, 0, local_span, aperture, d)
             } else {
-                fill_legacy_segment(i, 0, bar.size, aperture, q.r#type == 5, d)
+                fill_legacy_segment(i, 0, local_span, aperture, q.r#type == 5, d)
             };
             if let Err(status) = result {
                 return NtStatus::from_nv_status(status).raw();
@@ -4004,7 +4005,7 @@ unsafe fn create_allocation_record(
     );
     if !placement.fits(
         input.size,
-        segments::local_bytes(ctx.adapter.bar1.size),
+        segments::local_bytes(segments::local_span(ctx.adapter.bar1.size, ctx.rm_server.vram_total())),
         segments::aperture_bytes(aperture),
     ) {
         return Err(NtStatus::NO_MEMORY);
