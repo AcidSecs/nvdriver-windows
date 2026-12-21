@@ -1356,8 +1356,10 @@ impl PowerComponentRuntime {
 
     /// P17 worker (`1418afd00`) + wrapper (`14197b9c0`):
     /// null adapter/GUID -> `0xC000_000D`, disabled capability -> `0xC000_000D`,
-    /// missing manager -> `0xC000_009A` (passed through unchanged), unknown GUID
-    /// -> `0` (`STATUS_SUCCESS`) without dispatch.
+    /// missing manager -> `0xC000_009A` (passed through unchanged). When active,
+    /// invokes `dispatch(guid)` and returns `0` (`STATUS_SUCCESS`); the caller's
+    /// `dispatch` callback is responsible for matching recognized GUIDs and
+    /// ignoring unknown ones.
     pub fn control_request(
         self,
         adapter_present: bool,

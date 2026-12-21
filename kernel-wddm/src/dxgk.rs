@@ -7515,6 +7515,8 @@ unsafe extern "system" fn dxgk_ddi_query_vid_pn_hw_capability(
     NtStatus::SUCCESS.raw()
 }
 
+/// IRQL: <= DISPATCH_LEVEL (WDK `DxgkDdiSetPowerComponentFState`).
+/// 621.01 P16 (`140e49070 -> 140e2ea70`): power-component F-state transition.
 unsafe extern "system" fn dxgk_ddi_set_power_component_f_state(
     adapter: Pvoid,
     component_index: u32,
@@ -7528,6 +7530,8 @@ unsafe extern "system" fn dxgk_ddi_set_power_component_f_state(
     ) as NtStatusRaw
 }
 
+/// IRQL: <= DISPATCH_LEVEL (WDK `DxgkDdiPowerRuntimeControlRequest`).
+/// 621.01 P17 (`14197b9c0 -> 1418afd00`): power-runtime GUID control request.
 unsafe extern "system" fn dxgk_ddi_power_runtime_control_request(
     adapter: Pvoid,
     power_control_code: *const [u8; 16],
