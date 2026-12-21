@@ -3341,27 +3341,28 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             }
         }
         Some(QueryAdapterInfoType::NodePerfData) => {
-            if q.output_data.is_null() || q.output_data_size < 0x20 {
+            // 621.01 1419551f0: exact 0x2C-byte output; clears [0..0x24) and
+            // preserves MaxTransitionLatency [0x24..0x2C).
+            if q.output_data.is_null()
+                || q.output_data_size as usize != nv_win_core::rmapi::NodePerfData::SIZE
+            {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
                 let out = unsafe {
                     core::slice::from_raw_parts_mut(
                         q.output_data.cast::<u8>(),
-                        q.output_data_size as usize,
+                        nv_win_core::rmapi::NodePerfData::SIZE,
                     )
                 };
-                out.fill(0);
-                // DXGK_NODE_PERFDATA: Frequency / MaxFrequency / MaxFrequencyOC (Hz)
-                let hz: u64 = 2_407_000_000;
-                out[0x00..0x08].copy_from_slice(&hz.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&hz.to_le_bytes());
-                out[0x10..0x18].copy_from_slice(&hz.to_le_bytes());
+                let _ = nv_win_core::rmapi::NodePerfData::default().encode(out);
                 NtStatus::SUCCESS.raw()
             }
         }
         Some(QueryAdapterInfoType::AdapterPerfData) => {
-            // Packed `#pragma pack(push, 1)` in `d3dkmdt.h:1493..2501` -> `sizeof(DXGK_ADAPTER_PERFDATA) == 0x35`.
-            if q.output_data.is_null() || q.output_data_size < 0x35 {
+            // 621.01 141953090: packed `#pragma pack(push, 1)` exact 0x35-byte output.
+            if q.output_data.is_null()
+                || q.output_data_size as usize != nv_win_core::rmapi::AdapterPerfData::SIZE
+            {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
                 let mut temp_deci_c: u32 = 0;
@@ -3392,20 +3393,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 let out = unsafe {
                     core::slice::from_raw_parts_mut(
                         q.output_data.cast::<u8>(),
-                        q.output_data_size as usize,
+                        nv_win_core::rmapi::AdapterPerfData::SIZE,
                     )
                 };
-                out.fill(0);
-                // DXGK_ADAPTER_PERFDATA (d3dkmdt.h, 0x38 B):
-                // +0x00 MemoryFrequency, +0x08 MaxMemoryFrequency, +0x10 MaxMemoryFrequencyOC,
-                // +0x28 FanRPM, +0x2c Power (0.1%), +0x30 Temperature (0.1 C)
-                let mem_hz: u64 = 14_000_000_000;
-                out[0x00..0x08].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x10..0x18].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-                out[0x2c..0x30].copy_from_slice(&73u32.to_le_bytes());
-                out[0x30..0x34].copy_from_slice(&temp_deci_c.to_le_bytes());
+                let _ = nv_win_core::rmapi::AdapterPerfData {
+                    temp_deci_c,
+                    ..Default::default()
+                }
+                .encode(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3450,7 +3445,19 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::SUCCESS.raw()
             }
         }
-        Some(QueryAdapterInfoType::PowerComponentInfo) => NtStatus::INVALID_PARAMETER.raw(),
+        Some(QueryAdapterInfoType::PowerComponentInfo) => {
+            // 621.01 1419555e0: require non-null 0x150-byte output; when the power
+            // component provider is disabled, clear 0x150 bytes and return success
+            // without validating input.
+            if q.output_data.is_null() || q.output_data_size < 0x150 {
+                NtStatus::INVALID_PARAMETER.raw()
+            } else {
+                let out =
+                    unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u8>(), 0x150) };
+                out.fill(0);
+                NtStatus::SUCCESS.raw()
+            }
+        }
         Some(QueryAdapterInfoType::HistoryBufferPrecision) => {
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
@@ -7441,15 +7448,18 @@ unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid)
 }
 
 unsafe extern "system" fn dxgk_ddi_query_current_fence(adapter: Pvoid, args: Pvoid) -> NtStatusRaw {
+    // 621.01 141884550..141884818: null adapter, null query, and negative
+    // internal helper statuses (including invalid node/engine) are absorbed
+    // into STATUS_SUCCESS without modifying query.current_fence.
     if adapter.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &*adapter.cast::<WddmAdapterContext>() };
     let query = unsafe { &mut *args.cast::<QueryCurrentFence>() };
     // 621.01 0x140e39572..0x140e3971e selects (node, engine). The
     // current topology exposes one physical adapter, hence engine 0.
     let Some(index) = scheduler_node(query.node_ordinal, query.engine_ordinal) else {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::SUCCESS.raw();
     };
     query.current_fence = ctx.lanes[index * 8].completed.load(Ordering::Acquire);
     NtStatus::SUCCESS.raw()
@@ -7712,14 +7722,18 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
 unsafe extern "system" fn dxgk_ddi_set_stable_power_state(_adapter: Pvoid, _args: Pvoid) {}
 
 unsafe extern "system" fn dxgk_ddi_notify_acpi_event(
-    _adapter: Pvoid,
+    adapter: Pvoid,
     _event_type: u32,
     _event: u32,
     _argument: Pvoid,
     out_flags: *mut u32,
 ) -> NtStatusRaw {
-    // WDK dispmprt.h and 621.01 at 0x14198b924 pass AcpiFlags as
-    // argument five. This driver still requests no ACPI actions.
+    // 621.01 14197b470..9b5: null adapter returns STATUS_INVALID_PARAMETER
+    // and preserves caller out_flags. On success, copies local flags (0) to
+    // non-null out_flags.
+    if adapter.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
     if !out_flags.is_null() {
         unsafe { *out_flags = 0 };
     }
