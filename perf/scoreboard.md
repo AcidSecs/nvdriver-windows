@@ -2,6 +2,14 @@
 
 ## MTT Virtual Display Driver at 1920×1080
 
+### Pure-Rust `nvdriver_wddm.sys` `v0.3.0` (`be5ec90` / `20.0.16.2512`, SHA-256 `5373086A...`), 2026-12-22
+
+Measured live on the same physical RTX 5090 (`GB202`), Windows 11 Pro x64 (`26300`), MTT `1920×1080 60 Hz`, paired with local Windows DriverStore UMD `32.0.16.2147` (`nv_dispi.inf_amd64_da51e5796702c926`), `LogonUI=0`, 0 TDRs during the benchmark run.
+
+| Workload and driver | Averages (FPS) | Median average | 5th pct / 1% low | Spread | Notes |
+|---|---|---:|---:|---:|---|
+| Black Myth: Wukong Benchmark Tool (`20.0.16.2512`, UE5 D3D12) | 91 *(single run)* | **91** | **82** *(5th pct)* | — | 1920×1080 Borderless, **Cinematic** preset (all Cinematic), Super Resolution 100, Frame Gen On, Full Ray Tracing Off, DX12 On, 5 GB VRAM used, max 111 FPS, min 15 FPS; [in-world screenshot](../assets/wukong-2512.png) & [official scorecard](../assets/wukong-2512-results.png) (not yet paired with stock `621.01`) |
+
 ### Pure-Rust `nvdriver_wddm.sys` Exp 7 (PR #121 / `20.0.16.2511`, SHA-256 `33D2533D...`), 2026-12-21
 
 Measured live on the same physical RTX 5090 (`GB202`), Windows 11 Pro x64, MTT `1920×1080 60 Hz`, `Audiosrv` stopped & disabled, `LogonUI=0`, 0 TDRs/System errors. All 6/6 validation gates pass (`largest_stack: 984`, `0 SIMD`, `294/294` miniport tests).
