@@ -1011,6 +1011,24 @@ impl RmServer {
         if cmd == controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO {
             return self.cpu.write_control(params);
         }
+        // GB203 bring-up (build 2549): NV2080_CTRL_CMD_CE_GET_CAPS_V2. GSP-RM
+        // answers NOT_SUPPORTED (CPU-RM owns it), and nvoglv64.dll then picks
+        // no copy engine for its upload context, so vkCreateDevice crashes on
+        // a null GPFIFO. Stock 621.47 (RTX 4060) answers [engine, caps] with
+        // caps e3 03 for the GR-partner copy engines and e2 03 for the others.
+        if cmd == 0x2080_2a03 && capabilities::gb202(identity) && params.len() == 8 {
+            let engine = u32::from_le_bytes(params[0..4].try_into().unwrap());
+            let copy = matches!(engine, 9..=18 | 52..=61);
+            if !copy || !self.engines.registered(engines::internal_id(engine)) {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let grce = self
+                .engines
+                .gr_partners()
+                .is_some_and(|g| g.primary == engine || g.secondary == engine);
+            params[4..8].copy_from_slice(&[0xe2 | u8::from(grce), 0x03, 0, 0]);
+            return NvStatus::OK;
+        }
         controls::dispatch_registered(
             identity,
             &self.registration,

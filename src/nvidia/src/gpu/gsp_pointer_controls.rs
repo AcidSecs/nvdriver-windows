@@ -172,6 +172,8 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
                 | crate::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO
                 | crate::rmapi::engines::ATTR_CMD
                 | crate::rmapi::engines::STUBBED_CE_CMD
+                // CE_GET_CAPS_V2: host RM answers; GSP-RM returns NOT_SUPPORTED.
+                | 0x2080_2a03
         )
     {
         return false;
