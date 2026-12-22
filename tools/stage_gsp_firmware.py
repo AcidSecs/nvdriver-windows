@@ -2,8 +2,9 @@
 """Stages local NVIDIA DriverStore GSP/FMC/Bootloader firmware for live GB202 bring-up.
 
 Reads the locally installed stock NVIDIA DriverStore package on the host machine
-(`C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_*\\`) and writes
-three runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
+(`C:\\Windows\\System32\\DriverStore\\FileRepository\\nv*.inf_amd64_*\\`, the newest one that
+holds `gsp_ga10x.bin` and `nvlddmkm.sys`, so OEM and DCH packages are found too) and writes
+four runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
 
   1. `gsp_ga10x.bin`        - Direct copy of the DriverStore GSP-RM ELF64 image.
   2. `fmc_gb202.bin`        - Clean ELF32 container (`image`, `hash`, `publickey`, `signature`)
@@ -12,6 +13,10 @@ three runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
   3. `bootloader_gb202.bin` - `nvfw_bin_hdr` + `RM_RISCV_UCODE_DESC` + RISC-V bootloader image
                               extracted from the local `nvlddmkm.sys` GB202 PROD bootloader
                               `BINDATA_ARCHIVE`.
+  4. `ucodes_ga10x.bin`     - Direct copy of the DriverStore "NVUCODES" microcode archive (header
+                              checked). GSP-RM 620 gets it through `GSP_ARGUMENTS_CACHED`
+                              (`load_driver_store_ucodes_ga10x`); without it GSP_INIT never
+                              completes and the driver logs `GspUcNo` followed by `GspInitTo`.
 
 NEVER commits or writes proprietary firmware into the repository tree.
 """
@@ -23,7 +28,6 @@ import glob
 import hashlib
 import os
 import re
-import shutil
 import struct
 import sys
 import zlib
@@ -298,6 +302,68 @@ def locate_driver_store(
     return dirs[-1]
 
 
+NVUCODES_MAGIC = b"NVUCODES"
+
+
+def check_nvucodes(data: bytes) -> Tuple[int, int]:
+    """Validates an NVUCODES archive header and returns `(entry_count, build_hash)`.
+
+    Header: `+0x00 "NVUCODES"`, `+0x08 u32 version (1)`, `+0x0c u32 entry count`,
+    `+0x10 u64 build hash`, then 24-byte entries. GSP-RM rejects an archive whose build hash
+    does not match its own, which is why the archive is always taken from the same package as
+    `gsp_ga10x.bin`.
+    """
+    if len(data) < 0x18 or data[:8] != NVUCODES_MAGIC:
+        raise ValueError("not an NVUCODES archive")
+    version, count = struct.unpack_from("<II", data, 8)
+    (build_hash,) = struct.unpack_from("<Q", data, 0x10)
+    if version != 1 or count == 0 or 0x18 + count * 24 > len(data):
+        raise ValueError(f"unexpected NVUCODES header (version {version}, {count} entries)")
+    return count, build_hash
+
+
+def replace_as_set(temps: list[tuple[Path, Path]]) -> None:
+    """Move every `.staging` file onto its destination, or leave the old set in place.
+
+    `os.replace` swaps one file at a time. If a later swap fails (for example because Windows
+    holds the destination open without delete sharing), the files swapped so far would mix
+    builds. Each existing destination is therefore first moved aside as `.bak`; on any failure
+    the backups are restored, new files without a predecessor are removed, and the error is
+    raised again. The backups are deleted only after the whole set is in place.
+    """
+    moved: list[tuple[Path, Path | None]] = []
+    try:
+        for tmp, dst in temps:
+            bak = None
+            if dst.exists():
+                bak = dst.with_name(dst.name + ".bak")
+                os.replace(dst, bak)
+            moved.append((dst, bak))
+            os.replace(tmp, dst)
+    except OSError:
+        problems = []
+        for dst, bak in reversed(moved):
+            try:
+                if bak is not None:
+                    os.replace(bak, dst)
+                else:
+                    dst.unlink(missing_ok=True)
+            except OSError as undo:
+                problems.append(f"{dst}: {undo}")
+        for tmp, _ in temps:
+            tmp.unlink(missing_ok=True)
+        if problems:
+            print(
+                "ERROR: could not restore the previous files; check these by hand: "
+                + "; ".join(problems),
+                file=sys.stderr,
+            )
+        raise
+    for _, bak in moved:
+        if bak is not None:
+            bak.unlink(missing_ok=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--driver-store", help="Path to local DriverStore nv_dispi.inf_amd64_* folder")
@@ -305,6 +371,11 @@ def main() -> int:
         "--out-dir",
         default=r"C:\Windows\System32\drivers",
         help="Runtime destination directory (default: C:\\Windows\\System32\\drivers)",
+    )
+    ap.add_argument(
+        "--without-ucodes",
+        action="store_true",
+        help="Stage only the other three files when the package has no ucodes_ga10x.bin",
     )
     args = ap.parse_args()
 
@@ -336,12 +407,53 @@ def main() -> int:
     gsp_dst = out_dir / "gsp_ga10x.bin"
     fmc_dst = out_dir / "fmc_gb202.bin"
     bl_dst = out_dir / "bootloader_gb202.bin"
+    uc_src = store_dir / "ucodes_ga10x.bin"
+    uc_dst = out_dir / "ucodes_ga10x.bin"
 
-    shutil.copy2(gsp_src, gsp_dst)
-    fmc_dst.write_bytes(fmc_elf)
-    bl_dst.write_bytes(bl_nvfw)
+    # Read and check everything before any destination file is touched: GSP-RM rejects a
+    # ucodes archive from another build, so a half-finished staging must never leave a new
+    # gsp_ga10x.bin beside an old ucodes_ga10x.bin.
+    files = {
+        gsp_dst: gsp_src.read_bytes(),
+        fmc_dst: fmc_elf,
+        bl_dst: bl_nvfw,
+    }
+    if uc_src.is_file():
+        uc_raw = uc_src.read_bytes()
+        count, build_hash = check_nvucodes(uc_raw)
+        print(f"NVUCODES archive: {count} entries, build hash 0x{build_hash:016x}")
+        files[uc_dst] = uc_raw
+    elif not args.without_ucodes:
+        raise FileNotFoundError(
+            f"{uc_src} not found. GSP-RM 620 needs it (without it GSP_INIT never completes,"
+            " driver klog: GspUcNo, then GspInitTo). Nothing was staged; use --without-ucodes"
+            " to stage the other three files anyway."
+        )
+    else:
+        print(f"WARNING: {uc_src} not found; staging without it.", file=sys.stderr)
+        if uc_dst.exists():
+            print(
+                f"WARNING: {uc_dst} is left from an earlier staging and may not match the new"
+                " gsp_ga10x.bin.",
+                file=sys.stderr,
+            )
 
-    for p in (gsp_dst, fmc_dst, bl_dst):
+    # Write every file next to its destination first, then move them into place.
+    temps = []
+    try:
+        for dst, raw in files.items():
+            tmp = dst.with_name(dst.name + ".staging")
+            # Listed before writing, so a partly written file is removed too.
+            temps.append((tmp, dst))
+            tmp.write_bytes(raw)
+    except OSError:
+        for tmp, _ in temps:
+            tmp.unlink(missing_ok=True)
+        raise
+    replace_as_set(temps)
+    staged = list(files)
+
+    for p in staged:
         raw = p.read_bytes()
         print(f"Staged {p} ({len(raw)} bytes, SHA-256: {hashlib.sha256(raw).hexdigest()})")
     return 0

@@ -2580,6 +2580,23 @@ unsafe fn start_runtime(
         );
     }
 
+    // Fail closed for every family without a live start path (issues #55, #86). Returning
+    // STATUS_SUCCESS here let dxgkrnl/VidMm initialise a half-started adapter (0x7E in
+    // `dxgmms2!VIDMM_GLOBAL::InitPagingProcessVaSpace` on GA106). Nothing below has run yet: no
+    // GSP DMA, no FLR/SBR. The error status reaches `finish_start`, whose `stop_runtime` is the
+    // single failed-start unwind (group end, BAR0 unmap, adapter stop, log flush). Blackwell2
+    // is unaffected. Pre-GSP families first log a read-only BAR0 state probe (`PreGspProbe`
+    // lines; reads only, through a shared borrow of the still-mapped BAR0) and are then refused
+    // exactly as before.
+    if let Err(status) = nv_win_core::gpu::start_gate::admit_or_refuse(
+        &identity,
+        &mut KernelStartRefusal {
+            bar0: &ctx.bar0_map,
+        },
+    ) {
+        return status.raw();
+    }
+
     // The live session implementation supports Blackwell2. A terminal
     // error on this path cannot fall through to adapter publication.
     let mut uuid = None;
@@ -2641,6 +2658,63 @@ unsafe fn start_runtime(
         ctx.model.adapter(),
     );
     NtStatus::SUCCESS.raw()
+}
+
+/// Kernel side of the StartDevice fail-closed refusal (`start_gate::admit_or_refuse`). Runs at
+/// PASSIVE_LEVEL inside `start_runtime`, before any GSP/FLR work.
+struct KernelStartRefusal<'a> {
+    bar0: &'a MappedBar0,
+}
+
+impl nv_win_core::gpu::start_gate::StartRefusalOps for KernelStartRefusal<'_> {
+    type Bar0 = MappedBar0;
+
+    fn bar0(&self) -> &MappedBar0 {
+        self.bar0
+    }
+
+    fn log_unsupported(
+        &mut self,
+        identity: &nv_win_core::gpu::ProbedIdentity,
+        reason: nv_win_core::gpu::start_gate::UnsupportedReason,
+        status: NtStatus,
+        line: &[u8],
+    ) {
+        klog::record(
+            b"StartUnsup",
+            u64::from(identity.boot_id.chip_id),
+            u64::from(identity.arch_family as u32),
+            u64::from(reason.code()),
+            u64::from(status.raw() as u32),
+        );
+        klog::record_str(b"StartUnsup", line);
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] StartDevice: %.*s\n".as_ptr().cast(),
+                line.len() as i32,
+                line.as_ptr(),
+            );
+        }
+    }
+
+    /// Pre-GSP refusal only: one line of the read-only BAR0 state probe
+    /// (`pre_gsp::state_probe`). PASSIVE_LEVEL.
+    fn log_pre_gsp_probe(&mut self, line: &[u8]) {
+        klog::record_str(b"PreGspProbe", line);
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] StartDevice: pre-GSP %.*s\n"
+                    .as_ptr()
+                    .cast(),
+                line.len() as i32,
+                line.as_ptr(),
+            );
+        }
+    }
 }
 
 unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -> NtStatusRaw {
@@ -7892,6 +7966,82 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     );
 }
 
+/// Tears down every client channel that still owns work, for
+/// `DxgkDdiResetFromTimeout`. Returns true when no channel owns work
+/// afterwards. Never touches the paging channel: if it is stuck, or there
+/// is no GSP session, nothing is released and the caller refuses.
+/// klog: `TdrHung` (hung client contexts, paging stuck), `TdrRebld`
+/// (context, released), `TdrPost` (work still pending).
+///
+/// # Safety
+/// PASSIVE_LEVEL, with the dispatch mutex and the GSP owner held.
+#[inline(never)]
+unsafe fn recover_hung_channels(
+    hw_exec: *mut HwExecManager,
+    gsp_session: *mut GspRuntimeSession,
+    bar0_map: &mut MappedBar0,
+    state_lock: &SpinLock,
+    tracking: &mut [scheduler::Tracking; GP_LANES],
+    paging_batches: &paging::Batches<256>,
+) -> bool {
+    let mut hung = [0u32; crate::hw_exec::MAX_HW_CHANNELS];
+    let mut n = 0usize;
+    let mut paging_stuck = false;
+    if let Some(hw) = unsafe { hw_exec.as_ref() } {
+        for ch in hw.channels.iter() {
+            if !ch.in_use
+                || ch.submitted_fence.load(Ordering::Acquire)
+                    == ch.notified_fence.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            if ch.node_ordinal == nv_win_core::wddm_state::PAGING_NODE {
+                paging_stuck = true;
+            } else if n < hung.len() && !hung[..n].contains(&ch.context_handle) {
+                hung[n] = ch.context_handle;
+                n += 1;
+            }
+        }
+    }
+    klog::record(b"TdrHung", n as u64, u64::from(paging_stuck), 0, 0);
+    if n == 0 || paging_stuck || hw_exec.is_null() || gsp_session.is_null() {
+        return false;
+    }
+    // The records of the torn-down channels can never complete. Discard
+    // them first, as DestroyContext withdraws them before its release.
+    let retained = {
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        for records in tracking.iter_mut() {
+            records.discard();
+        }
+        retained_directories(paging_batches, &tracking[..])
+    };
+    let mut all_released = true;
+    for &h in &hung[..n] {
+        let gsp = unsafe { &mut *gsp_session };
+        unsafe { (*hw_exec).destroy_channel(Some(gsp), bar0_map, retained, h) };
+        // destroy_channel clears the channel's fences before it asks GSP-RM
+        // to free it, so only a released channel proves the work stopped.
+        let released = !context_channel_allocated(unsafe { hw_exec.as_ref() }, h);
+        all_released &= released;
+        klog::record(b"TdrRebld", u64::from(h), u64::from(released), 0, 0);
+    }
+    drop(unsafe { (*hw_exec).take_retired_queue() });
+    let still = pending_channel_dma(unsafe { hw_exec.as_ref() }, None);
+    klog::record(b"TdrPost", u64::from(still), u64::from(all_released), 0, 0);
+    all_released && !still
+}
+
+/// True while a channel of `context` is still allocated. A failed GSP-RM
+/// release leaves it allocated with its fences already cleared.
+fn context_channel_allocated(hw: Option<&HwExecManager>, context: u32) -> bool {
+    hw.is_some_and(|hw| {
+        hw.channels
+            .iter()
+            .any(|ch| ch.in_use && ch.context_handle == context)
+    })
+}
+
 /// PASSIVE_LEVEL. 1418878c0, 14196e950. Do not discard references
 /// until the queue consumer and channel owners have been excluded.
 unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
@@ -7911,12 +8061,36 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::UNSUCCESSFUL.raw();
     };
     // 140e41a30 intervenes before software retirement. A device that
-    // still owns any work requires the physical recovery provider.
-    if pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, None) {
+    // still owns any work requires physical recovery. Without it every
+    // hung client channel ends in bugcheck 0x116. Recover by tearing the
+    // hung client channels down in GSP-RM: their contexts stay alive and
+    // get a fresh channel on their next submission (ensure_channel_live).
+    // A stuck paging channel, or no GSP session, still refuses.
+    if pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, None)
+        && !unsafe {
+            recover_hung_channels(
+                ctx.hw_exec,
+                ctx.gsp_session,
+                &mut ctx.bar0_map,
+                &ctx.state_lock,
+                &mut ctx.tracking,
+                &ctx.paging_batches,
+            )
+        }
+    {
         return NtStatus::UNSUCCESSFUL.raw();
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    if ctx.tracking.iter().any(scheduler::Tracking::unresolved_dma) {
+    // Records of destroyed contexts stay outstanding until retired. Once
+    // their channel is released they own no GPU-visible work; a channel
+    // whose release failed keeps them live. Without this every TDR after the OS destroyed the
+    // hung contexts (dxcap -forcetdr) ends in bugcheck 0x116.
+    let hw = unsafe { ctx.hw_exec.as_ref() };
+    if ctx
+        .tracking
+        .iter()
+        .any(|t| t.unresolved_live_dma(|context| context_channel_allocated(hw, context)))
+    {
         return NtStatus::UNSUCCESSFUL.raw();
     }
     // 14009fab0 consumes the entire deferred FIFO. No completion
