@@ -2267,7 +2267,18 @@ const COPY_ALIASES: crate::scheduler::topology::CopyAliases = {
     }
 };
 
-pub(crate) const NODE_COUNT: usize = BASE_NODES.len() + COPY_ALIASES.count();
+// GB203 bring-up (build 2551): video decode (role 0x1a) and encode (role
+// 0x13) nodes. Stock 621.47 lists both roles in the node table with an empty
+// attachment record. nvoglv64.dll offers Vulkan video queue families from the
+// RM engine list and crashes in vkCreateDevice when the roles are missing.
+// Appended after the copy aliases so existing ordinals do not move.
+const VIDEO_NODES: [EngineNode; 2] = [
+    EngineNode::base(0x1a, 2, b"", 0x1000a, 0),
+    EngineNode::base(0x13, 3, b"", 0x1000a, 0),
+];
+
+pub(crate) const NODE_COUNT: usize =
+    BASE_NODES.len() + COPY_ALIASES.count() + VIDEO_NODES.len();
 const NODES: [EngineNode; NODE_COUNT] = {
     let mut nodes = [BASE_NODES[0]; NODE_COUNT];
     let mut i = 0;
@@ -2284,6 +2295,12 @@ const NODES: [EngineNode; NODE_COUNT] = {
             ..BASE_NODES[alias.source as usize]
         };
         i += 1;
+    }
+    let mut v = 0;
+    while v < VIDEO_NODES.len() {
+        nodes[i] = VIDEO_NODES[v];
+        i += 1;
+        v += 1;
     }
     nodes
 };
