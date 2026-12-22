@@ -3,6 +3,7 @@
 use super::{Bus, ADDRESS, BUS_NUMBER, TAG};
 use crate::nt::{
     DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag, IoEnumerateDeviceObjectList,
+    IoGetAttachedDeviceReference,
     IoGetDeviceAttachmentBaseRef, IoGetDeviceObjectPointer, IoGetDeviceProperty,
     ObfDereferenceObject, UnicodeString, POOL_FLAG_NON_PAGED,
 };
@@ -27,15 +28,55 @@ static SELECTED: AtomicU64 = AtomicU64::new(0);
 // the kernel stack, and publish only the immutable four-word selection.
 static mut INVENTORY: Inventory = Inventory::EMPTY;
 
-/// NVIDIA display-class PCI functions seen by the DriverEntry scan.
-pub(crate) fn nvidia_displays() -> u32 {
-    // SAFETY: written only by the serialized DriverEntry scan, read-only afterwards.
-    let inventory = unsafe { &*(&raw const INVENTORY) };
-    inventory
-        .displays()
-        .iter()
-        .filter(|d| d.config[0] == 0xde && d.config[1] == 0x10)
-        .count() as u32
+/// Started NVIDIA display adapters right now: PCI devices whose hardware id begins
+/// with `PCI\VEN_10DE`, whose setup class is `Display`, and that have a function
+/// video function device on top of the stack. Disabled or driverless cards are not counted.
+///
+/// # Safety
+/// PASSIVE_LEVEL only.
+pub(crate) unsafe fn started_nvidia_displays() -> u32 {
+    fn starts(buf: &[u16], used: u32, want: &[u8]) -> bool {
+        used as usize >= want.len() * 2
+            && buf
+                .iter()
+                .zip(want)
+                .all(|(c, w)| *c < 0x80 && (*c as u8).eq_ignore_ascii_case(w))
+    }
+    let Some(mut list) = List::enumerate() else {
+        return 0;
+    };
+    let mut count = 0;
+    for i in 0..list.count {
+        if let Some(d) = list.at(i) {
+            let pdo = d.as_ptr();
+            if unsafe { (*pdo).flags } & ENUMERATED != 0 {
+                let mut buf = [0u16; 512];
+                let mut used = 0u32;
+                // DevicePropertyHardwareID = 1, DevicePropertyClassName = 5.
+                let id = unsafe { IoGetDeviceProperty(pdo, 1, 1024, buf.as_mut_ptr().cast(), &mut used) };
+                let nvidia = id >= 0 && starts(&buf, used, br"PCI\VEN_10DE");
+                if nvidia {
+                    buf = [0u16; 512];
+                    used = 0;
+                    let class = unsafe { IoGetDeviceProperty(pdo, 5, 1024, buf.as_mut_ptr().cast(), &mut used) };
+                    if class >= 0 && starts(&buf, used, b"Display") {
+                        let top = unsafe { IoGetAttachedDeviceReference(pdo) };
+                        if !top.is_null() {
+                            // A started display stack ends in the miniport FDO
+                            // (FILE_DEVICE_VIDEO). A disabled card ends in the PDO or
+                            // in the ACPI filter above it.
+                            if top != pdo && unsafe { (*top).device_type } == 0x23 {
+                                count += 1;
+                            }
+                            unsafe { ObfDereferenceObject(top.cast()) };
+                        }
+                    }
+                }
+            }
+        }
+        list.release(i);
+    }
+    count
 }
 
 pub(crate) fn bridge() -> Bridge {
