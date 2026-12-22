@@ -3,6 +3,7 @@
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
 pub mod controls;
+mod stock_tables;
 pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;
@@ -1290,11 +1291,11 @@ pub fn fill_umdriver_private_with_vram(
                         0x1e04u32
                     }
                 }
-                crate::gpu::chip_arch::ArchFamily::Ampere => {
+                crate::gpu::chip_arch::ArchFamily::Ampere
+                | crate::gpu::chip_arch::ArchFamily::Ada => {
                     u32::from(controls::chip_specs(identity).pci_device_id)
                 }
                 crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
-                crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
                 _ => 0x2b85u32,
             };
             (
@@ -1385,7 +1386,7 @@ pub fn fill_umdriver_private_with_vram(
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
+        .copy_from_slice(&controls::board_subsystem(pci_dev_id).to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -1414,13 +1415,21 @@ pub fn fill_umdriver_private_with_vram(
                 (1_815_000u32, 7_750_000u32, 1_650_000u32)
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
-                (1_700_000u32, 9_750_000u32, 1_650_000u32)
+                if specs.pci_device_id == 0x2584 {
+                    (1_470_000u32, 7_001_000u32, 1_320_000u32)
+                } else {
+                    (1_700_000u32, 9_750_000u32, 1_650_000u32)
+                }
             }
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
                 (1_980_000u32, 2_619_000u32, 1_650_000u32)
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
-                (2_520_000u32, 10_501_000u32, 1_950_000u32)
+                if specs.pci_device_id == 0x2882 {
+                    (2_460_000u32, 8_501_000u32, 1_950_000u32)
+                } else {
+                    (2_520_000u32, 10_501_000u32, 1_950_000u32)
+                }
             }
             _ => (2_407_000u32, 14_001_000u32, 1_950_000u32), // GB202 RTX 5090
         };
@@ -1527,7 +1536,7 @@ pub fn fill_umdriver_private_with_vram(
         // & depth-stencil creation (non-zero SubregionWidthAlignPixels/HeightAlignPixels
         // at `+0x6feb`/`+0x6fef` prevent div-by-zero in ZCull subregion setup).
         if out.len() >= 0x6ff3 {
-            let zcull_fields: [(usize, u32); 10] = [
+            let mut zcull_fields: [(usize, u32); 10] = [
                 (0x6fcb, 12288), // aliquotTotal
                 (0x6fcf, 16),    // widthAlignPixels
                 (0x6fd3, 16),    // heightAlignPixels
@@ -1539,6 +1548,11 @@ pub fn fill_umdriver_private_with_vram(
                 (0x6feb, 16),    // subregionWidthAlignPixels
                 (0x6fef, 16),    // subregionHeightAlignPixels
             ];
+            if let Some(stock) = stock_tables::zcull_info(specs.pci_device_id) {
+                for (field, val) in zcull_fields.iter_mut().zip(stock) {
+                    field.1 = val;
+                }
+            }
             for (off, val) in zcull_fields {
                 out[off..off + 4].copy_from_slice(&val.to_le_bytes());
             }
@@ -1627,7 +1641,10 @@ pub fn fill_umdriver_private_with_vram(
                 &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
-                &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
+                // Stock 621.47 (AD102, AD107) lists c7b5/c56f, not c8b5/c86f; D3D needs 902d and a140 (issue #105).
+                &[
+                    0xc9c0, 0xc997, 0xc7b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080, 0xa0bc,
+                ]
             }
             _ => &[
                 0xcec0, 0xce97, 0xcab5, 0xca6f, 0xceb5, 0xc96f, 0x902d, 0xa140, 0x90f1, 0x2080,
@@ -1654,7 +1671,8 @@ pub fn fill_umdriver_private_with_vram(
                 let isa = if specs.cc_minor == 0 { 0x7001 } else { 0x7002 };
                 (((specs.cc_major << 8) | specs.cc_minor), isa)
             }
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
+            // 0x7005 in the stock 621.47 blob of an AD102 (issue #105) and an AD107.
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x7005),
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
             _ => (0x0a04, 0x9004),
         };
@@ -3715,6 +3733,100 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn ga107_rtx3050_and_ad107_rtx4060_umdriver_private_match_stock() {
+        // Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of stock 621.47 on 10de:2584 and 10de:2882.
+        struct Want {
+            chip: u32,
+            family: ArchFamily,
+            device: u32,
+            compute: u32,
+            sms: u32,
+            sm_arch: u32,
+            isa: u32,
+            lanes: u32,
+            gpcs: u32,
+            tpcs: u32,
+            zcull_total: u32,
+            name: &'static [u8],
+        }
+        let cases = [
+            Want {
+                chip: 0x177,
+                family: ArchFamily::Ampere,
+                device: 0x2584,
+                compute: 0xc7c0,
+                sms: 18,
+                sm_arch: 0x0806,
+                isa: 0x7002,
+                lanes: 0x900,
+                gpcs: 2,
+                tpcs: 9,
+                zcull_total: 144,
+                name: b"NVIDIA GeForce RTX 3050\0",
+            },
+            Want {
+                chip: 0x197,
+                family: ArchFamily::Ada,
+                device: 0x2882,
+                compute: 0xc9c0,
+                sms: 24,
+                sm_arch: 0x0809,
+                isa: 0x7005,
+                lanes: 0xc00,
+                gpcs: 3,
+                tpcs: 12,
+                zcull_total: 192,
+                name: b"NVIDIA GeForce RTX 4060\0",
+            },
+        ];
+        for w in cases {
+            let (boot0, boot42) = ((w.chip << 20) | 0xa1, (w.chip << 20) | (0xa1 << 12));
+            let id = ProbedIdentity {
+                boot0,
+                boot42,
+                boot_id: BootId::decode(boot0, boot42),
+                arch_family: w.family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: Some("gsp_ga10x.bin"),
+            };
+            assert_eq!(id.boot_id.implementation, 7);
+            let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private_with_vram(Some(id), 1, 0x0100, 0, &mut umd).unwrap();
+            let rd = |o: usize| u32::from_le_bytes(umd[o..o + 4].try_into().unwrap());
+            assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_DEV_ID), w.device);
+            assert_eq!(rd(0x022f), w.sms);
+            assert_eq!(rd(0x024f), w.sm_arch);
+            assert_eq!(rd(0x1893), w.isa);
+            assert_eq!(rd(0x02d7), w.lanes);
+            assert_eq!(rd(0x01ef + 0x07 * 8), w.gpcs);
+            assert_eq!(rd(0x01ef + 0x09 * 8), w.tpcs);
+            assert_eq!(rd(0x6fcb), w.zcull_total);
+            let n = rd(0xb998) as usize;
+            assert_eq!(rd(0xb99c), w.compute);
+            for c in [0xc56f, 0xc7b5, 0x902d, 0xa140] {
+                assert!(
+                    (0..n).any(|i| rd(0xb99c + i * 4) == c),
+                    "{:04x} lacks class {c:04x}",
+                    w.device
+                );
+            }
+            for (i, &b) in w.name.iter().enumerate() {
+                assert_eq!(umd[0xccf8 + i * 2], b);
+            }
+        }
+    }
+
+    #[test]
+    fn board_subsystem_is_the_boards_own_only_for_its_device() {
+        assert_eq!(controls::board_subsystem(0x2b85), 0x1761_19da);
+        controls::set_board_pci_ids(0x2882_10de, 0x4107_1458);
+        assert_eq!(controls::board_subsystem(0x2882), 0x4107_1458);
+        assert_eq!(controls::board_subsystem(0x2b85), 0x1761_19da);
+        controls::set_board_pci_ids(u32::MAX, u32::MAX);
+        assert_eq!(controls::board_subsystem(0x2882), 0x1761_19da);
     }
 
     #[test]

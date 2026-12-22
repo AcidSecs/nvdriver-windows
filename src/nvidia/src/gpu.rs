@@ -8,6 +8,7 @@ pub mod clk_pmumon;
 pub mod display;
 pub mod fan_cooler;
 pub mod fsp;
+pub mod ga10x_admit;
 pub mod ga10x_gsp;
 pub mod gsp_boot;
 pub mod gsp_image;

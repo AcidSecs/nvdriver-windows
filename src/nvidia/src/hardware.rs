@@ -369,6 +369,12 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
+    p(
+        0x2584,
+        "NVIDIA GeForce RTX 3050 6GB",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     p(0x2235, "NVIDIA A40", ArchFamily::Ampere, Route::BothGsp),
     p(0x2236, "NVIDIA A10", ArchFamily::Ampere, Route::BothGsp),
     p(

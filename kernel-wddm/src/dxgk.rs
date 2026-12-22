@@ -2282,9 +2282,12 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             // `DxgkDdiRemoveDevice`, which tears the session, adapter and BAR0 mapping down.
             if !nv_win_core::gpu::gsp_boot::start_device_admissible(gsp.ready, flr_restart_pending)
             {
-                // GA10x (issue #2): boot GSP-RM through FWSEC-FRTS + Booter Load. GA106 goes on to WDDM;
-                // on chips nobody has tested yet only the outcome is recorded and GSP-RM unloaded again.
-                if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Ampere {
+                // GA10x and AD10x (issue #2): boot GSP-RM through FWSEC-FRTS + Booter Load. The chips in
+                // `ga10x_admit` go on to WDDM; on the others only the outcome is recorded and GSP-RM unloaded again.
+                if nv_win_core::gpu::ga10x_admit::uses_ga10x_boot(
+                    identity.arch_family,
+                    identity.boot_id.implementation,
+                ) {
                     let space = |p: Pvoid| -> Option<crate::ga10x::os::DeviceSpaceFn> {
                         if p.is_null() {
                             None
@@ -2294,7 +2297,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                             })
                         }
                     };
-                    if !crate::ga10x::admit_chip(identity.boot_id.implementation) {
+                    if !crate::ga10x::admit_chip(
+                        identity.arch_family,
+                        identity.boot_id.implementation,
+                    ) {
                         let rc = unsafe {
                             crate::ga10x::boot_probe(
                                 &ctx.bar0_map,
@@ -2329,6 +2335,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                     ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
                                 }
                                 // GA10x: Ver2 page tables, Ampere classes and TLB invalidate from here on.
+                                crate::hw_exec::ADA.store(
+                                    identity.arch_family == ArchFamily::Ada,
+                                    Ordering::Relaxed,
+                                );
                                 crate::hw_exec::AMPERE.store(true, Ordering::Relaxed);
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
                                 let seg_base = gsp.ga10x.vram_segment_base();

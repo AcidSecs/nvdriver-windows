@@ -282,18 +282,25 @@ pub unsafe fn nv_rs_ga10x_text(
 
 // ---- options the Linux module reads from module parameters: all off -------------------
 
+/// Full-rate FP32-accumulate tensor cores. The core writes the two selectors only when the card's own gate already
+/// accepts CPU writes (a pre-boot tool opened it) and they are not at full rate yet; else it only reads.
 pub unsafe fn nv_rs_unlock_ada_tensor() -> bool {
-    false
+    true
 }
-pub unsafe fn nv_rs_ada_tensor_unlock_log(
-    _gpu_id: u32,
-    _status: u8,
-    _plm: u32,
-    _ss0: u32,
-    _ss1: u32,
-) {
+/// Klog `G10tens`: status (1 set now, 2 already full rate, 3 gate closed, 4 other chip, 5 bus error), gate, SS0, SS1.
+pub unsafe fn nv_rs_ada_tensor_unlock_log(_gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32) {
+    crate::klog::record(
+        b"G10tens",
+        u64::from(status),
+        u64::from(plm),
+        u64::from(ss0),
+        u64::from(ss1),
+    );
 }
-pub unsafe fn nv_rs_rmapi_set_tensor_fp32_rate(_gpu_id: u32, _rate: u8) {}
+/// Klog `G10rate`: 0 unknown, 1 half, 2 full rate.
+pub unsafe fn nv_rs_rmapi_set_tensor_fp32_rate(_gpu_id: u32, rate: u8) {
+    crate::klog::record(b"G10rate", u64::from(rate), 0, 0, 0);
+}
 pub unsafe fn nv_rs_dyn_bar1_p2p() -> bool {
     false
 }

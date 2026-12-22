@@ -153,6 +153,30 @@ pub fn chip_name(identity: Option<ProbedIdentity>) -> &'static [u8] {
     chip_specs(identity).name
 }
 
+/// `device << 16 | vendor` and `subsystem << 16 | subsystem vendor` of the started board, from its PCI config space.
+/// 0 until [`set_board_pci_ids`].
+static BOARD_PCI_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static BOARD_PCI_SUBSYS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Publishes PCI config dwords 0x00 and 0x2c of the board. Anything but an NVIDIA function clears them.
+pub fn set_board_pci_ids(id: u32, subsystem: u32) {
+    use core::sync::atomic::Ordering;
+    let ok = id & 0xffff == 0x10de && subsystem != 0 && subsystem != u32::MAX;
+    BOARD_PCI_ID.store(if ok { id } else { 0 }, Ordering::Relaxed);
+    BOARD_PCI_SUBSYS.store(if ok { subsystem } else { 0 }, Ordering::Relaxed);
+}
+
+/// The subsystem dword reported for a board with `pci_device_id`: its own when published, else the reference one.
+pub(crate) fn board_subsystem(pci_device_id: u32) -> u32 {
+    use core::sync::atomic::Ordering;
+    let sub = BOARD_PCI_SUBSYS.load(Ordering::Relaxed);
+    if sub != 0 && BOARD_PCI_ID.load(Ordering::Relaxed) >> 16 == pci_device_id {
+        sub
+    } else {
+        0x1761_19da
+    }
+}
+
 pub(crate) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
@@ -236,6 +260,29 @@ pub(crate) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             l2_cache_mb: 96,
             ram_type: 19, // HBM3E
         },
+        ArchFamily::Ada if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
+            // AD107 (GeForce RTX 4060 10de:2882: cc 8.9, 3 GPCs, 12 TPCs, 24 SMs, 128-bit GDDR6), stock 621.47
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 4060\0",
+                short_name: b"AD107\0",
+                pci_device_id: 0x2882,
+                vram_mb: 8188,
+                bus_width_bits: 128,
+                sm_count: 24,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                cc_minor: 9,
+                pcie_gen: 4,
+                pcie_lanes: 8,
+                uses_gsp: true,
+                gpc_count: 3,
+                tpc_per_gpc: 4,
+                sm_per_tpc: 2,
+                fbp_count: 4,
+                l2_cache_mb: 24,
+                ram_type: 16, // GDDR6
+            }
+        }
         ArchFamily::Ada => ChipSpecs {
             name: b"NVIDIA GeForce RTX 4090\0",
             short_name: b"AD102\0",
@@ -300,6 +347,29 @@ pub(crate) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 fbp_count: 3,
                 l2_cache_mb: 3,
                 ram_type: 16, // GDDR6
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
+            // GA107 (GeForce RTX 3050 6GB 10de:2584: cc 8.6, 2 GPCs, 9 TPCs, 18 SMs, 96-bit GDDR6), stock 621.47
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3050\0",
+                short_name: b"GA107\0",
+                pci_device_id: 0x2584,
+                vram_mb: 6 * 1024,
+                bus_width_bits: 96,
+                sm_count: 18,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                cc_minor: 6,
+                pcie_gen: 4,
+                pcie_lanes: 8,
+                uses_gsp: true,
+                gpc_count: 2,
+                tpc_per_gpc: 5,
+                sm_per_tpc: 2,
+                fbp_count: 3,
+                l2_cache_mb: 1, // 1.5 MiB (0x18_0000)
+                ram_type: 16,   // GDDR6
             }
         }
         ArchFamily::Ampere => ChipSpecs {
@@ -623,9 +693,25 @@ fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> 
         0xc7c0, // AMPERE_COMPUTE_B
         0xc6b0, // NVC6B0_VIDEO_DECODER
     ];
+    const ADA_CLASSES: [u32; 13] = [
+        0x0080, // NV01_DEVICE_0
+        0x2080, // NV20_SUBDEVICE_0
+        0x90f1, // FERMI_VASPACE_A
+        0x503b, // NV50_P2P (unlocked)
+        0xa0bc, // NVENC_SW_SESSION (unlocked)
+        0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
+        0x902d, // FERMI_TWOD_A
+        0xa140, // KEPLER_INLINE_TO_MEMORY_B
+        0xc56f, // AMPERE_CHANNEL_GPFIFO_A
+        0xc997, // ADA_A (3D)
+        0xc7b5, // AMPERE_DMA_COPY_B
+        0xc9c0, // ADA_COMPUTE_A
+        0xc9b0, // NVC9B0_VIDEO_DECODER
+    ];
     let classes: &[u32] = match identity.map(|id| id.arch_family) {
         Some(ArchFamily::Turing) => &TURING_CLASSES,
         Some(ArchFamily::Ampere) => &AMPERE_CLASSES,
+        Some(ArchFamily::Ada) => &ADA_CLASSES,
         _ => &BLACKWELL_CLASSES,
     };
     let cap = ((params.len() - 4) / 4).min(classes.len());
@@ -760,7 +846,11 @@ fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     }
     let pci_dev_id = (u32::from(specs.pci_device_id) << 16) | 0x10de;
     wr32(params, 0x00, pci_dev_id);
-    wr32(params, 0x04, 0x1761_19da); // subsys
+    wr32(
+        params,
+        0x04,
+        board_subsystem(u32::from(specs.pci_device_id)),
+    );
     wr32(params, 0x08, 0xa1); // rev
     wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
     NvStatus::OK
@@ -839,9 +929,15 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
     let sm_ver = (specs.cc_major << 8) | specs.cc_minor;
     let sm_per_tpc = u32::from(specs.sm_per_tpc.max(1));
     let tpc_count = (specs.sm_count / sm_per_tpc).max(1);
+    let stock = crate::rmapi::stock_tables::gr_info(specs.pci_device_id);
     for i in 0..count {
         let base = i * 8;
         let idx = rd32(entries, base);
+        if let Some(table) = stock {
+            let val = table.iter().find(|e| e.0 == idx).map_or(0, |e| e.1);
+            wr32(entries, base + 4, val);
+            continue;
+        }
         let val = match idx {
             0x00 => specs.sm_count,
             0x01 => 32, // warp size

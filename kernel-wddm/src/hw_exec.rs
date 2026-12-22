@@ -169,9 +169,18 @@ pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
 /// a GA10x GSP-RM session is admitted (before any context exists); false = Blackwell GB202 (the default).
 pub static AMPERE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// The admitted GA10x-path adapter is an AD10x: everything of [`AMPERE`] holds, only the 3D and compute classes
+/// differ. Set together with [`AMPERE`].
+pub static ADA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[inline]
 pub fn is_ampere() -> bool {
     AMPERE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_ada() -> bool {
+    ADA.load(Ordering::Relaxed)
 }
 
 /// Single PDE in the adapter's format (Ver2 on GA10x, Ver3 on GB202).
@@ -391,6 +400,9 @@ const CLASS_AMPERE_CHANNEL_GPFIFO_A: u32 = 0xc56f;
 const CLASS_AMPERE_COMPUTE_B: u32 = 0xc7c0;
 const CLASS_AMPERE_B: u32 = 0xc797;
 const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
+/// AD10x: own 3D and compute classes, Ampere's channel and copy classes (stock 621.47 class list of an AD107).
+const CLASS_ADA_COMPUTE_A: u32 = 0xc9c0;
+const CLASS_ADA_A: u32 = 0xc997;
 
 fn class_channel() -> u32 {
     if is_ampere() {
@@ -400,14 +412,18 @@ fn class_channel() -> u32 {
     }
 }
 fn class_compute() -> u32 {
-    if is_ampere() {
+    if is_ada() {
+        CLASS_ADA_COMPUTE_A
+    } else if is_ampere() {
         CLASS_AMPERE_COMPUTE_B
     } else {
         CLASS_BLACKWELL_COMPUTE_B
     }
 }
 fn class_3d() -> u32 {
-    if is_ampere() {
+    if is_ada() {
+        CLASS_ADA_A
+    } else if is_ampere() {
         CLASS_AMPERE_B
     } else {
         CLASS_BLACKWELL_B

@@ -72,8 +72,12 @@ pub unsafe fn boot_live(
     i.page_size = 0x1000;
     i.max_user_va = 0x0000_7fff_ffff_0000;
     i.oor_arch = 0;
-    i.hypervisor_type = 2; // Hyper-V (the only tested guest); 4 = none
-    i.is_passthru = 1;
+    // 2 = Hyper-V guest (tested), 4 = none. A bare-metal Windows with Hyper-V or VBS on runs in the root
+    // partition: that is no guest either.
+    let guest = in_hypervisor_guest();
+    i.hypervisor_type = if guest { 2 } else { 4 };
+    i.is_passthru = u8::from(guest);
+    nv_win_core::rmapi::controls::set_board_pci_ids(id, sub);
     klog::record(
         b"G10start",
         u64::from(id),
@@ -435,10 +439,28 @@ fn save_libos_log(tag: u8, index: u8, bytes: &[u8]) {
     }
 }
 
-/// True when this build may bring the adapter up for WDDM: GA106 (the tested chip), or any GA10x in
-/// `ga10x-admit` test builds.
-pub fn admit_chip(implementation: u32) -> bool {
-    cfg!(feature = "ga10x-admit") || implementation == 6
+/// True when this build may bring the adapter up for WDDM (`nv_win_core::gpu::ga10x_admit`), or any chip of the
+/// two families in `ga10x-admit` test builds.
+pub fn admit_chip(family: nv_win_core::gpu::chip_arch::ArchFamily, implementation: u32) -> bool {
+    cfg!(feature = "ga10x-admit") || nv_win_core::gpu::ga10x_admit::admitted(family, implementation)
+}
+
+/// True in a virtual machine; false on bare metal, also when Windows itself is Hyper-V's root partition.
+fn in_hypervisor_guest() -> bool {
+    use core::arch::x86_64::__cpuid;
+    let present = __cpuid(1).ecx & (1 << 31) != 0;
+    let (vendor, partition_flags) = if present {
+        let v = __cpuid(0x4000_0000);
+        let flags = if v.eax >= 0x4000_0003 {
+            __cpuid(0x4000_0003).ebx
+        } else {
+            0
+        };
+        ([v.ebx, v.ecx, v.edx], flags)
+    } else {
+        ([0; 3], 0)
+    };
+    nv_win_core::gpu::ga10x_admit::is_guest(present, vendor, partition_flags)
 }
 
 static ADMIT_LOCK_PATH: [u16; 48] = utf16z(b"\\SystemRoot\\Temp\\nvwin_ga10x_admit.lock");
