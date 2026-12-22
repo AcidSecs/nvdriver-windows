@@ -6873,3 +6873,19 @@ fn umdriver_private_publishes_live_vram_and_cpu_aperture_wide_fields() {
         );
     });
 }
+
+#[test]
+fn an_escape_client_belongs_to_the_calling_process() {
+    with_adapter(|ctx| {
+        let mut packet = crate::process_exit::tests::root_request();
+        let mut escape: DxgkArgEscape = unsafe { core::mem::zeroed() };
+        escape.private_driver_data = packet.as_mut_ptr().cast();
+        escape.private_driver_data_size = packet.len() as u32;
+        assert_eq!(unsafe { dxgk_ddi_escape(from_mut(ctx).cast(), &escape) }, 0);
+        assert_eq!(packet[0x48..0x4c], [0; 4]);
+        let pid = crate::process_exit::current_process();
+        assert!(!ctx.rm_server.release_process_client(pid + 1));
+        assert!(ctx.rm_server.release_process_client(pid));
+        assert!(!ctx.rm_server.release_process_client(pid));
+    });
+}

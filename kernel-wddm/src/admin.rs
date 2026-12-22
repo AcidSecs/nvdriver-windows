@@ -17,6 +17,7 @@ use crate::nt::{
     DO_DEVICE_INITIALIZING, IO_NO_INCREMENT, IRP_MJ_CLOSE, IRP_MJ_COUNT, IRP_MJ_CREATE,
     IRP_MJ_DEVICE_CONTROL, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
+use crate::process_exit;
 use crate::sync::SpinLock;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -43,11 +44,13 @@ static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
 
 /// Publishes the active started `WddmAdapterContext` so `\\.\NvAdminDevice` reports live silicon identity.
 pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    process_exit::add_adapter(ctx);
     ACTIVE_ADAPTER_CTX.store(ctx, Ordering::Release);
 }
 
 /// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
 pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    process_exit::remove_adapter(ctx);
     let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
         ctx,
         core::ptr::null_mut(),
@@ -606,7 +609,10 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
         } else {
-            ctx.rm_server.dispatch_admin_mode(identity, buf, mode)
+            ctx.rm_server
+                .with_caller(process_exit::current_process(), |server| {
+                    server.dispatch_admin_mode(identity, buf, mode)
+                })
         }
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
@@ -618,7 +624,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             srv.dispatch_admin_enum_adapters(buf)
         } else {
-            srv.dispatch_admin_mode(None, buf, mode)
+            srv.with_caller(process_exit::current_process(), |server| {
+                server.dispatch_admin_mode(None, buf, mode)
+            })
         }
     };
 
@@ -703,6 +711,7 @@ pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus
         return NtStatus::INVALID_PARAMETER;
     }
     unsafe { ADMIN_LOCK.init() };
+    unsafe { process_exit::init() };
     ADMIN_DRIVER_OBJ.store(driver_object, Ordering::Release);
 
     // Save dxgkrnl's MajorFunction pointers and install our DeviceType multiplexer.
@@ -718,6 +727,10 @@ pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus
 /// Ensures `\Device\NvAdminDevice` (or fallback `\Device\NvAdminDeviceDiag` on name collision)
 /// and its NonPagedPool `RmServer` exist for active adapters.
 pub unsafe fn ensure_admin_device_created() -> NtStatus {
+    let notify_st = unsafe { process_exit::register() };
+    if !notify_st.is_success() {
+        klog::record(b"ProcExit", u64::from(notify_st.raw() as u32), 0, 0, 0);
+    }
     if !ADMIN_DEVICE_OBJ.load(Ordering::Acquire).is_null() {
         return NtStatus::SUCCESS;
     }
@@ -803,9 +816,22 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
     NtStatus::SUCCESS
 }
 
+/// Frees one client that exited process `pid` left in the server used while no adapter is active.
+pub(crate) fn release_process_client(pid: u64) -> bool {
+    // SAFETY: the server is freed only after the process callback, the sole
+    // caller, has been removed. ADMIN_LOCK serializes it with the IOCTL path.
+    unsafe {
+        let _guard = ADMIN_LOCK.lock_raise_to_dpc();
+        let server = ADMIN_RM_SERVER.load(Ordering::Acquire);
+        !server.is_null() && (*server).release_process_client(pid)
+    }
+}
+
 /// Tears down `\DosDevices\NvAdminDevice`, `\Device\NvAdminDevice`, and the global `RmServer`.
 /// Calling this when the last adapter is removed allows Windows to unload the `.sys` cleanly without reboot.
 pub unsafe fn destroy_admin_device() {
+    // Waits for a running callback, which may be using the server freed below.
+    unsafe { process_exit::unregister() };
     let dev_obj = ADMIN_DEVICE_OBJ.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !dev_obj.is_null() {
         let mut link_name = UnicodeString::empty();

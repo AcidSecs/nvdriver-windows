@@ -7538,19 +7538,18 @@ unsafe extern "system" fn dxgk_ddi_escape(
     } else {
         (0, 0)
     };
+    let caller = crate::process_exit::current_process();
     let res = {
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
-            unsafe {
-                gsp.dispatch_escape(
-                    &mut ctx.bar0_map,
-                    &mut ctx.rm_server,
-                    ctx.adapter.identity,
-                    buf,
-                )
-            }
+            let bar0 = &mut ctx.bar0_map;
+            ctx.rm_server.with_caller(caller, |server| unsafe {
+                gsp.dispatch_escape(bar0, server, ctx.adapter.identity, buf)
+            })
         } else {
-            dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf)
+            ctx.rm_server.with_caller(caller, |server| {
+                dispatch_escape(server, ctx.adapter.identity, buf)
+            })
         }
     };
     if let Err(nv_err) = res {
