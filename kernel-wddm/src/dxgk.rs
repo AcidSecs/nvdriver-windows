@@ -195,7 +195,7 @@ use nv_win_core::gpu::pci_cfg;
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::gpu::ProbedIdentity;
-use nv_win_core::mmu::{wddm_leaf_entries, Aperture, Protection, Pte};
+use nv_win_core::mmu::{wddm_leaf_entries, Aperture, Protection, Pte, Reservation};
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4_at,
@@ -349,7 +349,31 @@ const _: () = {
     assert!(offset_of!(DxgkInterface, dxgk_cb_query_vid_pn_interface) == 0x90);
 };
 
+/// `DxgkCbReserveGpuVirtualAddressRange`.
+type ReserveRange = unsafe extern "system" fn(Handle, *mut Reservation) -> NtStatusRaw;
+
 impl DxgkInterface {
+    /// It stands at +0x118, behind what this structure knows, since WDDM 2.0.
+    ///
+    /// # Safety
+    /// `interface` as `DxgkDdiStartDevice` gets it.
+    unsafe fn reserve_callback(interface: *const Self) -> Option<ReserveRange> {
+        const AT: usize = 0x118;
+        let (size, version) = unsafe { ((*interface).size, (*interface).version) };
+        if version < nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_0
+            || (size as usize) < AT + size_of::<Pvoid>()
+        {
+            return None;
+        }
+        unsafe {
+            interface
+                .cast::<u8>()
+                .add(AT)
+                .cast::<Option<ReserveRange>>()
+                .read_unaligned()
+        }
+    }
+
     pub const fn empty() -> Self {
         Self {
             size: 0,
@@ -453,6 +477,7 @@ pub struct WddmAdapterContext {
     /// What the memory system can do with surfaces, read once per start.
     surface_memory: allocation::Memory,
     handles: allocation::Handles,
+    reserve_range: Option<ReserveRange>,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -1969,6 +1994,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.dxgk_interface = unsafe { *dxgk_interface };
     ctx.handles = unsafe { allocation::Handles::load(dxgk_interface) };
+    ctx.reserve_range = unsafe { DxgkInterface::reserve_callback(dxgk_interface) };
     if !dxgk_start_info.is_null() {
         let si = unsafe { &*dxgk_start_info };
         ctx.adapter_luid =
@@ -3736,6 +3762,16 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         (*args).h_kmd_process = raw;
     }
     let flags = unsafe { (*args).flags };
+    // Every address space has the driver's own mappings. NVIDIA's libraries ask for anything below 2^40, so Windows has to
+    // know that these addresses are taken.
+    if let Some(callback) = ctx.reserve_range {
+        let process = unsafe { (*args).h_dxgk_process } as u64;
+        let mut window = Reservation::driver_window(process);
+        let status = unsafe { callback(ctx.dxgk_interface.device_handle, &mut window) };
+        if status < 0 {
+            klog::record(b"VaWindow", status as u64, process, u64::from(flags), 0);
+        }
+    }
     crate::paging_fill::note_process_created(raw as usize, flags);
     klog::record(
         b"CreateProc",

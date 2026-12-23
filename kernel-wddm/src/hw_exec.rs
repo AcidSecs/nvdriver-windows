@@ -98,7 +98,8 @@ const SIB_GPFIFO_ENTRIES: u32 = (SIB_GPFIFO_RING_BYTES / 8) as u32;
 const SIB_GPFIFO_MASK: u32 = SIB_GPFIFO_ENTRIES - 1;
 const KMD_GR_PD0_START: usize = 128;
 const KMD_GR_PT_SLOTS: usize = 127;
-const KMD_PD2_INDEX: usize = 3;
+const KMD_PD2_INDEX: usize = (nv_win_core::mmu::DRIVER_WINDOW.start >> 38) as usize;
+const _: () = assert!(KMD_EXT_VA_BASE >> 38 == KMD_PD2_INDEX as u64);
 const KMD_PD1_INDEX: usize = 511;
 const KMD_PD0_INDEX: usize = 255;
 

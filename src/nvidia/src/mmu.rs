@@ -95,6 +95,42 @@ pub const K128: u64 = 131072;
 pub const M2: u64 = 2 * 1024 * 1024;
 pub const M512: u64 = 512 * 1024 * 1024;
 pub const G256: u64 = 256 * 1024 * 1024 * 1024;
+/// The driver's own mappings (rings, semaphores, contexts of the engines) are at the same addresses in every address space: at
+/// the top of the 40 bits that a GPFIFO entry can name. They take a whole entry of the root, 256 GiB.
+pub const DRIVER_WINDOW: core::ops::Range<u64> = 3 * G256..4 * G256;
+
+/// `DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE`: Windows gives these addresses to nobody.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Reservation {
+    pub process: u64,
+    pub size: u64,
+    pub alignment: u32,
+    pub start: u64,
+    pub base: u64,
+    pub flags: u32,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<Reservation>() == 0x30);
+    assert!(offset_of!(Reservation, start) == 0x18);
+    assert!(offset_of!(Reservation, flags) == 0x28);
+};
+
+impl Reservation {
+    /// The driver's own window in the address space of a process.
+    pub const fn driver_window(process: u64) -> Self {
+        Self {
+            process,
+            size: DRIVER_WINDOW.end - DRIVER_WINDOW.start,
+            alignment: 1 << 29,
+            start: 0,
+            base: DRIVER_WINDOW.start,
+            flags: 0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aperture {
