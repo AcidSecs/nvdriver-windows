@@ -26,6 +26,9 @@ impl runlist::Roles for Roles {
     fn ordinal(&mut self, role: u32) -> Option<u32> {
         nv_win_core::rmapi::role_ordinal(role)
     }
+    fn has(&mut self, ordinal: u32, role: u32) -> bool {
+        nv_win_core::rmapi::node_role(ordinal) == Some(role)
+    }
     fn graphics_flags(&mut self) -> u32 {
         // The compact profile has exactly one graphics descriptor.
         nv_win_core::rmapi::role_ordinal(1)
