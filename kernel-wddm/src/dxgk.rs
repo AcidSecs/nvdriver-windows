@@ -21,6 +21,8 @@ mod page_table;
 mod paging_sync;
 #[path = "dxgk/poller.rs"]
 mod poller;
+#[path = "dxgk/power.rs"]
+mod power;
 #[path = "dxgk/present.rs"]
 mod present;
 
@@ -477,6 +479,7 @@ pub struct WddmAdapterContext {
     /// start at PASSIVE_LEVEL. State 0 is not read, 1 valid, 2 refused.
     memsys_state: AtomicU32,
     memsys: [u8; 0x28],
+    sleep: power::Sleep,
 }
 
 impl WddmAdapterContext {
@@ -523,6 +526,8 @@ struct ContextRoot {
     segment: u32,
     entries: u32,
     address: u64,
+    /// It had a channel before the card slept, and gets no other one.
+    lost: bool,
 }
 
 impl ContextRoot {
@@ -533,7 +538,16 @@ impl ContextRoot {
         segment: 0,
         entries: 0,
         address: 0,
+        lost: false,
     };
+
+    const fn lost(context: u32) -> Self {
+        Self {
+            context,
+            lost: true,
+            ..Self::NONE
+        }
+    }
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -2383,6 +2397,7 @@ unsafe fn admit_start(
     ctx.exec_lock.store(0, Ordering::Release);
     ctx.stops.store(0, Ordering::Release);
     ctx.unopened.fill(ContextRoot::NONE);
+    ctx.sleep = power::Sleep::default();
     ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
     ctx.rm_server
@@ -2548,13 +2563,7 @@ unsafe fn finish_start(
     unsafe {
         *number_of_video_present_sources = 1;
         *number_of_children = 1;
-        let bits = (*ptr).notifications;
-        if bits != Notifications::NONE {
-            let worker = (&raw mut (*ptr).poller).cast();
-            (*ptr)
-                .interrupts
-                .enable(&mut (*ptr).bar0_map, bits, false, job_done, worker);
-        }
+        listen(ptr);
         (*ptr).access.bind();
     }
     set_active_adapter_ctx(ptr);
@@ -2563,6 +2572,22 @@ unsafe fn finish_start(
     klog::record(b"Prom", rom(0), rom(4), rom(0x10), rom(0x14));
     unsafe { klog::flush_to_file() };
     status
+}
+
+/// From here on the end of a job wakes the completion poller.
+///
+/// # Safety
+/// PASSIVE_LEVEL, with GSP-RM and the poller at work.
+unsafe fn listen(ptr: *mut WddmAdapterContext) {
+    unsafe {
+        let bits = (*ptr).notifications;
+        if bits != Notifications::NONE {
+            let worker = (&raw mut (*ptr).poller).cast();
+            (*ptr)
+                .interrupts
+                .enable(&mut (*ptr).bar0_map, bits, false, job_done, worker);
+        }
+    }
 }
 
 #[inline(never)]
@@ -2807,107 +2832,7 @@ unsafe fn start_runtime(
         if let Err(status) = result {
             return status.raw();
         }
-        let gsp = unsafe { &mut *ctx.gsp_session };
-        if gsp.ready && gsp.static_info.fb_length != 0 {
-            ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
-        }
-        // PASSIVE_LEVEL, after the internal subdevice has been negotiated
-        // and before publishing this adapter to the admin interface.
-        if gsp.ready && identity.gsp_abi == nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620 {
-            uuid = gsp.ordinary_uuid();
-            let mut last_cmd = 0;
-            let status = ctx.rm_server.engines.discover(|cmd, p| {
-                last_cmd = cmd;
-                gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
-            });
-            // 14196B4F0, 14196CA50. Query the GR0 relationships once,
-            // after CE class filtering. Preserve the per-association
-            // status for local 906F0101 and reuse the WDDM selection in
-            // channel construction. Both belong to this adapter attach.
-            if matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3)
-                && status == nv_win_abi::NvStatus::OK
-            {
-                ctx.rm_server.engines.discover_associations(|cmd, p| {
-                    gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
-                });
-            }
-            gsp.r620_engines = Some(ctx.rm_server.engines);
-            // Only read: how fast the tensor cores may multiply. `TensRate`: gate, readout, the two speed registers. A
-            // readout of 0 is full rate.
-            {
-                use nv_win_core::gpu::ada_tensor_unlock as tensor;
-                let at = |register| u64::from(ctx.bar0_map.read32(register));
-                klog::record(
-                    b"TensRate",
-                    at(tensor::ADA_FEAT_PLM),
-                    at(tensor::AMP_ADA_FEAT_READOUT_1),
-                    at(tensor::ADA_SM_SPEED_SELECT_0),
-                    at(tensor::ADA_SM_SPEED_SELECT_1),
-                );
-            }
-            board::learn(&mut ctx.board, gsp, &mut ctx.bar0_map);
-            // Each finished job wakes the completion poller. Only with message-signaled interrupts.
-            ctx.notifications = if unsafe { ctx.resources.message_interrupt() } {
-                unsafe { query_notifications(gsp, &mut ctx.bar0_map) }.unwrap_or_default()
-            } else {
-                Notifications::NONE
-            };
-            // 1400f6475, 1401b6db4 and 140564ee0. This physical
-            // adapter's R620 client completed GSP_INIT. A PCI ID
-            // or the presence of firmware alone is insufficient.
-            ctx.reservation_extra = ReservationPolicy {
-                gsp_managed: true,
-                flag_5475: false,
-                flag_547f: false,
-            }
-            .extra();
-            if status != nv_win_abi::NvStatus::OK {
-                klog::record(b"EngQuery", u64::from(status.0), u64::from(last_cmd), 0, 0);
-            }
-            // The BAR1 bind registers are derived for GB202
-            // (621.47 140a384e0) and have the same place on GB203. A
-            // failed bind leaves the local segment without CPU access.
-            let (tables, end, scratch) = crate::hw_exec::bar1_fb(gsp);
-            // The tables are installed on every start. `Trial\Bar1` = 0
-            // leaves BAR1 as the firmware left it, for diagnosis.
-            let bind = unsafe { driver_settings::trial_dword("Bar1") } != Some(0);
-            let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
-            let fits = crate::bar1::Bar1::table_bytes(tables, size)
-                .is_some_and(|bytes| tables + bytes <= end);
-            if bind
-                && matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3)
-                && fits
-                && scratch + 0x2_0000 <= gsp.static_info.fb_length
-            {
-                // `Trial\HostAperture` = 0 keeps the tables but does not
-                // publish the host aperture.
-                let publish = unsafe { driver_settings::trial_dword("HostAperture") } != Some(0);
-                let root = gsp.static_info.bar1_pde_base;
-                // Without the mutex BAR1 stays as the firmware left it:
-                // no tables, no host aperture.
-                match unsafe {
-                    crate::sync::DispatchMutex::acquire_resident(&raw const ctx.bar1_mutex)
-                } {
-                    Some(_guard) => {
-                        let _ = unsafe {
-                            ctx.bar1.start(
-                                &mut ctx.bar0_map,
-                                pa,
-                                size,
-                                tables,
-                                root,
-                                scratch,
-                                publish,
-                            )
-                        };
-                    }
-                    None => klog::record(b"Bar1NoLock", 0, 0, 0, 0),
-                }
-                // The self-test result must outlive a bugcheck of the
-                // same boot. Written after the mutex is released.
-                unsafe { klog::flush_to_file() };
-            }
-        }
+        uuid = unsafe { learn_card(ctx, identity) };
     }
 
     // The last available result on successful single-adapter startup.
@@ -2930,6 +2855,117 @@ unsafe fn start_runtime(
         ctx.model.adapter(),
     );
     NtStatus::SUCCESS.raw()
+}
+
+/// Asks GSP-RM what the rest of the driver needs from it: engines, board, interrupts. Returns the UUID of the card.
+///
+/// # Safety
+/// PASSIVE_LEVEL. The card is not in use yet, or Windows calls nothing else meanwhile.
+#[inline(never)]
+unsafe fn learn_card(
+    ctx: &mut WddmAdapterContext,
+    identity: nv_win_core::gpu::ProbedIdentity,
+) -> Option<[u8; 16]> {
+    let gsp = unsafe { &mut *ctx.gsp_session };
+    if gsp.ready && gsp.static_info.fb_length != 0 {
+        ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+    }
+    if !gsp.ready || identity.gsp_abi != nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620 {
+        return None;
+    }
+    let mut last_cmd = 0;
+    let status = ctx.rm_server.engines.discover(|cmd, p| {
+        last_cmd = cmd;
+        gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
+    });
+    // 14196B4F0, 14196CA50. Query the GR0 relationships once,
+    // after CE class filtering. Preserve the per-association
+    // status for local 906F0101 and reuse the WDDM selection in
+    // channel construction. Both belong to this adapter attach.
+    if matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3) && status == nv_win_abi::NvStatus::OK {
+        ctx.rm_server
+            .engines
+            .discover_associations(|cmd, p| gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p));
+    }
+    gsp.r620_engines = Some(ctx.rm_server.engines);
+    // Only read: how fast the tensor cores may multiply. `TensRate`: gate, readout, the two speed registers. A
+    // readout of 0 is full rate.
+    {
+        use nv_win_core::gpu::ada_tensor_unlock as tensor;
+        let at = |register| u64::from(ctx.bar0_map.read32(register));
+        klog::record(
+            b"TensRate",
+            at(tensor::ADA_FEAT_PLM),
+            at(tensor::AMP_ADA_FEAT_READOUT_1),
+            at(tensor::ADA_SM_SPEED_SELECT_0),
+            at(tensor::ADA_SM_SPEED_SELECT_1),
+        );
+    }
+    board::learn(&mut ctx.board, gsp, &mut ctx.bar0_map);
+    // Each finished job wakes the completion poller. Only with message-signaled interrupts.
+    ctx.notifications = if unsafe { ctx.resources.message_interrupt() } {
+        unsafe { query_notifications(gsp, &mut ctx.bar0_map) }.unwrap_or_default()
+    } else {
+        Notifications::NONE
+    };
+    // 1400f6475, 1401b6db4 and 140564ee0. This physical
+    // adapter's R620 client completed GSP_INIT. A PCI ID
+    // or the presence of firmware alone is insufficient.
+    ctx.reservation_extra = ReservationPolicy {
+        gsp_managed: true,
+        flag_5475: false,
+        flag_547f: false,
+    }
+    .extra();
+    if status != nv_win_abi::NvStatus::OK {
+        klog::record(b"EngQuery", u64::from(status.0), u64::from(last_cmd), 0, 0);
+    }
+    let uuid = gsp.ordinary_uuid();
+    unsafe { bind_bar1(ctx, identity) };
+    uuid
+}
+
+/// Gives the local segment its CPU host aperture: the tables of BAR1 go into video memory.
+///
+/// # Safety
+/// PASSIVE_LEVEL while the card starts or wakes up, GSP-RM runs, and nobody else uses the card.
+#[inline(never)]
+unsafe fn bind_bar1(ctx: &mut WddmAdapterContext, identity: nv_win_core::gpu::ProbedIdentity) {
+    let gsp = unsafe { &*ctx.gsp_session };
+    // The BAR1 bind registers are derived for GB202
+    // (621.47 140a384e0) and have the same place on GB203. A
+    // failed bind leaves the local segment without CPU access.
+    let (tables, end, scratch) = crate::hw_exec::bar1_fb(gsp);
+    // The tables are installed on every start. `Trial\Bar1` = 0
+    // leaves BAR1 as the firmware left it, for diagnosis.
+    let bind = unsafe { driver_settings::trial_dword("Bar1") } != Some(0);
+    let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
+    let fits =
+        crate::bar1::Bar1::table_bytes(tables, size).is_some_and(|bytes| tables + bytes <= end);
+    if bind
+        && matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3)
+        && fits
+        && scratch + 0x2_0000 <= gsp.static_info.fb_length
+    {
+        // `Trial\HostAperture` = 0 keeps the tables but does not
+        // publish the host aperture.
+        let publish = unsafe { driver_settings::trial_dword("HostAperture") } != Some(0);
+        let root = gsp.static_info.bar1_pde_base;
+        // Without the mutex BAR1 stays as the firmware left it:
+        // no tables, no host aperture.
+        match unsafe { crate::sync::DispatchMutex::acquire_resident(&raw const ctx.bar1_mutex) } {
+            Some(_guard) => {
+                let _ = unsafe {
+                    ctx.bar1
+                        .start(&mut ctx.bar0_map, pa, size, tables, root, scratch, publish)
+                };
+            }
+            None => klog::record(b"Bar1NoLock", 0, 0, 0, 0),
+        }
+        // The self-test result must outlive a bugcheck of the
+        // same boot. Written after the mutex is released.
+        unsafe { klog::flush_to_file() };
+    }
 }
 
 /// Which interrupts the engines raise when a job is done. PASSIVE_LEVEL, StartDevice owns the GSP session.
@@ -3028,13 +3064,12 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     unsafe { stop_runtime(miniport_device_context.cast()) }
 }
 
-/// Includes the common failed-start unwind (1418B58B0). The handle is
-/// the lifetime gate for every adapter field accessed by the worker.
+/// Takes the channels off the card and ends GSP-RM.
+///
+/// # Safety
+/// PASSIVE_LEVEL, after `clear_active_adapter_ctx`, and Windows calls nothing else meanwhile.
 #[inline(never)]
-unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
-    unsafe { (*ctx_ptr).start_guard.passed() };
-    unsafe { (*ctx_ptr).access.unbind() };
-    clear_active_adapter_ctx(ctx_ptr);
+unsafe fn stop_hardware(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     unsafe { (*ctx_ptr).interrupts.disable(&mut (*ctx_ptr).bar0_map) };
     // Requests of the control device that read the context before it was
     // withdrawn finish before BAR0 is unmapped or the context is freed.
@@ -3047,13 +3082,6 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     // A request of the control device that came before `clear_active_adapter_ctx` ends first.
     let _owner = GspLockGuard::acquire(unsafe { &(*ctx_ptr).gsp_lock });
     let ctx = unsafe { &mut *ctx_ptr };
-    // Preserve the queried progress until StartDevice resets this adapter.
-    for records in &mut ctx.tracking {
-        records.clear();
-    }
-    ctx.gp_sequences.fill(0);
-    ctx.d3d_q_head.store(0, Ordering::Release);
-    ctx.d3d_q_tail.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
         let gsp_opt = if ctx.gsp_session.is_null() {
             None
@@ -3081,6 +3109,29 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     if !ctx.gsp_session.is_null() {
         unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
     }
+    NtStatus::SUCCESS.raw()
+}
+
+/// Includes the common failed-start unwind (1418B58B0). The handle is
+/// the lifetime gate for every adapter field accessed by the worker.
+#[inline(never)]
+unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
+    unsafe { (*ctx_ptr).start_guard.passed() };
+    unsafe { (*ctx_ptr).access.unbind() };
+    clear_active_adapter_ctx(ctx_ptr);
+    let status = unsafe { stop_hardware(ctx_ptr) };
+    if status != 0 {
+        return status;
+    }
+    let _owner = GspLockGuard::acquire(unsafe { &(*ctx_ptr).gsp_lock });
+    let ctx = unsafe { &mut *ctx_ptr };
+    // Preserve the queried progress until StartDevice resets this adapter.
+    for records in &mut ctx.tracking {
+        records.clear();
+    }
+    ctx.gp_sequences.fill(0);
+    ctx.d3d_q_head.store(0, Ordering::Release);
+    ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
@@ -3401,21 +3452,25 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt3(
 
 unsafe extern "system" fn dxgk_ddi_set_power_state(
     miniport_device_context: Pvoid,
-    _hardware_uid: u32,
+    hardware_uid: u32,
     device_power_state: u32,
-    _action_type: u32,
+    action_type: u32,
 ) -> NtStatusRaw {
     klog::record(
         b"SetPwr",
-        u64::from(_hardware_uid),
+        u64::from(hardware_uid),
         u64::from(device_power_state),
-        u64::from(_action_type),
+        u64::from(action_type),
         0,
     );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    if !unsafe { power::set(ptr, hardware_uid, device_power_state) } {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
+    let ctx = unsafe { &mut *ptr };
     NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw()
 }
 
@@ -5523,7 +5578,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         segment: arg.segment_id,
         entries: arg.num_entries,
         address: arg.segment_offset,
+        lost: false,
     };
+    if node_ord == nv_win_core::wddm_state::PAGING_NODE && !lazy {
+        ctx.sleep.paging = Some(root);
+    }
     if lazy {
         // `exec_lock` first: the first job may come at the same moment and open the context with the root before this.
         let _exec = GspLockGuard::acquire(&ctx.exec_lock);
@@ -5546,8 +5605,10 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
 fn leave_unopened(unopened: &mut [ContextRoot], root: ContextRoot) -> bool {
     let known = unopened.iter().position(|r| r.context == root.context);
     let place = known.or_else(|| unopened.iter().position(|r| r.context == 0));
-    if let Some(i) = place {
-        unopened[i] = root;
+    if let Some(place) = place.map(|i| &mut unopened[i])
+        && !place.lost
+    {
+        *place = root;
     }
     place.is_some()
 }
@@ -6392,6 +6453,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     paging_summary();
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
+        ctx.sleep.forget(w.handle);
         if let Some(lane) = gp_lane(w.node_ordinal, w.physical_adapter) {
             klog::record(
                 b"DestrCtx",
@@ -7882,7 +7944,8 @@ unsafe fn service_deferred_submissions_ex(
                         let context = item.ch;
                         let unopened = {
                             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                            ctx.unopened.iter().any(|r| r.context == context)
+                            let mut roots = ctx.unopened.iter();
+                            roots.any(|r| r.context == context && !r.lost)
                         };
                         if unopened {
                             drop(_owner);
