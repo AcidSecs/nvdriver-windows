@@ -22,6 +22,8 @@ mod gsp_lock;
 mod nodes;
 #[path = "dxgk/opening.rs"]
 mod opening;
+#[path = "dxgk/power.rs"]
+mod power;
 #[path = "dxgk/present.rs"]
 mod present;
 #[path = "dxgk/pstates.rs"]
@@ -433,6 +435,7 @@ pub struct WddmAdapterContext {
     threads: AtomicU32,
     /// 1 while a thread brings programs back to the card (`switch`).
     returning: AtomicU32,
+    sleep: power::Sleep,
 }
 
 /// Adapter resets (`DxgkDdiResetFromTimeout`) since the card was added, and what the last one did.
@@ -2014,6 +2017,83 @@ fn ga10x_card(ctx: &WddmAdapterContext) -> crate::ga10x::Card {
     }
 }
 
+/// `DxgkCbReadDeviceSpace` or `DxgkCbWriteDeviceSpace` as the start code of GA10x wants it.
+unsafe fn device_space(callback: Pvoid) -> Option<crate::ga10x::os::DeviceSpaceFn> {
+    (!callback.is_null()).then(|| unsafe {
+        core::mem::transmute::<Pvoid, crate::ga10x::os::DeviceSpaceFn>(callback)
+    })
+}
+
+/// TU10x, GA10x and AD10x: starts GSP-RM (FWSEC-FRTS, Booter Load) and takes over what the rest of the driver needs from it.
+/// `gsp.ready` tells whether it runs.
+///
+/// # Safety
+/// PASSIVE_LEVEL, BAR0 is mapped, and no GSP-RM runs on the card.
+#[inline(never)]
+unsafe fn start_ga10x(
+    ctx: &mut WddmAdapterContext,
+    gsp: &mut GspRuntimeSession,
+    identity: ProbedIdentity,
+) {
+    let (bar0, bar1, bar2) = (ctx.adapter.bar0, ctx.adapter.bar1, ctx.adapter.bar2);
+    let live = unsafe {
+        crate::ga10x::boot_live(
+            ga10x_card(ctx),
+            &ctx.bar0_map,
+            bar1,
+            bar2,
+            bar0,
+            ctx.dxgk_interface.device_handle,
+            device_space(ctx.dxgk_interface.dxgk_cb_read_device_space),
+            device_space(ctx.dxgk_interface.dxgk_cb_write_device_space),
+        )
+    };
+    match live {
+        Ok(l) if l.is_gmc() => {
+            gsp.ga10x = l;
+            gsp.ga10x.fill_static(&mut gsp.static_info);
+            gsp.internal_subdevice = gsp.static_info.internal_subdevice;
+            gsp.ready = true;
+            if gsp.static_info.fb_length != 0 {
+                ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+            }
+            if let Some(uuid) = board_uuid(gsp, &mut ctx.bar0_map) {
+                ctx.rm_server.set_board_uuid(uuid);
+            }
+            gsp.read_board(&mut ctx.bar0_map, ctx.adapter.card);
+            if !ctx.hw_exec.is_null() {
+                unsafe { (*ctx.hw_exec).identity = Some(identity) };
+            }
+            klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
+            ctx.surface_memory = surface_memory(gsp, &mut ctx.bar0_map);
+            let bar1_size = ctx.adapter.bar1.size;
+            let processors = nv_win_core::rmapi::board::board_of(ctx.adapter.card).graphics(8);
+            ctx.shared
+                .own
+                .set(gsp.ga10x.vram_own(bar1_size, processors));
+            let seg_base = ctx.shared.own.end();
+            unsafe {
+                ga10x_bar1_physical(
+                    &ctx.shared.own,
+                    &mut ctx.bar0_map,
+                    ctx.adapter.bar1.physical_address,
+                    ctx.adapter.bar1.size,
+                    seg_base,
+                )
+            };
+            crate::ga10x::log_temp(&ctx.bar0_map, 0);
+            unsafe { gsp.ga10x.start_monitor(&ctx.bar0_map) };
+            unsafe { klog::flush_to_file() };
+        }
+        Ok(mut l) => {
+            // R580 fallback: the WDDM layer speaks the 6xx RM API only.
+            unsafe { l.shutdown() };
+            klog::record(b"G10ADMIT", 0, 580, 0, 0);
+        }
+        Err(e) => klog::record(b"G10ADMIT", 0, e as u64, 0, 0),
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -2043,6 +2123,11 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ctx.roots.clear();
     ctx.waiting_n.store(0, Ordering::Release);
     unsafe { ctx.gsp_lock.init() };
+    ctx.sleep = power::Sleep::default();
+    if ctx.hw_exec.is_null() {
+        // `DxgkDdiStopDevice` has taken it.
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit(&raw const ctx.shared) };
+    }
     ctx.rm_server.init_zeroed();
     ctx.rm_server.set_client_range(u32::from(ctx.adapter.card));
 
@@ -2458,15 +2543,6 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 // GA10x and AD10x (issue #2): boot GSP-RM through FWSEC-FRTS + Booter Load. The chips in
                 // `ga10x_admit` go on to WDDM; on the others only the outcome is recorded and GSP-RM unloaded again.
                 if crate::ga10x::starts_gsp(identity.arch_family, identity.boot_id.implementation) {
-                    let space = |p: Pvoid| -> Option<crate::ga10x::os::DeviceSpaceFn> {
-                        if p.is_null() {
-                            None
-                        } else {
-                            Some(unsafe {
-                                core::mem::transmute::<Pvoid, crate::ga10x::os::DeviceSpaceFn>(p)
-                            })
-                        }
-                    };
                     if !crate::ga10x::admit_chip(
                         identity.arch_family,
                         identity.boot_id.implementation,
@@ -2479,70 +2555,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 bar2,
                                 bar0,
                                 ctx.dxgk_interface.device_handle,
-                                space(ctx.dxgk_interface.dxgk_cb_read_device_space),
-                                space(ctx.dxgk_interface.dxgk_cb_write_device_space),
+                                device_space(ctx.dxgk_interface.dxgk_cb_read_device_space),
+                                device_space(ctx.dxgk_interface.dxgk_cb_write_device_space),
                             )
                         };
                         klog::record(b"G10probe", rc as u64, 0, 0, 0);
                     } else if crate::ga10x::admit_marker_claim(ctx.rm_server.gpu_id() >> 8) {
-                        let live = unsafe {
-                            crate::ga10x::boot_live(
-                                ga10x_card(ctx),
-                                &ctx.bar0_map,
-                                bar1,
-                                bar2,
-                                bar0,
-                                ctx.dxgk_interface.device_handle,
-                                space(ctx.dxgk_interface.dxgk_cb_read_device_space),
-                                space(ctx.dxgk_interface.dxgk_cb_write_device_space),
-                            )
-                        };
-                        match live {
-                            Ok(l) if l.is_gmc() => {
-                                gsp.ga10x = l;
-                                gsp.ga10x.fill_static(&mut gsp.static_info);
-                                gsp.internal_subdevice = gsp.static_info.internal_subdevice;
-                                gsp.ready = true;
-                                if gsp.static_info.fb_length != 0 {
-                                    ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
-                                }
-                                if let Some(uuid) = board_uuid(gsp, &mut ctx.bar0_map) {
-                                    ctx.rm_server.set_board_uuid(uuid);
-                                }
-                                gsp.read_board(&mut ctx.bar0_map, ctx.adapter.card);
-                                if !ctx.hw_exec.is_null() {
-                                    unsafe { (*ctx.hw_exec).identity = Some(identity) };
-                                }
-                                klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
-                                ctx.surface_memory = surface_memory(gsp, &mut ctx.bar0_map);
-                                let bar1_size = ctx.adapter.bar1.size;
-                                let processors =
-                                    nv_win_core::rmapi::board::board_of(ctx.adapter.card)
-                                        .graphics(8);
-                                ctx.shared
-                                    .own
-                                    .set(gsp.ga10x.vram_own(bar1_size, processors));
-                                let seg_base = ctx.shared.own.end();
-                                unsafe {
-                                    ga10x_bar1_physical(
-                                        &ctx.shared.own,
-                                        &mut ctx.bar0_map,
-                                        ctx.adapter.bar1.physical_address,
-                                        ctx.adapter.bar1.size,
-                                        seg_base,
-                                    )
-                                };
-                                crate::ga10x::log_temp(&ctx.bar0_map, 0);
-                                unsafe { gsp.ga10x.start_monitor(&ctx.bar0_map) };
-                                unsafe { klog::flush_to_file() };
-                            }
-                            Ok(mut l) => {
-                                // R580 fallback: the WDDM layer speaks the 6xx RM API only.
-                                unsafe { l.shutdown() };
-                                klog::record(b"G10ADMIT", 0, 580, 0, 0);
-                            }
-                            Err(e) => klog::record(b"G10ADMIT", 0, e as u64, 0, 0),
-                        }
+                        unsafe { start_ga10x(ctx, gsp, identity) };
                     } else {
                         klog::record(b"G10ADMIT", 0, 0x10c, 0, 0); // lock left by a start that crashed
                     }
@@ -2601,6 +2620,30 @@ fn surface_memory(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) -> allocat
     allocation::Memory::new((status == NvStatus::OK).then_some(&config))
 }
 
+/// Takes the channels off the card and ends GSP-RM. Jobs that wait for a channel stay where they are.
+///
+/// # Safety
+/// PASSIVE_LEVEL, BAR0 is mapped, and Windows calls nothing else meanwhile.
+unsafe fn stop_hardware(ctx: &mut WddmAdapterContext) {
+    unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
+    unsafe { stop_hw_completion_poller(ctx) };
+    ended::finish(ctx);
+    // Wait for in-flight escapes / admin IOCTLs to finish their GSP RPCs before teardown.
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    if !ctx.hw_exec.is_null() {
+        let gsp_opt = if ctx.gsp_session.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *ctx.gsp_session })
+        };
+        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+        ctx.hw_exec = core::ptr::null_mut();
+    }
+    if !ctx.gsp_session.is_null() {
+        unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -> NtStatusRaw {
     klog::record(b"StopDevice", 0, 0, 0, 0);
     if miniport_device_context.is_null() {
@@ -2609,31 +2652,13 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     card_stops(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
-    unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
-    unsafe { stop_hw_completion_poller(ctx) };
-    ended::finish(ctx);
+    unsafe { stop_hardware(ctx) };
     // Leave `nodes` intact until StartDevice resets them.
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
-    {
-        // Wait for in-flight escapes / admin IOCTLs to finish their GSP RPCs before teardown.
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-        if !ctx.hw_exec.is_null() {
-            let gsp_opt = if ctx.gsp_session.is_null() {
-                None
-            } else {
-                Some(unsafe { &mut *ctx.gsp_session })
-            };
-            unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
-            ctx.hw_exec = core::ptr::null_mut();
-        }
-        if !ctx.gsp_session.is_null() {
-            unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
-        }
-    }
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
     leave_cards(ctx);
@@ -2928,21 +2953,24 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt3(
 
 unsafe extern "system" fn dxgk_ddi_set_power_state(
     miniport_device_context: Pvoid,
-    _hardware_uid: u32,
+    hardware_uid: u32,
     device_power_state: u32,
-    _action_type: u32,
+    action_type: u32,
 ) -> NtStatusRaw {
     klog::record(
         b"SetPwr",
-        u64::from(_hardware_uid),
+        u64::from(hardware_uid),
         u64::from(device_power_state),
-        u64::from(_action_type),
+        u64::from(action_type),
         0,
     );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if !unsafe { power::set(ctx, hardware_uid, device_power_state) } {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
     NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw()
 }
 
@@ -4847,6 +4875,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
     if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && root_pa != 0 {
         let root = opening::Root::new(ctx_h, node_ord, process, root_pa, ap).with_wish(wish);
+        if ctx_h != 0 && ctx_h == ctx.paging_ctx.load(Ordering::Relaxed) {
+            ctx.sleep.paging = Some(root);
+        }
         if lazy && !unsafe { (*ctx.hw_exec).has_channel(ctx_h) } {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             if ctx.roots.leave(root) {
@@ -5233,6 +5264,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
         ctx.cuda.context_gone(w.node_ordinal);
+        ctx.sleep.forget(w.handle);
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
             {
