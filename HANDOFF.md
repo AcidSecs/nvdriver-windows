@@ -23,6 +23,13 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Build for the paired suite: 2530 code path plus the `layout_rm` first-use fix (build 20.0.16.2533, pre-flight)
+
+- VM run, `20.0.16.2532` (`1f868bc`), guarded cold boot: device Status OK, MTT 1920x1080 the only attached display, no new minidump or watchdog report. No suite was run on it.
+- `20.0.16.2533` relative to `2530` (`f9c8829`): (1) `layout_rm` re-checks `memsys_state` under `gsp_lock` and writes and publishes the `2080_0A1Ch` answer under the same lock, so two first allocations cannot both write it and a reader of state 1 never sees a partial answer (the fix merged upstream with PR #140); (2) the two diagnostics of `2531`/`2532`: the `Trial\Timeslice` measurement switch, which does nothing when the value is absent, and the `GfxpBuf` log lines at graphics bring-up. No trial value is set in the registry; `Trial\Peek` and `Trial\Timeslice` default to off; the BAR1 bind and the host aperture stay on by default as in `2530`.
+- `[V]` `validate_all.ps1` 6/6 (`C:\Temp\agentwork\gap\validate_2533.log`, largest stack frame 984).
+- Plan: package to `C:\Temp\pkg_2533`, guarded install (marker 0, last good `C:\Temp\pkg_2530`), cold boot, five-minute check, D3D12 depth probe and `upcheck.py`, then `pkg_2533` becomes the last good package. The paired suite on it is the supervisor's.
+
 ## 2026-12-23 · 736 · Timeslice switch measured: the compute value alone halves the delay, the rest is the graphics packet that cannot be preempted; preemption bind derived, its buffers are 55.7 MiB per context (builds 20.0.16.2531, 2532)
 
 - VM run, `20.0.16.2531` (`76bbe14`, `.sys` SHA-256 `8E633CB1...`), hot install under the guard, volatile `Trial\Timeslice`, device restart, `par2.py` (`C:\Temp\agentwork\gap\nv2531_ts1_par2.json`, `_ts2_`, `_ts3_`). The firmware accepts `A06C0103h` (`TsSet` status 0):
