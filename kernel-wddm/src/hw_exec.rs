@@ -527,6 +527,10 @@ pub struct HwExecManager {
     /// then reached through its driver window.
     pub bar1: *mut crate::bar1::Bar1,
     pub bar1_mutex: *const crate::sync::DispatchMutex,
+    /// CPU physical base and length of BAR1. While the address space is
+    /// not bound, video memory is reached at its own offset, as builds
+    /// up to 20.0.16.2520 did.
+    pub fb_cpu: (u64, u64),
     /// Bitmask of channels (0..64) with a live `sem_cpu_va` so `scan_channel_fences`
     /// only touches active channel cache lines instead of streaming all 64 slots.
     pub active_channel_mask: AtomicU64,
@@ -1239,12 +1243,37 @@ impl HwExecManager {
         if self.bar1.is_null() || self.bar1_mutex.is_null() {
             return None;
         }
-        let _guard = unsafe { crate::sync::DispatchMutex::acquire_resident(self.bar1_mutex) }?;
+        static MISSES: AtomicU32 = AtomicU32::new(0);
+        let miss = |why: u64| {
+            if MISSES.fetch_add(1, Ordering::Relaxed) < 16 {
+                klog::record(b"FbWinErr", why, fb, len as u64, 0);
+            }
+        };
+        let Some(_guard) =
+            (unsafe { crate::sync::DispatchMutex::acquire_resident(self.bar1_mutex) })
+        else {
+            miss(1);
+            return None;
+        };
         // SAFETY: the adapter keeps both objects resident while this
         // manager exists, and the mutex is the only way to the window.
         let bar1 = unsafe { &mut *self.bar1 };
-        let cpu = bar1.open_window(fb, len)?;
-        flush_tlb_gb202(bar0);
+        let flat = !bar1.bound();
+        let cpu = if flat {
+            let (base, size) = self.fb_cpu;
+            if base == 0 || fb.checked_add(len as u64).is_none_or(|end| end > size) {
+                miss(3);
+                return None;
+            }
+            base + fb
+        } else {
+            let Some(cpu) = bar1.open_window(fb, len) else {
+                miss(2 | (u64::from(bar1.usable()) << 8));
+                return None;
+            };
+            flush_tlb_gb202(bar0);
+            cpu
+        };
         let map = unsafe { crate::nt::MmMapIoSpaceEx(cpu, len, crate::nt::PAGE_READWRITE) };
         let result = if map.is_null() {
             None
@@ -1254,7 +1283,9 @@ impl HwExecManager {
             unsafe { crate::nt::MmUnmapIoSpace(map, len) };
             Some(r)
         };
-        bar1.close_window();
+        if !flat {
+            bar1.close_window();
+        }
         result
     }
 
@@ -1281,7 +1312,10 @@ impl HwExecManager {
         if back != Some(0) {
             klog::record(b"FbZeroBad", pa, len as u64, back.unwrap_or(u64::MAX), 0);
         }
-        back == Some(0)
+        // Builds up to 20.0.16.2520 did not read back; an unbound BAR1
+        // keeps their result.
+        let unbound = !self.bar1.is_null() && !unsafe { (*self.bar1).bound() };
+        back == Some(0) || (unbound && back.is_some())
     }
 
     // 621.01 0x1405b3d83..0x1405b3db3 tests the control result before
@@ -3034,7 +3068,19 @@ impl HwExecManager {
         }
         // Page tables in video memory are not walked: BAR1 is no flat
         // image of it.
-        let host_pa = |pa: u64, ap: u64| -> Option<u64> { matches!(ap, 2 | 3).then_some(pa) };
+        let host_pa = |pa: u64, ap: u64| -> Option<u64> {
+            static VIDEO: AtomicU32 = AtomicU32::new(0);
+            if ap == 1 && VIDEO.fetch_add(1, Ordering::Relaxed) < 8 {
+                klog::record(b"PtVideo", va, pa, 0, 0);
+            }
+            let (base, size) = self.fb_cpu;
+            let unbound = !self.bar1.is_null() && !unsafe { (*self.bar1).bound() };
+            match ap {
+                2 | 3 => Some(pa),
+                1 if unbound && base != 0 && pa < size => Some(base + pa),
+                _ => None,
+            }
+        };
         let pd2_pa = self.vaspaces[va_i].root_pd2_pa;
         if pd2_pa == 0 {
             return Err(2);

@@ -124,6 +124,11 @@ impl Bar1 {
         }
     }
 
+    /// The bind registers name this address space.
+    pub fn bound(&self) -> bool {
+        self.bound
+    }
+
     /// The driver window reaches video memory.
     pub fn usable(&self) -> bool {
         self.usable

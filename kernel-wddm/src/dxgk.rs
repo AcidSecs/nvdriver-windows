@@ -2491,6 +2491,7 @@ unsafe fn start_runtime(
 
     if let Some(hw) = unsafe { ctx.hw_exec.as_mut() } {
         hw.bar1 = &raw mut ctx.bar1;
+        hw.fb_cpu = (ctx.bar1_pa, ctx.bar1_size);
         hw.bar1_mutex = &raw const ctx.bar1_mutex;
         hw.physical = unsafe {
             crate::dma::physical::Callbacks::load(
@@ -2661,16 +2662,26 @@ unsafe fn start_runtime(
             // (621.47 140a384e0). A failed bind leaves the local
             // segment without CPU access.
             let scratch = crate::hw_exec::BAR1_PROBE_FB;
-            if identity.boot_id.chip_id == 0x1b2 && scratch + 0x2_0000 <= gsp.static_info.fb_length
+            // While the bind is under trial it happens only on request:
+            // the volatile `Trial` key does not outlive a boot, so a
+            // bind that takes the device down cannot repeat on the next
+            // start. Without it BAR1 stays as the firmware left it.
+            let bind = unsafe { driver_settings::trial_dword("Bar1") } == Some(1);
+            if bind
+                && identity.boot_id.chip_id == 0x1b2
+                && scratch + 0x2_0000 <= gsp.static_info.fb_length
             {
                 let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
-                // The host aperture is published only on request while
-                // it is under trial.
+                // The host aperture is published only on a second
+                // request.
                 let publish = unsafe { driver_settings::trial_dword("HostAperture") } == Some(1);
                 let _ = unsafe {
                     ctx.bar1
                         .start(&mut ctx.bar0_map, pa, size, scratch, publish)
                 };
+                // The self-test result must outlive a bugcheck of the
+                // same boot.
+                unsafe { klog::flush_to_file() };
             }
         }
     }
