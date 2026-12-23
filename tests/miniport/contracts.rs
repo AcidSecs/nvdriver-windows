@@ -2699,12 +2699,21 @@ fn private_role_and_source_rejections_do_not_publish_or_latch() {
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
-        for (at, value) in [(0x18, 8), (0x18, 16), (0xd64, 2), (0x14, 2), (0x14, 0)] {
+        // The first two ask for the nodes with high priority, which this adapter does not have.
+        let refused = [
+            (1, 0x18, 8),
+            (1, 0x18, 16),
+            (0, 0xd64, 2),
+            (0, 0x14, 2),
+            (0, 0x14, 0),
+        ];
+        for (node, at, value) in refused {
             let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
             let mut data = ordinary_payload();
             data[at] = value;
             let before = data;
             arg.engine_affinity = 1;
+            arg.node_ordinal = node;
             arg.flags = 4;
             arg.private_driver_data = data.as_mut_ptr().cast();
             arg.private_driver_data_size = data.len() as u32;
@@ -2720,6 +2729,32 @@ fn private_role_and_source_rejections_do_not_publish_or_latch() {
             assert_eq!(data, before);
         }
         assert!(ctx.wddm_state.select_context_cap(dev.handle, true));
+    });
+}
+
+#[test]
+fn a_context_for_the_missing_priority_nodes_is_an_ordinary_one_on_the_3d_node() {
+    // The user mode driver takes node 0 for a role without a node (Direct3D 12 does it for every video queue).
+    with_adapter(|ctx| {
+        let mut dev = WddmDeviceWrapper {
+            opens: allocation::Device::new(0),
+            adapter: from_mut(ctx),
+            handle: ctx.wddm_state.create_device(0).unwrap(),
+        };
+        for value in [8, 16] {
+            let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
+            let mut data = ordinary_payload();
+            data[0x18] = value;
+            arg.engine_affinity = 1;
+            arg.flags = 4;
+            arg.private_driver_data = data.as_mut_ptr().cast();
+            arg.private_driver_data_size = data.len() as u32;
+            let result = unsafe { dxgk_ddi_create_context(from_mut(&mut dev).cast(), &mut arg) };
+            assert_eq!(result, 0);
+            assert_eq!(ctx.wddm_state.context_count(), 1);
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(arg.h_context) }, 0);
+            assert_eq!(ctx.wddm_state.context_count(), 0);
+        }
     });
 }
 
@@ -7201,7 +7236,10 @@ fn an_address_from_a_virtual_machine_is_never_used() {
         escape.flags = ESCAPE_FROM_VM;
         // The test's `MmCopyVirtualMemory` reads that address and crashes.
         assert_eq!(unsafe { dxgk_ddi_escape(from_mut(ctx).cast(), &escape) }, 0);
-        assert_eq!(packet[0x4c..0x50], NvStatus::INVALID_POINTER.0.to_le_bytes());
+        assert_eq!(
+            packet[0x4c..0x50],
+            NvStatus::INVALID_POINTER.0.to_le_bytes()
+        );
         assert_eq!(packet[0x2c..0x30], NVL_ESC_STATUS_SUCCESS.to_le_bytes());
     });
 }

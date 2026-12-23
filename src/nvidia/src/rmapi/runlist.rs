@@ -133,21 +133,28 @@ impl Policy {
         request: u32,
         grants: &mut u8,
     ) -> Result<(), Rejected> {
+        // The user mode driver takes the 3D node for a role that is not in our node table (0x16 is a second 3D node with high
+        // priority on stock, 0x24 the one for compute). Direct3D 12 does that for every video queue, and gives the whole
+        // device up when the context is refused. Without the node there is no higher priority: a context like the others.
         if request & 8 != 0 {
-            if p.ordinal(0x16) != Some(ordinal) || p.graphics_flags() & EXCLUDED != 0 {
-                return Err(Rejected::RealTime);
-            }
-            if self.enabled() != 0 {
-                *grants |= 1;
-            } else {
-                p.downgrade(3, 0x385f67b4, 0x11c0000);
+            match p.ordinal(0x16) {
+                None if p.ordinal(1) == Some(ordinal) => p.downgrade(3, 0x385f67b4, 0x11c0000),
+                Some(own) if own == ordinal && p.graphics_flags() & EXCLUDED == 0 => {
+                    if self.enabled() != 0 {
+                        *grants |= 1;
+                    } else {
+                        p.downgrade(3, 0x385f67b4, 0x11c0000);
+                    }
+                }
+                _ => return Err(Rejected::RealTime),
             }
         }
         if request & 16 != 0 {
-            if p.ordinal(0x24) != Some(ordinal) || class != 5 {
-                return Err(Rejected::Role24);
+            match p.ordinal(0x24) {
+                None if p.ordinal(1) == Some(ordinal) => p.downgrade(3, 0x385f67b4, 0x11c0000),
+                Some(own) if own == ordinal && class == 5 => *grants |= 2,
+                _ => return Err(Rejected::Role24),
             }
-            *grants |= 2;
         }
         Ok(())
     }
@@ -263,6 +270,38 @@ mod tests {
         assert_eq!(p.admit(&mut m, 2, 5, 8, &mut grant), Ok(()));
         assert!(m.downgraded);
         assert_eq!(grant, 0x80);
+    }
+    #[test]
+    fn a_role_without_a_node_of_its_own_runs_on_the_3d_node() {
+        struct Few(u32);
+        impl Roles for Few {
+            fn ordinal(&mut self, role: u32) -> Option<u32> {
+                (role == 1).then_some(0)
+            }
+            fn graphics_flags(&mut self) -> u32 {
+                0
+            }
+            fn downgrade(&mut self, _: u32, _: u32, _: u32) {
+                self.0 += 1;
+            }
+        }
+        let p = Policy::new(Runlist {
+            enabled: 1,
+            limit_ms: 5,
+        });
+        let (mut few, mut grants) = (Few(0), 0);
+        assert_eq!(p.admit(&mut few, 0, 5, 8, &mut grants), Ok(()));
+        assert_eq!(p.admit(&mut few, 0, 5, 16, &mut grants), Ok(()));
+        assert_eq!((few.0, grants), (2, 0));
+        // Another node is still refused.
+        assert_eq!(
+            p.admit(&mut few, 1, 5, 8, &mut grants),
+            Err(Rejected::RealTime)
+        );
+        assert_eq!(
+            p.admit(&mut few, 1, 5, 16, &mut grants),
+            Err(Rejected::Role24)
+        );
     }
     #[test]
     fn excluded_descriptors_skip_commands_and_a_transition_has_no_rm_reply() {
