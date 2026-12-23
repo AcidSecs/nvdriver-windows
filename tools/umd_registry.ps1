@@ -13,6 +13,7 @@
         Vulkan    VulkanDriverName(+WoW), VulkanImplicitLayers(+Wow), VulkanSC*
         OpenGL    OpenGLDriverName(+WoW), OpenGLFlags(+WoW), OpenGLVersion(+WoW)
         OpenCL    OpenCLDriverName(+Wow)
+        OptiX     DriverSupportModules
 
     The names, value kinds and element counts below are the ones observed [O] on the class key
     written by the stock 621.47 (32.0.16.2147) nv_dispi.inf on an RTX 5090.
@@ -86,6 +87,17 @@ function Get-NvUmdRegistryValues {
     # OpenCL.
     [void](& $file 'OpenCLDriverName' 'String' 'nvopencl64.dll')
     [void](& $file 'OpenCLDriverNameWow' 'String' 'nvopencl32.dll')
+
+    # What NVIDIA's libraries load from each other by name. nvoptix.dll, nvrtum64.dll and
+    # nvobjectloader64.dll look next to the nvldumdx.dll of the program, then in the DriverStore
+    # folder of the display driver, and then in this value, where only full paths count. Without
+    # Direct3D in the program it has to be this value: the folder of nvdriver_wddm.sys is not the
+    # one of these files. OptiX did not start without it (it found no nvrtum64.dll).
+    # [O] Stock has nvopencl64.dll in it with its path, and the names of its files in System32.
+    $modules = @('nvopencl64.dll', 'nvrtum64.dll', 'nvgpucomp64.dll', 'nvcudart_hybrid64.dll',
+        'nvtileiras64.dll', 'nvvm70.dll', 'nvdxgdmal64.dll')
+    $modules = @($modules | Where-Object { & $has $_ } | ForEach-Object { & $p $_ })
+    if ($modules.Count) { & $add 'DriverSupportModules' 'MultiString' $modules }
 
     return $rows.ToArray()
 }

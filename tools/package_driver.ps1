@@ -102,9 +102,8 @@ function Find-LocalUmdPackage {
 }
 
 # nvml.dll and nvcuda.dll of System32 are loaders. They take the real files from the folder of the first driver file with
-# nvlddmkm.sys in its path, so with the name for WSL 2 these have to be in the package, too. The other files of NVIDIA must
-# not be: whoever needs one of them looks here first, and then next to UserModeDriverName. With copies here nvoglv64.dll and
-# nvrtum64.dll had an nvgpucomp64.dll each, and Vulkan programs with ray tracing crashed (Blender with OptiX and with EEVEE).
+# nvlddmkm.sys in its path, so with the name for WSL 2 these have to be in the package, too. The other files of NVIDIA stay
+# where they are. Whoever needs one of them finds it by the registry values of umd_registry.ps1.
 $wslFiles = '^(lib.+\.so(\.\d+)*|nvidia-smi|nvidia-ngx-updater|nvml\.dll|nvcuda(32|64)\.dll)$'
 $driverFile = 'nvdriver_wddm.sys'
 if ($StageWslFiles) {
