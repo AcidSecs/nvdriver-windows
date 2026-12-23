@@ -602,13 +602,13 @@ mod indexed_tests {
         params[64..68].copy_from_slice(&81u32.to_le_bytes());
         let mut expected = params;
         assert_eq!(
-            finish_bus_info(NvStatus::NOT_SUPPORTED, 0x0700, &mut params),
+            finish_bus_info(NvStatus::NOT_SUPPORTED, 0x0700, None, &mut params),
             NvStatus::NOT_SUPPORTED
         );
         assert_eq!(params, expected);
         expected[24..28].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(
-            finish_bus_info(NvStatus::OK, 0x0700, &mut params),
+            finish_bus_info(NvStatus::OK, 0x0700, None, &mut params),
             NvStatus::OK
         );
         assert_eq!(params, expected);

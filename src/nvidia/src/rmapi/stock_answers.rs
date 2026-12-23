@@ -21,14 +21,28 @@ fn put(p: &mut [u8], i: usize, v: u32) {
 const DISPLAY_CAPS: u32 = 0x0073_0101;
 const DISPLAY_HEADS: u32 = 0x0073_0102;
 const DISPLAY_ACTIVE: u32 = 0x0073_010c;
+/// The displays the connectors could have, and those that are there.
+const DISPLAY_SUPPORTED: u32 = 0x0073_0107;
+const DISPLAY_CONNECTED: u32 = 0x0073_0108;
 /// Unknown name, on the NV2081 object: zeros.
 const BINARY_0108: u32 = 0x2081_0108;
+/// Unknown name, on the NV208F object: 2 and 0. NVML asks it for the checksum of the board's settings.
+const DIAG_1105: u32 = 0x208f_1105;
+/// `NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE`: 1 is off.
+const ACCOUNTING_STATE: u32 = 0x0000_0b02;
 
 /// Whether [`control`] answers this control. The firmware must not be asked then.
 pub fn is_control(cmd: u32) -> bool {
     matches!(
         cmd,
-        DISPLAY_CAPS | DISPLAY_HEADS | DISPLAY_ACTIVE | BINARY_0108
+        DISPLAY_CAPS
+            | DISPLAY_HEADS
+            | DISPLAY_ACTIVE
+            | DISPLAY_SUPPORTED
+            | DISPLAY_CONNECTED
+            | BINARY_0108
+            | DIAG_1105
+            | ACCOUNTING_STATE
     )
 }
 
@@ -48,6 +62,21 @@ pub fn control(identity: Option<ProbedIdentity>, cmd: u32, p: &mut [u8]) -> Opti
         }
         // The display of a head: none.
         (DISPLAY_ACTIVE, 20) => p[12..].fill(0),
+        (DISPLAY_SUPPORTED, 12) => {
+            let displays = match identity?.arch_family {
+                ArchFamily::Blackwell2 => 0xff00,
+                _ => 0x3f00,
+            };
+            put(p, 1, displays);
+            put(p, 2, displays);
+        }
+        // None of those asked for, and no reason to ask again.
+        (DISPLAY_CONNECTED, 16) => p[8..].fill(0),
+        (DIAG_1105, 8) => {
+            put(p, 0, 2);
+            put(p, 1, 0);
+        }
+        (ACCOUNTING_STATE, 12) => put(p, 2, 1),
         (BINARY_0108, _) => p.fill(0),
         _ => return None,
     }
@@ -244,6 +273,23 @@ mod tests {
         assert_eq!(control(None, 0x0073_0120, &mut p), None);
         assert!(is_control(DISPLAY_HEADS) && !is_control(0x0073_0120));
         assert_eq!(control(None, DISPLAY_CAPS, &mut [0; 2]), None);
+        assert_eq!(control(None, DISPLAY_SUPPORTED, &mut [0; 12]), None);
+        let mut p = [0u8; 16];
+        put(&mut p, 2, 0x3f00);
+        put(&mut p, 3, 9);
+        assert_eq!(control(None, DISPLAY_CONNECTED, &mut p), Some(NvStatus::OK));
+        assert_eq!(p, [0; 16]);
+    }
+
+    #[test]
+    fn what_nvml_asks_besides() {
+        let mut p = [0u8; 12];
+        put(&mut p, 0, 0xb00);
+        assert_eq!(control(None, ACCOUNTING_STATE, &mut p), Some(NvStatus::OK));
+        assert_eq!([0, 1, 2].map(|i| word(&p, i)), [0xb00, 0, 1]);
+        assert_eq!(control(None, DIAG_1105, &mut p[..8]), Some(NvStatus::OK));
+        assert_eq!([0, 1].map(|i| word(&p, i)), [2, 0]);
+        assert_eq!(control(None, DIAG_1105, &mut p), None);
     }
 
     #[test]

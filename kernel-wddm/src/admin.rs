@@ -315,7 +315,12 @@ unsafe fn handle_admin_rm_control_nvos54(
             let st = gsp
                 .forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
                 .unwrap_or_else(|status| status);
-            nv_win_core::rmapi::controls::finish_bus_info(st, ctx.rm_server.gpu_id(), vslice)
+            nv_win_core::rmapi::controls::finish_bus_info(
+                st,
+                ctx.rm_server.gpu_id(),
+                ctx.pcie_link(),
+                vslice,
+            )
         } else if !clk_v2_raw.is_null() && !ctx.gsp_session.is_null() {
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(clk_v2_raw.cast::<u8>(), clk_v2_len) };
@@ -341,6 +346,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                             nv_win_core::rmapi::controls::finish_bus_info(
                                 st,
                                 ctx.rm_server.gpu_id(),
+                                ctx.pcie_link(),
                                 params_slice,
                             )
                         }

@@ -5,6 +5,7 @@
 mod allocation;
 #[cfg(test)]
 mod allocation_tests;
+pub mod bus_info;
 mod capabilities;
 pub mod channel;
 mod classes;
@@ -149,6 +150,8 @@ pub struct RmServer {
     vram_used: u64,
     /// Bytes of WDDM allocations now in video memory, `+0x4928` in 621.47.
     resident_bytes: u64,
+    /// From the config space, for the question that is being answered.
+    pcie_link: Option<bus_info::Link>,
     registration: identity::Registration,
     control_storage: Option<ControlStorage>,
     clocks: Option<ClockTelemetry>,
@@ -186,6 +189,7 @@ impl RmServer {
             vram_total: DEFAULT_VRAM_BYTES,
             vram_used: 0,
             resident_bytes: 0,
+            pcie_link: None,
             registration: identity::Registration::active(0x0100),
             control_storage: Some(Self::standalone_storage),
             clocks: None,
@@ -212,6 +216,7 @@ impl RmServer {
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_used = 0;
         self.resident_bytes = 0;
+        self.pcie_link = None;
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
@@ -262,6 +267,15 @@ impl RmServer {
         if self.registration.attached() {
             self.registration.virtualization = Some(device);
         }
+    }
+
+    /// The link of the card right now, set before the question for it is answered.
+    pub fn set_pcie_link(&mut self, link: Option<bus_info::Link>) {
+        self.pcie_link = link;
+    }
+
+    pub fn pcie_link(&self) -> Option<bus_info::Link> {
+        self.pcie_link
     }
 
     /// Update the residency total that `KMD_GET_VRAM_MEMORY_INFO` reports.

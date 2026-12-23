@@ -802,22 +802,19 @@ fn handle_nvlink_caps(identity: Option<ProbedIdentity>, params: &mut [u8]) -> Nv
 /// Never use a zero data word as a missing-value marker. In particular,
 /// 0x14041ce9d..ced5 returns low and high halves independently in MiB.
 #[inline(never)]
-pub fn finish_bus_info(status: NvStatus, gpu_id: u32, params: &mut [u8]) -> NvStatus {
+pub fn finish_bus_info(
+    status: NvStatus,
+    gpu_id: u32,
+    link: Option<super::bus_info::Link>,
+    params: &mut [u8],
+) -> NvStatus {
     if status != NvStatus::OK {
         return status;
     }
-    if params.len() != 0x1a4 {
+    if params.len() != 0x1a4 || !(1..=52).contains(&rd32(params, 0)) {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let count = rd32(params, 0) as usize;
-    if !(1..=52).contains(&count) {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    for entry in params[4..4 + 8 * count].as_chunks_mut::<8>().0 {
-        if rd32(entry, 0) == 0x0f {
-            wr32(entry, 4, (gpu_id >> 8) & 0xff);
-        }
-    }
+    super::bus_info::finish(params, gpu_id, link);
     status
 }
 

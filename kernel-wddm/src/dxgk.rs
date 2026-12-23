@@ -5,6 +5,8 @@
 
 #[path = "dxgk/allocation.rs"]
 mod allocation;
+#[path = "dxgk/board.rs"]
+mod board;
 #[path = "dxgk/clock.rs"]
 mod clock;
 #[path = "dxgk/ended.rs"]
@@ -444,6 +446,8 @@ pub struct WddmAdapterContext {
     /// The last answer of `clocks_now` and its time. Guarded by `gsp_lock`.
     clocks_khz: Option<[u32; 3]>,
     clocks_us: u64,
+    /// What GSP-RM says about the board. Guarded by `gsp_lock`.
+    board: board::Board,
     // Owned by this adapter. gp_lane uses 8 * NodeOrdinal + EngineOrdinal.
     lanes: [SchedulerLane; GP_LANES],
     /// Bitmask of lanes with active tracked/submitted/preemption work so the
@@ -460,6 +464,13 @@ pub struct WddmAdapterContext {
     /// start at PASSIVE_LEVEL. State 0 is not read, 1 valid, 2 refused.
     memsys_state: AtomicU32,
     memsys: [u8; 0x28],
+}
+
+impl WddmAdapterContext {
+    /// The PCI Express link of the card right now, `None` when Windows gave no access to its config space.
+    pub(crate) fn pcie_link(&self) -> Option<nv_win_core::rmapi::bus_info::Link> {
+        self.pci_bus.as_ref()?.link()
+    }
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -2802,6 +2813,7 @@ unsafe fn start_runtime(
                     at(tensor::ADA_SM_SPEED_SELECT_1),
                 );
             }
+            board::learn(&mut ctx.board, gsp, &mut ctx.bar0_map);
             // Each finished job wakes the completion poller. Only with message-signaled interrupts.
             ctx.notifications = if unsafe { ctx.resources.message_interrupt() } {
                 unsafe { query_notifications(gsp, &mut ctx.bar0_map) }.unwrap_or_default()
@@ -3688,6 +3700,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
                         }
                         private_facts::adapter_number(before, out);
+                        // The same list as `NV2080_CTRL_CMD_BUS_GET_INFO_V2`: nvidia-smi has the link from it.
+                        if let Some(list) = out.get_mut(0x13d3..0x1573) {
+                            nv_win_core::rmapi::bus_info::finish_entries(
+                                list,
+                                ctx.rm_server.gpu_id(),
+                                ctx.pcie_link(),
+                            );
+                        }
                         unsafe { fill_os_version(out) };
                         private_facts::display_formats(out);
                         private_facts::memory_segments(
@@ -3867,7 +3887,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         nv_win_core::rmapi::NodePerfData::SIZE,
                     )
                 };
-                let _ = nv_win_core::rmapi::NodePerfData::default().encode(out);
+                let node = if q.input_data.is_null() || q.input_data_size < 4 {
+                    0
+                } else {
+                    let ordinal = unsafe { q.input_data.cast::<u32>().read_unaligned() };
+                    ordinal & 0xffff
+                };
+                let data = unsafe { board::node(miniport_device_context.cast(), node) };
+                let _ = data.encode(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3878,42 +3905,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                let mut temp_deci_c: u32 = 0;
-                if !ctx.gsp_session.is_null() {
-                    const THERM_BUF_LEN: usize = 0xcfc;
-                    let raw = unsafe {
-                        ExAllocatePool2(POOL_FLAG_NON_PAGED, THERM_BUF_LEN, NVWIN_POOL_TAG)
-                    };
-                    if !raw.is_null() {
-                        let ctx_mut =
-                            unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-                        let scratch = unsafe {
-                            core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN)
-                        };
-                        let _gsp_guard = GspLockGuard::acquire(&ctx_mut.gsp_lock);
-                        if !ctx_mut.gsp_session.is_null() {
-                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
-                            if let Some(t) = unsafe {
-                                gsp.query_live_temp_deci_c(&mut ctx_mut.bar0_map, scratch)
-                            } {
-                                temp_deci_c = t;
-                            }
-                        }
-                        drop(_gsp_guard);
-                        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
-                    }
-                }
+                let data = unsafe { board::adapter(miniport_device_context.cast()) };
                 let out = unsafe {
                     core::slice::from_raw_parts_mut(
                         q.output_data.cast::<u8>(),
                         nv_win_core::rmapi::AdapterPerfData::SIZE,
                     )
                 };
-                let _ = nv_win_core::rmapi::AdapterPerfData {
-                    temp_deci_c,
-                    ..Default::default()
-                }
-                .encode(out);
+                let _ = data.encode(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3928,12 +3927,10 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B)
-                out[0x00..0x08].copy_from_slice(&1_792_000_000_000u64.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&64_000_000_000u64.to_le_bytes());
-                out[0x10..0x14].copy_from_slice(&3200u32.to_le_bytes());
+                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B): highest fan speed and temperature (in tenths of a degree)
+                // of the RTX PRO 4000. 621.47 leaves the bandwidths and the warning temperature at 0.
+                out[0x10..0x14].copy_from_slice(&4800u32.to_le_bytes());
                 out[0x14..0x18].copy_from_slice(&900u32.to_le_bytes());
-                out[0x18..0x1c].copy_from_slice(&880u32.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3949,11 +3946,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
-                for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
-                    out[i * 2] = b;
-                }
-                for (i, &b) in b"Blackwell (GB202)".iter().enumerate() {
-                    out[0x40 + i * 2] = b;
+                let texts: [&[u8]; 2] = [&board::bios(ctx).unwrap_or_default(), b"Blackwell"];
+                for (text, at) in texts.into_iter().zip([0x00, 0x40]) {
+                    for (i, &b) in text.iter().enumerate() {
+                        out[at + i * 2] = b;
+                    }
                 }
                 NtStatus::SUCCESS.raw()
             }
@@ -8443,6 +8440,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
                     let mut rm_st = nv_win_core::rmapi::controls::finish_bus_info(
                         rm_st,
                         ctx.rm_server.gpu_id(),
+                        ctx.pcie_link(),
                         vslice,
                     );
                     if rm_st == NvStatus::OK {
@@ -8604,6 +8602,10 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
     } else {
         (0, 0)
     };
+    if esc_sub == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 {
+        let link = ctx.pcie_link();
+        ctx.rm_server.set_pcie_link(link);
+    }
     // Windows' own threads run the packets of a virtual machine: its RM clients belong to the process on this side that
     // stands for the program, and go with it (DxgkDdiDestroyProcess).
     let caller = if esc.flags & ESCAPE_FROM_VM != 0 {

@@ -2506,6 +2506,7 @@ impl GspRuntimeSession {
                                         nv_win_core::rmapi::controls::finish_bus_info(
                                             st,
                                             rm_server.gpu_id(),
+                                            rm_server.pcie_link(),
                                             params,
                                         )
                                     } else {

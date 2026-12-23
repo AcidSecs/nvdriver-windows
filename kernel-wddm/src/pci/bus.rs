@@ -162,6 +162,11 @@ impl Bus {
         (count != 0).then_some(word)
     }
 
+    /// The PCI Express link of the card right now.
+    pub(crate) fn link(&self) -> Option<nv_win_core::rmapi::bus_info::Link> {
+        nv_win_core::rmapi::bus_info::Link::read(|offset| self.config_word(offset))
+    }
+
     fn read(&self, offset: u32, buf: &mut [u8]) -> bool {
         let i = unsafe { self.0.as_ref() };
         let Some(get) = i.get else { return false };
