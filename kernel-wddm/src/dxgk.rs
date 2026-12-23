@@ -3276,6 +3276,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let w = p_args.cast::<u32>();
     let (node, engine) = unsafe { (*w, *w.add(1)) };
+    unsafe { record_timeout(b"RstEngine", u64::from(node), u64::from(engine)) };
     if let Err(status) = check_engine_reset(ctx, node, engine) {
         return status.raw();
     }
@@ -5059,6 +5060,15 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let ctx = unsafe { &mut *ctx };
+    if HOST_APERTURE_MAPS.fetch_add(1, Ordering::Relaxed) < HOST_APERTURE_TRACE {
+        klog::record(
+            b"HostApMap",
+            u64::from(aperture[0]),
+            segment[0],
+            n as u64,
+            u64::from(arg.segment_id),
+        );
+    }
     let limit = segments::local_bytes(ctx.adapter.bar1.size);
     let mut bytes = 0u64;
     let mut ok = true;
@@ -5125,6 +5135,15 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let ctx = unsafe { &mut *ctx };
+    if HOST_APERTURE_UNMAPS.fetch_add(1, Ordering::Relaxed) < HOST_APERTURE_TRACE {
+        klog::record(
+            b"HostApUnmap",
+            u64::from(aperture[0]),
+            aperture.len() as u64,
+            0,
+            0,
+        );
+    }
     let mut ok = true;
     for run in unmap_runs(aperture) {
         ok &= ctx
@@ -7922,6 +7941,38 @@ fn context_channel_allocated(hw: Option<&HwExecManager>, context: u32) -> bool {
 unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     miniport_device_context: Pvoid,
 ) -> NtStatusRaw {
+    unsafe { record_timeout(b"RstTimeout", 0, 0) };
+    let status = unsafe { reset_from_timeout(miniport_device_context) };
+    // A refusal ends in bugcheck 0x116; the log must be on disk first.
+    unsafe { record_timeout(b"RstTmoRet", u64::from(status as u32), 0) };
+    status
+}
+
+/// Diagnostic: one record with the host aperture counters, then the log
+/// to `nvwin_klog_tdr.txt`, which the next start does not rewrite.
+///
+/// # Safety
+/// PASSIVE_LEVEL.
+#[inline(never)]
+unsafe fn record_timeout(tag: &[u8], a: u64, b: u64) {
+    klog::record(
+        tag,
+        a,
+        b,
+        u64::from(HOST_APERTURE_MAPS.load(Ordering::Relaxed)),
+        u64::from(HOST_APERTURE_UNMAPS.load(Ordering::Relaxed)),
+    );
+    unsafe { klog::flush_to_tdr_file() };
+}
+
+/// Calls of the two host aperture DDIs since load (diagnostic).
+static HOST_APERTURE_MAPS: AtomicU32 = AtomicU32::new(0);
+static HOST_APERTURE_UNMAPS: AtomicU32 = AtomicU32::new(0);
+/// How many calls of each are written to the log.
+const HOST_APERTURE_TRACE: u32 = 24;
+
+#[inline(never)]
+unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
     if miniport_device_context.is_null() {
         return NtStatus::SUCCESS.raw();
     }

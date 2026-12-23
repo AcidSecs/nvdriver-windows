@@ -23,6 +23,17 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · 20.0.16.2527 on the card: the tables under the firmware's root translate, the host aperture works, then a timeout whose log was lost; log kept across a timeout (diagnostic build 20.0.16.2528, pre-flight)
+
+- VM run, `20.0.16.2527` (`195a2eb`, `.sys` SHA-256 `D78CC16B...`), hot install under the guard, volatile switches, device restart:
+  - `Trial\Bar1` = 1: `Bar1Pre` block `EFD70200h`/`7`, root word `EFB62800h`, `CAFECA11h`; `Bar1Root` hooked; `Bar1TestOk` (BAR1 reads what the BAR0 window wrote and the reverse, different pages). Log: `C:\Temp\agentwork\tdr\startklog_36.txt`.
+  - `Trial\HostAperture` = 1 as well: `upcheck.py` passes and its numbers equal stock's (`gap\nv2527_ap_up.json` against `stock_up.json`: CPU read 120 MB/s, 16 MiB copy 1929 GB/s against 1916); `upgpu.py` (`gap\nv2527_ap_upgpu.json`): `cb_upload` 1.074 ms (`2520` 8.62, stock 0.483), now equal to `cb_default` 1.060; `read_upload` 27.6 ms (`2520` 39.4, stock 0.776) is still far off and not explained.
+  - About two minutes later, after `upwhere.py` (output lost): live dump `0x141` at 04:20:03 and bugcheck `0x116` (`ResetFromTimeout` returned `C0000001h`), `C:\Temp\agentwork\tdr\an_122326-7171-01.txt`, `an_WATCHDOG-20261223-0420.txt`. The log of that boot is gone: the next start rewrites `nvwin_klog.txt`. Cause not known.
+  - After the reboot the guest runs `2527` without switches: Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, marker removed after five minutes.
+- Build `2528` changes no driver logic. `DxgkDdiResetEngine` and `DxgkDdiResetFromTimeout` (entry and return status) write the log to `\SystemRoot\Temp\nvwin_klog_tdr.txt`, which no start rewrites; the first 24 calls of each host aperture DDI are logged and both are counted.
+- `[V]` `validate_all.ps1` 6/6 (`C:\Temp\agentwork\gap\validate_2528.log`).
+- Plan: guarded trial (marker 0, last good `C:\Temp\pkg_2520`), hot install, both switches, then the probes one at a time with progress on disk (`gap\ap_seq.sh`, `gap\ap_seq.log`). A hang costs one reboot into the state without switches and leaves the log.
+
 ## 2026-12-23 · 736 · What GSP-RM leaves bound on BAR1, read on the card; BAR1 tables in video memory under the firmware's root, written through the BAR0 window (build 20.0.16.2527, pre-flight)
 
 - VM run, `20.0.16.2526` (`189aeaa`, `.sys` SHA-256 `0B5FA160...`, guarded trial, Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, marker removed after five minutes). With the volatile `Trial\Peek` = 1 and a device restart, reads only (`C:\Temp\agentwork\b0\peek_1.txt`, `peek_walk.txt`, `peek_intr_idle.txt`):

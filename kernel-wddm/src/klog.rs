@@ -219,6 +219,21 @@ pub unsafe fn write_blob_to_file(path: &[u16], data: *const u8, len: usize) -> i
 /// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog.txt` (must be called at PASSIVE_LEVEL).
 #[inline(never)]
 pub unsafe fn flush_to_file() {
+    const PATH_UTF16: [u16; 32] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog.txt\0");
+    unsafe { flush_to(&PATH_UTF16) };
+}
+
+/// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog_tdr.txt`
+/// (PASSIVE_LEVEL). The start of the next boot rewrites `nvwin_klog.txt`;
+/// this file keeps what the log held when a timeout was being handled.
+#[inline(never)]
+pub unsafe fn flush_to_tdr_file() {
+    const PATH_UTF16: [u16; 36] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog_tdr.txt\0");
+    unsafe { flush_to(&PATH_UTF16) };
+}
+
+#[inline(never)]
+unsafe fn flush_to(path: &[u16]) {
     use crate::nt::{
         Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwClose,
         ZwCreateFile, ZwWriteFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE,
@@ -226,48 +241,12 @@ pub unsafe fn flush_to_file() {
         OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
     };
 
-    if crate::sync::SpinLock::at_or_above_dpc() {
+    if crate::sync::SpinLock::at_or_above_dpc() || path.last() != Some(&0) {
         return;
     }
 
-    // UTF-16LE "\SystemRoot\Temp\nvwin_klog.txt"
-    const PATH_UTF16: [u16; 32] = [
-        b'\\' as u16,
-        b'S' as u16,
-        b'y' as u16,
-        b's' as u16,
-        b't' as u16,
-        b'e' as u16,
-        b'm' as u16,
-        b'R' as u16,
-        b'o' as u16,
-        b'o' as u16,
-        b't' as u16,
-        b'\\' as u16,
-        b'T' as u16,
-        b'e' as u16,
-        b'm' as u16,
-        b'p' as u16,
-        b'\\' as u16,
-        b'n' as u16,
-        b'v' as u16,
-        b'w' as u16,
-        b'i' as u16,
-        b'n' as u16,
-        b'_' as u16,
-        b'k' as u16,
-        b'l' as u16,
-        b'o' as u16,
-        b'g' as u16,
-        b'.' as u16,
-        b't' as u16,
-        b'x' as u16,
-        b't' as u16,
-        0,
-    ];
-
     let mut ustr = UnicodeString::empty();
-    unsafe { RtlInitUnicodeString(&mut ustr, PATH_UTF16.as_ptr()) };
+    unsafe { RtlInitUnicodeString(&mut ustr, path.as_ptr()) };
     let mut oa = ObjectAttributes {
         length: core::mem::size_of::<ObjectAttributes>() as u32,
         root_directory: core::ptr::null_mut(),
