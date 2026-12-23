@@ -93,10 +93,16 @@ function Get-NvUmdRegistryValues {
     # folder of the display driver, and then in this value, where only full paths count. Without
     # Direct3D in the program it has to be this value: the folder of nvdriver_wddm.sys is not the
     # one of these files. OptiX did not start without it (it found no nvrtum64.dll).
-    # [O] Stock has nvopencl64.dll in it with its path, and the names of its files in System32.
+    # [O] Stock has nvopencl64.dll in it with its path, and the names of its files in System32,
+    # which Windows gives to a container. They stay.
     $modules = @('nvopencl64.dll', 'nvrtum64.dll', 'nvgpucomp64.dll', 'nvcudart_hybrid64.dll',
         'nvtileiras64.dll', 'nvvm70.dll', 'nvdxgdmal64.dll')
     $modules = @($modules | Where-Object { & $has $_ } | ForEach-Object { & $p $_ })
+    $system = @('nvapi64.dll', 'nvcompiler.dll', 'nvcuda.dll', 'nvcuvid.dll', 'nvDecMFTMjpeg.dll',
+        'NvFBC64.dll', 'NvIFR64.dll', 'nvptxJitCompiler.dll', 'nvEncMFTH264x.dll',
+        'nvEncMFThevcx.dll', 'nvEncodeAPI64.dll', 'nvcudadebugger.dll')
+    $system32 = Join-Path "$env:SystemRoot" 'System32'
+    $modules += @($system | Where-Object { Test-Path -LiteralPath (Join-Path $system32 $_) })
     if ($modules.Count) { & $add 'DriverSupportModules' 'MultiString' $modules }
 
     return $rows.ToArray()
@@ -124,8 +130,10 @@ function ConvertTo-NvUmdInfAddReg {
     foreach ($v in $Values) {
         switch ($v.Kind) {
             'MultiString' {
+                # 0x00010000 replaces the value. With 0x00010002 (NOCLOBBER) the one of the driver
+                # that was there before stayed on the reused class key: OptiX did not find its files.
                 $quoted = ($v.Value | ForEach-Object { '"' + $_ + '"' }) -join ','
-                'HKR,, {0}, 0x00010002, {1}' -f $v.Name, $quoted
+                'HKR,, {0}, 0x00010000, {1}' -f $v.Name, $quoted
             }
             'String' { 'HKR,, {0}, 0x00000000, "{1}"' -f $v.Name, $v.Value }
             'DWord' { 'HKR,, {0}, 0x00010001, 0x{1:X8}' -f $v.Name, [int]$v.Value }

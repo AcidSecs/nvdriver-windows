@@ -234,6 +234,49 @@ fn a_monitor_can_open_nvml_for_ever() {
     assert_eq!(s.objects.iter().filter(|o| o.in_use).count(), 1);
 }
 
+/// The same for the second and third card: NVML asks them without a device, so nobody says when it is closed.
+#[test]
+fn a_monitor_can_open_nvml_for_ever_without_a_device() {
+    let mut s = std::boxed::Box::new(RmServer::new());
+    let others: std::vec::Vec<u32> = (100..200u64)
+        .map(|process| s.with_caller(Caller::process(process), |s| client(s, 0)))
+        .collect();
+    // The program keeps one client in use, and one that came through a device that is still open.
+    let kept = s.with_caller(Caller::process(7), |s| client(s, 0));
+    let open = Caller {
+        process: 7,
+        device: 0x7000,
+    };
+    let through = s.with_caller(open, |s| client(s, 0));
+    let mut last = 0;
+    for i in 0..3 * MAX_CLIENTS as u32 {
+        last = s.with_caller(Caller::process(7), |s| client(s, 0));
+        if i % 16 == 0 {
+            s.note_use(kept);
+        }
+    }
+    assert!([kept, through, last]
+        .iter()
+        .all(|&c| s.has_object(c, DEVID)));
+    assert!(others.iter().all(|&c| s.has_object(c, DEVID)));
+    assert_eq!(s.client_census(), (MAX_CLIENTS, 7, MAX_CLIENTS - 100));
+    // Another program gets a place, too.
+    let new = s.with_caller(Caller::process(8), |s| client(s, 0));
+    assert!(s.has_object(new, DEVID));
+}
+
+/// Two programs that share the table: nobody can tell whose clients are left behind.
+#[test]
+fn half_of_the_places_are_not_a_crowd() {
+    let mut s = std::boxed::Box::new(RmServer::new());
+    for i in 0..MAX_CLIENTS as u64 {
+        let made = s.with_caller(Caller::process(1 + i % 2), |s| s.alloc_root(0));
+        assert!(made.is_ok());
+    }
+    let refused = s.with_caller(Caller::process(3), |s| s.alloc_root(0));
+    assert_eq!(refused, Err(NvStatus::INSUFFICIENT_RESOURCES));
+}
+
 /// A client of another image comes back when it is used again, so it goes before one that was made here. Not while it has
 /// objects here.
 #[test]

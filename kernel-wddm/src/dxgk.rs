@@ -8581,6 +8581,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
                     }
                     let res = {
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                        ctx.rm_server.note_use(h_client);
                         if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
                             unsafe {
@@ -8649,6 +8650,11 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
     if esc_sub == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 {
         let link = ctx.pcie_link();
         ctx.rm_server.set_pcie_link(link);
+    }
+    // The requests for the resource manager name their client first.
+    if esc_id >> 16 == 0x0500 && buf.len() >= 0x34 {
+        let client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+        ctx.rm_server.note_use(client);
     }
     let caller = escape_caller(esc);
     let res = {

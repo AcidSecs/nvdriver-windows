@@ -97,6 +97,8 @@ struct RmClient {
     device: u64,
     /// Its place in the order of all clients.
     number: u32,
+    /// How many clients had been made when it was last used.
+    used: u32,
     /// Its device is gone.
     left: bool,
     /// Another image of the driver made it.
@@ -125,6 +127,7 @@ impl RmClient {
         owner: 0,
         device: 0,
         number: 0,
+        used: 0,
         left: false,
         adopted: false,
     };
@@ -508,6 +511,7 @@ impl RmServer {
             owner: self.caller.process,
             device: self.caller.device,
             number: self.clients_made,
+            used: self.clients_made,
             ..RmClient::EMPTY
         };
         Ok(handle)
@@ -541,9 +545,60 @@ impl RmServer {
         (used().count(), most.0, most.1)
     }
 
+    /// A request of `h_client` runs: it is in use.
+    pub fn note_use(&mut self, h_client: u32) {
+        let made = self.clients_made;
+        let known = |c: &&mut RmClient| h_client != 0 && c.handle == h_client;
+        if let Some(client) = self.clients.iter_mut().find(known) {
+            client.used = made;
+        }
+    }
+
+    /// The process that has more than half of all places.
+    fn crowd(&self) -> Option<u64> {
+        let owners = || {
+            self.clients
+                .iter()
+                .filter(|c| c.handle != 0)
+                .map(|c| c.owner)
+        };
+        let (mut process, mut lead) = (0, 0usize);
+        for owner in owners() {
+            if lead == 0 {
+                process = owner;
+            }
+            if owner == process {
+                lead += 1;
+            } else {
+                lead -= 1;
+            }
+        }
+        let places = owners().filter(|&owner| owner == process).count();
+        (process != 0 && places > MAX_CLIENTS / 2).then_some(process)
+    }
+
+    /// The client that a program has not used for the longest time, when it has more than half of all places. NVML makes a new
+    /// one each time it is opened and never frees it, and the clients of the second and third card come without a device that
+    /// could tell when it is closed. One that was used since the last 64 were made stays, and so does one whose device is open.
+    fn left_behind(&self, keep: u32) -> Option<usize> {
+        const LATELY: u32 = 64;
+        let process = self.crowd()?;
+        let clients = self.clients.iter().enumerate();
+        clients
+            .filter(|(_, c)| {
+                c.handle != 0
+                    && c.handle != keep
+                    && c.owner == process
+                    && c.device == 0
+                    && self.clients_made.wrapping_sub(c.used) >= LATELY
+            })
+            .min_by_key(|(_, c)| (c.used, c.number))
+            .map(|(i, _)| i)
+    }
+
     /// Makes room in a full table: takes the oldest client, other than `keep`, that nobody misses. These are, in this order,
     /// one of another image without a process, one whose device is gone, and one of another image without objects here,
-    /// which comes back when it is used again. The other clients are never taken away.
+    /// which comes back when it is used again. Of the other clients only those go that [`Self::left_behind`] finds.
     fn drop_a_client(&mut self, keep: u32) -> Result<usize, NvStatus> {
         let rank = |client: &RmClient| {
             if client.handle == 0 || client.handle == keep {
@@ -564,13 +619,16 @@ impl RmServer {
                 None
             }
         };
-        let (_, _, i) = self
-            .clients
-            .iter()
-            .enumerate()
+        let ranked = self.clients.iter().enumerate();
+        let first = ranked
             .filter_map(|(i, c)| rank(c).map(|kind| (kind, c.number, i)))
-            .min()
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+            .min();
+        let i = match first {
+            Some((_, _, i)) => i,
+            None => self
+                .left_behind(keep)
+                .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?,
+        };
         let handle = self.clients[i].handle;
         match self.free_object(handle, handle) {
             NvStatus::OK => Ok(i),
