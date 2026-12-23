@@ -332,6 +332,9 @@ pub struct WddmAdapterContext {
     paging_events: paging_sync::Events,
     // 14194aae0. The cleared pool initializes counters and stops to zero.
     paging_mutex: crate::sync::DispatchMutex,
+    /// BAR1 address space; `bar1_mutex` serializes every access.
+    pub bar1: crate::bar1::Bar1,
+    pub bar1_mutex: crate::sync::DispatchMutex,
     paging_counts: paging::manager::Counts,
     paging_stops: paging::manager::Stops,
     tracking: [scheduler::Tracking; GP_LANES],
@@ -1978,6 +1981,8 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.state_lock.init();
         c.dispatch_mutex.init();
         c.paging_mutex.init();
+        (&raw mut c.bar1).write(crate::bar1::Bar1::new());
+        c.bar1_mutex.init();
         c.paging_events.init();
         c.bar0_map = MappedBar0::unmapped();
         c.resources = DeviceResources::empty();
@@ -2489,7 +2494,9 @@ unsafe fn start_runtime(
     }
 
     if let Some(hw) = unsafe { ctx.hw_exec.as_mut() } {
+        hw.bar1 = &raw mut ctx.bar1;
         hw.fb_cpu = (ctx.bar1_pa, ctx.bar1_size);
+        hw.bar1_mutex = &raw const ctx.bar1_mutex;
         hw.physical = unsafe {
             crate::dma::physical::Callbacks::load(
                 dxgk_interface,
@@ -2655,6 +2662,41 @@ unsafe fn start_runtime(
             if status != nv_win_abi::NvStatus::OK {
                 klog::record(b"EngQuery", u64::from(status.0), u64::from(last_cmd), 0, 0);
             }
+            // The BAR1 bind registers are derived for GB202 only
+            // (621.47 140a384e0). A failed bind leaves the local
+            // segment without CPU access.
+            let scratch = crate::hw_exec::BAR1_PROBE_FB;
+            let tables = crate::hw_exec::KMD_BAR1_FB_BASE;
+            // While the BAR1 tables are under trial they are installed
+            // only on request: the volatile `Trial` key does not outlive
+            // a boot, so a start that takes the device down cannot repeat
+            // on the next one. Without it BAR1 stays as the firmware left
+            // it.
+            let bind = unsafe { driver_settings::trial_dword("Bar1") } == Some(1);
+            let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
+            let fits = crate::bar1::Bar1::table_bytes(tables, size).is_some_and(|bytes| {
+                tables + bytes <= crate::hw_exec::KMD_BAR1_FB_END.min(gsp.static_info.fb_length)
+            });
+            if bind
+                && identity.boot_id.chip_id == 0x1b2
+                && fits
+                && scratch + 0x2_0000 <= gsp.static_info.fb_length
+            {
+                // The host aperture is published only on a second
+                // request.
+                let publish = unsafe { driver_settings::trial_dword("HostAperture") } == Some(1);
+                let root = gsp.static_info.bar1_pde_base;
+                let _guard = unsafe {
+                    crate::sync::DispatchMutex::acquire_resident(&raw const ctx.bar1_mutex)
+                };
+                let _ = unsafe {
+                    ctx.bar1
+                        .start(&mut ctx.bar0_map, pa, size, tables, root, scratch, publish)
+                };
+                // The self-test result must outlive a bugcheck of the
+                // same boot.
+                unsafe { klog::flush_to_file() };
+            }
         }
     }
 
@@ -2764,6 +2806,11 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
             return NtStatus::UNSUCCESSFUL.raw();
         }
         ctx.hw_exec = core::ptr::null_mut();
+    }
+    {
+        let _guard =
+            unsafe { crate::sync::DispatchMutex::acquire_resident(&raw const ctx.bar1_mutex) };
+        ctx.bar1.stop(&mut ctx.bar0_map);
     }
     if !ctx.gsp_session.is_null() {
         unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
@@ -3337,18 +3384,17 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         let aperture =
             coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
         let bar = ctx.adapter.bar1;
-        // GB202 BAR1 is virtualized behind GSP-RM BAR1 page tables and is not
-        // flat-mapped 1:1 to VRAM; exposing `bar.physical_address` as a direct
-        // `CpuVisible` segment without `DxgkDdiMapCpuHostAperture` causes CPU
-        // mappings (e.g. `D3D12_HEAP_TYPE_UPLOAD`) to hit unmapped BAR1
-        // (`0xBAD0AC00`) and silently drop writes. Keep `bar.size` for the
-        // local VRAM segment capacity while passing `0` for direct CPU base.
+        // 621.47 1419c0da0: the local segment is not `CpuVisible`; the CPU
+        // reaches it through the host aperture, a range of BAR1 that
+        // `DxgkDdiMapCpuHostAperture` fills. Without a bound BAR1 the
+        // segment has no CPU access at all.
+        let host = ctx.bar1.host_aperture();
         for i in 0..segments::COUNT {
             let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
             let result = if modern {
-                fill_segment_descriptor4(i, 0, bar.size, aperture, d)
+                fill_segment_descriptor4(i, host, bar.size, aperture, d)
             } else {
-                fill_legacy_segment(i, 0, bar.size, aperture, q.r#type == 5, d)
+                fill_legacy_segment(i, bar.size, aperture, q.r#type == 5, d)
             };
             if let Err(status) = result {
                 return NtStatus::from_nv_status(status).raw();
@@ -4978,48 +5024,122 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     drop(retired);
 }
 
+/// `DxgkDdiMapCpuHostAperture`, PASSIVE_LEVEL. 621.47 1419a41e0: every
+/// run of consecutive aperture pages over consecutive segment pages is
+/// one fill of the BAR1 address space; a failed fill returns
+/// `STATUS_UNSUCCESSFUL` and leaves the earlier runs in place
+/// (1419a48a1); every programmed run adds its bytes to adapter `+D018h`.
 unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
     miniport_device_context: Pvoid,
     args: *const DxgkArgMapCpuHostAperture,
 ) -> NtStatusRaw {
+    use nv_win_core::mmu::host_aperture::map_runs;
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
-    let first_page = if arg.number_of_pages == 0 || arg.p_cpu_host_aperture_pages.is_null() {
-        0
-    } else {
-        unsafe { *arg.p_cpu_host_aperture_pages }
+    if arg.number_of_pages == 0 {
+        return NtStatus::SUCCESS.raw();
+    }
+    if arg.p_cpu_host_aperture_pages.is_null() || arg.p_memory_segment_pages.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let n = arg.number_of_pages as usize;
+    // SAFETY: Dxgkrnl supplies `NumberOfPages` entries in both arrays.
+    let (aperture, segment) = unsafe {
+        (
+            core::slice::from_raw_parts(arg.p_cpu_host_aperture_pages, n),
+            core::slice::from_raw_parts(arg.p_memory_segment_pages, n),
+        )
     };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    NtStatus::from_nv_status(ctx.wddm_state.map_cpu_host_aperture(
-        arg.h_allocation as u64,
-        u64::from(first_page),
-        arg.number_of_pages,
-    ))
-    .raw()
+    let Some(_guard) =
+        (unsafe { crate::sync::DispatchMutex::acquire_resident(&raw const (*ctx).bar1_mutex) })
+    else {
+        return NtStatus::UNSUCCESSFUL.raw();
+    };
+    let ctx = unsafe { &mut *ctx };
+    let limit = segments::local_bytes(ctx.adapter.bar1.size);
+    let mut bytes = 0u64;
+    let mut ok = true;
+    for run in map_runs(aperture, segment) {
+        if !ctx.bar1.map(
+            &mut ctx.bar0_map,
+            run.aperture_page,
+            run.segment_page,
+            run.pages,
+            limit,
+        ) {
+            klog::record(
+                b"HostApMapErr",
+                u64::from(run.aperture_page),
+                run.segment_page,
+                u64::from(run.pages),
+                limit,
+            );
+            ok = false;
+            break;
+        }
+        bytes += u64::from(run.pages) << 16;
+    }
+    // The fills of 1419a41e0 do not defer their invalidate (flags 10003h).
+    crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+    {
+        let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.add_cpu_aperture_bytes(bytes);
+    }
+    if ok {
+        NtStatus::SUCCESS.raw()
+    } else {
+        NtStatus::UNSUCCESSFUL.raw()
+    }
 }
 
+/// `DxgkDdiUnmapCpuHostAperture`, PASSIVE_LEVEL. 621.47 1419a9ac0: every
+/// run of consecutive aperture pages is cleared with the invalidate
+/// deferred (flags 10041h); a call whose runs all succeeded subtracts
+/// its bytes from adapter `+D018h`.
 unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
     miniport_device_context: Pvoid,
     args: *const DxgkArgUnmapCpuHostAperture,
 ) -> NtStatusRaw {
+    use nv_win_core::mmu::host_aperture::unmap_runs;
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
-    let first_page = if arg.number_of_pages == 0 || arg.p_cpu_host_aperture_pages.is_null() {
-        0
-    } else {
-        unsafe { *arg.p_cpu_host_aperture_pages }
+    if arg.number_of_pages == 0 {
+        return NtStatus::SUCCESS.raw();
+    }
+    if arg.p_cpu_host_aperture_pages.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    // SAFETY: Dxgkrnl supplies `NumberOfPages` entries.
+    let aperture = unsafe {
+        core::slice::from_raw_parts(arg.p_cpu_host_aperture_pages, arg.number_of_pages as usize)
     };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let _ = ctx
-        .wddm_state
-        .unmap_cpu_host_aperture(u64::from(first_page));
-    NtStatus::SUCCESS.raw()
+    let Some(_guard) =
+        (unsafe { crate::sync::DispatchMutex::acquire_resident(&raw const (*ctx).bar1_mutex) })
+    else {
+        return NtStatus::UNSUCCESSFUL.raw();
+    };
+    let ctx = unsafe { &mut *ctx };
+    let mut ok = true;
+    for run in unmap_runs(aperture) {
+        ok &= ctx
+            .bar1
+            .unmap(&mut ctx.bar0_map, run.aperture_page, run.pages);
+    }
+    crate::hw_exec::mark_pt_dirty();
+    if ok {
+        let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state
+            .sub_cpu_aperture_bytes(u64::from(arg.number_of_pages) << 16);
+        NtStatus::SUCCESS.raw()
+    } else {
+        NtStatus::UNSUCCESSFUL.raw()
+    }
 }
 
 unsafe extern "system" fn dxgk_ddi_create_hw_queue(
@@ -7042,8 +7162,6 @@ unsafe fn service_deferred_submissions_ex(
                                         item.lane as usize,
                                         item.fence_id,
                                         item.eng_ord,
-                                        ctx.bar1_pa,
-                                        ctx.bar1_size,
                                         || {
                                             issue_record(
                                                 &ctx.state_lock,

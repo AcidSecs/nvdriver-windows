@@ -49,39 +49,94 @@ pub const fn select(register: u32, address: u64) -> Result<u32, Error> {
     Ok(((register ^ unit as u32) & WINDOW_BASE_MASK) ^ register)
 }
 
-/// Reads 32-bit words of video memory at `address` (14065eee0, read
-/// direction). The window base is left as it was found.
-pub fn read32s(bar0: &mut impl MmioAccess, address: u64, out: &mut [u32]) -> Result<(), Error> {
+/// Where an access of `bytes` bytes at `address` lands, moving the window
+/// when it does not fit behind the current base (14065ef65..14065efdb).
+/// Returns the distance from the window base and the register value to
+/// put back, if the window moved.
+fn position(
+    bar0: &mut impl MmioAccess,
+    address: u64,
+    bytes: u64,
+) -> Result<(u32, Option<u32>), Error> {
     if address & 3 != 0 {
         return Err(Error::Alignment);
     }
-    let bytes = (out.len() as u64) * 4;
     if bytes > WINDOW_BYTES - 0x1_0000 {
         return Err(Error::Length);
     }
     let found = bar0.read32(WINDOW_REGISTER);
-    let mut distance = address.wrapping_sub(base_of(found));
-    let moved = distance.wrapping_add(bytes) > WINDOW_BYTES;
-    if moved {
-        let wanted = select(found, address)?;
-        bar0.write32(WINDOW_REGISTER, wanted);
-        distance = address.wrapping_sub(base_of(bar0.read32(WINDOW_REGISTER)));
-        if distance.wrapping_add(bytes) > WINDOW_BYTES {
-            bar0.write32(WINDOW_REGISTER, found);
-            return Err(Error::Range);
-        }
+    let distance = address.wrapping_sub(base_of(found));
+    if distance.wrapping_add(bytes) <= WINDOW_BYTES && distance < WINDOW_BYTES {
+        return Ok((distance as u32, None));
     }
-    for (i, word) in out.iter_mut().enumerate() {
-        *word = bar0.read32(WINDOW_DATA + distance as u32 + (i as u32) * 4);
-    }
-    if moved {
+    let wanted = select(found, address)?;
+    bar0.write32(WINDOW_REGISTER, wanted);
+    let distance = address.wrapping_sub(base_of(bar0.read32(WINDOW_REGISTER)));
+    if distance >= WINDOW_BYTES || distance.wrapping_add(bytes) > WINDOW_BYTES {
         bar0.write32(WINDOW_REGISTER, found);
+        return Err(Error::Range);
+    }
+    Ok((distance as u32, Some(found)))
+}
+
+/// Reads 32-bit words of video memory at `address` (14065eee0, read
+/// direction). The window base is left as it was found.
+pub fn read32s(bar0: &mut impl MmioAccess, address: u64, out: &mut [u32]) -> Result<(), Error> {
+    let (distance, restore) = position(bar0, address, (out.len() as u64) * 4)?;
+    for (i, word) in out.iter_mut().enumerate() {
+        *word = bar0.read32(WINDOW_DATA + distance + (i as u32) * 4);
+    }
+    if let Some(found) = restore {
+        bar0.write32(WINDOW_REGISTER, found);
+    }
+    Ok(())
+}
+
+/// Writes 32-bit words of video memory at `address` (14065eee0, write
+/// direction 14065f0df..: the low word of a 64-bit value goes to the
+/// lower address first). The window base is left as it was found.
+pub fn write32s(bar0: &mut impl MmioAccess, address: u64, words: &[u32]) -> Result<(), Error> {
+    let (distance, restore) = position(bar0, address, (words.len() as u64) * 4)?;
+    for (i, word) in words.iter().enumerate() {
+        bar0.write32(WINDOW_DATA + distance + (i as u32) * 4, *word);
+    }
+    if let Some(found) = restore {
+        bar0.write32(WINDOW_REGISTER, found);
+    }
+    Ok(())
+}
+
+/// Stores `count` copies of the 64-bit `value` at `address`.
+pub fn fill64(
+    bar0: &mut impl MmioAccess,
+    address: u64,
+    count: usize,
+    value: u64,
+) -> Result<(), Error> {
+    // Half a megabyte per window position.
+    const STEP: usize = 0x1_0000;
+    let mut done = 0usize;
+    while done < count {
+        let n = (count - done).min(STEP);
+        let at = address + (done as u64) * 8;
+        let (distance, restore) = position(bar0, at, (n as u64) * 8)?;
+        let mut i = 0u32;
+        while (i as usize) < n {
+            bar0.write32(WINDOW_DATA + distance + i * 8, value as u32);
+            bar0.write32(WINDOW_DATA + distance + i * 8 + 4, (value >> 32) as u32);
+            i += 1;
+        }
+        if let Some(found) = restore {
+            bar0.write32(WINDOW_REGISTER, found);
+        }
+        done += n;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     /// Video memory whose word at offset `x` reads as `x / 4`, behind a
@@ -149,6 +204,70 @@ mod tests {
         assert_eq!(out[2], ((0x10_0000u64 + 0x10_0000) / 4) as u32);
         assert_eq!(card.writes, 2);
         assert_eq!(card.register, 0x0000_0010);
+    }
+
+    /// Sixteen megabytes of video memory behind the window.
+    struct Memory {
+        register: u32,
+        words: std::vec::Vec<u32>,
+    }
+
+    impl MmioAccess for Memory {
+        fn read32(&self, offset: u32) -> u32 {
+            if offset == WINDOW_REGISTER {
+                return self.register;
+            }
+            let at = base_of(self.register) + u64::from(offset - WINDOW_DATA);
+            self.words[(at / 4) as usize]
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) {
+            if offset == WINDOW_REGISTER {
+                self.register = value;
+                return;
+            }
+            assert!((WINDOW_DATA..WINDOW_DATA + WINDOW_BYTES as u32).contains(&offset));
+            let at = base_of(self.register) + u64::from(offset - WINDOW_DATA);
+            self.words[(at / 4) as usize] = value;
+        }
+    }
+
+    #[test]
+    fn writes_land_at_the_address_and_read_back() {
+        let mut card = Memory {
+            register: 0xab00_0000,
+            words: std::vec![0u32; 0x40_0000],
+        };
+        assert_eq!(
+            write32s(&mut card, 0x23_4568, &[0x1111_2222, 0x3333_4444]),
+            Ok(())
+        );
+        assert_eq!(card.register, 0xab00_0000);
+        assert_eq!(card.words[0x23_4568 / 4], 0x1111_2222);
+        assert_eq!(card.words[0x23_4568 / 4 + 1], 0x3333_4444);
+        let mut out = [0u32; 2];
+        assert_eq!(read32s(&mut card, 0x23_4568, &mut out), Ok(()));
+        assert_eq!(out, [0x1111_2222, 0x3333_4444]);
+        assert_eq!(write32s(&mut card, 0x23_4569, &[0]), Err(Error::Alignment));
+    }
+
+    #[test]
+    fn fill_crosses_window_positions() {
+        let mut card = Memory {
+            register: 0,
+            words: std::vec![0u32; 0x40_0000],
+        };
+        // 0x30000 qwords = 1.5 MiB starting at 3 MiB.
+        assert_eq!(
+            fill64(&mut card, 0x30_0000, 0x3_0000, 0x1234_5678_9abc_def0),
+            Ok(())
+        );
+        assert_eq!(card.register, 0);
+        assert_eq!(card.words[0x30_0000 / 4 - 1], 0);
+        assert_eq!(card.words[0x30_0000 / 4], 0x9abc_def0);
+        assert_eq!(card.words[0x30_0000 / 4 + 1], 0x1234_5678);
+        assert_eq!(card.words[(0x30_0000 + 0x18_0000) / 4 - 1], 0x1234_5678);
+        assert_eq!(card.words[(0x30_0000 + 0x18_0000) / 4], 0);
     }
 
     #[test]

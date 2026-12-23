@@ -92,6 +92,10 @@ unsafe fn handle_peek(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> 
             }
         }
         1 => {
+            // The window register is shared with the BAR1 tables.
+            let _window = unsafe {
+                crate::sync::DispatchMutex::acquire_resident(&raw const (*ctx_ptr).bar1_mutex)
+            };
             let mut done = 0;
             while done < words && result.is_ok() {
                 let mut chunk = [0u32; 32];

@@ -3255,11 +3255,13 @@ struct SegmentDescription {
     size: u64,
     limit: u64,
     cpu: u64,
+    /// `DXGK_CPUHOSTAPERTURE::Size`, in segment pages.
+    aperture_pages: Option<u32>,
 }
 
 fn segment_description(
     seg_index: u32,
-    bar1_phys: u64,
+    host: Option<crate::segments::HostAperture>,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
 ) -> Result<SegmentDescription, NvStatus> {
@@ -3267,22 +3269,29 @@ fn segment_description(
     if seg_index >= segments::COUNT {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let (flags, size, limit, cpu) = match seg_index + 1 {
+    let (flags, size, limit, cpu, aperture_pages) = match seg_index + 1 {
         segments::APERTURE => {
             // Aperture, CacheCoherent, PreservedDuringStandby and
             // NonLocalBudgetGroup. 1419b3e52..7a, 1419b5c6c..77.
             let bytes = segments::aperture_bytes(coherent_bytes);
-            (0x0010_0091u32, bytes, bytes, 0)
+            (0x0010_0091u32, bytes, bytes, 0, None)
         }
         segments::LOCAL => {
-            let visible = bar1_phys != 0 && bar1_size >= 1 << 20;
-            // LocalBudgetGroup (0x0008_0000) | Use64KBPages (0x0000_0800)
-            let flags = 0x0008_0800 | if visible { 4 } else { 0 };
+            // 621.47 1419c13f3..1419c1415: the record takes
+            // LocalBudgetGroup (0x0008_0000) and Use64KBPages
+            // (0x0000_0800). CpuVisible needs configuration bit 14, which
+            // 1419c26a5 takes from an initialisation byte that 141945d70
+            // never sets; bit 15, the CPU host aperture, is its
+            // complement. 1419c3110 then stores the aperture and
+            // SupportsCpuHostAperture (0x0000_2000) once 1419a2a30 has
+            // reserved its range in the BAR1 address space.
+            let flags = 0x0008_0800 | if host.is_some() { 0x2000 } else { 0 };
             (
                 flags,
                 segments::local_bytes(bar1_size),
                 0,
-                if visible { bar1_phys } else { 0 },
+                host.map_or(0, |h| h.physical),
+                host.map(|h| h.pages),
             )
         }
         _ => return Err(NvStatus::INVALID_ARGUMENT),
@@ -3292,6 +3301,7 @@ fn segment_description(
         size,
         limit,
         cpu,
+        aperture_pages,
     })
 }
 
@@ -3299,7 +3309,6 @@ fn segment_description(
 /// pointer is caller-owned even when the bank count becomes zero.
 pub fn fill_legacy_segment(
     seg_index: u32,
-    bar1_phys: u64,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
     version3: bool,
@@ -3313,7 +3322,8 @@ pub fn fill_legacy_segment(
     if out.len() < stride {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let d = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+    // The CPU host aperture exists only on the WDDM 2.x descriptor.
+    let d = segment_description(seg_index, None, bar1_size, coherent_bytes)?;
     out[base..base + 8].fill(0);
     out[base + 8..base + 16].copy_from_slice(&d.cpu.to_le_bytes());
     out[base + 16..base + 24].copy_from_slice(&d.size.to_le_bytes());
@@ -3333,7 +3343,7 @@ pub fn fill_legacy_segment(
 /// fields belonging to inactive capabilities and stride padding intact.
 pub fn fill_segment_descriptor4(
     seg_index: u32,
-    bar1_phys: u64,
+    host: Option<crate::segments::HostAperture>,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
     out: &mut [u8],
@@ -3346,7 +3356,8 @@ pub fn fill_segment_descriptor4(
         size,
         limit,
         cpu,
-    } = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+        aperture_pages,
+    } = segment_description(seg_index, host, bar1_size, coherent_bytes)?;
     // 1419b5c1a..5d52 owns bits 0..13, 16..20 on this interface.
     let saved = u32::from_le_bytes(out[0..4].try_into().unwrap());
     out[..4].copy_from_slice(&((saved & !0x001f_3fff) | flags).to_le_bytes());
@@ -3355,6 +3366,11 @@ pub fn fill_segment_descriptor4(
     out[0x18..0x20].copy_from_slice(&limit.to_le_bytes());
     out[0x20..0x28].fill(0);
     out[0x28..0x30].copy_from_slice(&cpu.to_le_bytes());
+    // 621.47 1419c2d66..1419c2d78: the aperture length is exported only
+    // with the record's host-aperture bit.
+    if let Some(pages) = aperture_pages {
+        out[0x30..0x34].copy_from_slice(&pages.to_le_bytes());
+    }
     // Absent an RM 2080133c result, both ranges have zero exclusions.
     out[0x38..0x3c].fill(0);
     Ok(())
@@ -4822,11 +4838,31 @@ mod tests {
             0
         );
         let mut seg0 = [0u8; 0x60];
-        fill_segment_descriptor4(1, 0x3828_0000_0000, 32u64 << 30, None, &mut seg0).unwrap();
+        let host = crate::segments::HostAperture {
+            physical: 0x3828_0000_0000,
+            pages: 0x7_fe00,
+        };
+        fill_segment_descriptor4(1, Some(host), 32u64 << 30, None, &mut seg0).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(seg0[0..4].try_into().unwrap()),
+            0x0008_2800
+        );
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
         );
+        assert_eq!(
+            u32::from_le_bytes(seg0[0x30..0x34].try_into().unwrap()),
+            0x7_fe00
+        );
+        let mut plain = [0xa5u8; 0x60];
+        fill_segment_descriptor4(1, None, 32u64 << 30, None, &mut plain).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(plain[0..4].try_into().unwrap()) & 0x001f_3fff,
+            0x0008_0800
+        );
+        assert_eq!(&plain[0x28..0x30], &[0; 8]);
+        assert_eq!(&plain[0x30..0x34], &[0xa5; 4]);
 
         let mut node_raw = [0u8; 0x4a];
         fill_node_metadata(0, &mut node_raw).unwrap();
@@ -4850,7 +4886,8 @@ mod tests {
                 let id = u32_at(0x10);
                 assert!((1..=u32_at(0)).contains(&id));
                 let mut desc = [0u8; 0x68];
-                fill_segment_descriptor4(id - 1, 0, 0, None, &mut desc[..stride as usize]).unwrap();
+                fill_segment_descriptor4(id - 1, None, 0, None, &mut desc[..stride as usize])
+                    .unwrap();
                 assert_eq!(
                     u32::from_le_bytes(desc[..4].try_into().unwrap()) & 0x100011,
                     0x100011
@@ -4887,7 +4924,7 @@ mod tests {
             let size = coherent_aperture_bytes(identity, raw);
             assert_eq!(size, Some(expected));
             let mut descriptor = [0xcc; 0x68];
-            fill_segment_descriptor4(0, 0, 0, size, &mut descriptor).unwrap();
+            fill_segment_descriptor4(0, None, 0, size, &mut descriptor).unwrap();
             for i in [0x10, 0x18] {
                 assert_eq!(descriptor[i..i + 8], expected.to_le_bytes());
             }
