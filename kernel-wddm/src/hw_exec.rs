@@ -30,6 +30,7 @@ use nv_win_core::mmu::{
     encode_pte, encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture,
     Protection, Pte, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
+use nv_win_core::rmapi::video::{has_lists, is_graphics};
 
 pub const MAX_HW_VASPACES: usize = 64;
 /// Channel slots over all processes. A context without a slot gets no channel and its work is lost (`HwNoSlot`).
@@ -2924,7 +2925,7 @@ impl HwExecManager {
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
         let mut num_siblings: u8 = 0;
-        if node_ordinal == 0 || node_ordinal == 3 || node_ordinal == 4 {
+        if is_graphics(node_ordinal) {
             // GA10x: the context buffers go to GSP-RM before the first GR object (upstream `gr_object_alloc`).
             if is_ampere() {
                 let (m_dma, p_dma, m_va, p_va) = unsafe {
@@ -3896,7 +3897,7 @@ impl HwExecManager {
         // The channels of a group run at the same time, and a job can use several of them. One of them may wait for what another
         // one does, so each entry has to go to the channel that it is meant for.
         let use_subctx =
-            self.channels[ch_idx].node_ordinal == 0 && self.channels[ch_idx].num_siblings > 0;
+            has_lists(self.channels[ch_idx].node_ordinal) && self.channels[ch_idx].num_siblings > 0;
         let by_ring = matches!(lists, Lists::ByRing) && use_subctx && !entries.is_empty();
         if by_ring && self.channels[ch_idx].pb0_ring_base == 0 {
             // Subcontext 0 PB ring is 2 MiB-aligned (e.g. 0x2_0060_0000), followed by 4 MiB-strided
@@ -4261,9 +4262,7 @@ impl HwExecManager {
                             );
                         }
                         // 2. Evict GR0 context buffers from FECS before freeing main_ctx_dma!
-                        if (self.channels[i].node_ordinal == 0
-                            || self.channels[i].node_ordinal == 3
-                            || self.channels[i].node_ordinal == 4)
+                        if is_graphics(self.channels[i].node_ordinal)
                             && self.channels[i].chan_handle != 0
                         {
                             zero_slice(&mut self.rpc_buf[..0x14]);

@@ -453,7 +453,7 @@ fn engine_mask(device: u16) -> Option<u64> {
 }
 
 /// `+0x1d02`: a record of 0x110 bytes per node with flags, count of copy engines and copy engine. Stock's rows for
-/// the roles of the first five nodes; the video nodes have none.
+/// the roles of the first five nodes; the video nodes have none. The one for CUDA comes from `cuda::name_node`.
 fn write_attachments(out: &mut [u8]) {
     const ROWS: [(u32, u32); 8] = [
         (0x1b4, 9),
@@ -563,6 +563,7 @@ mod tests {
             assert_eq!(word(&out, 0x1d02), 0x1b4);
             assert_eq!(word(&out, 0x1d02 + 4 * 0x110), 0x1a4);
             assert_eq!(word(&out, 0x1d02 + 5 * 0x110), 0);
+            assert_eq!(word(&out, 0x1cdb), 0x1f);
             let mut short = [0u8; 0x40d];
             complete_compact(device, &mut short);
             assert_eq!(short[0x1c..0x24], 0x0008_0044_0808_1e02u64.to_le_bytes());

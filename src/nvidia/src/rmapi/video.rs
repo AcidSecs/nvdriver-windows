@@ -1,13 +1,23 @@
 //! Video engines of the GA10x path. Measured on stock 621.47 for the RTX 3050 6GB (GA107) and the RTX 4060 (AD107):
 //! the firmware of both lists NVDEC0, NVENC0 and OFA0, and the stock node table gives them the roles 0x1a, 0x13 and
 //! 0x21. Other GA10x and AD10x chips keep the five nodes they had.
-use super::stock_tables;
+use super::{cuda, stock_tables};
 use crate::gpu::{chip_arch::ArchFamily, ProbedIdentity};
 
 /// 3D, copy, paging, compute and the second copy node.
 pub const BASE_NODES: u32 = 5;
-/// The per-node arrays of the kernel driver hold eight nodes.
-pub const MAX_NODES: u32 = BASE_NODES + 3;
+/// The per-node arrays of the kernel driver hold at least this many.
+pub const MAX_NODES: u32 = cuda::NODES;
+
+/// Nodes whose channels belong to the graphics engine.
+pub const fn is_graphics(node: u32) -> bool {
+    matches!(node, 0 | 3 | 4) || cuda::index(node).is_some()
+}
+
+/// Nodes whose contexts can have further channels for lists of their own, which a job names.
+pub const fn has_lists(node: u32) -> bool {
+    node == 0 || cuda::index(node).is_some()
+}
 
 /// A video engine as the RM names it: public engine ID, class of the object that drives it, and the `ENGDESC` of its
 /// falcon in `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO`.
@@ -41,19 +51,19 @@ pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEng
         name,
     };
     match ordinal.checked_sub(BASE_NODES)? {
-        0 => Some(row(0x1a, 0x13, 0xb0, 0x8f_99e1, 2, b"VideoDecode")),
-        1 => Some(row(0x13, 0x1b, 0xb7, 0xe9_7b6c, 3, b"VideoEncode")),
+        0 => Some(row(0x1a, 0x13, 0xb0, 0x8f_99e1, 2, b"")),
+        1 => Some(row(0x13, 0x1b, 0xb7, 0xe9_7b6c, 3, b"")),
         2 => Some(row(0x21, 0x33, 0xfa, 0xdd_7bab, 0, b"OFA_0")),
         _ => None,
     }
 }
 
-/// How many nodes the driver reports for this board.
+/// How many nodes the driver reports for this board. GA10x and AD10x boards without tables of stock have no video engine behind
+/// the three nodes for them, and the tables for user mode say so.
 pub fn node_count(identity: Option<ProbedIdentity>) -> u32 {
-    if engine(identity, BASE_NODES).is_some() {
-        MAX_NODES
-    } else {
-        BASE_NODES
+    match identity.map(|id| id.arch_family) {
+        Some(ArchFamily::Ampere | ArchFamily::Ada) => MAX_NODES,
+        _ => BASE_NODES,
     }
 }
 
@@ -132,14 +142,20 @@ mod tests {
             (board(0x177, ArchFamily::Ampere), [0xc7b0, 0xc7b7, 0xc7fa]),
             (board(0x197, ArchFamily::Ada), [0xc9b0, 0xc9b7, 0xc9fa]),
         ] {
-            assert_eq!(node_count(id), 8);
+            assert_eq!(node_count(id), 12);
             let e = [5, 6, 7].map(|n| engine(id, n).unwrap());
             assert_eq!(e.map(|e| e.class), classes);
             assert_eq!(e.map(|e| e.id), [0x13, 0x1b, 0x33]);
             assert_eq!(e.map(|e| e.role), [0x1a, 0x13, 0x21]);
-            assert!(engine(id, 4).is_none() && engine(id, 8).is_none());
+            assert!(engine(id, 4).is_none() && engine(id, cuda::FIRST).is_none());
         }
-        assert_eq!(node_count(board(0x176, ArchFamily::Ampere)), 5);
+        assert_eq!((0..16).filter(|&n| is_graphics(n)).count(), 3 + cuda::COUNT);
+        assert_eq!((0..16).filter(|&n| has_lists(n)).count(), 1 + cuda::COUNT);
+        assert!(!has_lists(3) && !has_lists(4) && !is_graphics(MAX_NODES));
+        // Another GA10x board: no video engine, but the nodes for CUDA.
+        let ga106 = board(0x176, ArchFamily::Ampere);
+        assert_eq!(node_count(ga106), 12);
+        assert!((0..12).all(|n| engine(ga106, n).is_none()));
         assert_eq!(node_count(None), 5);
     }
 

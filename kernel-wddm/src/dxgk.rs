@@ -6,6 +6,8 @@
 
 #[path = "dxgk/allocation.rs"]
 mod allocation;
+#[path = "dxgk/cuda_nodes.rs"]
+mod cuda_nodes;
 #[path = "dxgk/ended.rs"]
 mod ended;
 #[path = "dxgk/gpu_time.rs"]
@@ -493,7 +495,7 @@ pub struct WddmAdapterContext {
     /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
     boosted_us: AtomicU64,
     boosts: AtomicU32,
-    pub last_completed_fence: [AtomicU32; 8],
+    pub last_completed_fence: [AtomicU32; NODES],
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
     pub wddm_state: WddmState,
@@ -3009,7 +3011,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
                     last_fence = raise_watermark(last_fence, sub).unwrap_or(last_fence);
                 }
             }
-            if (node as usize) < 8 {
+            if (node as usize) < NODES {
                 let sub_max = LAST_SUBMITTED_NODE_FENCE[node as usize].load(Ordering::Acquire);
                 if sub_max != 0 {
                     last_fence = raise_watermark(last_fence, sub_max).unwrap_or(last_fence);
@@ -3185,6 +3187,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         private_facts::adapter_number(before, out);
                         unsafe { fill_os_version(out) };
                         private_facts::display_formats(out);
+                        cuda_nodes::name(out);
                         let (base, end) = unsafe { video_segment(ctx) };
                         private_facts::memory_segments(
                             ctx.rm_server.coherent_aperture(),
@@ -3927,7 +3930,7 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
             s.data.payload_tail[3] as u32 as usize
         };
         let fence = s.data.submission_fence_id;
-        if node < 8 {
+        if node < NODES {
             let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
             if prev != 0 && !fence_after(fence, prev) {
                 return 0;
@@ -3945,7 +3948,7 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         // +0x0c node_ordinal        = LastCompletedFenceId
         // +0x10 engine_ordinal      = NodeOrdinal
         let node = s.data.engine_ordinal as usize;
-        if node < 8 {
+        if node < NODES {
             // Only real completions raise this: naming a fence `dxgkrnl` took back at an earlier preemption is
             // BUGCHECK 0x119. The node is idle here (`preemption_done`), so it takes nothing back now.
             s.data.node_ordinal = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
@@ -3961,29 +3964,14 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
     1
 }
 
+/// Entries of the per-node arrays.
+const NODES: usize = nv_win_core::rmapi::video::MAX_NODES as usize;
+
 /// Safely reports `DXGK_INTERRUPT_DMA_COMPLETED` + queues DPC at device DIRQL via
 /// `DxgkCbSynchronizeExecution`. Must NOT hold `ctx.state_lock`.
-static LAST_NOTIFIED_NODE_FENCE: [AtomicU32; 8] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
+static LAST_NOTIFIED_NODE_FENCE: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
 
-static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; 8] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
+static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
 
 /// Completions found inside `DxgkDdiSubmitCommand*` are not reported from there: the submit paths mark the packet done in
 /// the node's packet queue, and `hw_completion_poller` alone reports it, once every older packet of the node is done too.
@@ -3993,7 +3981,7 @@ static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; 8] = [
 /// `VidSchiVerifyDriverReportedFenceId` accepts every fence from the last completed one up to that field. BUGCHECK
 /// 0x119 with Arg1 = 1 names the reported fence (Arg2) and the last completed one (Arg3): the crashes seen live with
 /// 0x2/0x3 and 0x32/0x33 were an older fence after a newer one, not a report that came too early.
-static NODE_FIFO: [NodeFifo; 8] = [const { NodeFifo::new() }; 8];
+static NODE_FIFO: [NodeFifo; NODES] = [const { NodeFifo::new() }; NODES];
 
 /// First step of a submit DDI: the packet joins its node's queue, not on the GPU yet.
 fn track_submission(fence_id: u32, context: u32, node_ordinal: u32, engine_ordinal: u32) {
@@ -4064,7 +4052,7 @@ unsafe fn report_finished_packets(ctx: &WddmAdapterContext) -> bool {
         }
         // `FenHeld` (first 32): node, oldest unfinished fence, younger fence that is already done.
         static HELD_LOGGED: AtomicU32 = AtomicU32::new(0);
-        static HELD_LAST: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+        static HELD_LAST: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
         if HELD_LOGGED.load(Ordering::Relaxed) < 32 {
             if let Some((oldest, done)) = fifo.held_back() {
                 if HELD_LAST[node].swap(done, Ordering::Relaxed) != done {
@@ -4163,9 +4151,9 @@ pub(crate) fn wake_poller() {
 }
 
 /// Preemption requests waiting for the node's in-flight work to finish (0 = none pending).
-static PREEMPT_PENDING_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
-static PREEMPT_PENDING_ENG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
-static PREEMPT_PENDING_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static PREEMPT_PENDING_FENCE: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
+static PREEMPT_PENDING_ENG: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
+static PREEMPT_PENDING_US: [AtomicU64; NODES] = [const { AtomicU64::new(0) }; NODES];
 fn node_has_work_in_flight(node: usize) -> bool {
     submit_fence::work_in_flight(
         LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire),
@@ -4239,7 +4227,7 @@ unsafe fn notify_dma_finished_sync(
     engine_ordinal: u32,
     fault: Option<nv_win_core::gpu::submit_fence::Fault>,
 ) {
-    if (node_ordinal as usize) < 8 {
+    if (node_ordinal as usize) < NODES {
         let prev = LAST_NOTIFIED_NODE_FENCE[node_ordinal as usize].load(Ordering::Acquire);
         if fence_id <= prev && prev.wrapping_sub(fence_id) < 0x8000_0000 {
             return;
@@ -4970,7 +4958,7 @@ unsafe fn open_context(ctx: &mut WddmAdapterContext, root: &opening::Root) -> bo
         let hw = unsafe { &mut *ctx.hw_exec };
         let gsp = unsafe { &mut *ctx.gsp_session };
         // GA10x: the golden GR context comes before the first GR channel; without it no GR channel is built.
-        let gr_node = ctx_h != 0 && (node_ord == 0 || node_ord == 3 || node_ord == 4);
+        let gr_node = ctx_h != 0 && nv_win_core::rmapi::video::is_graphics(node_ord);
         if gr_node && !unsafe { hw.ensure_golden_ctx(gsp, &mut ctx.bar0_map) } {
             klog::record(b"GoldNone", u64::from(ctx_h), u64::from(node_ord), 0, 0);
             return false;
@@ -5296,6 +5284,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             paging_companion_node_id: 0,
         };
     }
+    cuda_nodes::context_made(arg.node_ordinal);
     klog::record(
         b"CreateCtx",
         u64::from(handle),
@@ -5311,6 +5300,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let w = unsafe { &*h_context.cast::<WddmContextWrapper>() };
+    cuda_nodes::context_gone(w.node_ordinal);
     klog::record(
         b"DestrCtx",
         u64::from(w.handle),
@@ -5888,7 +5878,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
-    if (node_ord as usize) < 8 {
+    if (node_ord as usize) < NODES {
         raise_node_watermark(&LAST_SUBMITTED_NODE_FENCE[node_ord as usize], fence_id);
     }
     track_submission(fence_id, 0, node_ord, eng_ord);
@@ -6223,7 +6213,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
-    if (node_ord as usize) < 8 {
+    if (node_ord as usize) < NODES {
         raise_node_watermark(&LAST_SUBMITTED_NODE_FENCE[node_ord as usize], fence_id);
     }
     track_submission(fence_id, ch, node_ord, eng_ord);
@@ -6596,7 +6586,7 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         PREEMPT_PENDING_FENCE[node].store(fence, Ordering::Release);
         klog::record(b"PreDefer", u64::from(fence), u64::from(node_ord), 0, 0);
     } else {
-        let last_done = if node < 8 {
+        let last_done = if node < NODES {
             LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire)
         } else {
             0
