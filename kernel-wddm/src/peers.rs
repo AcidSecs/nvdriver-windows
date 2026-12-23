@@ -192,11 +192,9 @@ unsafe fn all_gpus(ctx: &WddmAdapterContext, list: &mut [(u32, u32); MAX_GPUS]) 
     n
 }
 
-/// The clients and objects of this image, under both locks of the escape path. `process_exit` takes the second one only.
-/// PASSIVE_LEVEL.
+/// The clients and objects of this image, under the lock of the escape path. PASSIVE_LEVEL.
 fn with_server<R>(ctx: &mut WddmAdapterContext, ask: impl FnOnce(&mut RmServer) -> R) -> R {
     let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-    let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     ask(&mut ctx.rm_server)
 }
 

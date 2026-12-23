@@ -12,18 +12,17 @@
 //! Stock keeps clients created through a WDDM process object on that object and frees them with it.
 //! Here both kinds are tagged with the process ID and released at process exit.
 
-use crate::dxgk::WddmAdapterContext;
+use crate::dxgk::{GspLockGuard, WddmAdapterContext};
 use crate::nt::{Handle, PsGetCurrentProcessId, PsSetCreateProcessNotifyRoutineEx, Pvoid};
-use crate::sync::SpinLock;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use nv_win_abi::NtStatus;
 
 /// Adapters beyond this count work as usual, but their clients outlive the process.
 const MAX_ADAPTERS: usize = 32;
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
-/// Held while an adapter from `ADAPTERS` is in use, and taken before its `state_lock`.
-static ADAPTERS_LOCK: SpinLock = SpinLock::uninit();
+/// Held while an adapter from `ADAPTERS` is in use, and taken before its `gsp_lock`.
+static GATE: AtomicU32 = AtomicU32::new(0);
 static ADAPTERS: [AtomicPtr<WddmAdapterContext>; MAX_ADAPTERS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_ADAPTERS];
 
@@ -31,12 +30,6 @@ static ADAPTERS: [AtomicPtr<WddmAdapterContext>; MAX_ADAPTERS] =
 pub fn current_process() -> u64 {
     // SAFETY: no preconditions, callable at any IRQL.
     unsafe { PsGetCurrentProcessId() as usize as u64 }
-}
-
-/// Call once from `DriverEntry`, before any other function of this module.
-pub unsafe fn init() {
-    // SAFETY: nothing else can hold the lock yet.
-    unsafe { ADAPTERS_LOCK.init() };
 }
 
 /// Starts listening for process exits. `PASSIVE_LEVEL`. Does nothing if already registered.
@@ -60,10 +53,9 @@ pub unsafe fn unregister() {
     }
 }
 
-/// Makes a started adapter visible to the callback.
+/// Makes a started adapter visible to the callback. PASSIVE_LEVEL, with none of our locks held.
 pub fn add_adapter(ctx: *mut WddmAdapterContext) {
-    // SAFETY: called at PASSIVE_LEVEL without any other lock.
-    let _guard = unsafe { ADAPTERS_LOCK.lock_raise_to_dpc() };
+    let _gate = GspLockGuard::acquire(&GATE);
     let holds = |p| ADAPTERS.iter().find(|s| s.load(Ordering::Relaxed) == p);
     if holds(ctx).is_none() {
         if let Some(slot) = holds(core::ptr::null_mut()) {
@@ -72,10 +64,9 @@ pub fn add_adapter(ctx: *mut WddmAdapterContext) {
     }
 }
 
-/// Hides an adapter from the callback. On return the callback no longer uses it.
+/// Hides an adapter from the callback. On return the callback no longer uses it. PASSIVE_LEVEL, with none of our locks held.
 pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
-    // SAFETY: called at PASSIVE_LEVEL without any other lock.
-    let _guard = unsafe { ADAPTERS_LOCK.lock_raise_to_dpc() };
+    let _gate = GspLockGuard::acquire(&GATE);
     for slot in &ADAPTERS {
         if slot.load(Ordering::Relaxed) == ctx {
             slot.store(core::ptr::null_mut(), Ordering::Relaxed);
@@ -83,19 +74,17 @@ pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
     }
 }
 
-/// Frees one client of `pid` on the adapter in `slot`. The locks are dropped between clients so
-/// that a process with many of them does not keep the processor at `DISPATCH_LEVEL`.
+/// Frees one client of `pid` on the adapter in `slot`. The locks are dropped between clients, for others wait for them.
 fn release_adapter_client(slot: &AtomicPtr<WddmAdapterContext>, pid: u64) -> bool {
-    // SAFETY: an adapter leaves its slot under ADAPTERS_LOCK before it is stopped or freed, so it
-    // stays valid here. Its state_lock serializes the server with the escape paths.
+    let _gate = GspLockGuard::acquire(&GATE);
+    // SAFETY: an adapter leaves its slot under the gate before it is stopped or freed, so it stays valid here. Its
+    // gsp_lock serializes the server with the escape paths.
     unsafe {
-        let _adapters = ADAPTERS_LOCK.lock_raise_to_dpc();
-        let ctx = slot.load(Ordering::Relaxed);
-        if ctx.is_null() {
+        let Some(ctx) = slot.load(Ordering::Relaxed).as_mut() else {
             return false;
-        }
-        let _state = (*ctx).state_lock.lock_at_dpc();
-        (*ctx).rm_server.release_process_client(pid)
+        };
+        let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
+        ctx.rm_server.release_process_client(pid)
     }
 }
 

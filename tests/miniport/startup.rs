@@ -388,13 +388,13 @@ fn completion_scan_requires_the_same_guard_as_withdrawal() {
         ch.sem_cpu_va
             .store((&raw const value) as u64, Ordering::Release);
         ch.submitted_fence.store(7, Ordering::Release);
-        let guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        let guard = GspLockGuard::acquire(&ctx.exec_lock);
         assert!(!unsafe { scan_channel_fences(ptr) });
         assert_eq!(ch.notified_fence.load(Ordering::Acquire), None);
         drop(guard);
         assert!(unsafe { scan_channel_fences(ptr) });
         assert_eq!(ch.notified_fence.load(Ordering::Acquire), Some(7));
-        let guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        let guard = GspLockGuard::acquire(&ctx.exec_lock);
         ch.sem_cpu_va.store(0, Ordering::Release);
         drop(guard);
         assert!(!unsafe { scan_channel_fences(ptr) });

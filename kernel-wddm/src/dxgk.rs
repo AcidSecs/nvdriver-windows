@@ -32,33 +32,65 @@ pub(crate) mod rm_pool;
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
+/// A lock for work at PASSIVE_LEVEL. Its owner cannot be suspended: a debugger or a crash report that stops a program would
+/// stop the GPU for everybody.
 pub(crate) struct GspLockGuard<'a> {
     lock: &'a AtomicU32,
+    /// Taken below DISPATCH_LEVEL, where threads can be suspended.
+    region: bool,
 }
 impl<'a> GspLockGuard<'a> {
-    fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
-        lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| Self { lock })
+    fn enter() -> bool {
+        let passive = !SpinLock::at_or_above_dpc();
+        if passive {
+            unsafe { crate::nt::KeEnterCriticalRegion() };
+        }
+        passive
     }
 
+    fn leave(region: bool) {
+        if region {
+            unsafe { crate::nt::KeLeaveCriticalRegion() };
+        }
+    }
+
+    fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
+        let region = Self::enter();
+        if lock
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            Self::leave(region);
+            return None;
+        }
+        Some(Self { lock, region })
+    }
+
+    /// Waits on the processor for up to 2 ms, as nearly every call to GSP-RM is shorter than that, and then a clock tick
+    /// at a time.
     #[inline(never)]
     pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
+        let region = Self::enter();
+        let mut stalls = 0;
         while lock
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            // IRQL-safe spin (called at both PASSIVE_LEVEL and DISPATCH_LEVEL):
-            // never call KeDelayExecutionThread while state_lock may be held at DISPATCH_LEVEL.
-            unsafe { crate::nt::KeStallExecutionProcessor(5) };
-            core::hint::spin_loop();
+            if stalls < 400 || SpinLock::at_or_above_dpc() {
+                stalls += 1;
+                unsafe { crate::nt::KeStallExecutionProcessor(5) };
+            } else {
+                let interval = -10_000i64;
+                unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            }
         }
-        Self { lock }
+        Self { lock, region }
     }
 }
 impl Drop for GspLockGuard<'_> {
     fn drop(&mut self) {
         self.lock.store(0, Ordering::Release);
+        Self::leave(self.region);
     }
 }
 use crate::gsp_session::GspRuntimeSession;
@@ -86,7 +118,9 @@ use nv_win_abi::wddm::{
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::channel_errors::Fault;
 use nv_win_core::gpu::chip_arch::ArchFamily;
-use nv_win_core::gpu::cpu_intr::{Notifications, CMD_KERNEL_TABLE, KERNEL_TABLE_SIZE};
+use nv_win_core::gpu::cpu_intr::{
+    Found, Notifications, Silent, CMD_KERNEL_TABLE, KERNEL_TABLE_SIZE,
+};
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
@@ -384,7 +418,13 @@ pub struct WddmAdapterContext {
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
+    /// `gsp_session` with every call to GSP-RM, and `rm_server`. A call takes 0.1 ms and more, so this lock is taken at
+    /// PASSIVE_LEVEL, before `state_lock` and never inside of it.
     pub gsp_lock: AtomicU32,
+    /// The channels of `hw_exec`: their rings, and that they stay. Apart from the threads that make or free channels,
+    /// which own `gsp_lock` too and take it first, nobody keeps it for long. So jobs start and end while another program
+    /// asks GSP-RM something.
+    pub exec_lock: AtomicU32,
     /// The last answer of `clocks_now` and its time. Guarded by `gsp_lock`.
     clocks_khz: Option<[u32; 3]>,
     clocks_us: u64,
@@ -2264,6 +2304,7 @@ unsafe fn admit_start(
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.store(0, Ordering::Release);
+    ctx.exec_lock.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
     Ok(true)
 }
@@ -2835,6 +2876,8 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     if status != 0 {
         return status;
     }
+    // A request of the control device that came before `clear_active_adapter_ctx` ends first.
+    let _owner = GspLockGuard::acquire(unsafe { &(*ctx_ptr).gsp_lock });
     let ctx = unsafe { &mut *ctx_ptr };
     // Preserve the queried progress until StartDevice resets this adapter.
     for records in &mut ctx.tracking {
@@ -3333,7 +3376,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
         return NtStatus::UNSUCCESSFUL.raw();
     };
     // Never wait for a GSP owner while excluding the passive poller.
-    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+    let Some(_owner) = GspLockGuard::try_acquire(&ctx.exec_lock) else {
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let device_busy = pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, Some((node, engine)));
@@ -4660,8 +4703,11 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut last_retire_us: u64 = 0;
     // Since when nothing has come in and nothing has finished, and whether something was on the card then.
     let mut moved_us = crate::nt::qpc_us();
-    let mut was_pending = false;
+    let mut was_pending = 0u64;
     let mut urgent = false;
+    let mut silent = Silent::NONE;
+    let mut interrupts_seen = 0;
+    let mut slept = false;
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -4671,18 +4717,21 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         }
         let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
         let called = unsafe { (*ptr).poller.called() };
-        let (seen_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
-        // While somebody else has the session there is no answer, and the last one still holds.
-        let no_answer = !seen_pending && unsafe { (*ptr).gsp_lock.load(Ordering::Relaxed) } != 0;
-        let fences_pending = seen_pending || (no_answer && was_pending);
-        was_pending = fences_pending;
+        let scan = unsafe { scan_channel_fences_ex(ptr) };
+        let fences_advanced = scan.ended != 0;
+        // While somebody makes or frees a channel there is no answer, and the last one still holds.
+        let no_answer =
+            scan.pending == 0 && unsafe { (*ptr).exec_lock.load(Ordering::Relaxed) } != 0;
+        if !no_answer {
+            was_pending = scan.pending;
+        }
         let periodic_retire = cur_us.saturating_sub(last_retire_us) >= 1_000;
         let run_retire = fences_advanced || periodic_retire;
         if run_retire {
             last_retire_us = cur_us;
         }
         let ctx = unsafe { &mut *ptr };
-        let mut any_pending = fences_pending;
+        let mut any_pending = was_pending != 0;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
         // The poller spins while short jobs come and go, so that a D3D12 frame of many passes never waits for a
         // 15.6 ms clock tick. It rests during a long job, whose end may be seen half a millisecond late, and when
@@ -4699,13 +4748,33 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             urgent = true;
             unsafe { KeSetPriorityThread(PsGetCurrentThread(), 24) };
         }
-        let (long_us, burst_us) = if interrupts {
-            (INTERRUPT_SPIN_US, INTERRUPT_SPIN_US)
-        } else {
+        let count = ctx.interrupts.count();
+        if interrupts && fences_advanced {
+            let found = if count != interrupts_seen {
+                Found::Interrupt
+            } else if slept && !called {
+                Found::Clock
+            } else {
+                Found::Awake
+            };
+            if silent.note(scan.ended, found) {
+                // `IntrLate`: nodes whose jobs end without an interrupt; those that just did; interrupts so far.
+                klog::record(b"IntrLate", silent.nodes(), scan.ended, u64::from(count), 0);
+            }
+        }
+        interrupts_seen = count;
+        slept = false;
+        let (long_us, burst_us) = if !interrupts {
             (LONG_JOB_US, BURST_US)
+        } else if was_pending & silent.nodes() != 0 {
+            (LONG_JOB_US, INTERRUPT_SPIN_US)
+        } else {
+            (INTERRUPT_SPIN_US, INTERRUPT_SPIN_US)
         };
         if any_pending {
-            if quiet_us < long_us || !unsafe { ctx.poller.rest_for(LONG_JOB_REST_US) } {
+            if quiet_us >= long_us && unsafe { ctx.poller.rest_for(LONG_JOB_REST_US) } {
+                slept = true;
+            } else {
                 core::hint::spin_loop();
             }
         } else if quiet_us < burst_us {
@@ -4724,7 +4793,16 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
 /// address. Never wait for the dispatcher or notify Windows under it.
 #[cfg(test)]
 unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
-    unsafe { scan_channel_fences_ex(ptr).0 }
+    unsafe { scan_channel_fences_ex(ptr).pending != 0 }
+}
+
+/// What a look at the channels has shown, as a bit for each node.
+#[derive(Clone, Copy, Default)]
+struct Scan {
+    /// There are jobs on it.
+    pending: u64,
+    /// Jobs have ended on it since the last look.
+    ended: u64,
 }
 
 /// While a channel stands still, the messages of GSP-RM are read this often: nothing interrupts the driver for them.
@@ -4734,18 +4812,22 @@ const READ_ERRORS_US: u64 = 20_000;
 /// freeze the desktop.
 const GIVE_UP_US: u64 = 60_000_000;
 
-/// The error that ended `ch`, on which nothing has finished for `still_us`. The caller owns the GSP session.
+/// The error that ended `ch`, on which nothing has finished for `still_us`. While somebody else has the GSP session there
+/// is no answer yet.
 unsafe fn channel_failure(
     ch: &HwChannel,
     still_us: u64,
-    session: *mut GspRuntimeSession,
+    ptr: *mut WddmAdapterContext,
     bar: &mut MappedBar0,
     now_us: u64,
 ) -> Option<Fault> {
     if still_us < READ_ERRORS_US {
         return None;
     }
-    if let Some(session) = unsafe { session.as_mut() } {
+    let owner = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock });
+    if owner.is_some()
+        && let Some(session) = unsafe { (*ptr).gsp_session.as_mut() }
+    {
         if now_us.saturating_sub(session.errors_read_us) >= READ_ERRORS_US {
             session.errors_read_us = now_us;
             session.drain_events_to_klog(bar);
@@ -4759,7 +4841,7 @@ unsafe fn channel_failure(
 }
 
 /// `ch` is dead. Its job is reported as failed, and nobody waits for the ones behind it, up to `sub`: they never run.
-/// The caller owns the GSP session, which keeps the channel in place.
+/// The caller owns `exec_lock`, which keeps the channel in place.
 unsafe fn fail_channel(ptr: *mut WddmAdapterContext, ch: &HwChannel, sub: u32, fault: Fault) {
     let lane = gp_lane(ch.node_ordinal, ch.engine_ordinal.load(Ordering::Acquire));
     let failed = lane.and_then(|lane| {
@@ -4786,15 +4868,13 @@ unsafe fn fail_channel(ptr: *mut WddmAdapterContext, ch: &HwChannel, sub: u32, f
 }
 
 #[inline(never)]
-unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
-    let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) else {
-        return (false, false);
+unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> Scan {
+    let mut scan = Scan::default();
+    let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).exec_lock }) else {
+        return scan;
     };
     let manager = unsafe { (*ptr).hw_exec };
-    let session = unsafe { (*ptr).gsp_session };
     let bar = unsafe { &mut (*ptr).bar0_map };
-    let mut any_pending = false;
-    let mut any_advanced = false;
     if !manager.is_null() {
         let hw = unsafe { &*manager };
         let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
@@ -4827,7 +4907,8 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
             let not_raw = ch.notified_fence.load_raw(Ordering::Acquire);
             let not = not_raw as u32;
             if sub != not && sub.wrapping_sub(not) < 0x8000_0000 {
-                any_pending = true;
+                let node = 1u64 << (ch.node_ordinal & 63);
+                scan.pending |= node;
                 let cur = unsafe { core::ptr::read_volatile(sem_va as *const u64) } as u32;
                 let mut done = if cur.wrapping_sub(sub) < 0x8000_0000 {
                     sub
@@ -4872,7 +4953,7 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                         )
                         .is_ok()
                     {
-                        any_advanced = true;
+                        scan.ended |= node;
                         ch.pending_since_us.store(now_us, Ordering::Release);
                         ch.hung_logged.store(0, Ordering::Release);
                         if done == sub {
@@ -4882,11 +4963,10 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                 } else {
                     let since = ch.pending_since_us.load(Ordering::Acquire);
                     let still_us = now_us.saturating_sub(since);
-                    if let Some(fault) =
-                        unsafe { channel_failure(ch, still_us, session, bar, now_us) }
+                    if let Some(fault) = unsafe { channel_failure(ch, still_us, ptr, bar, now_us) }
                     {
                         unsafe { fail_channel(ptr, ch, sub, fault) };
-                        any_advanced = true;
+                        scan.ended |= node;
                     } else if still_us > 500_000
                         && ch
                             .hung_logged
@@ -5003,8 +5083,10 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                             }
                             dsi += 1;
                         }
-                        if !session.is_null() {
-                            unsafe { (*session).drain_events_to_klog(bar) };
+                        if let Some(_gsp) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock })
+                            && let Some(session) = unsafe { (*ptr).gsp_session.as_mut() }
+                        {
+                            session.drain_events_to_klog(bar);
                         }
                     }
                 }
@@ -5012,7 +5094,7 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
         }
     }
 
-    (any_pending, any_advanced)
+    scan
 }
 
 /// DISPATCH_LEVEL, after the interrupt of a finished job.
@@ -5104,6 +5186,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         return;
     }
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let _exec_guard = GspLockGuard::acquire(&ctx.exec_lock);
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
     // PageTableSegmentId is zero at all four levels on this adapter.
@@ -5763,6 +5846,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         }
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+            let _exec_guard = GspLockGuard::acquire(&ctx.exec_lock);
             let gsp_opt = if ctx.gsp_session.is_null() {
                 None
             } else {
@@ -5796,6 +5880,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 (*ctx.hw_exec).destroy_channel(gsp_opt, &mut ctx.bar0_map, retained, w.handle)
             };
             let retired = unsafe { (*ctx.hw_exec).take_retired_queue() };
+            drop(_exec_guard);
             drop(_gsp_guard);
             drop(retired);
         }
@@ -6252,7 +6337,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         present: !arg.dma_buffer_private_data.is_null(),
         contextless: arg.flags & 0x40 != 0,
     };
-    let owner = GspLockGuard::try_acquire(&ctx.gsp_lock);
+    let owner = GspLockGuard::try_acquire(&ctx.exec_lock);
     let hw = ctx.hw_exec;
     // Under the lifetime guard, distinguish an absent channel from
     // one still waiting for descriptor and completion ring space.
@@ -7201,8 +7286,8 @@ unsafe fn service_deferred_submissions_ex(
                 scheduler::Dispatch::Skip => {}
                 scheduler::Dispatch::Submit => {
                     // Teardown waits for the poller epoch. Never wait on its
-                    // GSP guard here, and pin the channel through publication.
-                    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+                    // guard here, and pin the channel through publication.
+                    let Some(_owner) = GspLockGuard::try_acquire(&ctx.exec_lock) else {
                         break;
                     };
                     let hw = unsafe { &mut *ctx.hw_exec };
@@ -7473,7 +7558,7 @@ unsafe fn service_deferred_submissions_ex(
                 let is_paging_primary =
                     index == (nv_win_core::wddm_state::PAGING_NODE as usize) * 8;
                 if should_retire || is_paging_primary {
-                    if let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
+                    if let Some(_owner) = GspLockGuard::try_acquire(&ctx.exec_lock) {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let hw = unsafe { ctx.hw_exec.as_ref() };
                         let records = &mut ctx.tracking[index];
@@ -7944,7 +8029,6 @@ pub(crate) unsafe fn run_escape(
                         );
                     }
                     let rm_st = {
-                        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
                         if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
@@ -8065,10 +8149,7 @@ pub(crate) unsafe fn run_escape(
                         }
                     }
                     let res = {
-                        // Strict lock order: gsp_lock (PASSIVE) -> state_lock (DISPATCH) to prevent
-                        // AB-BA deadlock with dxgk_ddi_dpc_routine (which acquires state_lock at DPC).
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
                             unsafe {
@@ -8114,8 +8195,9 @@ pub(crate) unsafe fn run_escape(
             }
         }
     }
+    // Without `state_lock`: at DISPATCH_LEVEL a call to GSP-RM keeps the processor from everything else, audio and
+    // network included, and one that takes long ends in a bug check 0x133 (`clinfo` did that on an RTX 5090).
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let (esc_id, esc_sub) = if buf.len() >= 0x30 {
         // NvlEscapeHeader: +0x00 sig, +0x04 ver, +0x08 size, +0x0c client_sig, +0x10 escape_id
         let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
@@ -8321,9 +8403,9 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
         return NtStatus::UNSUCCESSFUL.raw();
     };
-    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
-        return NtStatus::UNSUCCESSFUL.raw();
-    };
+    // A program may be asking GSP-RM something just now. Giving up here ends in bug check 0x116.
+    let _owner = GspLockGuard::acquire(&ctx.gsp_lock);
+    let _exec = GspLockGuard::acquire(&ctx.exec_lock);
     // 140e41a30 intervenes before software retirement. A device that
     // still owns any work requires physical recovery. Without it every
     // hung client channel ends in bugcheck 0x116. Recover by tearing the

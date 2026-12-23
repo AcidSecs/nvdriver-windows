@@ -82,6 +82,61 @@ impl Notifications {
     }
 }
 
+/// How the driver learned that a job has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// An interrupt came.
+    Interrupt,
+    /// It slept, and no interrupt came until it looked by the clock.
+    Clock,
+    /// It was awake anyway.
+    Awake,
+}
+
+/// The nodes whose jobs end without an interrupt, learned from the jobs themselves. For them the thread that looks for
+/// finished jobs stays awake longer: asleep, it would see each end half a millisecond late.
+pub struct Silent {
+    /// How often an end came by the clock, less the ends that came with an interrupt.
+    score: [u8; 64],
+    nodes: u64,
+}
+
+impl Silent {
+    pub const NONE: Self = Self {
+        score: [0; 64],
+        nodes: 0,
+    };
+
+    /// A bit for each such node.
+    pub fn nodes(&self) -> u64 {
+        self.nodes
+    }
+
+    /// Jobs have ended on the nodes with a bit in `ended`. True when a node is new in the list.
+    pub fn note(&mut self, ended: u64, found: Found) -> bool {
+        let before = self.nodes;
+        let mut rest = ended;
+        while rest != 0 {
+            let node = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let score = &mut self.score[node];
+            // One end by the clock outweighs a few interrupts, which may have been those of other nodes.
+            *score = match found {
+                Found::Clock => (*score + 8).min(64),
+                Found::Interrupt => score.saturating_sub(1),
+                Found::Awake => *score,
+            };
+            let bit = 1u64 << node;
+            self.nodes = if *score != 0 {
+                self.nodes | bit
+            } else {
+                self.nodes & !bit
+            };
+        }
+        self.nodes & !before != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -121,6 +176,28 @@ mod tests {
         assert_eq!(of(1), [(0, 0x21), (1, 2)]);
         assert_eq!(of(1 << 2), [(4, 4)]);
         assert_eq!(of(1 << 1), []);
+    }
+
+    #[test]
+    fn a_node_without_interrupts_is_found_out_and_forgiven() {
+        let mut s = Silent::NONE;
+        assert!(!s.note(0b101, Found::Interrupt));
+        assert!(!s.note(0b101, Found::Awake));
+        assert_eq!(s.nodes(), 0);
+        assert!(s.note(0b100, Found::Clock));
+        assert!(!s.note(0b100, Found::Clock));
+        assert_eq!(s.nodes(), 0b100);
+        // Interrupts of node 0 come at the same time now and then.
+        for _ in 0..15 {
+            assert!(!s.note(0b101, Found::Interrupt));
+        }
+        assert_eq!(s.nodes(), 0b100);
+        s.note(0b100, Found::Interrupt);
+        assert_eq!(s.nodes(), 0);
+        for _ in 0..100 {
+            s.note(1 << 63, Found::Clock);
+        }
+        assert_eq!(s.nodes(), 1 << 63);
     }
 
     #[test]

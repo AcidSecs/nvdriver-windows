@@ -30,6 +30,7 @@ EXPORTS
     KeBugCheckEx
     KeClearEvent
     KeDelayExecutionThread
+    KeEnterCriticalRegion
     KeFlushQueuedDpcs
     KeGetCurrentIrql
     KeInitializeDpc
@@ -37,6 +38,7 @@ EXPORTS
     KeInitializeMutex
     KeInitializeSpinLock
     KeInsertQueueDpc
+    KeLeaveCriticalRegion
     KeLowerIrql
     KeQueryActiveProcessorCountEx
     KeQueryUnbiasedInterruptTime

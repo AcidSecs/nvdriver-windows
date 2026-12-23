@@ -303,7 +303,6 @@ unsafe fn handle_admin_rm_control_nvos54(
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
         let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
-        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         if !bus_v2_raw.is_null() && !ctx.gsp_session.is_null() {
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
@@ -568,7 +567,6 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
         let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
-        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
         } else {
@@ -679,7 +677,6 @@ pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus
         return NtStatus::INVALID_PARAMETER;
     }
     unsafe { ADMIN_LOCK.init() };
-    unsafe { process_exit::init() };
     ADMIN_DRIVER_OBJ.store(driver_object, Ordering::Release);
 
     // Save dxgkrnl's MajorFunction pointers and install our DeviceType multiplexer.

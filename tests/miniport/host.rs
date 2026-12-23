@@ -226,6 +226,10 @@ extern "system" fn KeGetCurrentIrql() -> Kirql {
 
 #[unsafe(no_mangle)]
 extern "system" fn KeStallExecutionProcessor(_: u32) {}
+#[unsafe(no_mangle)]
+extern "system" fn KeEnterCriticalRegion() {}
+#[unsafe(no_mangle)]
+extern "system" fn KeLeaveCriticalRegion() {}
 
 #[unsafe(no_mangle)]
 extern "system" fn KeDelayExecutionThread(_: i8, _: u8, _: *const i64) -> crate::nt::NtStatusRaw {

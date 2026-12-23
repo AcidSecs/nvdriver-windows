@@ -148,6 +148,11 @@ impl Interrupts {
         }
     }
 
+    /// How many interrupts have come so far.
+    pub fn count(&self) -> u32 {
+        self.seen.load(Ordering::Relaxed)
+    }
+
     /// Interrupts have come: the poller may rely on them.
     pub fn working(&self) -> bool {
         self.on.load(Ordering::Relaxed) && self.seen.load(Ordering::Relaxed) != 0

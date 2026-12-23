@@ -1971,12 +1971,12 @@ fn rejected_channel_releases_head_without_advancing_reported_fences() {
         );
         assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
         assert_eq!(ctx.d3d_q[1].pre_gp[0], 0x400000 | (21u64 << 42));
-        ctx.gsp_lock.store(1, Ordering::Release);
+        ctx.exec_lock.store(1, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
-        ctx.gsp_lock.store(0, Ordering::Release);
+        ctx.exec_lock.store(0, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
@@ -2031,12 +2031,12 @@ fn rejection_preempt_respects_adapter_fifo_across_nodes() {
         let mut private = [0u8; paging::PRIVATE_SIZE];
         assert_eq!(enqueue_paging_fill(ctx, &mut first, &mut private, 1), 0);
         submit_preempt(ctx, 2, 7);
-        ctx.gsp_lock.store(1, Ordering::Release);
+        ctx.exec_lock.store(1, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
         let premature = trace.packets.clone();
-        ctx.gsp_lock.store(0, Ordering::Release);
+        ctx.exec_lock.store(0, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
@@ -6445,6 +6445,12 @@ fn fresh_channel_first_fence_zero_and_sibling_arm_seed_baseline() {
     });
 }
 
+/// Whether the look at the channels saw a job, and the end of one.
+fn scan_nodes(ctx: &mut WddmAdapterContext) -> (bool, bool) {
+    let scan = unsafe { scan_channel_fences_ex(from_mut(ctx)) };
+    (scan.pending != 0, scan.ended != 0)
+}
+
 /// GSP-RM shut the channel of a context down. The job it stopped at is reported as a page fault and the ones behind it as
 /// done, in order with the jobs of other contexts: nobody waits for work that never runs.
 #[test]
@@ -6487,17 +6493,11 @@ fn a_dead_channel_is_an_error_for_the_job_it_stopped_at() {
         let errors = unsafe { &(*ctx.gsp_session).channel_errors };
         errors.report(1, 1, 31, 0x7_0000_0000);
         // Work that has only just been handed over is not looked at.
-        assert_eq!(
-            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
-            (true, false)
-        );
+        assert_eq!(scan_nodes(ctx), (true, false));
         for _ in 0..READ_ERRORS_US {
             unsafe { KeQueryUnbiasedInterruptTime() };
         }
-        assert_eq!(
-            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
-            (true, true)
-        );
+        assert_eq!(scan_nodes(ctx), (true, true));
         run_completion(ctx, 0);
         // The fence id of a fault stands where that of a completion does, its node does not.
         assert_eq!(trace.packets, [[9, 2, 0, 0, 0, 0], [1, 3, 0, 0, 0, 0]]);
@@ -6505,17 +6505,11 @@ fn a_dead_channel_is_an_error_for_the_job_it_stopped_at() {
         assert_eq!(ctx.tracking[0].outstanding(), 2);
         assert_eq!(sems, [5, 3]);
         unsafe { core::ptr::write_volatile(&mut sems[1], 4) };
-        assert_eq!(
-            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
-            (true, true)
-        );
+        assert_eq!(scan_nodes(ctx), (true, true));
         run_completion(ctx, 0);
         assert_eq!(trace.packets[2..], [[1, 4, 0, 0, 0, 0], [1, 5, 0, 0, 0, 0]]);
         assert_eq!(ctx.tracking[0].outstanding(), 0);
-        assert_eq!(
-            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
-            (false, false)
-        );
+        assert_eq!(scan_nodes(ctx), (false, false));
         unsafe { ExFreePoolWithTag(ctx.gsp_session.cast(), NVWIN_POOL_TAG) };
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.gsp_session = null_mut();
@@ -6620,10 +6614,7 @@ fn poller_retire_gate_skips_non_paging_lanes_until_fence_advances() {
         assert!(ctx.tracking[0].end_issue(ticket, false));
 
         // Before GPU writes fence 1: pending=true, advanced=false.
-        assert_eq!(
-            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
-            (true, false)
-        );
+        assert_eq!(scan_nodes(ctx), (true, false));
         // Even if notified_fence is already populated, fences_advanced=false with empty d3d_q
         // skips retiring non-paging lane 0 while keeping any_pending=true.
         ch.notified_fence.store(1, Ordering::Release);
@@ -6635,10 +6626,7 @@ fn poller_retire_gate_skips_non_paging_lanes_until_fence_advances() {
         // advanced=true and service_deferred_submissions_ex(ctx, true) retires lane 0.
         ch.notified_fence.clear();
         unsafe { core::ptr::write_volatile(&mut sem, 1) };
-        assert_eq!(
-            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
-            (true, true)
-        );
+        assert_eq!(scan_nodes(ctx), (true, true));
         assert!(!unsafe { service_deferred_submissions_ex(ctx, true) });
         assert_eq!(ctx.tracking[0].outstanding(), 0);
         assert_eq!(trace.packets, [[1, 1, 0, 0, 0, 0]]);

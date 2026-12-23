@@ -632,6 +632,9 @@ unsafe extern "system" {
     /// Returns when every DPC that is queued now has run. PASSIVE_LEVEL.
     pub fn KeFlushQueuedDpcs();
     pub fn KeSetPriorityThread(thread: Pvoid, priority: i32) -> i32;
+    /// Until `KeLeaveCriticalRegion` nobody can suspend the calling thread. IRQL <= APC_LEVEL.
+    pub fn KeEnterCriticalRegion();
+    pub fn KeLeaveCriticalRegion();
     pub fn PsGetCurrentThread() -> Pvoid;
     pub fn KeReadStateEvent(event: *mut KEvent) -> i32;
     pub fn KeWaitForMultipleObjects(
