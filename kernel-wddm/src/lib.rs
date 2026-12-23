@@ -13,6 +13,7 @@ mod interrupts;
 #[cfg(not(test))]
 mod intrinsics;
 pub mod klog;
+mod neighbour;
 pub mod nt;
 pub mod pci;
 pub mod peers;

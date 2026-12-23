@@ -65,7 +65,7 @@ pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
 }
 
 /// `text` as a UTF-16 string that ends with a NUL.
-const fn utf16z<const N: usize>(text: &[u8]) -> [u16; N] {
+pub(crate) const fn utf16z<const N: usize>(text: &[u8]) -> [u16; N] {
     let mut out = [0u16; N];
     let mut i = 0;
     while i < text.len() {
@@ -76,23 +76,23 @@ const fn utf16z<const N: usize>(text: &[u8]) -> [u16; N] {
     out
 }
 
-/// Names of the control device and its link, in the order they are tried: another driver may hold the first ones, NVIDIA's
-/// own or a second image of this one.
+/// Names of the control device and its link, in the order they are tried: another image of this driver may hold the first ones.
+/// The device never has NVIDIA's name, see `neighbour.rs`.
 pub(crate) static NAMES: [([u16; 28], [u16; 32]); 4] = [
     (
-        utf16z(br"\Device\NvAdminDevice"),
-        utf16z(br"\DosDevices\NvAdminDevice"),
+        utf16z(br"\Device\NvDriverAdmin0"),
+        utf16z(br"\DosDevices\NvAdminDeviceDiag0"),
     ),
     (
-        utf16z(br"\Device\NvAdminDeviceDiag"),
+        utf16z(br"\Device\NvDriverAdmin1"),
         utf16z(br"\DosDevices\NvAdminDeviceDiag"),
     ),
     (
-        utf16z(br"\Device\NvAdminDeviceDiag2"),
+        utf16z(br"\Device\NvDriverAdmin2"),
         utf16z(br"\DosDevices\NvAdminDeviceDiag2"),
     ),
     (
-        utf16z(br"\Device\NvAdminDeviceDiag3"),
+        utf16z(br"\Device\NvDriverAdmin3"),
         utf16z(br"\DosDevices\NvAdminDeviceDiag3"),
     ),
 ];
@@ -800,6 +800,7 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
         }
         return NtStatus(link_st);
     }
+    unsafe { crate::neighbour::enter(&dev_name) };
 
     ADMIN_NAME.store(name, Ordering::Release);
     ADMIN_RM_SERVER.store(srv_ptr, Ordering::Release);
@@ -829,6 +830,7 @@ pub(crate) fn release_process_client(pid: u64) -> bool {
 pub unsafe fn destroy_admin_device() {
     // Waits for a running callback, which may be using the server freed below.
     unsafe { process_exit::unregister() };
+    unsafe { crate::neighbour::leave() };
     let dev_obj = ADMIN_DEVICE_OBJ.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !dev_obj.is_null() {
         let mut link_name = UnicodeString::empty();
