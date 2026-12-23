@@ -217,8 +217,8 @@ pub mod esc_id {
     pub const KMD_D3D_QUERY_152: u32 = 0x0100_0152;
     /// KMD D3D12 process feature query escape (0x268 bytes, nvwgf2umx+0x271180).
     pub const KMD_D3D_QUERY_06B: u32 = 0x0100_006b;
-    /// KMD NVENC session caps (`0x34` bytes, `nvapi64_impl.dll` `0x18004c217`).
-    pub const KMD_QUERY_NVENC_CAPS: u32 = 0x0100_010e;
+    /// RM id of the GPU (`0x34` bytes, answers of 621.47: 0x100, 0x200 and 0xb00 for the buses 1, 2 and 11).
+    pub const KMD_GET_GPU_ID: u32 = 0x0100_010e;
     /// CUDA KMD unified virtual address (UVA) range query (`0x45` bytes, `nvcuda64.dll` `0x1804c5b75`).
     pub const KMD_CUDA_QUERY_UVA_RANGE: u32 = 0x0100_0113;
     /// KMD WDDM caps query (`0x34` bytes, `nvcuda64.dll` `0x1804c74bf`).

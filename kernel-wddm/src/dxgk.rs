@@ -200,7 +200,7 @@ use nv_win_core::mmu::{wddm_leaf_entries, Aperture, Protection, Pte, Reservation
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4_at,
-    fill_umdriver_private_with_vram, RmServer,
+    fill_umdriver_private_with_vram, stock_answers, RmServer,
 };
 use nv_win_core::wddm_state::{publish_cuda_allocation, WddmState};
 
@@ -6573,7 +6573,9 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 }
             }
         }
-        let fail = st != NtStatus::SUCCESS.raw() || (n >= 0x30 && w[1] != 1); // +0x2c = 1: NVL_ESC_STATUS_SUCCESS
+        let failed = st != NtStatus::SUCCESS.raw();
+        // +0x2c = 1: NVL_ESC_STATUS_SUCCESS
+        let fail = (failed || (n >= 0x30 && w[1] != 1)) && !stock_answers::is_usual(w[0], failed);
         if ESC_LOGGED.fetch_add(1, Ordering::Relaxed) < 512 || fail {
             klog::record(
                 if fail { b"EscF" } else { b"Esc" },
@@ -6630,16 +6632,17 @@ unsafe fn escape_with_peers(
         packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         return NtStatus::SUCCESS.raw();
     }
-    if let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
-        && let Some(status) = unsafe { crate::peers::before(ctx, packet) }
-    {
-        return status;
-    }
-    let status = unsafe { run_escape(miniport_device_context, escape) };
+    let theirs = unsafe { escape_packet(miniport_device_context, escape) }
+        .and_then(|(ctx, packet)| unsafe { crate::peers::before(ctx, packet) });
+    let status =
+        theirs.unwrap_or_else(|| unsafe { run_escape(miniport_device_context, escape) });
     if status == NtStatus::SUCCESS.raw()
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
     {
-        unsafe { crate::peers::after(ctx, packet) };
+        if theirs.is_none() {
+            unsafe { crate::peers::after(ctx, packet) };
+        }
+        stock_answers::finish(packet);
     }
     status
 }

@@ -1,0 +1,213 @@
+//! Private questions of NVIDIA's libraries to the driver, with the answers of 621.47, as recorded with an RTX 4060, an RTX 3050 and
+//! an RTX PRO 4000 Blackwell in one PC. The libraries go by them. With other answers nvoglv64.dll presented the pictures of a
+//! Vulkan window in a way of its own, which Windows refused, and not through a DXGI swap chain.
+//!
+//! An answer is a number in the packet header, not an NV_STATUS: 1 is success, a negative one says why there is no answer.
+
+use super::gpu_list;
+use nv_win_abi::wddm::{esc_id, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE};
+use nv_win_abi::NvStatus;
+
+fn word(p: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([p[4 * i], p[4 * i + 1], p[4 * i + 2], p[4 * i + 3]])
+}
+
+fn put(p: &mut [u8], i: usize, v: u32) {
+    p[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// The number in the header when the RM refused a control.
+const RM_REFUSED: i32 = -19;
+
+const REFUSED: u32 = 0x0100_00a7;
+
+/// Whether 621.47 as well fails this escape (`failed`) or answers the question with another number than success: nothing is
+/// wrong then.
+pub fn is_usual(id: u32, failed: bool) -> bool {
+    if failed {
+        return id == REFUSED;
+    }
+    matches!(
+        id,
+        0x0100_00a4
+            | 0x0100_00fb
+            | esc_id::KMD_CUDA_QUERY_UVA_RANGE
+            | 0x0100_0116
+            | 0x0100_0152
+            | 0x0200_000c
+            | esc_id::RM_CONTROL_INLINE
+    )
+}
+
+/// The header of an answered packet: 1 at +14h, and without success the size of the header alone.
+pub fn finish(packet: &mut [u8]) {
+    if packet.len() < NVL_ESC_HEADER_BYTES || word(packet, 0) != NVL_ESC_SIGNATURE {
+        return;
+    }
+    put(packet, 5, 1);
+    if word(packet, 4) == esc_id::RM_CONTROL_INLINE && packet.len() >= 0x44 && word(packet, 16) != 0
+    {
+        put(packet, 11, RM_REFUSED as u32);
+    }
+    if word(packet, 11) as i32 <= 0 {
+        put(packet, 2, NVL_ESC_HEADER_BYTES as u32);
+    }
+}
+
+/// Answers the packet with this id, whose parameters are `p`. `None`: it is none of those here. An error fails the whole
+/// escape.
+pub fn answer(id: u32, gpu_id: u32, p: &mut [u8]) -> Option<Result<i32, NvStatus>> {
+    let code = match (id, p.len()) {
+        (0x0100_0083, 0xf0) if word(p, 0) == 4 && word(p, 3) == 0x12 => {
+            for (i, v) in [(4, 8), (6, 1), (8, 0x0101_0101), (9, 1)] {
+                put(p, i, v);
+            }
+            1
+        }
+        (0x0100_00a4, 0x36) if word(p, 2) == 0x1_0000 => -1,
+        (REFUSED, 0x990) => return Some(Err(NvStatus::INVALID_ARGUMENT)),
+        (0x0100_00fb, 4) => 0,
+        (esc_id::KMD_GET_GPU_ID, 4) => {
+            put(p, 0, gpu_id);
+            1
+        }
+        // Where CUDA may put addresses of 32 bits: valid (a byte), alignment, first and last address.
+        (esc_id::KMD_CUDA_QUERY_UVA_RANGE, 0x15) => {
+            p[0] = 1;
+            p[1..5].copy_from_slice(&0x20_0000u32.to_le_bytes());
+            p[5..13].copy_from_slice(&0x2000_0000u64.to_le_bytes());
+            p[13..].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
+            0
+        }
+        (0x0100_0116, 9) => {
+            put(p, 1, 1);
+            -14
+        }
+        (0x0100_0124, 0x18) => {
+            p.fill(0);
+            1
+        }
+        (0x0100_0152, 0xe) => -23,
+        (0x0200_000c, 0x7c) if word(p, 2) == 1 => -14,
+        (0x0200_001d, 4) => {
+            put(p, 0, 1);
+            1
+        }
+        (0x0200_001e, 8) => 1,
+        (0x0200_003f, 5) => {
+            p.fill(0);
+            1
+        }
+        (gpu_list::ID, gpu_list::BYTES) => {
+            gpu_list::write(p, [gpu_id].into_iter());
+            1
+        }
+        (0x0700_0016, 8) => {
+            put(p, 1, word(p, 0));
+            1
+        }
+        _ => return None,
+    };
+    Some(Ok(code))
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::{vec, vec::Vec};
+
+    fn asked(id: u32, size: usize, words: &[u32]) -> (Option<Result<i32, NvStatus>>, Vec<u32>) {
+        let mut p = vec![0u8; size.next_multiple_of(4)];
+        for (i, w) in words.iter().enumerate() {
+            put(&mut p, i, *w);
+        }
+        let answer = answer(id, 0xb00, &mut p[..size]);
+        (answer, (0..p.len() / 4).map(|i| word(&p, i)).collect())
+    }
+
+    #[test]
+    fn the_ids_of_the_gpus() {
+        assert_eq!(asked(0x0100_010e, 4, &[]), (Some(Ok(1)), vec![0xb00]));
+        assert_eq!(
+            asked(0x0700_0016, 8, &[0x200]),
+            (Some(Ok(1)), vec![0x200; 2])
+        );
+        let (code, list) = asked(gpu_list::ID, 0x208, &[1]);
+        assert_eq!((code, &list[..4]), (Some(Ok(1)), &[1, 1, 0xb00, 0][..]));
+        assert_eq!((list.len(), &list[66..68]), (130, &[1, 0][..]));
+        let mut p = vec![7u8; 0x208];
+        gpu_list::write(&mut p, [0x100, 0x200, 0xb00].into_iter());
+        let words: Vec<u32> = (1..7).map(|i| word(&p, i)).collect();
+        assert_eq!(words, [3, 0x100, 0x200, 0xb00, 0, 0]);
+        assert_eq!([word(&p, 66), word(&p, 68), word(&p, 69)], [1, 1, 0]);
+    }
+
+    #[test]
+    fn answers_as_recorded() {
+        // The words of the packets as they stand in the recording, the last one cut at the end of the packet.
+        let uva = [0x2000_0001, 0, 0x20, 0xffff_ff00, 0xff, 0];
+        assert_eq!(asked(0x0100_0113, 0x15, &[]), (Some(Ok(0)), uva.to_vec()));
+        assert_eq!(asked(0x0100_0116, 9, &[]), (Some(Ok(-14)), vec![0, 1, 0]));
+        assert_eq!(
+            asked(0x0100_0124, 0x18, &[1, 0, 0x470, 0, 0x46c]),
+            (Some(Ok(1)), vec![0; 6])
+        );
+        assert_eq!(
+            asked(0x0200_003f, 5, &[0x147800]),
+            (Some(Ok(1)), vec![0; 2])
+        );
+        assert_eq!(
+            asked(0x0200_001e, 8, &[0x32, 5]),
+            (Some(Ok(1)), vec![0x32, 5])
+        );
+        let (code, words) = asked(0x0100_0083, 0xf0, &[4, 0, 0, 0x12]);
+        assert_eq!(code, Some(Ok(1)));
+        assert_eq!(words[..11], [4, 0, 0, 0x12, 8, 0, 1, 0, 0x0101_0101, 1, 0]);
+        let refused = Some(Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(asked(REFUSED, 0x990, &[]).0, refused);
+        assert!(is_usual(REFUSED, true) && !is_usual(REFUSED, false));
+        for (id, size, words, code) in [
+            (0x0100_00a4, 0x36, &[0, 0, 0x1_0000][..], -1),
+            (0x0100_00fb, 4, &[], 0),
+            (0x0100_0152, 0xe, &[], -23),
+            (0x0200_000c, 0x7c, &[0, 3, 1], -14),
+        ] {
+            let (answer, after) = asked(id, size, words);
+            assert_eq!(answer, Some(Ok(code)), "{id:x}");
+            assert_eq!(after[..words.len()], *words);
+        }
+    }
+
+    #[test]
+    fn the_header_of_an_answer() {
+        // From a recording: the RTX 4060 does not know NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS.
+        let packet = |status: u32, code: u32| {
+            let mut p = vec![0u8; 0x764];
+            for (i, w) in [
+                (0, NVL_ESC_SIGNATURE),
+                (2, 0x764),
+                (4, esc_id::RM_CONTROL_INLINE),
+            ] {
+                put(&mut p, i, w);
+            }
+            put(&mut p, 11, code);
+            put(&mut p, 16, status);
+            finish(&mut p);
+            [2, 5, 11, 16].map(|i| word(&p, i))
+        };
+        assert_eq!(packet(0x56, 1), [0x30, 1, 0xffff_ffed, 0x56]);
+        assert_eq!(packet(0, 1), [0x764, 1, 1, 0]);
+        let mut other = vec![0u8; 0x764];
+        finish(&mut other);
+        assert!(other.iter().all(|b| *b == 0));
+        finish(&mut [0u8; 8]);
+    }
+
+    #[test]
+    fn other_questions_are_not_for_this_list() {
+        assert_eq!(asked(0x0100_010e, 8, &[]).0, None);
+        assert_eq!(asked(0x0100_00a4, 0x36, &[]).0, None);
+        assert_eq!(asked(0x0500_002b, 4, &[]).0, None);
+    }
+}
