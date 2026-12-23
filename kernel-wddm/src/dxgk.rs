@@ -3425,17 +3425,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 // Private data is delivered in the output buffer. The full
                 // writer at 0x1419560f1 expects zero separate input bytes.
-                // NVIDIA display devices not bound to this driver (stock driver beside
-                // us) own the first slots of the user-mode adapter table.
-                let foreign = if unsafe { crate::nt::KeGetCurrentIrql() } == 0 {
-                    unsafe { crate::pci::bus::inventory::started_nvidia_displays() }
-                        .saturating_sub(LIVE_ADAPTER_COUNT.load(Ordering::Acquire))
+                let before = if unsafe { crate::nt::KeGetCurrentIrql() } == 0 {
+                    unsafe { crate::pci::bus::inventory::adapters_before(ctx.pci_snapshot.bus) }
                 } else {
                     0
                 };
                 match ctx.rm_server.write_private_with_runlist(
                     ctx.adapter.identity,
-                    1 + foreign,
+                    1 + before,
                     &driver_settings::RUNLIST,
                     out,
                 ) {

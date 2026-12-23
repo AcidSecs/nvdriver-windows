@@ -169,7 +169,9 @@ impl KEvent {
 /// (verified in `nvlddmkm.sys` `0x1461f05bd..0x1461f064e`).
 #[repr(C)]
 pub struct DriverObject {
-    pub _header_00_70: [u8; 0x70],
+    pub _header_00_38: [u8; 0x38],
+    pub driver_name: UnicodeString,
+    pub _mid_48_70: [u8; 0x28],
     pub major_function: [Option<DriverDispatchFn>; IRP_MJ_COUNT],
 }
 

@@ -27,13 +27,39 @@ static SELECTED: AtomicU64 = AtomicU64::new(0);
 // the kernel stack, and publish only the immutable four-word selection.
 static mut INVENTORY: Inventory = Inventory::EMPTY;
 
-/// Started NVIDIA display adapters right now: PCI devices whose hardware id begins
-/// with `PCI\VEN_10DE`, whose setup class is `Display`, and that have a function
-/// video function device on top of the stack. Disabled or driverless cards are not counted.
+/// `text` begins with `want`, in any case.
+fn starts_with(mut text: impl Iterator<Item = u16>, want: &[u8]) -> bool {
+    want.iter().all(|w| {
+        text.next()
+            .is_some_and(|c| c < 0x80 && (c as u8).eq_ignore_ascii_case(w))
+    })
+}
+
+/// Whether `driver` is an image of this driver: its name begins with `\Driver\nvdriver`.
+unsafe fn is_this_driver(driver: *const DriverObject) -> bool {
+    let Some(driver) = (unsafe { driver.as_ref() }) else {
+        return false;
+    };
+    let name = &driver.driver_name;
+    if name.buffer.is_null() {
+        return false;
+    }
+    let text = unsafe { core::slice::from_raw_parts(name.buffer, usize::from(name.length) / 2) };
+    starts_with(text.iter().copied(), br"\Driver\nvdriver")
+}
+
+/// How many NVIDIA display adapters come before the one on PCI bus `own`. User mode keeps one
+/// table for all of them, and two adapters that give the same slot hide each other. Started ones
+/// that another driver runs own the first slots; ours follow in the order of their bus, whichever
+/// image runs them.
+///
+/// A started one is a PCI device whose hardware id begins with `PCI\VEN_10DE`, whose setup class
+/// is `Display`, and that has a video function device on top of the stack. Disabled or driverless
+/// cards are not counted.
 ///
 /// # Safety
 /// PASSIVE_LEVEL only.
-pub(crate) unsafe fn started_nvidia_displays() -> u32 {
+pub(crate) unsafe fn adapters_before(own: u32) -> u32 {
     // Hardware id lists run to several hundred bytes: keep them off the kernel stack.
     struct Text(NonNull<[u16; 512]>);
     impl Drop for Text {
@@ -42,11 +68,7 @@ pub(crate) unsafe fn started_nvidia_displays() -> u32 {
         }
     }
     fn starts(buf: &[u16], used: u32, want: &[u8]) -> bool {
-        used as usize >= want.len() * 2
-            && buf
-                .iter()
-                .zip(want)
-                .all(|(c, w)| *c < 0x80 && (*c as u8).eq_ignore_ascii_case(w))
+        starts_with(buf.iter().copied().take(used as usize / 2), want)
     }
     let pool = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size_of::<[u16; 512]>(), TAG) };
     let Some(mut text) = NonNull::new(pool.cast()).map(Text) else {
@@ -81,7 +103,15 @@ pub(crate) unsafe fn started_nvidia_displays() -> u32 {
                             // (FILE_DEVICE_VIDEO). A disabled card ends in the PDO or
                             // in the ACPI filter above it.
                             if top != pdo && unsafe { (*top).device_type } == 0x23 {
-                                count += 1;
+                                let mut bus = u32::MAX;
+                                let at = from_mut(&mut bus).cast();
+                                let read = unsafe {
+                                    IoGetDeviceProperty(pdo, BUS_NUMBER, 4, at, &mut used)
+                                };
+                                let lower = read >= 0 && bus < own;
+                                if lower || !unsafe { is_this_driver((*top).driver_object) } {
+                                    count += 1;
+                                }
                             }
                             unsafe { ObfDereferenceObject(top.cast()) };
                         }
