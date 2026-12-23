@@ -82,6 +82,8 @@ pub type KDpcRoutine = unsafe extern "system" fn(*mut KDpc, Pvoid, Pvoid, Pvoid)
 
 /// WDK `PCREATE_PROCESS_NOTIFY_ROUTINE_EX`: process, process ID and creation info, which is null when the process ends.
 pub type CreateProcessNotifyEx = unsafe extern "system" fn(Pvoid, Handle, Pvoid);
+/// `PLOAD_IMAGE_NOTIFY_ROUTINE`: name, process (0 for a driver), `IMAGE_INFO`.
+pub type LoadImageNotify = unsafe extern "system" fn(*const UnicodeString, Handle, Pvoid);
 
 /// NT `PDRIVER_DISPATCH` signature.
 pub type DriverDispatchFn = unsafe extern "system" fn(*mut DeviceObject, *mut Irp) -> NtStatusRaw;
@@ -563,6 +565,8 @@ unsafe extern "system" {
         notify_routine: CreateProcessNotifyEx,
         remove: u8,
     ) -> NtStatusRaw;
+    pub fn PsSetLoadImageNotifyRoutine(notify_routine: LoadImageNotify) -> NtStatusRaw;
+    pub fn PsRemoveLoadImageNotifyRoutine(notify_routine: LoadImageNotify) -> NtStatusRaw;
     pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
     /// `PsCreateSystemThread` with a reference on `io_object`, a driver or a device, until the thread is gone.
     pub fn IoCreateSystemThread(

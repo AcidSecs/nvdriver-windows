@@ -56,7 +56,9 @@ EXPORTS
     PsGetProcessExitProcessCalled
     PsGetProcessExitStatus
     PsLookupProcessByProcessId
+    PsRemoveLoadImageNotifyRoutine
     PsSetCreateProcessNotifyRoutineEx
+    PsSetLoadImageNotifyRoutine
     PsTerminateSystemThread
     RtlGetVersion
     RtlInitUnicodeString

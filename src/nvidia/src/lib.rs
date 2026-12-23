@@ -9,6 +9,7 @@ pub mod fifo;
 pub mod gpu;
 pub mod hardware;
 pub mod mmu;
+pub mod neighbour;
 pub mod present;
 pub mod rmapi;
 pub mod wddm_state;

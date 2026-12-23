@@ -15,6 +15,7 @@ pub mod hw_exec;
 mod interrupts;
 mod intrinsics;
 pub mod klog;
+mod neighbour;
 pub mod nt;
 pub mod paging_fill;
 pub mod pci;
