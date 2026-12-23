@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 06:00 UTC · Paired suite on `20.0.16.2520` published; `20.0.16.2521` bugchecks at boot
+
+- VM run, full paired suite on `20.0.16.2520` (`.sys` SHA-256 `4B1A21368CEC35E4798AD4924E92FB66B663B401ED69908652285F5CB7E3C709`), cold boot `2026-12-23T00:00:16` guest time, warm-up + 3 scored runs, no display/driver/application events, `LogonUI` 0. Medians vs. stock `32.0.16.2147` (pass of 2026-12-22): Cyberpunk 70.79 FPS (1.048×), Wukong 101 FPS (0.835×), Steel Nomad 12,585 (0.890×), Solar Bay Extreme DX12 43,854 (0.852×). `compare_cyberpunk.py`: 58 fields matched. Results in `perf/results/2026-12-23/nvdriver-E.json`; README, chart and `perf/scoreboard.md` updated.
+- VM run, `20.0.16.2521` (guest commit `781006b`, BAR1 bind + CPU host aperture, not merged): bugcheck `0x116` (`VIDEO_TDR_FAILURE`, parameter 3 `0xC0000001`, parameter 4 `3`) about one minute after every boot, five minidumps `C:\Windows\Minidump\122226-*.dmp`. Not analysed yet. Removed from the guest (`pnputil /delete-driver ... /uninstall` also removed the running `.sys`; the `2520` package had to be deleted and re-added from `C:\Temp\pkg_2520`).
+- Host: the Linux host panicked when libvirt unbound `nouveau` from the passed-through card at VM start (`nve0_bo_move_copy` during `nouveau_ttm_fini`). `nouveau` is now blocked on the host (`/etc/modprobe.d/blacklist-nouveau.conf`); the card has no host driver between VM runs.
+- State left: nvdriver `20.0.16.2520` installed and cold-booted, MTT-only display.
+- Not verified: the cause of the `2521` bugcheck; why the guest shut down at 21:40 host time on 2026-12-22 before the host panic.
+
 ## 2026-12-23 00:10 UTC · Paired benchmark suite published: `20.0.16.2519` vs. stock `32.0.16.2147`
 
 - VM runs on `win10` (RTX 5090 `GB202`), same 621.47 UMD, MTT 1920×1080 as the only display, warm-up + 3 scored runs, no display/driver/application error events on either driver. Medians, stock → nvdriver: Cyberpunk 2077 67.56 → 70.35 FPS (1.04×); Wukong 121 → 100 FPS (0.83×); Steel Nomad 14,147 → 11,914 (0.84×); Solar Bay Extreme DX12 51,483 → 39,408 (0.77×). Full tables, method and build history (`2516`/`2518`/`2519`) in `perf/scoreboard.md`; summaries in `perf/results/2026-12-22/`; scripts `perf/harness/paired_suite.ps1` and `summarize_suite.py`.
@@ -12,6 +20,77 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 - On stock, the TV on the card's HDMI output becomes a second display; it is detached for paired runs. The Xbox/Gaming Services apps were removed from the guest (sign-in pop-ups over the benchmarks) and UAC prompting is off (3DMark SystemInfo).
 - Open, with issues: GPU-bound gap #131 (next concrete difference: graphics preemption bind `0x2080_1211`), Vulkan `vkCreateDevice` #130, DLSS #129, NVML/VRAM reporting #132, RM client table leak #133.
 - State left: nvdriver `20.0.16.2519` installed and cold-booted (`nvdriver_wddm.sys` SHA-256 `B798D3397B59147E05C474948BC84E156A6FCAB2C8E81D700015B4E07D0B48CE`), MTT display only.
+
+---
+
+## 2026-12-22 · 736 · Compressible PTE kinds measured: Steel Nomad +5.8%, Solar Bay +12.5%, Wukong unchanged; the completion poller spins a core and the GPU is starved in Wukong (build 20.0.16.2520)
+
+- VM run, `20.0.16.2520` (`5d1dce7`, `.sys` SHA-256 `4B1A21368CEC35E4798AD4924E92FB66B663B401ED69908652285F5CB7E3C709`, package `C:\Temp\pkg_gap`), installed over stock and cold-booted (boot 16:41 PST), MTT 1920x1080 only:
+  - klog after boot (`C:\Temp\agentwork\gap\klog_2520_boot.txt`): no `KindErr`, `GrMainFb` / `GrCtxOk` / `GrZcOk` as on `2519`. The `MemSys` record is older than the reader window and was not seen. D3D12 depth probe pixel `0x00ff00`. No TDR.
+  - Microbenchmarks (`gpubench.py`, `nv2520_a.json`), ms, stock / `2519` / `2520`: alpha blend RGBA16F 100.4 / 112.9 / **100.4**; depth write back to front 67.6 / 140.0 / **67.6**; 4x MSAA colour + depth 17.3 / 141.0 / **17.2**; depth test random order 62.8 / 64.0 / 62.8. The other ten tests are unchanged and equal to stock. Every test of this set now equals stock.
+  - Suite (labels `gap-2520-sn`, `gap-2520-rest`; stock and `2519` from the earlier entries):
+
+    | Workload | stock 32.0.16.2147 | 2519 | 2520 | 2520 / stock |
+    |---|---:|---:|---:|---:|
+    | Steel Nomad | 14,147 | 12,055..12,097 | 12,789 / 12,763 (warm-up 12,800) | 0.90 |
+    | Solar Bay Extreme DX12 | 51,483 | 39,408 | 44,266 / 44,325 / 44,538 | 0.86 |
+    | Wukong 1080p Cinematic | 121 FPS (5th pct 108, min 75..77) | 100 (89, 58..63) | 101 / 101 / 101 (89..90, 62..63) | 0.83 |
+    | Cyberpunk 2077 | 67.56 FPS | 70.35 | 70.24 / 69.68 / 69.21 | 1.03 |
+
+    Screenshots of Steel Nomad and Solar Bay are correct.
+- Compression accounts for the microbenchmark differences and about a third of the 3DMark gap. Wukong does not move, so its gap has another cause.
+- VM run, second probe set on `2520` (`C:\Temp\agentwork\gap\gpubench2.py`, `nv2520_b2.json`; stock numbers not taken yet): submission round trip 0.13 ms (0.09 ms polling the fence), 1000 queued 0.1 ms submissions 0.147 ms each, 200 queued 1 ms submissions 205.4 ms against 201.9 ms as one submission, paced 7 ms frames 141 FPS, 3 ms frames 348 FPS, 400 colour + depth clears 2.26 ms, 600 full-screen passes reading the previous 4K target 10.9 ms (RGBA8) / 20.9 ms (RGBA16F), 400 4K copies 10.1 ms, create + release of a 256x256 texture 572 us, of a 64 MiB buffer 2,066 us.
+- VM run, Wukong on `2520` with one `typeperf` and one `nvidia-smi -l 1` logger (label `gap-2520-wkprof`, `perf_nv2520_wk.csv`, `smi_nv2520_wk.csv`, window 17:36:30..17:38:30 of the scored run):
+  - GPU utilisation 88% mean (71..91), 352 W mean. The GPU is not the limit in this workload.
+  - The `System` process uses 99% of one core for as long as the game runs, menus included, and 1.5% when it does not. Game process 338% user + 81% kernel of 16 logical processors. 94,000 context switches/s, 57,000 interrupts/s, 86,000 page faults/s system-wide of which 3,800/s are the game's.
+  - `NtQuerySystemInformation` thread sample under a synthetic D3D12 load (`sysprof.py`): the thread that starts at `nvdriver_wddm.sys+0x2a340` takes 96% of a core with 2 context switches/s. That is `hw_completion_poller` (`kernel-wddm/src/dxgk.rs`), the only system thread the miniport creates.
+- What the poller does, from the source: `DxgkDdiSubmitCommandVirtual` queues the submission; the poller thread takes it off the queue, writes the GPFIFO entries and rings the doorbell; the same thread reads every channel's semaphore in a loop and calls `DxgkCbNotifyInterrupt` when one advances. `DxgkDdiInterruptRoutine` returns 0 without looking at the device. Both the submit step and the fence scan use `GspLockGuard::try_acquire` and skip the pass when any RM control is in flight on GSP-RM. The thread runs at PASSIVE_LEVEL at the default priority. 2026-12-18 entry: "They do not establish ... a stock equivalent to the busy poller."
+- Not measured yet: the same counters on stock; how long a submission waits in the queue and how often the poller finds the GSP lock taken.
+- Next: stock capture of the second probe set and of the Wukong counters, then counters in the poller (queue wait, lock misses), then REA of stock's submission and completion-interrupt path.
+
+---
+
+## 2026-12-22 · 736 · GPU-bound gap split by kind of work; compressible PTE kinds wired from the allocation (build 20.0.16.2520, pre-flight)
+
+- Commit `5d1dce7`. Not yet run on the card. Before: `2519` Steel Nomad 12,055..12,097, stock 14,139..14,325.
+- VM run, D3D12 microbenchmarks (`C:\Temp\agentwork\gap\gpubench.py`, offscreen, wall time from `ExecuteCommandLists` to fence, median of the timed repetitions, two runs per driver, same 621.47 UMD, same VM):
+
+  | Test | stock 32.0.16.2147 ms | nvdriver 20.0.16.2519 ms | nvdriver / stock |
+  |---|---:|---:|---:|
+  | compute ALU | 152.4 | 152.5 | 1.00 |
+  | compute 2 GiB sequential copy | 133.2 | 133.0 | 1.00 |
+  | compute random reads in 2 GiB | 117.5 | 118.9 | 1.01 |
+  | compute random reads in 16 MiB | 73.3 | 73.1 | 1.00 |
+  | fill RGBA8 4K | 134.3 | 134.2 | 1.00 |
+  | fill RGBA16F 4K | 133.7 | 133.7 | 1.00 |
+  | 8M small triangles | 34.7 | 34.6 | 1.00 |
+  | texture random / neighbouring loads | 110.7..125.5 / 128.0 | 111.3..126.8 / 127.0..128.7 | 1.00 |
+  | depth test, random order | 62.8 | 64.0 | 1.02 |
+  | alpha blend RGBA16F 4K | 100.4 | 112.9 | 1.12 |
+  | depth write, back to front | 67.6 | 140.0 | 2.07 |
+  | 4x MSAA colour + depth | 17.3 | 141.0 | 8.2 |
+
+  Compute, memory, TLB reach, fill, geometry and texturing are equal. The gap is in depth writes, multisampled targets and blending. That rules out page size, clocks, power and the PCIe link as causes and points at framebuffer compression.
+- `[D]` 621.47 `nvlddmkm.sys` (cdb static disassembly, listings in `C:\Temp\agentwork\gap`):
+  - PTE kind, `1419b1fb0` (wrapper `1419b21b0`, tables `140ec5b60` / `140ec5b48`): with `DriverProtection` 0 the kind is the allocation's virtual `+2B8h`, `1400a64d0`, which returns allocation byte `+7Dh` for an eligible mapping and `+7Eh` otherwise.
+  - Eligibility, `1419b22a0`: capability `58h` clear, local segment, and either usage bit 25 with adapter `+C18Ch` non-zero and `1400a6710` true, or `1400a6710` true, page size not `1000h`, and capability `37h` set (or placement metadata `+10h` not `-1`). `1400a6710` is allocation `+E8h` bit 19 and `+1C0h & 3000h`.
+  - Capabilities, `1418bf6e0`: an `RTL_BITMAP` at adapter `+1B8h`. Bits `0`, `2`, `10h`, `11h`, `16h`, `25h`, `14h` are set first. Bit `37h` is set at `1418bf9fb` and cleared only when bit `35h`, the global at `14141986c` and bit `12h` are all set, or for architecture `1C0h` (which sets `58h`), or by the virtual-GPU routine `1418b5990`. Bit `12h` is not set for architecture `1B0h`. Adapter `+C18Ch` is 5 only for a virtual GPU guest (`1418c1dee`). So on GB202: `37h` set, `58h` clear, usage-bit-25 allocations never eligible.
+  - The three kinds, `1418df110` (called from `1418dda18`): a B8h packet, function `12h`, type `+28h`, attributes `+2Ch`, flags `+30h`, size `+38h`, second attributes `+5Ch`. `141970300` -> `140e5ade0` -> `14015da40` turns it into control `0x2080_1342` (38h bytes). Answer byte `+54h` goes to `+7Ch`. When the allocation has a physical pitch or asks for compression, `+7Dh` is the answer for attributes `& F9FFFFFFh` (or `+7Ch` when that changes nothing) and `+7Eh` the answer for `(attributes & FA7FC3FFh) | 02000000h`. Otherwise all three are `+7Ch`, which must be 0 or 6.
+  - Descriptor, `1418db5f0`: attributes are allocation `+94h` / `+98h`, which the constructor `1418d7090` reads from private data `+11Eh` / `+122h`. The type comes from the flag qword at private `+10h` (bit 1 -> 8, bit 3 -> 0, bit 4 -> 1, bit 5 -> 2, else 2 or 3 by bit 7). Compression bits 13:12 are cleared for flag bit 10, capability `58h`, and with capability 0 for flags `40002h` or usage bit 2 unless the second flag qword has bit 9.
+  - Placement without metadata, `1418d81ff`: allocation `+E8h` bit 19 set, `+9Ch` / `+A0h` take the normalised attributes, which is what the UMD reads back.
+  - RM kind selection, `1403de297..1403de34d`: forced kind 5 -> 6; type table `1403de37c` sends types 1 and 10h to the depth routine, 4, 7 and 9 to kind 7, the rest to 6 without compression, 9 when the request is 3 or the memory system byte `+4` is set, else 8. Memory system byte `+3` disables compression.
+  - `0x2080_0a1c` is 28h bytes in 621.47 (export record `140edfa30`).
+- The repository already held an offline model of all of this from 621.01 (`surface/layout.rs`, `wddm_state/allocation/{layout,query,placement}.rs`, `mmu/update.rs`), with no caller in the miniport. `dxgk/page_table.rs` passed a fixed kind 6.
+- Implemented:
+  - `wddm_state/allocation/kinds.rs`, `Metadata::pte_kinds`: normalises the descriptor, runs the three `0x2080_1342` queries against the layout model and commits the kinds, the two attribute words and the descriptor flags, so the published private data carries the granted compression bits and the plane kinds.
+  - Miniport: `layout_rm` reads `0x2080_0a1c` from GSP-RM once per start (`MemSys` in klog). `allocation::register` stores the kinds in the backing. `page_table::apply` looks the allocation up and passes `kind = +7Eh`, `alternate_kind = +7Dh`, the compression flag and usage bit 25, with capability `37h`.
+  - A local allocation that asks for compression has its size rounded to 64 KiB, as stock's page selection does, so every mapping of it uses the 64 KiB page class.
+  - GB202 only. Any other chip, a refused `0x2080_0a1c` or a refused query keeps kind 6 (`KindErr` in klog).
+- Different from stock: the query's geometry (size, pitch, alignment, page class) is discarded and the existing sizing is kept; the client value given to the page-size normaliser is 0 (not derived); the layout options other than capability 0 are the defaults; MMU page set and `round_small_compressed` are the values of the offline fixture, not read from the adapter.
+- Not derived: the depth-type routine behind RM `+1B0h` / `+1B8h` on 621.47 (the model answers 8 with compression, 6 without), the consumers of `0x2080_0a1c` on 621.47 (field meaning is from 621.01), whether capability bits 0 and `10h` are cleared later.
+- `[V]` `tools\validate_all.ps1` 6/6 on `5d1dce7` (log `C:\Temp\agentwork\gap\validate_2.log`, largest stack 984). New tests: six in `wddm_state::allocation::kinds`.
+- VM run, stock `32.0.16.2147` thermal baseline for later comparison: four Steel Nomad runs in 9 minutes (14,325 / 14,240 / 14,139 / 14,249, label `gap-stock-therm`), peak 70 C, 68 C in the last third, 574 W mean under load (limit 575 W, firmware maximum 600 W), fan 52% peak, graphics clock 2565..2707 MHz (`C:\Temp\agentwork\thermal_stock_base.csv`).
+- Next: package `C:\Temp\pkg_gap`, install over stock, cold boot, klog `MemSys` / `KindErr`, depth probe, `gpubench.py` (4x MSAA, depth write and blend must move), then the suite. Rollback: `C:\Temp\pkg_ctx` (`2519`).
 
 ---
 
