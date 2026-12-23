@@ -1447,15 +1447,15 @@ impl RmServer {
                 Ok(())
             }
             esc_id::COMMON_QUERY_CONTEXT_CHANNEL => {
-                // `nvdxgdmal64.dll` (`0x7d` B, `0x18000acdf`): returns channel/context ID at `+0x34`
-                // (`payload[0x04..0x08]`) and 64-bit notifier/handle token at `+0x50` (`payload[0x20..0x28]`).
+                // `nvdxgdmal64.dll` (`0x7d` B, `0x18000acdf`): returns channel/context ID at `+0x34` (`payload[0x04..0x08]`), and
+                // at `+0x50` (`payload[0x20..0x28]`) the address that OptiX needs, as at `+0xD90` of the context private data.
                 if payload.len() < 0x28 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
                 payload[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
                 // Same word as `+0xD7C` of the context private data: always 1 on stock.
                 payload[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
-                payload[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
+                payload[0x20..0x28].copy_from_slice(&crate::mmu::RAY_TRACING_PAGE.to_le_bytes());
                 // Command/DMA buffer size in bytes at +0x6c (payload[0x3c..0x40]), checked >= 0x100 by nvwgf2umx.
                 if payload.len() >= 0x40 {
                     payload[0x3c..0x40].copy_from_slice(&0x10000u32.to_le_bytes());
@@ -4193,6 +4193,28 @@ mod tests {
             assert_eq!(*entry, reference);
         }
         assert_eq!(area[0x2117], 0xa5);
+    }
+
+    #[test]
+    fn a_context_learns_the_page_for_ray_tracing() {
+        let mut srv = RmServer::new();
+        let mut packet = [0u8; 0x7d];
+        let words = [
+            (0, NVL_ESC_SIGNATURE),
+            (4, 0x1_0002),
+            (8, 0x7d),
+            (0xc, NVL_ESC_CLIENT_SIGNATURE),
+            (0x10, esc_id::COMMON_QUERY_CONTEXT_CHANNEL),
+        ];
+        for (at, v) in words {
+            packet[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        dispatch_escape(&mut srv, None, &mut packet).unwrap();
+        let page = u64::from_le_bytes(packet[0x50..0x58].try_into().unwrap());
+        assert_eq!(page, crate::mmu::RAY_TRACING_PAGE);
+        assert!(crate::mmu::DRIVER_WINDOW.contains(&page) && page % 0x1_0000 == 0);
+        // The channel is valid, as on stock.
+        assert_eq!(packet[0x3c..0x40], [1, 0, 0, 0]);
     }
 
     fn make_nvl_hdr(escape_id: u32, size: u32) -> NvlEscapeHeader {

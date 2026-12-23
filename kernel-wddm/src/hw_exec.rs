@@ -67,7 +67,7 @@ const KMD_CH_GR_STRIDE: u64 = 0x0040_0000; // 4 MiB per channel (>= 0x377000 + 0
 const KMD_SIB_VA_BASE: u64 = 0x0000_00ff_f400_0000;
 const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000;
 const KMD_PRIM_GP_VA_BASE: u64 = 0x0000_00ff_f800_0000;
-pub const KMD_UMD_PROVIDER_VA_BASE: u64 = 0x0000_00ff_f900_0000;
+pub const KMD_UMD_PROVIDER_VA_BASE: u64 = nv_win_core::mmu::RAY_TRACING_PAGE;
 const KMD_UMD_PROVIDER_BYTES: usize = 0x1_0000;
 /// Per-channel ZCull context-switch images. The stride follows the image
 /// size reported by the firmware (`zcull_slot`). These are context pages

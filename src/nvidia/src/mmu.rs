@@ -107,6 +107,10 @@ pub const G256: u64 = 256 * 1024 * 1024 * 1024;
 /// The driver's own mappings (rings, semaphores, contexts of the engines) are at the same addresses in every address space: at
 /// the top of the 40 bits that a GPFIFO entry can name. They take a whole entry of the root, 256 GiB.
 pub const DRIVER_WINDOW: core::ops::Range<u64> = 3 * G256..4 * G256;
+/// 64 KiB of the window that programs learn about and may use, a page of its own in every address space. nvoglv64.dll,
+/// nvwgf2umx.dll and nvcuda64.dll hand the address to nvrtum64.dll, which gives it to its programs on the GPU. With 0 there is no
+/// ray tracing: `optixDeviceContextCreate` fails, and a Vulkan program crashes.
+pub const RAY_TRACING_PAGE: u64 = 0x0000_00ff_f900_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aperture {

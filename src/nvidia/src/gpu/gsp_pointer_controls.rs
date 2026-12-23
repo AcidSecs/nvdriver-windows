@@ -197,22 +197,26 @@ pub fn escape_forwards_flat(abi: GspAbiVersion, escape_id: u32, payload: &[u8]) 
 }
 
 /// Whether an escape packet has the address of its parameters, or parameters with an address in them. `Some`: the offset of
-/// its RM status.
+/// its RM status. An address of zero is none: `NV0000_CTRL_CMD_GPU_GET_ID_INFO` has a place for the name of the GPU that
+/// the NVML of WSL 2 leaves empty.
 pub fn packet_with_address(packet: &[u8]) -> Option<usize> {
-    const BUS_GET_INFO: u32 = 0x2080_1802;
+    const PARAMS: usize = 0x44;
     let word = |at: usize| {
         packet
             .get(at..at + 4)
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
-    let cmd = word(0x38);
     match word(0x10) {
         esc_id::RM_CONTROL if packet.len() >= 0x50 && word(0x48) != 0 => Some(0x4c),
-        esc_id::RM_CONTROL_INLINE
-            if packet.len() >= 0x44
-                && (cmd == BUS_GET_INFO || holds_user_pointer(GspAbiVersion::R620, cmd)) =>
-        {
-            Some(0x40)
+        esc_id::RM_CONTROL_INLINE if holds_user_pointer(GspAbiVersion::R620, word(0x38)) => {
+            // `NvP64` is aligned to 8 bytes in every structure of the RM.
+            let params = packet.get(PARAMS..)?;
+            params
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|v| (0x1_0000..1 << 47).contains(&u64::from_le_bytes(*v)))
+                .then_some(0x40)
         }
         _ => None,
     }
@@ -224,19 +228,24 @@ mod tests {
 
     #[test]
     fn finds_the_packets_with_an_address() {
-        let packet = |id: u32, cmd: u32, size: u32| {
+        let packet = |id: u32, cmd: u32, size: u32, address: u64| {
             let mut p = [0u8; 0x54];
             p[0x10..0x14].copy_from_slice(&id.to_le_bytes());
             p[0x38..0x3c].copy_from_slice(&cmd.to_le_bytes());
             p[0x48..0x4c].copy_from_slice(&size.to_le_bytes());
+            p[0x4c..0x54].copy_from_slice(&address.to_le_bytes());
             packet_with_address(&p)
         };
-        assert_eq!(packet(esc_id::RM_CONTROL, 0x2080_1802, 16), Some(0x4c));
-        assert_eq!(packet(esc_id::RM_CONTROL, 0x2080_1802, 0), None);
-        for cmd in [0x2080_1802, 0x2080_1201, 0x2080_1002] {
-            assert_eq!(packet(esc_id::RM_CONTROL_INLINE, cmd, 0), Some(0x40));
+        const INLINE: u32 = esc_id::RM_CONTROL_INLINE;
+        assert_eq!(packet(esc_id::RM_CONTROL, 0x2080_1802, 16, 0), Some(0x4c));
+        assert_eq!(packet(esc_id::RM_CONTROL, 0x2080_1802, 0, 0), None);
+        let user = 0x7ffd_759c_0518;
+        for cmd in [0x202, 0x2080_1802, 0x2080_1201, 0x2080_1002] {
+            assert_eq!(packet(INLINE, cmd, 0, user), Some(0x40));
+            assert_eq!(packet(INLINE, cmd, 0, 0), None);
+            assert_eq!(packet(INLINE, cmd, 0, 0x5000), None);
         }
-        assert_eq!(packet(esc_id::RM_CONTROL_INLINE, 0x2080_1823, 0), None);
+        assert_eq!(packet(INLINE, 0x2080_1823, 0, user), None);
         assert_eq!(packet_with_address(&[0; 8]), None);
     }
 

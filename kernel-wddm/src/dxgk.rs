@@ -6086,12 +6086,9 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         // a dedicated reserved GPU VA base (isolated from KMD's own GR context
         // buffers at `KMD_GR_VA_BASE`); `nvwgf2umx.dll` (`+0x1eeaaa`,
         // `vtable+0x620`) forwards it to `nvrtum64.dll` (`+0x534df`), which
-        // aborts `CreateStateObject` initialization if zero.
-        let provider_value = if virtual_node {
-            crate::hw_exec::KMD_UMD_PROVIDER_VA_BASE
-        } else {
-            0
-        };
+        // aborts `CreateStateObject` initialization if zero. 621.47 gives it to
+        // every context on every node: `nvoglv64.dll` keeps the one it got last.
+        let provider_value = crate::hw_exec::KMD_UMD_PROVIDER_VA_BASE;
         context::write_private_channel(
             p,
             Some(context::ChannelInfo {
