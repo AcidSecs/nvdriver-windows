@@ -8244,6 +8244,19 @@ unsafe extern "system" fn dxgk_ddi_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
 ) -> NtStatusRaw {
+    // TEST BUILD ONLY: "NVSL" and a time in ms let the card sleep for so long. Answer: whether both steps were good.
+    if let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) } {
+        if packet.len() == 16 && packet[..4] == *b"NVSL" {
+            let ms = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]).min(10_000);
+            let asleep = unsafe { power::set(core::ptr::from_mut(ctx), u32::MAX, 4) };
+            let interval = -10_000i64 * i64::from(ms);
+            unsafe { crate::nt::KeDelayExecutionThread(0, 0, &interval) };
+            let awake = unsafe { power::set(core::ptr::from_mut(ctx), u32::MAX, 1) };
+            packet[8] = u8::from(asleep);
+            packet[12] = u8::from(awake);
+            return NtStatus::SUCCESS.raw();
+        }
+    }
     unsafe { escape_with_peers(miniport_device_context, escape) }
 }
 
