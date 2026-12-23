@@ -26,7 +26,7 @@ use nv_win_abi::wddm::{
     IOCTL_NV_ADMIN_ESCAPE, NVL_ESC_HEADER_BYTES, NVL_ESC_STATUS_SUCCESS,
 };
 use nv_win_abi::{NtStatus, NvStatus, RmControl, Wire};
-use nv_win_core::rmapi::{rm_class, RmServer};
+use nv_win_core::rmapi::{rm_class, Caller, RmServer};
 
 /// Verified `DeviceType` passed to `IoCreateDeviceSecure` in `nvlddmkm.sys` (`0x141996a55`).
 pub const NV_ADMIN_DEVICE_TYPE: u32 = 0x90DE;
@@ -568,7 +568,8 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     };
     if ioctl == IOCTL_NV_ADMIN_ESCAPE && !ctx_ptr.is_null() {
         let packet = &mut buf[NvAdminIoctlHeader::SIZE.min(buf_len)..];
-        if let Some(status) = unsafe { crate::peers::before(&mut *ctx_ptr, packet) } {
+        let caller = Caller::process(process_exit::current_process());
+        if let Some(status) = unsafe { crate::peers::before(&mut *ctx_ptr, packet, caller) } {
             return unsafe { complete_irp(irp, NtStatus(status), buf_len) };
         }
     }
@@ -582,7 +583,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
         } else {
             ctx.rm_server
-                .with_caller(process_exit::current_process(), |server| {
+                .with_caller(Caller::process(process_exit::current_process()), |server| {
                     server.dispatch_admin_mode(identity, buf, mode)
                 })
         }
@@ -596,7 +597,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             srv.dispatch_admin_enum_adapters(buf)
         } else {
-            srv.with_caller(process_exit::current_process(), |server| {
+            srv.with_caller(Caller::process(process_exit::current_process()), |server| {
                 server.dispatch_admin_mode(None, buf, mode)
             })
         }

@@ -75,7 +75,12 @@ pub mod rm_class {
     pub const FERMI_VASPACE_A: u32 = 0x0000_90f1;
 }
 
-const MAX_CLIENTS: usize = 128;
+/// 621.47 has no small limit. NVML makes a client each time it is opened and never frees it, so a monitor that opens it again
+/// and again collects them until it ends.
+const MAX_CLIENTS: usize = 1024;
+/// The first client handle, and how many each image of the driver has: four images fill c1d00000 to c1dfffff.
+const CLIENT_BASE: u32 = 0xC1D0_0000;
+const CLIENT_RANGE: u32 = 0x4_0000;
 const MAX_OBJECTS: usize = 1024;
 /// Cursor for the separate legacy KMD query paths. Never a mapping authority.
 const GPU_VA_BASE: u64 = 0x0000_0001_0000_0000;
@@ -88,6 +93,29 @@ struct RmClient {
     counter: u32,
     /// Process that created the client, 0 when no process did.
     owner: u64,
+    /// The device that it was made through, 0 when there was none or when it is gone.
+    device: u64,
+    /// Its place in the order of all clients.
+    number: u32,
+    /// Its device is gone.
+    left: bool,
+    /// Another image of the driver made it.
+    adopted: bool,
+}
+
+/// Who asks: a process, and the device of it that the request came through. 0 when it is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+    pub process: u64,
+    pub device: u64,
+}
+
+impl Caller {
+    pub const NOBODY: Self = Self::process(0);
+
+    pub const fn process(process: u64) -> Self {
+        Self { process, device: 0 }
+    }
 }
 
 impl RmClient {
@@ -95,6 +123,10 @@ impl RmClient {
         handle: 0,
         counter: 0,
         owner: 0,
+        device: 0,
+        number: 0,
+        left: false,
+        adopted: false,
     };
 }
 
@@ -143,8 +175,10 @@ pub struct RmServer {
     pub host_bridge: crate::gpu::pci_inventory::Bridge,
     cpu: cpu::CpuInfo,
     next_client_handle: u32,
-    /// Process whose request is being dispatched. Only set inside `with_caller`.
-    caller: u64,
+    /// Whose request is being dispatched. Only set inside `with_caller`.
+    caller: Caller,
+    /// Clients made so far.
+    clients_made: u32,
     next_gpu_va: u64,
     vram_total: u64,
     vram_used: u64,
@@ -183,8 +217,9 @@ impl RmServer {
             system_memory_bytes: 0,
             host_bridge: crate::gpu::pci_inventory::Bridge::EMPTY,
             cpu: cpu::CpuInfo::EMPTY,
-            next_client_handle: 0xC1D0_0001,
-            caller: 0,
+            next_client_handle: CLIENT_BASE + 1,
+            caller: Caller::NOBODY,
+            clients_made: 0,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
             vram_used: 0,
@@ -210,8 +245,8 @@ impl RmServer {
         self.system_memory_bytes = 0;
         self.host_bridge = crate::gpu::pci_inventory::Bridge::EMPTY;
         self.cpu = cpu::CpuInfo::EMPTY;
-        self.next_client_handle = 0xC1D0_0001;
-        self.caller = 0;
+        self.next_client_handle = CLIENT_BASE + 1;
+        self.caller = Caller::NOBODY;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_used = 0;
@@ -435,14 +470,16 @@ impl RmServer {
     /// User mode uses a client it made on one adapter on all of them. With more than one image of the driver, the others
     /// take it over like this.
     pub fn adopt_client(&mut self, h_client: u32) {
-        if h_client != 0 && !self.has_client(h_client) {
-            let _ = self.alloc_root(h_client);
+        if h_client != 0 && !self.has_client(h_client) && self.alloc_root(h_client).is_ok() {
+            if let Some(client) = self.clients.iter_mut().find(|c| c.handle == h_client) {
+                client.adopted = true;
+            }
         }
     }
 
     /// Each image hands out client handles of its own range, so that one can be adopted by the others.
     pub fn set_client_range(&mut self, image: u32) {
-        self.next_client_handle = 0xC1D0_0001 + (image & 3) * 0x4000;
+        self.next_client_handle = CLIENT_BASE + (image & 3) * CLIENT_RANGE + 1;
     }
 
     fn has_client(&self, h_client: u32) -> bool {
@@ -454,35 +491,99 @@ impl RmServer {
             return Err(NvStatus::STATE_IN_USE);
         }
         // Exhaustion must never invalidate another live client's references.
-        let slot = self
-            .clients
-            .iter()
-            .position(|c| c.handle == 0)
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let slot = match self.clients.iter().position(|c| c.handle == 0) {
+            Some(i) => i,
+            None => self.drop_a_client(0)?,
+        };
         let mut handle = requested;
-        if handle == 0 {
-            loop {
-                handle = self.next_client_handle;
-                self.next_client_handle = self.next_client_handle.wrapping_add(1);
-                if handle != 0 && !self.has_client(handle) {
-                    break;
-                }
-            }
+        while handle == 0 || (requested == 0 && self.has_client(handle)) {
+            handle = self.next_client_handle;
+            // Stays in the range of this image, and leaves out its first number.
+            let next = (handle + 1) % CLIENT_RANGE;
+            self.next_client_handle = handle - handle % CLIENT_RANGE + next.max(1);
         }
+        self.clients_made = self.clients_made.wrapping_add(1);
         self.clients[slot] = RmClient {
             handle,
-            counter: 0,
-            owner: self.caller,
+            owner: self.caller.process,
+            device: self.caller.device,
+            number: self.clients_made,
+            ..RmClient::EMPTY
         };
         Ok(handle)
     }
 
-    /// Dispatch a request on behalf of process `pid`. Every root client it
+    /// `device` is gone. The clients made through it stay, but they are the first to go when the table is full.
+    ///
+    /// 621.47 keeps them, too: a client made through a device is noted for the process of that device (`141933c10`,
+    /// `14192a390`) and goes with it.
+    pub fn device_gone(&mut self, device: u64) {
+        for client in self
+            .clients
+            .iter_mut()
+            .filter(|c| device != 0 && c.device == device)
+        {
+            client.device = 0;
+            client.left = true;
+        }
+    }
+
+    /// Clients in use, and of the process that has the most of them: its id and their number.
+    pub fn client_census(&self) -> (usize, u64, usize) {
+        let used = || self.clients.iter().filter(|c| c.handle != 0);
+        let mut most = (0, 0);
+        for (i, client) in used().enumerate() {
+            let n = used().skip(i).filter(|c| c.owner == client.owner).count();
+            if n > most.1 {
+                most = (client.owner, n);
+            }
+        }
+        (used().count(), most.0, most.1)
+    }
+
+    /// Makes room in a full table: takes the oldest client, other than `keep`, that nobody misses. These are, in this order,
+    /// one of another image without a process, one whose device is gone, and one of another image without objects here,
+    /// which comes back when it is used again. The other clients are never taken away.
+    fn drop_a_client(&mut self, keep: u32) -> Result<usize, NvStatus> {
+        let rank = |client: &RmClient| {
+            if client.handle == 0 || client.handle == keep {
+                None
+            } else if client.adopted && client.owner == 0 {
+                Some(0)
+            } else if client.left {
+                Some(1)
+            } else if client.adopted
+                && client.device == 0
+                && !self
+                    .objects
+                    .iter()
+                    .any(|o| o.in_use && o.h_client == client.handle)
+            {
+                Some(2)
+            } else {
+                None
+            }
+        };
+        let (_, _, i) = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| rank(c).map(|kind| (kind, c.number, i)))
+            .min()
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let handle = self.clients[i].handle;
+        match self.free_object(handle, handle) {
+            NvStatus::OK => Ok(i),
+            status => Err(status),
+        }
+    }
+
+    /// Dispatch a request on behalf of `caller`. Every root client it
     /// creates belongs to that process until it is freed.
-    pub fn with_caller<R>(&mut self, pid: u64, dispatch: impl FnOnce(&mut Self) -> R) -> R {
-        self.caller = pid;
+    pub fn with_caller<R>(&mut self, caller: Caller, dispatch: impl FnOnce(&mut Self) -> R) -> R {
+        self.caller = caller;
         let result = dispatch(self);
-        self.caller = 0;
+        self.caller = Caller::NOBODY;
         result
     }
 
@@ -651,11 +752,12 @@ impl RmServer {
             self.objects[self.object_index(client, parent)?].depth + 1
         };
         let object = self.select_handle(client, object)?;
-        let index = self
-            .objects
-            .iter()
-            .position(|o| !o.in_use)
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let index = loop {
+            match self.objects.iter().position(|o| !o.in_use) {
+                Some(i) => break i,
+                None => self.drop_a_client(client)?,
+            };
+        };
         self.objects[index] = RmObjectEntry {
             in_use: true,
             depth,

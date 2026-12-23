@@ -140,7 +140,7 @@ use nv_win_core::paging;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
-    private_facts, stock_answers, RmServer,
+    private_facts, stock_answers, Caller, RmServer,
 };
 use nv_win_core::scheduler::{self, Observation, Preemption};
 use nv_win_core::segments;
@@ -2370,6 +2370,8 @@ unsafe fn admit_start(
     ctx.unopened.fill(ContextRoot::NONE);
     ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
+    ctx.rm_server
+        .set_client_range(crate::admin::name_index() as u32);
     Ok(true)
 }
 
@@ -4271,6 +4273,10 @@ unsafe extern "system" fn dxgk_ddi_destroy_device(h_device: Pvoid) -> NtStatusRa
         let adapter = (*d).adapter;
         if adapter.is_null() || !allocation::remove_device(d) {
             return NtStatus::SUCCESS.raw();
+        }
+        if (*d).opens.asked_rm.load(Ordering::Acquire) != 0 {
+            let _gsp = GspLockGuard::acquire(&(*adapter).gsp_lock);
+            (*adapter).rm_server.device_gone(h_device as u64);
         }
         let _guard = (*adapter).state_lock.lock_raise_to_dpc();
         let _ = (*adapter).wddm_state.destroy_device((*d).handle);
@@ -8187,6 +8193,37 @@ unsafe fn escape_packet<'a>(
 /// `D3DDDI_ESCAPEFLAGS::VirtualMachineData`: the packet comes from a program in a virtual machine, like that of WSL 2.
 const ESCAPE_FROM_VM: u32 = 0x20;
 
+/// Who sends an escape. Windows' own threads run the packets of a virtual machine: its RM clients belong to the process on
+/// this side that stands for the program, and go with it (`DxgkDdiDestroyProcess`).
+fn escape_caller(esc: &DxgkArgEscape) -> Caller {
+    let process = if esc.flags & ESCAPE_FROM_VM != 0 {
+        esc.h_kmd_process_handle as u64
+    } else {
+        crate::process_exit::current_process()
+    };
+    Caller {
+        process,
+        device: esc.h_device as u64,
+    }
+}
+
+/// Logs that a program got no RM client, and who has the most of them.
+fn log_full_table(ctx: &mut WddmAdapterContext, packet: &[u8]) {
+    let word = |at: usize| {
+        packet
+            .get(at..at + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let root = matches!(word(0x3c), 0 | 1 | 0x41);
+    if word(0x10) == 0x0500_002a && root && word(0x44) == NvStatus::INSUFFICIENT_RESOURCES.0 {
+        let (used, process, most) = {
+            let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
+            ctx.rm_server.client_census()
+        };
+        klog::record(b"RmFull", used as u64, process, most as u64, 0);
+    }
+}
+
 /// [`run_escape`] with the answers of the other images of this driver.
 unsafe fn escape_with_peers(
     miniport_device_context: Pvoid,
@@ -8201,8 +8238,17 @@ unsafe fn escape_with_peers(
         packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         return NtStatus::SUCCESS.raw();
     }
-    let theirs = unsafe { escape_packet(miniport_device_context, escape) }
-        .and_then(|(ctx, packet)| unsafe { crate::peers::before(ctx, packet) });
+    let theirs = unsafe { escape_packet(miniport_device_context, escape) }.and_then(
+        |(ctx, packet)| unsafe {
+            let esc = &*escape;
+            if packet.get(0x12..0x14) == Some(&[0, 5])
+                && let Some(device) = esc.h_device.cast::<WddmDeviceWrapper>().as_ref()
+            {
+                device.opens.asked_rm.store(1, Ordering::Release);
+            }
+            crate::peers::before(ctx, packet, escape_caller(esc))
+        },
+    );
     let status = theirs.unwrap_or_else(|| unsafe { run_escape(miniport_device_context, escape) });
     if status == NtStatus::SUCCESS.raw()
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
@@ -8210,6 +8256,7 @@ unsafe fn escape_with_peers(
         if theirs.is_none() {
             unsafe { crate::peers::after(ctx, packet) };
         }
+        log_full_table(ctx, packet);
         stock_answers::finish(packet);
     }
     status
@@ -8603,13 +8650,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
         let link = ctx.pcie_link();
         ctx.rm_server.set_pcie_link(link);
     }
-    // Windows' own threads run the packets of a virtual machine: its RM clients belong to the process on this side that
-    // stands for the program, and go with it (DxgkDdiDestroyProcess).
-    let caller = if esc.flags & ESCAPE_FROM_VM != 0 {
-        esc.h_kmd_process_handle as u64
-    } else {
-        crate::process_exit::current_process()
-    };
+    let caller = escape_caller(esc);
     let res = {
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };

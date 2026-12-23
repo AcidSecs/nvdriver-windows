@@ -2,7 +2,7 @@
 use super::*;
 use core::ptr::{from_mut, null_mut};
 use nv_win_core::rmapi::rm_class::NV01_ROOT_CLIENT;
-use nv_win_core::rmapi::RmServer;
+use nv_win_core::rmapi::{Caller, RmServer};
 
 /// The callback only looks at whether the creation info is null.
 const CREATED: Pvoid = core::ptr::dangling_mut::<u64>().cast();
@@ -18,7 +18,9 @@ fn notify(pid: u64, create_info: Pvoid) {
 fn root(server: &mut RmServer, pid: u64) -> u32 {
     let mut packet = root_request();
     server
-        .with_caller(pid, |s| s.dispatch_nvl_escape(None, &mut packet))
+        .with_caller(Caller::process(pid), |s| {
+            s.dispatch_nvl_escape(None, &mut packet)
+        })
         .unwrap();
     u32::from_le_bytes(packet[0x48..0x4c].try_into().unwrap())
 }

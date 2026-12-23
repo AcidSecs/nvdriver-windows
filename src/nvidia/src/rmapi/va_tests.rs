@@ -1,5 +1,7 @@
 //! 621.01 Device and explicit VA behavior. Live inputs are identified below.
 //! Invalid arguments and pressure tests use synthetic, isolated RM state.
+extern crate std;
+
 use super::*;
 
 const DEVID: u32 = 0x1001;
@@ -199,10 +201,10 @@ fn client_pressure_never_reclaims_live_handles() {
 #[test]
 fn exited_processes_do_not_exhaust_the_client_table() {
     let mut s = RmServer::new();
-    let kept = s.with_caller(4, |s| client(s, 0));
+    let kept = s.with_caller(Caller::process(4), |s| client(s, 0));
     // Issue 133: each nvidia-smi run leaves its client behind.
     for pid in 1000..2000 {
-        let c = s.with_caller(pid, |s| client(s, 0));
+        let c = s.with_caller(Caller::process(pid), |s| client(s, 0));
         assert!(s.has_object(c, DEVID));
         assert!(s.release_process_client(pid));
         assert!(!s.release_process_client(pid));
@@ -211,11 +213,66 @@ fn exited_processes_do_not_exhaust_the_client_table() {
     assert!(s.has_client(kept) && s.has_object(kept, DEVID));
 }
 
+/// NVML ends with its devices and never frees its client.
+#[test]
+fn a_monitor_can_open_nvml_for_ever() {
+    let mut s = std::boxed::Box::new(RmServer::new());
+    let kept = s.with_caller(Caller::process(5), |s| client(s, 0));
+    let mut last = 0;
+    for i in 0..3 * MAX_OBJECTS as u64 {
+        let device = 0x10_0000 + i;
+        let caller = Caller { process: 7, device };
+        last = s.with_caller(caller, |s| client(s, 0));
+        s.device_gone(device);
+    }
+    assert!(s.has_client(kept) && s.has_object(kept, DEVID));
+    assert!(s.has_client(last) && s.has_object(last, DEVID));
+    let (used, process, most) = s.client_census();
+    assert!(used <= MAX_CLIENTS && process == 7 && most == used - 1);
+    while s.release_process_client(7) {}
+    assert_eq!(s.client_census(), (1, 5, 1));
+    assert_eq!(s.objects.iter().filter(|o| o.in_use).count(), 1);
+}
+
+/// A client of another image comes back when it is used again, so it goes before one that was made here. Not while it has
+/// objects here.
+#[test]
+fn adopted_clients_go_first() {
+    let mut s = std::boxed::Box::new(RmServer::new());
+    let own = client(&mut s, 0);
+    let theirs = 0xc1d4_0001;
+    s.with_caller(Caller::process(2), |s| s.adopt_client(theirs));
+    s.alloc_reference(theirs, theirs, DEVID, 0x80).unwrap();
+    for i in 1..MAX_CLIENTS as u32 - 1 {
+        s.with_caller(Caller::process(2), |s| s.adopt_client(theirs + i));
+    }
+    // From a virtual machine: nobody is known to use it.
+    assert_eq!(s.free_object(theirs + 9, theirs + 9), NvStatus::OK);
+    s.adopt_client(theirs + 9);
+    let new = client(&mut s, 0);
+    assert!(!s.has_client(theirs + 9) && s.has_client(theirs + 1));
+    let next = client(&mut s, 0);
+    assert!(!s.has_client(theirs + 1) && s.has_client(theirs + 2));
+    assert!([own, new, next, theirs]
+        .iter()
+        .all(|&c| s.has_object(c, DEVID)));
+}
+
+#[test]
+fn handles_stay_in_the_range_of_the_image() {
+    let mut s = std::boxed::Box::new(RmServer::new());
+    s.set_client_range(2);
+    assert_eq!(s.alloc_root(0), Ok(0xc1d8_0001));
+    s.next_client_handle = 0xc1db_ffff;
+    assert_eq!(s.alloc_root(0), Ok(0xc1db_ffff));
+    assert_eq!(s.alloc_root(0), Ok(0xc1d8_0002), "the first one is taken");
+}
+
 #[test]
 fn process_exit_releases_every_client_of_that_process_only() {
     let mut s = RmServer::new();
-    let (a, b) = s.with_caller(100, |s| (client(s, 0), client(s, 0)));
-    let other = s.with_caller(200, |s| client(s, 0));
+    let (a, b) = s.with_caller(Caller::process(100), |s| (client(s, 0), client(s, 0)));
+    let other = s.with_caller(Caller::process(200), |s| client(s, 0));
     // The caller does not outlive its request.
     let internal = client(&mut s, 0);
     // A duplicate in another process keeps the space of the exited one.
