@@ -207,8 +207,34 @@ pub fn flush_for_submit_gb202(bar0: &mut impl MmioAccess) {
     }
 }
 
+/// One invalidate at a time: the trigger write and its busy poll are one
+/// handshake on a single register. The host aperture DDIs run it under
+/// `bar1_mutex` only, the submit and channel paths under the GSP owner, so
+/// without this lock a second trigger can land while the first is pending
+/// and its caller then reads the first one's completion as its own.
+static TLB_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::uninit();
+/// Diagnostic: a caller that found another invalidate in flight.
+static TLB_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TLB_OVERLAPS: AtomicU32 = AtomicU32::new(0);
+
+/// IRQL <= DISPATCH_LEVEL.
 #[inline(never)]
 pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
+    if TLB_BUSY.load(Ordering::Acquire) {
+        let n = TLB_OVERLAPS.fetch_add(1, Ordering::Relaxed);
+        if n < 8 {
+            crate::klog::record(b"TlbOverlap", u64::from(n), 0, 0, 0);
+        }
+    }
+    // SAFETY: a zeroed KSPIN_LOCK is an initialized one; IRQL <= DISPATCH_LEVEL.
+    let _serial = unsafe { TLB_LOCK.lock_raise_to_dpc() };
+    TLB_BUSY.store(true, Ordering::Release);
+    flush_tlb_gb202_locked(bar0);
+    TLB_BUSY.store(false, Ordering::Release);
+}
+
+#[inline(never)]
+fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) {
     PT_DIRTY.store(false, Ordering::Release);
     fence(Ordering::SeqCst);
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).

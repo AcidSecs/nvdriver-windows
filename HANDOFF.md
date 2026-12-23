@@ -23,6 +23,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · 20.0.16.2528 with the host aperture: second timeout, its log file all zeros; the MMU invalidate serialized and the log written through (build 20.0.16.2529, pre-flight)
+
+- VM run, `20.0.16.2528` (`9c3c519`), hot install under the guard, both volatile switches: `upcheck.py`, `upgpu.py` and `upwhere.py` end normally (logs after each: `C:\Temp\agentwork\gap\ap_seq_klog_*.txt`, host aperture maps and unmaps traced, teardown clean at 04:30:02). `tlbprobe.py` then runs eight DEFAULT-heap cases; live dump `0x141` at 04:30:04, device removed at the warm-up of the 1 GiB case, bugcheck `0x116` (`C0000001h`, 3): `C:\Temp\agentwork\tdr\an_WATCHDOG-20261223-0430.txt`, `an_122326-7156-01.txt`. Same shape as the `2527` timeout: detected two to three seconds after `upwhere.py` ends. Which node hung is not known.
+- `nvwin_klog_tdr.txt` existed after the reboot with its 16384 bytes all zero: the write was cached and the bugcheck came first.
+- After the reboot the guest runs `2528` without switches: Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, marker removed after five minutes.
+- Found by reading the code, not yet shown to be the cause: `flush_tlb_gb202` (the trigger write to `B830B0h` and its busy poll) had no lock of its own. Submission and channel paths run it under the GSP owner; the two host aperture DDIs run it under `bar1_mutex` only, once per map call. Two callers can therefore overlap, and one can take the other's completion for its own while its page-table change is not yet invalidated.
+- Build `2529`: `flush_tlb_gb202` runs under one spinlock (IRQL <= DISPATCH_LEVEL at every caller; no caller is inside `DxgkCbSynchronizeExecution`); a caller that finds another invalidate in flight is counted and the first eight are logged (`TlbOverlap`). The timeout log is created with `FILE_WRITE_THROUGH` and followed by `ZwFlushBuffersFile`. Nothing else changes; without switches the build behaves as `2524`.
+- `[V]` `validate_all.ps1` 6/6 (`C:\Temp\agentwork\gap\validate_2529.log`).
+- Plan: guarded trial (marker 0, last good `C:\Temp\pkg_2520`), hot install. First `tlbprobe.py` with the switches off (does the 1 GiB case hang by itself). Then both switches and `gap\ap_seq.sh` three times. `TlbOverlap` records with no timeout support the overlap as the cause; a timeout leaves the log.
+
 ## 2026-12-23 · 736 · 20.0.16.2527 on the card: the tables under the firmware's root translate, the host aperture works, then a timeout whose log was lost; log kept across a timeout (diagnostic build 20.0.16.2528, pre-flight)
 
 - VM run, `20.0.16.2527` (`195a2eb`, `.sys` SHA-256 `D78CC16B...`), hot install under the guard, volatile switches, device restart:
