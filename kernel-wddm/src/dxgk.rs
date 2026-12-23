@@ -190,7 +190,7 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::{NtStatus, NvStatus};
-use nv_win_core::channels::{JobInMemory, JobLists, JOB_LISTS};
+use nv_win_core::channels::{ChannelWish, JobInMemory, JobLists, JOB_LISTS};
 use nv_win_core::gpu::board_info;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::chip_arch::NV_PMC_BOOT_0;
@@ -523,8 +523,7 @@ struct WddmContextWrapper {
     process: u64,
     /// Its channel is made with the first job.
     lazy: bool,
-    /// Channels that it wants next to its own.
-    others: u8,
+    wish: ChannelWish,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -4911,11 +4910,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
     let _dirty = MarkPtDirty;
-    let (ctx_h, node_ord, process, lazy, others) = if arg.h_context.is_null() {
-        (0u32, 0u32, 0, false, 0)
+    let (ctx_h, node_ord, process, lazy, wish) = if arg.h_context.is_null() {
+        (0u32, 0u32, 0, false, ChannelWish::default())
     } else {
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
-        (cw.handle, cw.node_ordinal, cw.process, cw.lazy, cw.others)
+        (cw.handle, cw.node_ordinal, cw.process, cw.lazy, cw.wish)
     };
     let ap = if is_vram_segment(arg.segment_id) {
         Aperture::Video
@@ -4939,7 +4938,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // At PASSIVE_LEVEL (outside state_lock): bind Blackwell PD4->PD3->WDDM PD2 into live GSP-RM
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
     if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && root_pa != 0 {
-        let root = opening::Root::new(ctx_h, node_ord, process, root_pa, ap).with_others(others);
+        let root = opening::Root::new(ctx_h, node_ord, process, root_pa, ap).with_wish(wish);
         if lazy && !unsafe { (*ctx.hw_exec).has_channel(ctx_h) } {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             if ctx.roots.leave(root) {
@@ -4988,7 +4987,7 @@ unsafe fn open_context(ctx: &mut WddmAdapterContext, root: &opening::Root) -> bo
             }
             let bar0 = &mut ctx.bar0_map;
             let _ =
-                unsafe { hw.ensure_channel_live(gsp, bar0, ctx_h, node_ord, va_idx, root.others) };
+                unsafe { hw.ensure_channel_live(gsp, bar0, ctx_h, node_ord, va_idx, root.wish) };
             if !hw.self_test_failed {
                 if let Some(i) = hw.find_channel(ctx_h) {
                     hw.channels[i].process = process;
@@ -5257,7 +5256,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         (*w).node_ordinal = arg.node_ordinal;
         (*w).process = crate::process_exit::current_process();
         (*w).lazy = is_user_va;
-        (*w).others = 0;
+        (*w).wish = ChannelWish::default();
         arg.h_context = raw;
         if !arg.private_driver_data.is_null() && arg.private_driver_data_size >= 0x0db4 {
             let pdata = core::slice::from_raw_parts_mut(
@@ -5267,7 +5266,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
             let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
             if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
-                (*w).others = nv_win_core::channels::other_channels(pdata);
+                (*w).wish = ChannelWish::read(pdata);
                 // Stock 621.47 sets both for every context on every node. NVENC gives up without the first one, ray tracing without
                 // the second one.
                 pdata[0x0d7c..0x0d80].copy_from_slice(&1u32.to_le_bytes());
