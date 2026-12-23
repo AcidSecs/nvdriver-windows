@@ -171,9 +171,9 @@ impl RmServer {
             controls::cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => {
                 stock_tables::classes(device).is_some()
             }
-            controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => {
-                stock_tables::engines(device).is_some()
-            }
+            controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+            | BSP_GET_CAPS_V2
+            | DMA_GET_CAPS_V2 => stock_tables::engines(device).is_some(),
             _ => false,
         }
     }
@@ -235,6 +235,18 @@ impl RmServer {
             controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => {
                 let list = stock_tables::engines(device)?;
                 Some(write_counted_list(params, list.iter().copied()))
+            }
+            // Caps bytes, then the instance the caller asked for. nvoglv64.dll lists its video queues only with these.
+            BSP_GET_CAPS_V2 if params.len() == 12 => {
+                stock_tables::engines(device)?;
+                params[..8].copy_from_slice(&stock_tables::BSP_CAPS_107);
+                Some(NvStatus::OK)
+            }
+            // Table size (8), then the caps bytes.
+            DMA_GET_CAPS_V2 if params.len() == 12 => {
+                stock_tables::engines(device)?;
+                params[4..].copy_from_slice(&[0x19, 0, 0, 0, 0, 0, 0, 0]);
+                Some(NvStatus::OK)
             }
             _ => None,
         }
@@ -1381,6 +1393,10 @@ fn write_node_list(identity: Option<ProbedIdentity>, payload: &mut [u8]) {
 
 /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2`: engine, then its caps bytes.
 const CE_GET_CAPS_V2: u32 = 0x2080_2a03;
+/// `NV0080_CTRL_CMD_BSP_GET_CAPS_V2`.
+const BSP_GET_CAPS_V2: u32 = 0x0080_1c02;
+/// `NV0080_CTRL_CMD_DMA_GET_CAPS`.
+const DMA_GET_CAPS_V2: u32 = 0x0080_180d;
 /// `NV906F_CTRL_GET_CLASS_ENGINEID`: object handle, then class, class and engine.
 const GET_CLASS_ENGINE_ID: u32 = 0x906f_0101;
 /// Handle under which user mode addresses the kernel's own channel.
@@ -1536,6 +1552,7 @@ pub fn fill_umdriver_private_with_vram(
             let off = 0x00ed + i * 4;
             out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
         }
+        stock_tables::complete_compact(controls::chip_specs(identity).pci_device_id, out);
         return Ok(());
     }
 
@@ -1659,10 +1676,12 @@ pub fn fill_umdriver_private_with_vram(
                     _ => specs.vram_mb * 1024,
                 }
             };
+            let stock = stock_tables::fb_info(specs.pci_device_id);
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
                 let val: u32 = match idx {
+                    _ if stock.is_some() => stock.map_or(0, |t| t.get(idx)),
                     0x00 | 0x01 | 0x13 | 0x26 => vram_kb, // RAM_SIZE / HEAP_SIZE / USABLE_SIZE (KiB)
                     0x02 => specs.ram_type,               // RAM_TYPE
                     0x05 => specs.bus_width_bits,         // BUS_WIDTH
@@ -1895,9 +1914,11 @@ pub fn fill_umdriver_private_with_vram(
         // to service `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`0x2080_1823`) without a kernel roundtrip.
         // Entry `0x0d` (`GPU_GART_SIZE` in MiB) MUST be non-zero so `nvBaseAllocator` initializes
         // non-zero system-memory/pushbuffer pool capacity during `vkCreateDevice`.
+        let stock = stock_tables::bus_info(specs.pci_device_id);
         for idx in 0u32..52u32 {
             let off = 0x13d3 + (idx as usize) * 8;
             let val: u32 = match idx {
+                _ if idx != 0x0f && stock.is_some() => stock.map_or(0, |t| t.get(idx)),
                 0x00 => 0x03,                 // BUS_TYPE = PCI_EXPRESS
                 0x01 => specs.pcie_lanes,     // PCIE_GPU_LINK_LINECAPS (x16)
                 0x02 => specs.pcie_gen,       // PCIE_GEN
@@ -1930,6 +1951,7 @@ pub fn fill_umdriver_private_with_vram(
         // ASCII branch string at `+0xcd78` (`nvdxgdmal64.dll` `0x180003bb3`, < 32 bytes).
         const BRANCH: &[u8] = b"r620_97-3\0";
         out[0xcd78..0xcd78 + BRANCH.len()].copy_from_slice(BRANCH);
+        stock_tables::complete_private(specs.pci_device_id, out);
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
@@ -4148,8 +4170,7 @@ mod tests {
             assert_eq!(rd(0x01ef + 0x09 * 8), w.tpcs);
             assert_eq!(rd(0x6fcb), w.zcull_total);
             let n = rd(0xb998) as usize;
-            assert_eq!(rd(0xb99c), w.compute);
-            for c in [0xc56f, 0xc7b5, 0x902d, 0xa140] {
+            for c in [w.compute, 0xc56f, 0xc7b5, 0x902d, 0xa140] {
                 assert!(
                     (0..n).any(|i| rd(0xb99c + i * 4) == c),
                     "{:04x} lacks class {c:04x}",

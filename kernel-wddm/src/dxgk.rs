@@ -5832,9 +5832,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             if (off == 0x30 || off == 0x354) && off + 8 <= pdata.len() {
                 // CUDA nvcuda64.dll NVDA private data: raw 64-bit GPFIFO entries at [off..].
                 let mut pos = off;
+                let old_host = crate::hw_exec::is_ampere();
                 while pos + 8 <= pdata.len() {
                     let entry = u64::from_le_bytes(pdata[pos..pos + 8].try_into().unwrap());
-                    if entry != 0 {
+                    if entry != 0 && !(old_host && nv_win_core::channels::GpEntry(entry).sets_segment_base()) {
                         if gp_count < gp_entries.len() {
                             gp_entries[gp_count] = entry;
                             gp_count += 1;

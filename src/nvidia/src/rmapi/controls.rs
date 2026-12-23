@@ -800,10 +800,12 @@ fn handle_fb_info_v2(specs: &ChipSpecs, vram_override_bytes: u64, params: &mut [
     } else {
         specs.vram_mb * 1024
     };
+    let stock = crate::rmapi::stock_tables::fb_info(specs.pci_device_id);
     for i in 0..count {
         let base = 4 + i * 8;
         let idx = rd32(params, base);
         let val = match idx {
+            _ if stock.is_some() => stock.map_or(0, |t| t.get(idx)),
             // Linux nvdriver PR #824: NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE (0x07) is physical VRAM KiB,
             // BUS_WIDTH is 0x05, HEAP_SIZE is 0x13. Keep 0x00..0x02/0x09 aliases for legacy callers.
             0x00 | 0x01 | 0x02 | 0x07 | 0x09 | 0x13 | 0x26 => vram_kb,
@@ -903,10 +905,12 @@ fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if count > max_items {
         return NvStatus::INVALID_ARGUMENT;
     }
+    let stock = crate::rmapi::stock_tables::bus_info(specs.pci_device_id);
     for i in 0..count {
         let base = 4 + i * 8;
         let idx = rd32(params, base);
         let val = match idx {
+            _ if stock.is_some() => stock.map_or(0, |t| t.get(idx)),
             0x00 => 2,                // BUS_TYPE = PCI_EXPRESS
             0x01 => specs.pcie_lanes, // PCIE_GPU_LINK_LINECAPS / width
             0x02 => specs.pcie_gen,   // PCIE_GEN

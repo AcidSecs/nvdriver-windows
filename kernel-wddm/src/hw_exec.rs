@@ -502,6 +502,8 @@ pub struct GrGlobalCtx {
     pub queried: bool,
     pub initialized: bool,
     pub main_size: usize,
+    /// Bytes of the per-subcontext headers at the end of `main_size`.
+    pub header_bytes: usize,
     pub patch_size: usize,
     pub sizes: [usize; GR_GLOBAL_COUNT],
     pub bufs: [Option<DmaAllocation>; GR_GLOBAL_COUNT],
@@ -978,6 +980,7 @@ impl HwExecManager {
         } else {
             0
         };
+        self.gr_global.header_bytes = header_bytes;
         self.gr_global.patch_size = if patch_raw > 0 {
             (patch_raw + 0xfff) & !0xfff
         } else {
@@ -1379,6 +1382,8 @@ impl HwExecManager {
 
     /// Promotes a sibling `GR0` TSG channel (`k = 1..7`) reusing the TSG's shared `MAIN`/`PATCH`/global
     /// VAs with `bInitialize = 0` (programming `NV_RAMIN_ENGINE_WFI_PTR` without re-initializing).
+    /// `own_subcontext`: the channel is the first of its subcontext, whose context header GSP-RM has yet to fill, so
+    /// the addresses go to it in any case.
     #[inline(never)]
     unsafe fn promote_gr_sibling_ctx(
         &mut self,
@@ -1389,11 +1394,12 @@ impl HwExecManager {
         main_va: u64,
         patch_va: u64,
         instance_dma: &DmaAllocation,
+        own_subcontext: bool,
     ) {
         let inst_p = instance_dma.as_ptr().cast::<u32>();
         let wfi_lo = unsafe { ptr::read_volatile(inst_p.add(0x210 / 4)) };
         let wfi_hi = unsafe { ptr::read_volatile(inst_p.add(0x214 / 4)) };
-        if wfi_lo != 0 || wfi_hi != 0 || main_va == 0 {
+        if main_va == 0 || (!own_subcontext && (wfi_lo != 0 || wfi_hi != 0)) {
             return;
         }
         let client = gsp.static_info.internal_client;
@@ -1431,13 +1437,52 @@ impl HwExecManager {
             gi += 1;
         }
         self.rpc_buf[0x28..0x2c].copy_from_slice(&(count as u32).to_le_bytes());
-        let _ = gsp.forward_rm_control_obj_live(
+        let res = gsp.forward_rm_control_obj_live(
             bar0,
             client,
             subdev,
             CTRL_GPU_PROMOTE_CTX,
             &mut self.rpc_buf[..0x230],
         );
+        if own_subcontext {
+            klog::record(
+                b"GrPromC",
+                u64::from(res.map_or_else(|e| e.0, |v| v.0)),
+                count as u64,
+                u64::from(wfi_hi) << 32 | u64::from(wfi_lo),
+                u64::from(unsafe { ptr::read_volatile(inst_p.add(0x214 / 4)) }) << 32
+                    | u64::from(unsafe { ptr::read_volatile(inst_p.add(0x210 / 4)) }),
+            );
+        }
+    }
+
+    /// The first 0xc0 bytes of the context image and of the headers of subcontexts 0 and 1, as they are in the
+    /// context buffer: `CtxH` place << 32 | offset, then six words.
+    #[inline(never)]
+    fn log_context_headers(&self, main: &DmaAllocation) {
+        let headers = self.gr_global.header_bytes;
+        let Some(first) = main.size().checked_sub(headers) else {
+            return;
+        };
+        for (place, base) in [(0u64, 0usize), (1, first), (2, first + 0x1000)] {
+            if base + 0x100 > main.size() || (place != 0 && headers < 0x2000) {
+                break;
+            }
+            let p = unsafe { main.as_ptr().cast::<u8>().add(base).cast::<u32>() };
+            let word = |i: usize| u64::from(unsafe { ptr::read_volatile(p.add(i)) });
+            let pair = |i: usize| word(i + 1) << 32 | word(i);
+            for i in (0..0x40).step_by(6) {
+                if (i..i + 6).any(|k| k < 0x40 && word(k) != 0) {
+                    klog::record(
+                        b"CtxH",
+                        place << 32 | (i * 4) as u64,
+                        pair(i),
+                        pair(i + 2),
+                        pair(i + 4),
+                    );
+                }
+            }
+        }
     }
 
     /// Allocates 7 sibling `GR0` channels inside `tsg_h` before `CTRL_TSG_GPFIFO_SCHEDULE`.
@@ -1506,6 +1551,16 @@ impl HwExecManager {
             );
             if !matches!(r_ch, Ok(NvStatus::OK)) {
                 break;
+            }
+            if compute_child {
+                // As for the main channel, before the first object. Without it a group whose lists ran next to those
+                // of other groups stopped with a fault during a context switch (RC type 44) at 0x20000: where FECS
+                // looks up register 0x419ea8 (/ 32 = 0x20cf5) when it has no address of the register access map.
+                unsafe {
+                    self.promote_gr_sibling_ctx(
+                        gsp, bar0, va_idx, chan_h, main_va, patch_va, &inst, true,
+                    );
+                }
             }
             let mut cmp_h = 0u32;
             let mut g3d_h = 0u32;
@@ -1586,7 +1641,9 @@ impl HwExecManager {
                 }
             }
             unsafe {
-                self.promote_gr_sibling_ctx(gsp, bar0, va_idx, chan_h, main_va, patch_va, &inst);
+                self.promote_gr_sibling_ctx(
+                    gsp, bar0, va_idx, chan_h, main_va, patch_va, &inst, false,
+                );
             }
             let sib = &mut self.channels[ch_idx].siblings[s];
             sib.ready = false;
@@ -2288,6 +2345,11 @@ impl HwExecManager {
                     is_ampere() && node_ordinal == 3,
                 )
             };
+            if is_ampere() && node_ordinal == 3 {
+                if let Some(main) = main_ctx_dma.as_ref() {
+                    self.log_context_headers(main);
+                }
+            }
         } else if let Some(engine) = video {
             let (dma, object) =
                 unsafe { self.start_video_engine(gsp, bar0, va_idx, win, chan_h, engine) };
@@ -3631,6 +3693,11 @@ impl HwExecManager {
                 u64::from(ch.gp_put),
                 u64::from(ch.node_ordinal),
             );
+        }
+        if is_ampere() && ch.node_ordinal == 3 {
+            if let Some(main) = ch.main_ctx_dma.as_ref() {
+                self.log_context_headers(main);
+            }
         }
         let gp = ch.stall_gp0.load(Ordering::Acquire);
         let va = gp & 0x0000_00ff_ffff_fffc;

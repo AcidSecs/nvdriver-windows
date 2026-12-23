@@ -2393,6 +2393,13 @@ impl Ga10xGsp {
                         r(16),
                         r(32) << 32 | r(28),
                     );
+                    self.error(
+                        b"GSP-RM: error detail (level, scope, fault type, journal bytes)\0",
+                        r(12),
+                        r(20),
+                        r(36),
+                        r(44),
+                    );
                 }
             }
             function::EVENT_MMU_FAULT_QUEUED => {

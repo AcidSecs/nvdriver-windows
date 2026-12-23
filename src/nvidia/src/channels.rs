@@ -43,6 +43,14 @@ pub struct GpEntry(pub u64);
 impl GpEntry {
     pub const NOP: Self = Self(0);
 
+    /// `SET_PB_SEGMENT_EXTENDED_BASE` (`clc86f.h`): no pushbuffer, only the upper address bits of the entries after
+    /// it. The CUDA and video libraries send it on every board, but only Hopper and later know it. Older host engines
+    /// stop the channel (Xid 32), so stock leaves it out for them.
+    pub const fn sets_segment_base(self) -> bool {
+        let control = (self.0 >> 32) as u32;
+        control & 0x7fff_fc00 == 0 && control & 0xff == 4
+    }
+
     pub fn encode(
         format: HostFormat,
         address: u64,
@@ -139,5 +147,16 @@ mod tests {
             method_header(MethodMode::Increment, 0x100, 2, 3),
             Ok(0x20034040)
         );
+    }
+
+    #[test]
+    fn segment_base_entries_are_told_from_pushbuffers() {
+        // What nvcuda64.dll 621.47 puts in front of its pushbuffer on an RTX 4060, and the pushbuffer.
+        assert!(GpEntry(0x4_0000_0000).sets_segment_base());
+        assert!(!GpEntry(0x5201_0001_0000).sets_segment_base());
+        assert!(!GpEntry::NOP.sets_segment_base());
+        // A pushbuffer at bits 39:32 = 4.
+        let far = GpEntry::encode(HostFormat::Turing, 4 << 32, 4, false).unwrap();
+        assert!(!far.sets_segment_base());
     }
 }
