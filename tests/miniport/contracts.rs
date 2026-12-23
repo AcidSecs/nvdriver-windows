@@ -2309,7 +2309,7 @@ fn legacy_channel_without_ring_storage_cannot_report_an_observation() {
 fn physical_caps_preserve_storage_and_report_the_actual_paging_mode() {
     // 621.01 14195259f..269a, single member, WDDM 2.6. Firmware and
     // GSP are absent. Exercise all byte stores and guard the tail.
-    // The node count includes the five video nodes.
+    // The node count includes the five video nodes and the one for CUDA.
     with_adapter(|ctx| {
         let handle = 0x12345678abcdu64;
         ctx.dxgk_interface.device_handle = handle as Handle;
@@ -2317,7 +2317,7 @@ fn physical_caps_preserve_storage_and_report_the_actual_paging_mode() {
             let mut out = [fill; 32];
             assert_eq!(segment_query(ctx, 15, &mut out), 0);
             let mut expected = [fill; 32];
-            expected[..2].copy_from_slice(&14u16.to_le_bytes());
+            expected[..2].copy_from_slice(&15u16.to_le_bytes());
             expected[2..4].copy_from_slice(&5u16.to_le_bytes());
             expected[8..16].copy_from_slice(&handle.to_le_bytes());
             expected[16] = (fill & !1) | 6;
@@ -2700,9 +2700,11 @@ fn private_role_and_source_rejections_do_not_publish_or_latch() {
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
-        // The first two ask for the nodes with high priority, which this adapter does not have.
+        // The first one asks for the 3D node with high priority, which this adapter does not have, the next two ask for the node
+        // of CUDA on another one.
         let refused = [
             (1, 0x18, 8),
+            (0, 0x18, 16),
             (1, 0x18, 16),
             (0, 0xd64, 2),
             (0, 0x14, 2),
@@ -2734,7 +2736,7 @@ fn private_role_and_source_rejections_do_not_publish_or_latch() {
 }
 
 #[test]
-fn a_context_for_the_missing_priority_nodes_is_an_ordinary_one_on_the_3d_node() {
+fn a_context_for_the_missing_priority_node_is_an_ordinary_one_on_the_3d_node() {
     // The user mode driver takes node 0 for a role without a node (Direct3D 12 does it for every video queue).
     with_adapter(|ctx| {
         let mut dev = WddmDeviceWrapper {
@@ -2742,10 +2744,13 @@ fn a_context_for_the_missing_priority_nodes_is_an_ordinary_one_on_the_3d_node() 
             adapter: from_mut(ctx),
             handle: ctx.wddm_state.create_device(0).unwrap(),
         };
-        for value in [8, 16] {
+        // The node of CUDA takes such a request itself, for the class of CUDA's contexts.
+        for (node, class, value) in [(0, 2, 8), (14, 5, 16)] {
             let mut arg: DxgkArgCreateContext = unsafe { core::mem::zeroed() };
             let mut data = ordinary_payload();
+            data[0x10] = class;
             data[0x18] = value;
+            arg.node_ordinal = node;
             arg.engine_affinity = 1;
             arg.flags = 4;
             arg.private_driver_data = data.as_mut_ptr().cast();
@@ -2948,7 +2953,15 @@ fn missing_hw_reset_provider_never_reports_success() {
 #[test]
 fn dependent_mask_contains_the_entire_affected_graphics_group() {
     with_adapter(|ctx| {
-        for (node, expected) in [(0, 0x19), (1, 2), (2, 4), (3, 0x19), (4, 0x19)] {
+        let graphics = 0x4019;
+        for (node, expected) in [
+            (0, graphics),
+            (1, 2),
+            (2, 4),
+            (3, graphics),
+            (4, graphics),
+            (14, graphics),
+        ] {
             for engine in [0, 1, 0xffff_ffff] {
                 let mut args = QueryDependentEngineGroup {
                     node_ordinal: node,

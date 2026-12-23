@@ -110,7 +110,7 @@ impl HwChannel {
         match self.owner {
             Owner::Ordinary { device, subdevice } => {
                 device == info.internal_device
-                    && (!matches!(self.node_ordinal, 0 | 3 | 4)
+                    && (!nv_win_core::rmapi::is_graphics(self.node_ordinal)
                         || (subdevice != 0 && subdevice == info.internal_subdevice))
             }
             Owner::Registered { device } => device == info.internal_device,
@@ -202,7 +202,7 @@ impl HwChannel {
         let Owner::Ordinary { subdevice, .. } = self.owner else {
             return self.release_service(va, Some(g), bar);
         };
-        let graphics = matches!(self.node_ordinal, 0 | 3 | 4);
+        let graphics = nv_win_core::rmapi::is_graphics(self.node_ordinal);
         self.owner = Owner::Unresolved;
         g.drain_events_to_klog(bar);
         let mut session = Session {

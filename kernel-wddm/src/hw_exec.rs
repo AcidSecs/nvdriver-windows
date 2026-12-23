@@ -3325,7 +3325,7 @@ impl HwExecManager {
         // so wrapped/split multi-segment entries stay ordered on their own subcontext channel while
         // distinct subcontext rings (PB0..PB7) execute concurrently on sibling TSG channels.
         let use_subctx = allow_subctx
-            && self.channels[ch_idx].node_ordinal == 0
+            && nv_win_core::rmapi::has_lists(self.channels[ch_idx].node_ordinal)
             && self.channels[ch_idx].num_siblings > 0
             && !entries.is_empty();
         if use_subctx && self.channels[ch_idx].pb0_ring_base == 0 {
