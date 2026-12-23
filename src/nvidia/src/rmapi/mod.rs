@@ -6,6 +6,7 @@ pub mod controls;
 pub mod cpu;
 mod escape_table;
 mod stock_tables;
+pub mod video;
 pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;
@@ -965,7 +966,7 @@ impl RmServer {
             // 0x0100_000f: KMD_GET_NODE_LIST (0x31c B total, 0x2ec B payload, used by `nvcuvid.dll` +0x6a6f).
             // Layout: payload[i*24..] = { engine_type: u32, reserved: u32, flags: u32, ... }, payload[0x2e8..0x2ec] = node_count.
             0x0100_000f => {
-                write_node_list(payload);
+                write_node_list(identity, payload);
                 Ok(())
             }
             0x0100_0128 => {
@@ -1128,7 +1129,7 @@ impl RmServer {
                     payload[8..12].copy_from_slice(&NvStatus::OK.0.to_le_bytes());
                 }
             }
-            0x0100_000f => write_node_list(payload),
+            0x0100_000f => write_node_list(identity, payload),
             0x0100_0128 => {
                 if !payload.is_empty() {
                     payload[0] = 1;
@@ -1349,7 +1350,7 @@ impl Default for RmServer {
 
 /// The video libraries' copy of the node table (escape 0x0100000f), 24 B a row: engine type, +4 present, +12 the
 /// flag of the 3D and plain copy nodes, +20 page table levels; the node count is at +0x2e8.
-fn write_node_list(payload: &mut [u8]) {
+fn write_node_list(identity: Option<ProbedIdentity>, payload: &mut [u8]) {
     const NODES: [(u32, bool); 5] = [
         (1, true),
         (0x0b, true),
@@ -1361,13 +1362,21 @@ fn write_node_list(payload: &mut [u8]) {
         return;
     };
     list.fill(0);
-    for (row, &(etype, flag)) in list.as_chunks_mut::<24>().0.iter_mut().zip(NODES.iter()) {
+    let video = (video::BASE_NODES..video::node_count(identity))
+        .filter_map(|n| video::engine(identity, n))
+        .map(|e| (e.role, false));
+    for (row, (etype, flag)) in list
+        .as_chunks_mut::<24>()
+        .0
+        .iter_mut()
+        .zip(NODES.into_iter().chain(video))
+    {
         row[..4].copy_from_slice(&etype.to_le_bytes());
         row[4] = 1;
         row[12] = u8::from(flag);
         row[20] = 4;
     }
-    list[0x2e8..].copy_from_slice(&(NODES.len() as u32).to_le_bytes());
+    list[0x2e8..].copy_from_slice(&video::node_count(identity).to_le_bytes());
 }
 
 /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2`: engine, then its caps bytes.
@@ -1760,11 +1769,28 @@ pub fn fill_umdriver_private_with_vram(
             out[0x73cb..0x73cf].copy_from_slice(&1u32.to_le_bytes());
             out[0x73cf..0x73d3].copy_from_slice(&0u32.to_le_bytes());
             out[0x73d3..0x73d7].copy_from_slice(&0u32.to_le_bytes());
-            // Node 5: Video Encode / NVENC0 (engine_type = 0x04, +0x04 enabled = 1)
-            out[0x73ef..0x73f3].copy_from_slice(&0x04u32.to_le_bytes());
-            out[0x73f3..0x73f7].copy_from_slice(&1u32.to_le_bytes());
-            out[0x73f7..0x73fb].copy_from_slice(&0u32.to_le_bytes());
-            out[0x73fb..0x73ff].copy_from_slice(&0u32.to_le_bytes());
+            // Boards with stock tables: every row as stock has it (`+0x0c` a graphics class node, `+0x14` page table
+            // levels, `+0x18` a node user mode copies or draws on), and the video nodes.
+            if stock_tables::engines(specs.pci_device_id).is_some() {
+                let mut put = |ordinal: u32, words: [u32; 7]| {
+                    let row = &mut out[0x7327 + ordinal as usize * 0x28..][..0x1c];
+                    for (slot, v) in row.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                        slot.copy_from_slice(&v.to_le_bytes());
+                    }
+                };
+                put(0, [1, 1, 0, 1, 0, 4, 1]);
+                put(1, [0x0b, 1, 0, 0, 0, 4, 1]);
+                put(2, [0x0c, 1, 0, 0, 0, 4, 1]);
+                put(3, [0x17, 1, 0, 1, 0, 4, 0]);
+                put(4, [0x18, 1, 0, 1, 0, 4, 0]);
+                let nodes = video::node_count(identity);
+                for n in video::BASE_NODES..nodes {
+                    if let Some(e) = video::engine(identity, n) {
+                        put(n, [e.role, 1, 0, 0, 0, 4, 0]);
+                    }
+                }
+                out[0x77ff..0x7803].copy_from_slice(&nodes.to_le_bytes());
+            }
         }
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
@@ -2000,13 +2026,19 @@ pub fn fill_wddm_ext_caps(out: &mut [u8]) -> Result<(), NvStatus> {
 
 /// Populates exact WDK `DXGK_NODEMETADATA` (`0x4a` B) for `DxgkDdiGetNodeMetadata`:
 /// `+0x00` `EngineType`, `+0x04` `FriendlyName[32]` (UTF-16LE), `+0x44` `Flags`, `+0x48` `GpuMmuSupported`.
-pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+pub fn fill_node_metadata(
+    identity: Option<ProbedIdentity>,
+    node_ordinal: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() < 16 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
     // DXGK_ENGINE_TYPE: 1=3D, 2=VideoDecode, 3=VideoEncode, 5=Copy, 7=Compute
+    let video = video::engine(identity, node_ordinal);
     let (eng_type, name): (u32, &[u8]) = match node_ordinal {
+        _ if video.is_some() => video.map(|e| (e.kind, e.name)).unwrap(),
         0 => (1, b"3D"),
         1 => (5, b"Copy"),
         2 => (5, b"Paging"),
@@ -3503,10 +3535,10 @@ mod tests {
         );
 
         let mut node_raw = [0u8; 0x4a];
-        fill_node_metadata(0, &mut node_raw).unwrap();
+        fill_node_metadata(None, 0, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
-        fill_node_metadata(3, &mut node_raw).unwrap();
+        fill_node_metadata(None, 3, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 7); // Compute
     }
 
@@ -4009,6 +4041,26 @@ mod tests {
             );
         }
         assert!(!RmServer::answers_before_gsp(None, 0x0080_0292));
+
+        // The node table of the private data and the one of escape 0x0100000f name the same nodes in the same order.
+        let id = Some(id(0x197, ArchFamily::Ada));
+        let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(id, 1, 0x100, &mut umd).unwrap();
+        let mut list = [0xffu8; 0x2ec];
+        write_node_list(id, &mut list);
+        let at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        assert_eq!((at(&umd, 0x77ff), at(&list, 0x2e8)), (8, 8));
+        for (i, role) in [1, 0x0b, 0x0c, 0x17, 0x18, 0x1a, 0x13, 0x21]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                (at(&umd, 0x7327 + i * 0x28), at(&list, i * 24)),
+                (role, role)
+            );
+            assert_eq!((at(&umd, 0x732b + i * 0x28), at(&list, i * 24 + 4)), (1, 1));
+        }
+        assert_eq!((at(&umd, 0x7327 + 8 * 0x28), at(&list, 8 * 24)), (0, 0));
     }
 
     #[test]

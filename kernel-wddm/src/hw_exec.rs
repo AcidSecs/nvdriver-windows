@@ -98,6 +98,7 @@ const CTRL_STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
 /// `bPerSubctxHeaderSupported` at `+0x00` (8 B).
 const CTRL_STATIC_KGR_GET_SUBCTX_HDR: u32 = 0x2080_0a48;
 const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
+const CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
 const CTRL_GR_CTXSW_ZCULL_BIND: u32 = 0x2080_1207;
 const CTRL_GPU_EVICT_CTX: u32 = 0x2080_012c;
 const CTRL_TSG_GPFIFO_SCHEDULE: u32 = 0xa06c_0101;
@@ -609,6 +610,8 @@ pub struct HwExecManager {
     /// The last [`Self::ensure_channel_live`] built a channel that did not finish its self-test: it must be
     /// destroyed, never used.
     pub self_test_failed: bool,
+    /// The board, for the video engine behind a node ordinal.
+    pub identity: Option<nv_win_core::gpu::ProbedIdentity>,
 }
 
 #[inline(never)]
@@ -678,6 +681,7 @@ impl HwExecManager {
         unsafe {
             ptr::write_bytes(p, 0, 1);
             (*p).next_rm_handle = 0x7700_0001;
+            ptr::write(ptr::addr_of_mut!((*p).identity), None);
         }
         p
     }
@@ -2048,7 +2052,12 @@ impl HwExecManager {
         let device = gsp.static_info.internal_device;
         // Node 4 is a GR channel: dxgkrnl puts D3D12 compute queues there (copy queues land on node 3).
         let copy_node = node_ordinal == 1 || node_ordinal == 2;
-        let engine_type = if copy_node { ENGINE_COPY0 } else { ENGINE_GR0 };
+        let video = nv_win_core::rmapi::video::engine(self.identity, node_ordinal);
+        let engine_type = match video {
+            Some(engine) => engine.id,
+            None if copy_node => ENGINE_COPY0,
+            None => ENGINE_GR0,
+        };
 
         // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B).
         let tsg_h = self.alloc_rm_handle();
@@ -2279,6 +2288,17 @@ impl HwExecManager {
                     is_ampere() && node_ordinal == 3,
                 )
             };
+        } else if let Some(engine) = video {
+            let (dma, object) =
+                unsafe { self.start_video_engine(gsp, bar0, va_idx, win, chan_h, engine) };
+            main_ctx_dma = dma;
+            let Some(object) = object else {
+                // The group goes first: the engine may still know the context buffer, which this function frees.
+                let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
+                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+                return None;
+            };
+            copy_h = object;
         } else {
             let h_ce = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x08]);
@@ -2463,7 +2483,8 @@ impl HwExecManager {
                     push_set_obj(3, CLASS_FERMI_TWOD_A);
                 }
                 if self.channels[ch_idx].copy_handle != 0 {
-                    push_set_obj(4, class_copy());
+                    // Video streams address their engine through the same subchannel.
+                    push_set_obj(4, video.map_or_else(class_copy, |engine| engine.class));
                 }
                 if nw > 0 {
                     fence(Ordering::SeqCst);
@@ -2529,6 +2550,114 @@ impl HwExecManager {
         } else {
             None
         }
+    }
+
+    /// Context buffer, engine object and address binding of a video channel, in the order of `kflcnAllocContext` and
+    /// `nvGpuOpsBindChannelResources` (open-gpu-kernel-modules). Returns the buffer, which has to outlive the channel,
+    /// and the engine object if all steps passed. `HwVid`: engine, step, status, channel.
+    #[inline(never)]
+    unsafe fn start_video_engine(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        va_idx: usize,
+        win: usize,
+        chan_h: u32,
+        engine: nv_win_core::rmapi::video::VideoEngine,
+    ) -> (Option<DmaAllocation>, Option<u32>) {
+        use nv_win_core::rmapi::video::{falcon_context, falcon_promotion, FALCON_INFO_BYTES};
+        let client = gsp.static_info.internal_client;
+        let subdevice = gsp.static_info.internal_subdevice;
+        let log = |step: u64, status: u32| {
+            klog::record(
+                b"HwVid",
+                u64::from(engine.id) | (u64::from(engine.class) << 16),
+                step,
+                u64::from(status),
+                u64::from(chan_h),
+            );
+        };
+        let code = |r: Result<NvStatus, NvStatus>| r.map_or_else(|e| 0x8000_0000 | e.0, |s| s.0);
+        zero_slice(&mut self.rpc_buf[..FALCON_INFO_BYTES]);
+        let st = code(gsp.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO,
+            &mut self.rpc_buf[..FALCON_INFO_BYTES],
+        ));
+        let bytes =
+            falcon_context(&self.rpc_buf[..FALCON_INFO_BYTES], engine.falcon).unwrap_or(0) as usize;
+        klog::record(
+            b"HwVidCx",
+            u64::from(engine.falcon),
+            bytes as u64,
+            u64::from(u32::from_le_bytes(self.rpc_buf[..4].try_into().unwrap())),
+            u64::from(st),
+        );
+        if st != 0 || bytes == 0 || bytes as u64 > KMD_CH_GR_STRIDE {
+            return (None, None);
+        }
+        let Some(dma) = (unsafe {
+            DmaAllocation::alloc_coherent(bytes.next_multiple_of(0x1000), DEFAULT_DMA_MAX_PHYS)
+        }) else {
+            return (None, None);
+        };
+        let va = KMD_CH_GR_VA_BASE + (win as u64) * KMD_CH_GR_STRIDE;
+        if unsafe { self.map_gr_va_at(va_idx, va, dma.phys_addr(), dma.size()) }.is_none() {
+            return (Some(dma), None);
+        }
+        flush_tlb_gb202(bar0);
+
+        let pages = Some((dma.phys_addr(), dma.size() as u64));
+        let Some(packet) =
+            falcon_promotion(&mut self.rpc_buf, engine.id, client, chan_h, pages, None)
+        else {
+            return (Some(dma), None);
+        };
+        let st = code(gsp.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            CTRL_GPU_PROMOTE_CTX,
+            packet,
+        ));
+        log(1, st);
+        if st != 0 {
+            return (Some(dma), None);
+        }
+
+        let object = self.alloc_rm_handle();
+        // NV_NVENC/BSP/OFA_ALLOCATION_PARAMETERS: size, prohibitMultipleInstances, engineInstance.
+        zero_slice(&mut self.rpc_buf[..12]);
+        self.rpc_buf[..4].copy_from_slice(&12u32.to_le_bytes());
+        let st = code(gsp.forward_rm_alloc_live(
+            bar0,
+            client,
+            chan_h,
+            object,
+            engine.class,
+            &mut self.rpc_buf[..12],
+        ));
+        log(2, st);
+        if st != 0 {
+            return (Some(dma), None);
+        }
+
+        let Some(packet) =
+            falcon_promotion(&mut self.rpc_buf, engine.id, client, chan_h, None, Some(va))
+        else {
+            return (Some(dma), None);
+        };
+        let st = code(gsp.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            CTRL_GPU_PROMOTE_CTX,
+            packet,
+        ));
+        log(3, st);
+        (Some(dma), (st == 0).then_some(object))
     }
 
     /// GA10x: a new channel that has not finished its self-test yet may only be waiting for its turn on a busy

@@ -2354,6 +2354,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                     Ordering::Relaxed,
                                 );
                                 crate::hw_exec::AMPERE.store(true, Ordering::Relaxed);
+                                if !ctx.hw_exec.is_null() {
+                                    unsafe { (*ctx.hw_exec).identity = Some(identity) };
+                                }
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
                                 let seg_base = gsp.ga10x.vram_segment_base();
                                 let heap = gsp.ga10x.vram_heap_base();
@@ -2917,6 +2920,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 match fill_driver_caps_baseline(out) {
                     Ok(()) => {
+                        // GpuEngineTopology.NbAsymetricProcessingNodes
+                        out[0x4c..0x50].copy_from_slice(
+                            &nv_win_core::rmapi::video::node_count(ctx.adapter.identity)
+                                .to_le_bytes(),
+                        );
                         klog::record(
                             b"DrvCaps",
                             out.len() as u64,
@@ -3117,9 +3125,10 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 let dev_handle = ctx.dxgk_interface.device_handle as u64;
                 klog::record_u64x2(b"PhysAdpH", in_handle, dev_handle);
                 out.fill(0);
-                // +0x00: NumExecutionNodes = 5 (must match DRIVERCAPS NbAsymetricProcessingNodes),
+                // +0x00: NumExecutionNodes (must match DRIVERCAPS NbAsymetricProcessingNodes),
                 // +0x02: PagingNodeIndex = 2
-                out[0x00..0x02].copy_from_slice(&5u16.to_le_bytes());
+                let nodes = nv_win_core::rmapi::video::node_count(ctx.adapter.identity) as u16;
+                out[0x00..0x02].copy_from_slice(&nodes.to_le_bytes());
                 out[0x02..0x04].copy_from_slice(&2u16.to_le_bytes());
                 // +0x08: DxgkPhysicalAdapterHandle = DXGKRNL_INTERFACE.DeviceHandle
                 out[0x08..0x10].copy_from_slice(&dev_handle.to_le_bytes());
@@ -4753,7 +4762,8 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             }) else {
                 break;
             };
-            if ctx_h == 0 || node_ord >= 5 {
+            if ctx_h == 0 || node_ord >= nv_win_core::rmapi::video::node_count(ctx.adapter.identity)
+            {
                 break;
             }
             let _ =
@@ -6731,7 +6741,7 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
 }
 
 unsafe extern "system" fn dxgk_ddi_get_node_metadata(
-    _adapter: Pvoid,
+    adapter: Pvoid,
     node_ordinal_and_adapter_index: u32,
     node_metadata: Pvoid,
 ) -> NtStatusRaw {
@@ -6741,7 +6751,14 @@ unsafe extern "system" fn dxgk_ddi_get_node_metadata(
     // Exact x64 WDK `sizeof(DXGK_NODEMETADATA) == 0x4a`.
     let out = unsafe { core::slice::from_raw_parts_mut(node_metadata.cast::<u8>(), 0x4a) };
     let node_ordinal = node_ordinal_and_adapter_index & 0xffff;
-    let st = match fill_node_metadata(node_ordinal, out) {
+    let identity = if adapter.is_null() {
+        None
+    } else {
+        unsafe { &*adapter.cast::<WddmAdapterContext>() }
+            .adapter
+            .identity
+    };
+    let st = match fill_node_metadata(identity, node_ordinal, out) {
         Ok(()) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
     };
