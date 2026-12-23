@@ -5,6 +5,8 @@
 //! bytes of a GPU address range that reads as zero (`D3DKMTMapGpuVirtualAddress`): empty methods. The range is 5 MiB, so
 //! it takes whole directory entries and single pages. Without a range the process has no page
 //! tables, and the driver gets no root to make a channel with.
+//! `--hang` sends the job from an address that nothing is mapped at: the engine faults and Windows has to reset it. Run the
+//! probe again with `--submit` afterwards to see whether the driver works again.
 use core::ffi::c_void;
 
 #[repr(C)]
@@ -230,7 +232,8 @@ fn submit(h_context: u32, commands: u64) {
 }
 
 fn main() {
-    let jobs = std::env::args().any(|a| a == "--submit");
+    let hang = std::env::args().any(|a| a == "--hang");
+    let jobs = hang || std::env::args().any(|a| a == "--submit");
     let nodes: Vec<u32> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let nodes = if nodes.is_empty() { vec![0, 1, 2] } else { nodes };
     let mut list = [AdapterInfo::default(); 16];
@@ -270,9 +273,10 @@ fn main() {
                 println!("  CreateContextVirtual node={n} nt=0x{:08x} hContext=0x{:08x}", st as u32, c.h_context);
                 if st >= 0 {
                     if let Some(va) = job {
-                        submit(c.h_context, va);
+                        // 4 GiB further on nothing is mapped.
+                        submit(c.h_context, if hang { va + (1 << 32) } else { va });
+                        std::thread::sleep(std::time::Duration::from_secs(if hang { 12 } else { 6 }));
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(if nvidia { 6 } else { 2 }));
                     let st = unsafe { D3DKMTDestroyContext(&DestroyContext { h_context: c.h_context }) };
                     println!("  DestroyContext nt=0x{:08x}", st as u32);
                 }
