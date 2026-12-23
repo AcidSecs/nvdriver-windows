@@ -28,7 +28,7 @@ use nv_win_core::mmu::{
     M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 
-pub const MAX_HW_VASPACES: usize = 32;
+pub const MAX_HW_VASPACES: usize = 64;
 /// Channel slots over all processes. A context without a slot gets no channel and its work is lost (`HwNoSlot`).
 /// Vulkan programs take one per queue: ffmpeg opens every queue of the board, 60 contexts in all.
 pub const MAX_HW_CHANNELS: usize = 128;

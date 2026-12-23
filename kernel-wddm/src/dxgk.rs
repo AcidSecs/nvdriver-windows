@@ -5501,66 +5501,76 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
                             };
                         }
-                        1 if idx < 256 && valid && src.flags & PTE_LARGE_PAGE != 0 => {
-                            let page = Pte {
-                                address: pa,
-                                aperture: ap,
-                                protection: if ro {
-                                    Protection::ReadOnly
-                                } else {
-                                    Protection::ReadWriteAtomic
-                                },
-                                cached,
-                                access_counters_disabled: false,
-                            };
-                            let entry = nv_win_core::mmu::encode_pte(
-                                nv_win_core::mmu::Architecture::Ampere,
-                                page,
-                                nv_win_core::mmu::M2,
-                            );
-                            let va = upd
-                                .first_pte_virtual_address
-                                .wrapping_add(i as u64 * nv_win_core::mmu::M2);
-                            note_large_page(entry.is_ok(), va, pa, idx);
-                            unsafe {
-                                let dst = pt_cpu.cast::<u64>().add(idx * 2);
-                                core::ptr::write_volatile(dst, entry.unwrap_or(0));
-                                core::ptr::write_volatile(dst.add(1), 0);
-                                crate::paging_fill::note_large_update(
-                                    upd.h_process as usize,
-                                    va,
-                                    &src,
-                                );
-                            }
-                        }
                         1 if idx < 256 => {
-                            // The 64 KiB page table comes in its own list (DualPteSupported).
-                            let big = if upd.p_page_table_entries_64kb.is_null()
-                                || !crate::hw_exec::is_ampere()
-                            {
-                                None
+                            // The 64 KiB page table comes in its own list (DualPteSupported). A page of 2 MiB may come in
+                            // either one, and takes the place of the 64 KiB table.
+                            let list = upd.p_page_table_entries_64kb;
+                            let wide = (!list.is_null() && crate::hw_exec::is_ampere())
+                                .then(|| unsafe { *list.add(if repeat { 0 } else { i }) })
+                                .filter(|b| b.flags & 3 == 1);
+                            let is_large = |e: &DxgkPte| e.flags & PTE_LARGE_PAGE != 0;
+                            let large = if valid && is_large(&src) {
+                                Some(src)
                             } else {
-                                let b = unsafe {
-                                    *upd.p_page_table_entries_64kb
-                                        .add(if repeat { 0 } else { i })
-                                };
-                                let seg = ((b.flags >> 5) & 0x1f) as u32;
+                                wide.filter(is_large)
+                            };
+                            let table = |e: DxgkPte| {
+                                let seg = ((e.flags >> 5) & 0x1f) as u32;
                                 let vram = is_vram_segment(seg);
                                 let ap = if vram {
                                     Aperture::Video
                                 } else {
                                     Aperture::SystemCoherent
                                 };
-                                ((b.flags & 3) == 1)
-                                    .then(|| (seg_to_gpu_pa(seg, b.page_address << 12), ap, !vram))
+                                (seg_to_gpu_pa(seg, e.page_address << 12), ap, !vram)
                             };
-                            let small = valid.then_some((pa, ap, !cached));
-                            let [lo, hi] = crate::hw_exec::mmu_dual_pde0(big, small)
+                            let big = wide.filter(|_| large.is_none()).map(table);
+                            let small = (valid && !is_large(&src)).then_some((pa, ap, !cached));
+                            let [mut lo, hi] = crate::hw_exec::mmu_dual_pde0(big, small)
                                 .unwrap_or([crate::hw_exec::mmu_pde_invalid(); 2]);
-                            unsafe {
-                                let dst = pt_cpu.cast::<u64>().add(idx * 2);
-                                core::ptr::write_volatile(dst, lo);
-                                core::ptr::write_volatile(dst.add(1), hi);
+                            if let Some(e) = large {
+                                let (address, aperture, _) = table(e);
+                                let page = Pte {
+                                    address,
+                                    aperture,
+                                    protection: if e.flags & 8 != 0 {
+                                        Protection::ReadOnly
+                                    } else {
+                                        Protection::ReadWriteAtomic
+                                    },
+                                    cached: aperture == Aperture::Video,
+                                    access_counters_disabled: false,
+                                };
+                                let pte = nv_win_core::mmu::encode_pte(
+                                    nv_win_core::mmu::Architecture::Ampere,
+                                    page,
+                                    nv_win_core::mmu::M2,
+                                );
+                                let va = upd
+                                    .first_pte_virtual_address
+                                    .wrapping_add(i as u64 * nv_win_core::mmu::M2);
+                                note_large_page(pte.is_ok(), va, address, idx);
+                                lo = pte.unwrap_or(0);
+                                unsafe {
+                                    crate::paging_fill::note_large_update(
+                                        upd.h_process as usize,
+                                        va,
+                                        &e,
+                                    )
+                                };
+                            }
+                            // The GPU may be at work in this address space: at no moment may the entry be empty. A
+                            // page counts before the table behind it.
+                            let at = if lo & 1 != 0 {
+                                [(0, lo), (1, hi)]
+                            } else {
+                                [(1, hi), (0, lo)]
+                            };
+                            for (word, value) in at {
+                                unsafe {
+                                    let entry = pt_cpu.cast::<u64>().add(idx * 2 + word);
+                                    core::ptr::write_volatile(entry, value);
+                                }
                             }
                         }
                         2 | 3 if idx < 512 => {
