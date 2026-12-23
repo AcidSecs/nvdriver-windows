@@ -24,6 +24,7 @@ pub use identity::ControlStorage;
 mod packet;
 pub mod process;
 pub mod programs;
+pub mod pstates;
 pub mod recovery;
 pub mod runlist;
 pub mod stock_answers;

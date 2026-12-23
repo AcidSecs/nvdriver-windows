@@ -23,6 +23,8 @@ mod paging_sync;
 mod poller;
 #[path = "dxgk/present.rs"]
 mod present;
+#[path = "dxgk/pstates.rs"]
+mod pstates;
 
 #[path = "cpu_sample.rs"]
 mod cpu_sample;
@@ -8654,7 +8656,10 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
     // adapter's driver key. Fill it in here at PASSIVE_LEVEL; dispatch leaves the value alone.
     unsafe { registry_query_fill(ctx.physical_device_object, buf) };
     if unsafe {
-        answer_who_uses_the_card(ctx, buf) || answer_caps_table(buf) || answer_list(ctx, buf)
+        answer_who_uses_the_card(ctx, buf)
+            || answer_caps_table(buf)
+            || answer_list(ctx, buf)
+            || pstates::answer(ctx, buf)
     } {
         return NtStatus::SUCCESS.raw();
     }
