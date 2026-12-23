@@ -80,12 +80,15 @@ const DEFAULT_VRAM_BYTES: u64 = 32u64 << 30;
 struct RmClient {
     handle: u32,
     counter: u32,
+    /// Process that created the client, 0 when no process did.
+    owner: u64,
 }
 
 impl RmClient {
     const EMPTY: Self = Self {
         handle: 0,
         counter: 0,
+        owner: 0,
     };
 }
 
@@ -134,6 +137,8 @@ pub struct RmServer {
     pub host_bridge: crate::gpu::pci_inventory::Bridge,
     cpu: cpu::CpuInfo,
     next_client_handle: u32,
+    /// Process whose request is being dispatched. Only set inside `with_caller`.
+    caller: u64,
     next_gpu_va: u64,
     vram_total: u64,
     vram_used: u64,
@@ -169,6 +174,7 @@ impl RmServer {
             host_bridge: crate::gpu::pci_inventory::Bridge::EMPTY,
             cpu: cpu::CpuInfo::EMPTY,
             next_client_handle: 0xC1D0_0001,
+            caller: 0,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
             vram_used: 0,
@@ -193,6 +199,7 @@ impl RmServer {
         self.host_bridge = crate::gpu::pci_inventory::Bridge::EMPTY;
         self.cpu = cpu::CpuInfo::EMPTY;
         self.next_client_handle = 0xC1D0_0001;
+        self.caller = 0;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_used = 0;
@@ -434,8 +441,42 @@ impl RmServer {
                 }
             }
         }
-        self.clients[slot] = RmClient { handle, counter: 0 };
+        self.clients[slot] = RmClient {
+            handle,
+            counter: 0,
+            owner: self.caller,
+        };
         Ok(handle)
+    }
+
+    /// Dispatch a request on behalf of process `pid`. Every root client it
+    /// creates belongs to that process until it is freed.
+    pub fn with_caller<R>(&mut self, pid: u64, dispatch: impl FnOnce(&mut Self) -> R) -> R {
+        self.caller = pid;
+        let result = dispatch(self);
+        self.caller = 0;
+        result
+    }
+
+    /// Free one root client left behind by the exited process `pid`, with all
+    /// its objects. Returns false once there is none left.
+    ///
+    /// 621.47 registers the new client with the creating process after a root
+    /// allocation (1418d1c13, 1400d651e). At process exit 141954170 takes one
+    /// registration at a time and 14193a3b0 frees it as root, parent and object.
+    pub fn release_process_client(&mut self, pid: u64) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let Some(client) = self
+            .clients
+            .iter()
+            .find(|c| c.handle != 0 && c.owner == pid)
+        else {
+            return false;
+        };
+        let handle = client.handle;
+        self.free_object(handle, handle) == NvStatus::OK
     }
 
     fn alloc_object(

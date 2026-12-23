@@ -58,6 +58,7 @@ EXPORTS
     PsCreateSystemThread
     PsGetCurrentProcessId
     PsGetCurrentThread
+    PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread
     RtlCmDecodeMemIoResource
     RtlGetVersion

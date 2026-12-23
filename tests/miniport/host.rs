@@ -237,6 +237,38 @@ extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
     std::process::id() as usize as crate::nt::Handle
 }
 
+/// The number of installed process callbacks. The real call fails with
+/// STATUS_INVALID_PARAMETER for a second install or an unknown removal.
+pub static PROCESS_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn PsSetCreateProcessNotifyRoutineEx(
+    _: crate::nt::CreateProcessNotifyEx,
+    remove: u8,
+) -> crate::nt::NtStatusRaw {
+    let from = usize::from(remove != 0);
+    match PROCESS_CALLBACKS.compare_exchange(from, 1 - from, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => 0,
+        Err(_) => 0xc000_000d_u32 as i32,
+    }
+}
+
+/// No other image of this driver runs here, so no question goes to one.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn IoBuildDeviceIoControlRequest(
+    _: u32,
+    _: *mut crate::nt::DeviceObject,
+    _: crate::nt::Pvoid,
+    _: u32,
+    _: crate::nt::Pvoid,
+    _: u32,
+    _: u8,
+    _: *mut crate::nt::KEvent,
+    _: *mut crate::nt::IoStatusBlock,
+) -> *mut crate::nt::Irp {
+    core::ptr::null_mut()
+}
+
 // The fixture distinguishes the worker object from dispatcher mutexes.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn KeInitializeMutex(m: crate::nt::Pvoid, level: u32) {

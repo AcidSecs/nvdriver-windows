@@ -15,9 +15,11 @@ use crate::nt::{
     RtlInitUnicodeString, UnicodeString, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::pci::bus::inventory::{adapters_before, is_this_driver};
+use crate::process_exit::current_process;
 use core::ptr::{from_mut, null, null_mut, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::NtStatus;
+use nv_win_core::rmapi::RmServer;
 
 /// A question from one image to another. Sent as `IRP_MJ_INTERNAL_DEVICE_CONTROL`, which user mode cannot do.
 pub const IOCTL_PEER: u32 = 0x08de_00f8;
@@ -190,6 +192,21 @@ unsafe fn all_gpus(ctx: &WddmAdapterContext, list: &mut [(u32, u32); MAX_GPUS]) 
     n
 }
 
+/// The clients and objects of this image, under both locks of the escape path. `process_exit` takes the second one only.
+/// PASSIVE_LEVEL.
+fn with_server<R>(ctx: &mut WddmAdapterContext, ask: impl FnOnce(&mut RmServer) -> R) -> R {
+    let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
+    let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    ask(&mut ctx.rm_server)
+}
+
+/// Makes a client of another image known here. It belongs to the process that asks, and goes when that one ends.
+fn adopt(ctx: &mut WddmAdapterContext, client: u32) {
+    with_server(ctx, |s| {
+        s.with_caller(current_process(), |s| s.adopt_client(client));
+    });
+}
+
 /// Answers another image. `buf` is the system buffer of its request.
 ///
 /// # Safety
@@ -203,9 +220,8 @@ pub unsafe fn serve(ctx: *mut WddmAdapterContext, buf: &mut [u8]) -> NtStatus {
     }
     let (head, packet) = buf.split_at_mut(HEADER);
     let (a, b) = (word(head, 8), word(head, 12));
-    let known = |ctx: &WddmAdapterContext| {
-        let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-        ctx.rm_server.knows_client(a) && ctx.rm_server.knows_object(a, b)
+    let known = |ctx: &mut WddmAdapterContext| {
+        with_server(ctx, |s| s.knows_client(a) && s.knows_object(a, b))
     };
     let mut status = NtStatus::SUCCESS.raw();
     let answered = match word(head, 4) {
@@ -214,19 +230,13 @@ pub unsafe fn serve(ctx: *mut WddmAdapterContext, buf: &mut [u8]) -> NtStatus {
             set_word(head, 0x1c, unsafe { slot(ctx) });
             true
         }
-        CLIENT => {
-            let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-            ctx.rm_server.knows_client(a)
-        }
+        CLIENT => with_server(ctx, |s| s.knows_client(a)),
         RUN_OBJECT if known(ctx) => {
             status = unsafe { run(ctx, packet) };
             true
         }
         RUN_GPU if a == ctx.rm_server.gpu_id() => {
-            {
-                let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-                ctx.rm_server.adopt_client(word(packet, 0x30));
-            }
+            adopt(ctx, word(packet, 0x30));
             status = unsafe { run(ctx, packet) };
             unsafe { after(ctx, packet) };
             true
@@ -290,19 +300,14 @@ pub unsafe fn before(ctx: &mut WddmAdapterContext, buf: &mut [u8]) -> Option<NtS
         RM_FREE => word(buf, 0x38),
         _ => client,
     };
-    let (client_known, object_known) = {
-        let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-        (
-            ctx.rm_server.knows_client(client),
-            ctx.rm_server.knows_object(client, object),
-        )
-    };
+    let (client_known, object_known) = with_server(ctx, |s| {
+        (s.knows_client(client), s.knows_object(client, object))
+    });
     if !client_known {
         if !peers().any(|p| p.ask(CLIENT, client, 0, &mut []).is_some()) {
             return None;
         }
-        let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-        ctx.rm_server.adopt_client(client);
+        adopt(ctx, client);
     }
     if object != client && !object_known {
         return peers().find_map(|p| p.ask(RUN_OBJECT, client, object, buf).map(|a| a.status));
