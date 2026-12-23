@@ -4355,33 +4355,34 @@ unsafe fn create_allocation_record(
             .p_private_driver_data
             .cast::<[u8; AllocationInput::PRIVATE_BYTES]>()
     };
-    let mut input = AllocationInput::decode_for(
-        pdata,
-        nv_win_core::wddm_state::allocation::access::Versions {
-            major: ctx.platform.os.major,
-            build: ctx.platform.os.build,
-            provider: ctx.model.provider(),
-        },
-    )?;
+    let versions = nv_win_core::wddm_state::allocation::access::Versions {
+        major: ctx.platform.os.major,
+        build: ctx.platform.os.build,
+        provider: ctx.model.provider(),
+    };
+    let mut input = AllocationInput::decode_for(pdata, versions)?;
     let rm = unsafe { layout_rm(ctx) };
-    // 621.47 page selection after the layout query: a compressed local
-    // allocation takes the 64 KiB page class, which rounds its size and
-    // alignment to that granularity. A 4 KiB mapping is never eligible
-    // for the compressible kind (1419b2330). The request bits are tested
-    // before normalisation, so a request that loses compression there is
-    // rounded as well.
-    let compression_requested =
-        u32::from_le_bytes(pdata[0x11e..0x122].try_into().unwrap()) & 0x3000 != 0;
-    if rm.is_some()
-        && compression_requested
-        && input.policy.placement.preferred & 31 == segments::LOCAL
-    {
-        input.size = input
-            .size
-            .checked_add(0xffff)
-            .ok_or(NtStatus::INVALID_PARAMETER)?
-            & !0xffff;
+    // Acquire wrapper storage before registering state. Pool operations
+    // must stay outside the adapter state lock.
+    let raw = unsafe {
+        ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            size_of::<allocation::Backing>(),
+            NVWIN_POOL_TAG,
+        )
+    };
+    if raw.is_null() {
+        return Err(NtStatus::NO_MEMORY);
     }
+    // Size, page class and page kinds, before the checks that need the size.
+    let prepared = unsafe { allocation::prepare(raw.cast(), &mut input, pdata, versions, rm) };
+    let class_alignment = match prepared {
+        Ok(alignment) => alignment,
+        Err(e) => {
+            unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+            return Err(e);
+        }
+    };
     let policy = &input.policy;
     let placement = policy.placement;
     let aperture = nv_win_core::rmapi::coherent_aperture_bytes(
@@ -4396,18 +4397,7 @@ unsafe fn create_allocation_record(
         )),
         segments::aperture_bytes(aperture),
     ) {
-        return Err(NtStatus::NO_MEMORY);
-    }
-    // Acquire wrapper storage before registering state. Pool operations
-    // must stay outside the adapter state lock.
-    let raw = unsafe {
-        ExAllocatePool2(
-            POOL_FLAG_NON_PAGED,
-            size_of::<allocation::Backing>(),
-            NVWIN_POOL_TAG,
-        )
-    };
-    if raw.is_null() {
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         return Err(NtStatus::NO_MEMORY);
     }
     let entry = {
@@ -4441,7 +4431,9 @@ unsafe fn create_allocation_record(
     // Do not clear the pointer or any outputs on an earlier failure.
     *info = unsafe { core::mem::zeroed() };
     let prefer_local = placement.preferred & 31 == segments::LOCAL;
-    let align = if prefer_local && input.size >= 0x20_0000 {
+    let align = if let Some(alignment) = class_alignment {
+        alignment
+    } else if prefer_local && input.size >= 0x20_0000 {
         policy.alignment.max(0x20_0000)
     } else if prefer_local && input.size >= 0x10000 {
         policy.alignment.max(0x10000)
@@ -4461,7 +4453,7 @@ unsafe fn create_allocation_record(
         unsafe { core::ptr::addr_of_mut!((*raw.cast::<allocation::Backing>()).usage_hint).cast() };
     info.allocation_priority = input.priority;
     unsafe {
-        allocation::register(adapter_ptr, raw.cast(), entry, input, pdata, rm);
+        allocation::register(adapter_ptr, raw.cast(), entry, input, pdata);
     }
     Ok(entry.handle)
 }

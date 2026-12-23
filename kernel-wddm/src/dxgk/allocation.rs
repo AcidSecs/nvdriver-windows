@@ -170,50 +170,60 @@ unsafe fn free<T>(ptr: *mut T) {
     unsafe { ExFreePoolWithTag(ptr.cast(), NVWIN_POOL_TAG) }
 }
 
+/// Captures the metadata of a new allocation in place and answers the request: size, page class, pitch and page kinds
+/// (621.47 1418db5f0 and 1418df110, before publication at 1418d5a30). Returns the alignment of the page class.
+///
+/// Without GSP-RM's facts about the memory system, or for a request that they refuse, the allocation stays as it was
+/// decoded: kind 6, no class.
+#[inline(never)]
+pub(super) unsafe fn prepare(
+    a: *mut Backing,
+    input: &mut AllocationInput,
+    p: &mut Private,
+    versions: model::access::Versions,
+    rm: Option<model::kinds::Rm>,
+) -> Result<Option<u32>, NtStatus> {
+    let mut kinds = model::kinds::PteKinds::PLAIN;
+    let mut alignment = None;
+    unsafe {
+        let metadata = addr_of_mut!((*a).metadata);
+        metadata.write(model::Metadata::capture(p));
+        if let Some(rm) = rm {
+            match (*metadata).answer(input, &rm) {
+                Ok((k, n)) => {
+                    kinds = k;
+                    alignment = Some(n);
+                }
+                Err(e) => {
+                    klog::record(
+                        b"KindErr",
+                        e.0 as u32 as u64,
+                        u64::from(u32::from_le_bytes(p[0x11e..0x122].try_into().unwrap())),
+                        u64::from_le_bytes(p[0x10..0x18].try_into().unwrap()),
+                        input.size,
+                    );
+                    *input = AllocationInput::decode_for(p, versions)?;
+                    metadata.write(model::Metadata::capture(p));
+                }
+            }
+        }
+        addr_of_mut!((*a).kinds).write(kinds);
+    }
+    Ok(alignment)
+}
+
 // Construction/registration (1418cd3fe, 140dfba60). Populate in place
 // so neither the mutex nor any address published to VidMm can move.
+// `prepare` has written the metadata and the kinds.
 #[inline(never)]
 pub(super) unsafe fn register(
     ctx: *mut WddmAdapterContext,
     a: *mut Backing,
     entry: WddmAllocationEntry,
-    mut input: AllocationInput,
+    input: AllocationInput,
     p: &mut Private,
-    rm: Option<model::kinds::Rm>,
 ) {
     unsafe {
-        addr_of_mut!((*a).metadata).write(model::Metadata::capture(p));
-        // 621.47 1418db5f0 and 1418df110, before publication (1418d5a30).
-        // The options provider (1418cdb70) values other than capability 0
-        // do not reach the kind. A refused query leaves the allocation as
-        // it was before this build: kind 6, nothing published.
-        let kinds = match rm {
-            Some(rm) => {
-                let options = model::layout::Options {
-                    cap0: true,
-                    cap88: false,
-                    extended_mask: false,
-                    preserve_cache: false,
-                    align_pitch: false,
-                    granularity: 0,
-                };
-                match (*a).metadata.pte_kinds(&mut input, options, &rm) {
-                    Ok(kinds) => kinds,
-                    Err(e) => {
-                        klog::record(
-                            b"KindErr",
-                            e.0 as u32 as u64,
-                            u64::from(u32::from_le_bytes(p[0x11e..0x122].try_into().unwrap())),
-                            u64::from_le_bytes(p[0x10..0x18].try_into().unwrap()),
-                            input.size,
-                        );
-                        model::kinds::PteKinds::PLAIN
-                    }
-                }
-            }
-            None => model::kinds::PteKinds::PLAIN,
-        };
-        addr_of_mut!((*a).kinds).write(kinds);
         addr_of_mut!((*a).input).write(input);
         addr_of_mut!((*a).entry).write(entry);
         addr_of_mut!((*a).charge).write(accounting::Charge::default());

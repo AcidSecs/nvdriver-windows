@@ -152,6 +152,117 @@ impl Metadata {
     }
 }
 
+/// Page codes of `Providers::page` and the granularities behind them.
+const PAGE_4K: u32 = 0x1000;
+const PAGE_64K: u32 = 1;
+const PAGE_2M: u32 = 3;
+const K64: u64 = 0x1_0000;
+const M2: u64 = 0x20_0000;
+
+impl Metadata {
+    /// Page class, size and alignment, as `PageInput::select` of the ordinary query: 2 MiB from that size on, 64 KiB for
+    /// surfaces with blocks, compressed ones, image pools and everything of 256 KiB and more, 4 KiB for the rest and
+    /// for system memory. A size is a multiple of 64 KiB at most.
+    fn pages(&self, local: bool, flags: u64, tiled: bool, compressed: bool, size: u64) -> (u32, u64, u32) {
+        let usage = self.surface.words[0];
+        let special = usage & (1 << 18 | 1 << 21) != 0;
+        let wide = tiled || compressed || usage & (1 << 25) != 0 || size >= 4 * K64;
+        let forced = self.attributes2 & (1 << 15) != 0;
+        let big = local && wide && !special;
+        if forced {
+            (PAGE_2M, size.next_multiple_of(M2), M2 as u32)
+        } else if big && size >= M2 && flags & (1 << 41) == 0 {
+            (PAGE_2M, size.next_multiple_of(K64), M2 as u32)
+        } else if big {
+            (PAGE_64K, size.next_multiple_of(K64), K64 as u32)
+        } else {
+            (PAGE_4K, size.next_multiple_of(4096), 4096)
+        }
+    }
+
+    /// The whole answer to an ordinary allocation: `pte_kinds`, and with it the size, the page class and the pitch that the
+    /// library reads back. Returns the kinds and the alignment. `input` and `self` are worth nothing after an error.
+    ///
+    /// Equal to the stock driver in all recorded allocations of an RTX PRO 4000 Blackwell, an RTX 4060 and an RTX 3050
+    /// (`tests/allocation_records.rs`).
+    pub fn answer(
+        &mut self,
+        input: &mut AllocationInput,
+        rm: &Rm,
+    ) -> Result<(PteKinds, u32), NtStatus> {
+        const OPTIONS: Options = Options {
+            cap0: true,
+            cap88: false,
+            extended_mask: false,
+            preserve_cache: true,
+            align_pitch: false,
+            granularity: 0,
+        };
+        let mut desc = Descriptor::default();
+        self.normalize_layout(input, OPTIONS, &mut desc)?;
+        if desc.surface_type >= 0x12 {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let tiled = self.packing[0] & (1 << 17) != 0;
+        let mut compressed = self.record_word(0x24) & 0x3000 != 0;
+
+        let mut q: Payload = [0; BYTES];
+        put(&mut q, 0, desc.surface_type);
+        put(&mut q, 4, desc.primary);
+        put(&mut q, 8, desc.flags);
+        let size = if tiled { input.extent } else { desc.size };
+        q[0x10..0x18].copy_from_slice(&size.to_le_bytes());
+        put(&mut q, 0x18, desc.rows);
+        put(&mut q, 0x1c, desc.width);
+        put(&mut q, 0x20, input.pitch);
+        put(&mut q, 0x28, 4096);
+        put(&mut q, 0x34, desc.secondary);
+        if rm.query(&mut q) != NvStatus::OK {
+            return Err(NtStatus::NO_MEMORY);
+        }
+        input.extent = u64::from_le_bytes(q[0x10..0x18].try_into().unwrap());
+        input.pitch = word(&q, 0x20);
+        let bytes = input.extent + if tiled { 0 } else { u64::from(word(&q, 0x24)) };
+        let first = word(&q, 0x2c) as u8;
+        let kinds = if tiled || compressed {
+            let post = word(&q, 4);
+            if post & 0x3000 == 0 {
+                // The library has to know that there is no compression.
+                compressed = false;
+                self.set_record_word(0x24, self.record_word(0x24) & !0x3000);
+                self.packing[0] &= !0x3000;
+            }
+            let local = post & 0xf9ff_ffff;
+            [
+                first,
+                if post != local {
+                    rm.alternate(&q, local)
+                } else {
+                    first
+                },
+                rm.alternate(&q, (post & 0xfa7f_c3ff) | 0x0200_0000),
+            ]
+        } else {
+            if !matches!(first, 0 | 6) {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            [first; 3]
+        };
+        if compressed && self.record_word(0x50) & 3 == 0 {
+            self.set_record_word(0x50, self.record_word(0x50) | 2);
+        }
+        let local = input.policy.selectors.read & 1 != 0;
+        let (page, size, alignment) = self.pages(local, input.flags, tiled, compressed, bytes);
+        input.size = size;
+        self.set_record_word(0x10, input.pitch);
+        self.record[0x14..0x1c].copy_from_slice(&size.to_le_bytes());
+        self.record[0x1c..0x24].copy_from_slice(&(size - 1).to_le_bytes());
+        self.providers.page = page;
+        self.providers.planes = [kinds[0], kinds[2]];
+        Ok((PteKinds { kinds, compressed }, alignment))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
