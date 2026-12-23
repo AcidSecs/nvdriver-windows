@@ -1672,7 +1672,11 @@ impl RmServer {
         let total_size = buf.len();
         let mut alloc_failed = false;
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..];
-        if let Some(answer) = stock_answers::answer(hdr.escape_id, self.gpu_id(), payload) {
+        let card = stock_answers::Card {
+            gpu_id: self.gpu_id(),
+            professional: self.registration.properties.mode_55d3,
+        };
+        if let Some(answer) = stock_answers::answer(hdr.escape_id, card, payload) {
             let code = answer?;
             buf[0x2c..0x30].copy_from_slice(&code.to_le_bytes());
             return Ok(total_size);

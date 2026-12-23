@@ -8343,6 +8343,16 @@ pub(crate) unsafe fn run_escape(
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
     {
         gpu_time::fill_pairs(&ctx.bar0_map, packet);
+        stock_answers::memory_info(packet, || {
+            let board = ctx.rm_server.vram_total();
+            let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            stock_answers::Memory {
+                board,
+                usable: segments::local_span(ctx.adapter.bar1.size, board),
+                used: ctx.allocations.bytes.current,
+                system: ctx.rm_server.system_memory_bytes,
+            }
+        });
     }
     status
 }
