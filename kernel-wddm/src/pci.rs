@@ -6,10 +6,11 @@ use crate::nt::{
     FunctionLevelDeviceResetParameters, Handle, IoAllocateIrp, IoFreeIrp,
     IoStackLocationQueryInterface, IofCallDriver, Irp, KEvent, KeInitializeEvent, KeSetEvent,
     KeWaitForSingleObject, MmMapIoSpaceEx, MmUnmapIoSpace, NtStatusRaw, Pvoid,
-    CM_RESOURCE_TYPE_MEMORY, CM_RESOURCE_TYPE_MEMORY_LARGE, GUID_DEVICE_RESET_INTERFACE_STANDARD,
-    IRP_MJ_PNP, IRP_MN_QUERY_INTERFACE, PAGE_NOCACHE, PAGE_READWRITE, SL_INVOKE_ON_CANCEL,
-    SL_INVOKE_ON_ERROR, SL_INVOKE_ON_SUCCESS, STATUS_MORE_PROCESSING_REQUIRED,
-    STATUS_NOT_SUPPORTED_RAW, STATUS_PENDING,
+    CM_RESOURCE_INTERRUPT_MESSAGE, CM_RESOURCE_TYPE_INTERRUPT, CM_RESOURCE_TYPE_MEMORY,
+    CM_RESOURCE_TYPE_MEMORY_LARGE, GUID_DEVICE_RESET_INTERFACE_STANDARD, IRP_MJ_PNP,
+    IRP_MN_QUERY_INTERFACE, PAGE_NOCACHE, PAGE_READWRITE, SL_INVOKE_ON_CANCEL, SL_INVOKE_ON_ERROR,
+    SL_INVOKE_ON_SUCCESS, STATUS_MORE_PROCESSING_REQUIRED, STATUS_NOT_SUPPORTED_RAW,
+    STATUS_PENDING,
 };
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_core::gpu::pci_cfg;
@@ -82,6 +83,24 @@ impl MmioAccess for MappedBar0 {
         }
         unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u32>(), value) }
     }
+}
+
+/// Has Windows given the device a message-signaled interrupt? `list` holds the translated resources.
+pub unsafe fn has_message_interrupt(list: *const CmResourceList) -> bool {
+    let Some(list) = (unsafe { list.as_ref() }) else {
+        return false;
+    };
+    let partial = &list.list[0].partial_resource_list;
+    let first = partial.partial_descriptors.as_ptr();
+    let count = if list.count == 0 {
+        0
+    } else {
+        partial.count.min(32) as usize
+    };
+    (0..count).any(|i| {
+        let d = unsafe { core::ptr::read_unaligned(first.add(i)) };
+        d.r#type == CM_RESOURCE_TYPE_INTERRUPT && d.flags & CM_RESOURCE_INTERRUPT_MESSAGE != 0
+    })
 }
 
 /// Extracts the first three PCI memory BARs (BAR0 MMIO registers, BAR1 framebuffer aperture,

@@ -385,6 +385,9 @@ pub struct WddmAdapterContext {
     pub adapter_luid: u64,
     pub bar1_pa: u64,
     pub bar1_size: u64,
+    pub interrupts: crate::interrupts::Interrupts,
+    /// Windows has given the card a message-signaled interrupt.
+    pub message_interrupt: bool,
     /// Size of the local VRAM segment reported to VidMm (0 = not known yet: 30 GiB cap).
     pub vram_segment_size: u64,
     pub d3d_q: [PendingD3dSub; 64],
@@ -1983,6 +1986,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     let (bar0, bar1, bar2) =
         unsafe { extract_all_bars_from_cm_resource_list(dev_info.translated_resource_list) };
+    ctx.message_interrupt =
+        unsafe { crate::pci::has_message_interrupt(dev_info.translated_resource_list) };
     klog::record_u64x2(b"StartBAR0", bar0.physical_address, bar0.size);
     ctx.bar1_pa = bar1.physical_address;
     ctx.bar1_size = bar1.size;
@@ -2468,6 +2473,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
+    unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
     unsafe { stop_hw_completion_poller(ctx) };
     // Leave LAST_NOTIFIED_NODE_FENCE intact until StartDevice resets it.
     for f in &ctx.last_completed_fence {
@@ -2506,6 +2512,7 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     clear_active_adapter_ctx(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
+    unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
     unsafe { stop_hw_completion_poller(ctx) };
     if !ctx.hw_exec.is_null() {
         unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, None, &mut ctx.bar0_map) };
@@ -4334,6 +4341,8 @@ const READ_ERRORS_US: u64 = 20_000;
 const LONG_JOB_US: u64 = 3_000;
 /// The poller stays awake this long after the last job.
 const BURST_US: u64 = 1_000;
+/// Both of them when interrupts report the end of a job.
+const INTERRUPT_SPIN_US: u64 = 100;
 /// The watch looks at the channels at most this often; the poller itself spins on GA10x.
 const STUCK_WATCH_US: u64 = 1_000;
 
@@ -4451,6 +4460,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut next_watch_us = 0u64;
     let mut next_errors_us = 0u64;
     let mut read_errors = false;
+    let mut urgent = false;
     let mut clk = ClkLogState::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
@@ -4548,7 +4558,11 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                             log_video_done(&mut ctx.bar0_map, hw.identity, ch, done, now_us);
                             // Reported by `report_finished_packets`, in the node's submission order.
                             if let Some(fifo) = NODE_FIFO.get(ch.node_ordinal as usize) {
-                                fifo.mark_context_done_to(ch.context_handle, done, crate::nt::qpc_us());
+                                fifo.mark_context_done_to(
+                                    ch.context_handle,
+                                    done,
+                                    crate::nt::qpc_us(),
+                                );
                             }
                         }
                     } else {
@@ -4688,6 +4702,18 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             boost_done = unsafe { boost_clocks_once(ctx) };
         }
         unsafe { clk_tick(ctx, any_pending, &mut clk) };
+        // With interrupts the poller only spins for a moment, as a job that small ends before a sleeping thread is
+        // awake again. It runs before ordinary threads then: they would hold up every program that waits for the GPU.
+        let interrupts = ctx.interrupts.working();
+        if interrupts && !urgent {
+            urgent = true;
+            unsafe { crate::nt::KeSetPriorityThread(crate::nt::PsGetCurrentThread(), 24) };
+        }
+        let (long_us, burst_us) = if interrupts {
+            (INTERRUPT_SPIN_US, INTERRUPT_SPIN_US)
+        } else {
+            (LONG_JOB_US, BURST_US)
+        };
         // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
         // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
         if any_pending {
@@ -4705,11 +4731,11 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             if fine_tick {
                 let interval: i64 = -1_000;
                 unsafe { KeDelayExecutionThread(0, 0, &interval) };
-            } else if now_us.saturating_sub(moved_us) > LONG_JOB_US
-                && submit_fence::poller_can_sleep(timer_res)
+            } else if now_us.saturating_sub(moved_us) > long_us
+                && (interrupts || submit_fence::poller_can_sleep(timer_res))
             {
                 // A long job: half a millisecond at its end does not matter, and the processor core is free
-                // meanwhile. New work ends the sleep.
+                // meanwhile. New work ends the sleep, and so does the interrupt at the end of the job.
                 let interval: i64 = -5_000;
                 unsafe { KeWaitForSingleObject(POLLER_WAKE.0.get().cast(), 0, 0, 0, &interval) };
             } else {
@@ -4717,7 +4743,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 // different engines wait for each other.
                 core::hint::spin_loop();
             }
-        } else if crate::nt::qpc_us().saturating_sub(moved_us) < BURST_US {
+        } else if crate::nt::qpc_us().saturating_sub(moved_us) < burst_us {
             // The next job of a burst comes soon, and waking this thread up takes longer than a small job.
             core::hint::spin_loop();
         } else {
@@ -4884,6 +4910,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
+    let _dirty = MarkPtDirty;
     let (ctx_h, node_ord) = if arg.h_context.is_null() {
         (0u32, 0u32)
     } else {
@@ -5366,6 +5393,15 @@ fn note_64k_pte(first_va: u64, pa: u64, idx: usize) {
     }
 }
 
+/// Marks the page tables as changed when it goes out of scope.
+struct MarkPtDirty;
+
+impl Drop for MarkPtDirty {
+    fn drop(&mut self) {
+        crate::hw_exec::mark_pt_dirty();
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     miniport_device_context: Pvoid,
     args: Pvoid,
@@ -5375,6 +5411,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &mut *args.cast::<DxgkArgBuildPagingBuffer>() };
+    // DXGK_OPERATION_FLUSH_TLB is the one operation that changes nothing.
+    let _dirty = (arg.operation != 12).then_some(MarkPtDirty);
     match arg.operation {
         11 => {
             // DXGK_OPERATION_UPDATE_PAGE_TABLE: write native Blackwell Ver3 PDEs/dual-PDE0s/PTEs.
@@ -5755,8 +5793,27 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
         let (limit_mw, fan_max_rpm) = gsp.power_and_fan_limits(&mut ctx.bar0_map);
         board_info::publish_limits(limit_mw, fan_max_rpm);
         klog::record(b"PwrMax", u64::from(limit_mw), u64::from(fan_max_rpm), 0, 0);
+        // From here on the end of a job wakes the poller.
+        let vectors = if ctx.message_interrupt {
+            gsp.notification_vectors(&mut ctx.bar0_map)
+        } else {
+            None
+        };
+        match vectors {
+            Some(bits) => unsafe {
+                let context = core::ptr::null_mut();
+                ctx.interrupts
+                    .enable(&mut ctx.bar0_map, bits, true, job_done, context);
+            },
+            None => klog::record(b"IntrNo", u64::from(ctx.message_interrupt), 0, 0, 0),
+        }
     }
     true
+}
+
+/// DISPATCH_LEVEL, after the interrupt of a finished job.
+unsafe extern "system" fn job_done(_: *mut crate::nt::KDpc, _: Pvoid, _: Pvoid, _: Pvoid) {
+    wake_poller();
 }
 
 /// Timing of the clock sampler and its "Clk" klog line.
@@ -5986,6 +6043,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 arg.dma_buffer_size,
             )
         };
+        // The copy engine may have written page tables.
+        crate::hw_exec::mark_pt_dirty();
     }
     if ga10x_paging {
         // Done synchronously above: never hand paging work to the async path (its semaphore now holds paging
@@ -6136,8 +6195,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         );
     }
     if gp_count > 0 {
-        // Synchronous GB202 TLB + L2 flush right before doorbell ring so freshly written PTEs/pushbuffers are visible.
-        crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        // TLB (and on GB202 L2) flush right before the doorbell, so freshly written PTEs/pushbuffers are visible.
+        crate::hw_exec::flush_before_job(&mut ctx.bar0_map);
     }
 
     let mut completed_now = true;
@@ -6744,16 +6803,26 @@ pub(crate) unsafe fn run_escape(
 }
 
 unsafe extern "system" fn dxgk_ddi_interrupt_routine(
-    _miniport_device_context: Pvoid,
+    miniport_device_context: Pvoid,
     _message_number: u32,
 ) -> u8 {
-    // All DMA_COMPLETED notifications are serialized at DIRQL through
-    // `notify_dma_completed_sync` (`DxgkCbSynchronizeExecution`) with monotonic
-    // `LAST_NOTIFIED_NODE_FENCE` tracking. Do not pop `wddm_state`'s synthetic
-    // queue here -- doing so at DIRQL races with `state_lock` (DISPATCH_LEVEL)
-    // and can report a fence already notified via `notify_dma_completed_sync`,
-    // triggering BUGCHECK 0x119 (Arg1=1, Arg2==Arg3).
-    0
+    // A finished job wakes the poller, and only the poller reports: all DMA_COMPLETED notifications are
+    // serialized at DIRQL through `notify_dma_completed_sync` (`DxgkCbSynchronizeExecution`) with monotonic
+    // `LAST_NOTIFIED_NODE_FENCE` tracking. Do not pop `wddm_state`'s synthetic queue here -- doing so at
+    // DIRQL races with `state_lock` (DISPATCH_LEVEL) and can report a fence already notified via
+    // `notify_dma_completed_sync`, triggering BUGCHECK 0x119 (Arg1=1, Arg2==Arg3).
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    if ctx.is_null() {
+        return 0;
+    }
+    // Only these two fields: other code may hold references to the rest of the adapter.
+    let (interrupts, bar0) = unsafe {
+        (
+            &(*ctx).interrupts,
+            &mut *core::ptr::addr_of_mut!((*ctx).bar0_map),
+        )
+    };
+    u8::from(unsafe { interrupts.take(bar0) })
 }
 
 unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {

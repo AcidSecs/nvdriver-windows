@@ -24,7 +24,10 @@ EXPORTS
     KeBugCheckEx
     KeDelayExecutionThread
     KeGetCurrentIrql
+    KeFlushQueuedDpcs
+    KeInitializeDpc
     KeInitializeEvent
+    KeInsertQueueDpc
     KeInitializeSpinLock
     KeQueryActiveProcessorCountEx
     KeQueryPerformanceCounter
@@ -32,6 +35,7 @@ EXPORTS
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
     KeSetEvent
+    KeSetPriorityThread
     KeWaitForSingleObject
     MmAllocateContiguousMemorySpecifyCache
     MmCopyVirtualMemory
@@ -44,6 +48,7 @@ EXPORTS
     ObfDereferenceObject
     PsCreateSystemThread
     PsGetCurrentProcessId
+    PsGetCurrentThread
     PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread
     RtlInitUnicodeString

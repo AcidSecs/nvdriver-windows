@@ -12,6 +12,7 @@ pub mod firmware;
 pub mod ga10x;
 pub mod gsp_session;
 pub mod hw_exec;
+mod interrupts;
 mod intrinsics;
 pub mod klog;
 pub mod nt;

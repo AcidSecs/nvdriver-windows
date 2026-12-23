@@ -74,6 +74,12 @@ pub const NVWIN_POOL_TAG: u32 = u32::from_le_bytes(*b"NVWN");
 /// `nvdriver-windows` bugcheck code for unrecoverable Rust panic in kernel mode.
 pub const NVWIN_PANIC_BUGCHECK: u32 = 0xDEAD_4E56;
 
+/// WDK `KDPC`, only ever touched through the kernel's routines.
+#[repr(C, align(8))]
+pub struct KDpc([u64; 8]);
+
+pub type KDpcRoutine = unsafe extern "system" fn(*mut KDpc, Pvoid, Pvoid, Pvoid);
+
 /// WDK `PCREATE_PROCESS_NOTIFY_ROUTINE_EX`: process, process ID and creation info, which is null when the process ends.
 pub type CreateProcessNotifyEx = unsafe extern "system" fn(Pvoid, Handle, Pvoid);
 
@@ -287,6 +293,9 @@ pub struct FileObject {
 }
 
 /// Windows PnP `CM_PARTIAL_RESOURCE_DESCRIPTOR` (20 bytes packed in WDK `pshpack4.h`).
+pub const CM_RESOURCE_TYPE_INTERRUPT: u8 = 2;
+/// Flag of an interrupt resource: message-signaled (MSI or MSI-X).
+pub const CM_RESOURCE_INTERRUPT_MESSAGE: u16 = 2;
 pub const CM_RESOURCE_TYPE_MEMORY: u8 = 3;
 pub const CM_RESOURCE_TYPE_MEMORY_LARGE: u8 = 7;
 
@@ -523,6 +532,12 @@ unsafe extern "system" {
         start_context: Pvoid,
     ) -> NtStatusRaw;
 
+    pub fn KeInitializeDpc(dpc: *mut KDpc, routine: KDpcRoutine, context: Pvoid);
+    pub fn KeInsertQueueDpc(dpc: *mut KDpc, argument1: Pvoid, argument2: Pvoid) -> u8;
+    /// Returns when every DPC that is queued now has run. PASSIVE_LEVEL.
+    pub fn KeFlushQueuedDpcs();
+    pub fn KeSetPriorityThread(thread: Pvoid, priority: i32) -> i32;
+    pub fn PsGetCurrentThread() -> Pvoid;
     pub fn PsGetCurrentProcessId() -> Handle;
     pub fn PsSetCreateProcessNotifyRoutineEx(
         notify_routine: CreateProcessNotifyEx,

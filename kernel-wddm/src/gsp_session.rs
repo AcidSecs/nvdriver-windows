@@ -2351,6 +2351,21 @@ impl GspRuntimeSession {
         (power.unwrap_or(0), fan.unwrap_or(0))
     }
 
+    /// Which interrupts the engines raise when a job is done (see [`nv_win_core::gpu::cpu_intr`]).
+    pub fn notification_vectors(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Option<nv_win_core::gpu::cpu_intr::Notifications> {
+        use nv_win_core::gpu::cpu_intr::{Notifications, CMD_KERNEL_TABLE, KERNEL_TABLE_SIZE};
+        self.pool_control(
+            bar0,
+            CMD_KERNEL_TABLE,
+            KERNEL_TABLE_SIZE,
+            |_| {},
+            Notifications::from_table,
+        )
+    }
+
     /// GA10x: the board's power draw in mW and the speed of its first fan in RPM, 0 = not known.
     pub fn power_and_fan(&mut self, bar0: &mut MappedBar0) -> (u32, u32) {
         use nv_win_core::gpu::board_info as b;
