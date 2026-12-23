@@ -24,7 +24,7 @@ use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_G
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
     encode_dual_pde0_v2, encode_dual_pde0_v3, encode_pde_v2, encode_pde_v3, encode_pte,
-    encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture, Protection, Pte, K4,
+    encode_page_v2, encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture, Protection, Pte, K4,
     M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 
@@ -291,6 +291,16 @@ pub fn mmu_pte_kind(p: Pte, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
         encode_pte_v2_with_kind(p, kind)
     } else {
         encode_pte_v3_with_kind(p, kind)
+    }
+}
+
+/// The entry of a page of 4 KiB, 64 KiB or 2 MiB for a program, with the kind of what lies there. Blackwell knows only one
+/// kind without compression.
+pub fn mmu_page(p: Pte, page: u64, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
+    if is_ampere() {
+        encode_page_v2(p, page, kind)
+    } else {
+        encode_pte_v3_with_kind(p, 6)
     }
 }
 

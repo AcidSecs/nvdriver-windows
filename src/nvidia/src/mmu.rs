@@ -471,15 +471,24 @@ pub const fn wddm_allocation_alignment(size: u64, may_use_vram: bool) -> u64 {
     }
 }
 
-/// Encodes a GMMU Ver2 (Ampere) 4 KiB leaf PTE with explicit 8-bit `kind` in bits 63:56
-/// (`0x00 = PITCH`, `0x06 = GENERIC_MEMORY` on Ampere). Ver2 has no access-counter bit, so it is ignored.
+/// Encodes a GMMU Ver2 (Turing to Ada) 4 KiB leaf PTE with explicit 8-bit `kind` in bits 63:56
+/// (`0x00 = PITCH`, `0x06 = GENERIC_MEMORY`).
 pub fn encode_pte_v2_with_kind(p: Pte, kind: u8) -> Result<u64, Error> {
+    encode_page_v2(p, K4, kind)
+}
+
+/// Encodes a GMMU Ver2 page of 4 KiB, 64 KiB or 2 MiB with its kind. Ver2 has no access-counter bit, so it is ignored.
+///
+/// A page of video memory whose kind is compressible (8 to 14) names line 1 of the tag memory (bits 55:36), as
+/// `kgmmuFieldSetKindCompTags` does for cards that find the line by themselves ("raw mode").
+pub fn encode_page_v2(p: Pte, page: u64, kind: u8) -> Result<u64, Error> {
     let p = Pte {
         access_counters_disabled: false,
         ..p
     };
-    let base = encode_pte(Architecture::Ampere, p, K4)?;
-    Ok((base & !(0xffu64 << 56)) | (u64::from(kind) << 56))
+    let base = encode_pte(Architecture::Ampere, p, page)?;
+    let line = u64::from(matches!(kind, 8..=14) && p.aperture == Aperture::Video) << 36;
+    Ok((base & !(0xffu64 << 56)) | line | (u64::from(kind) << 56))
 }
 
 /// Computes the 5-level Blackwell/Hopper (`Ver3`, 57-bit VA) page-table indices
@@ -688,6 +697,28 @@ mod tests {
         assert_eq!(
             encode_pte_v2_with_kind(v, 0),
             Ok(1 | (1 << 3) | (1 << 6) | (1 << 7) | (0x200000 << 8))
+        );
+        // A compressed depth buffer (S8Z24) in a page of 2 MiB: line 1 of the tag memory. Not for system memory.
+        let z = Pte {
+            protection: Protection::ReadWriteAtomic,
+            cached: true,
+            ..v
+        };
+        assert_eq!(
+            encode_page_v2(z, M2, 0xc),
+            Ok(1 | (0x200000 << 8) | (1 << 36) | (0xc << 56))
+        );
+        assert_eq!(
+            encode_page_v2(z, K64, 3),
+            Ok(1 | (0x200000 << 8) | (3 << 56))
+        );
+        let host = Pte {
+            aperture: Aperture::SystemCoherent,
+            ..z
+        };
+        assert_eq!(
+            encode_page_v2(host, K64, 8),
+            Ok(1 | (2 << 1) | (0x200000 << 8) | (8 << 56))
         );
     }
 

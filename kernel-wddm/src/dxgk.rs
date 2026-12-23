@@ -4,6 +4,8 @@
 //! `DxgkInitialize` IOCTL handshakes are verified via REA (`[A]`) against `621.47` `nvlddmkm.sys`
 //! (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `0x1461f3f70`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
+#[path = "dxgk/allocation.rs"]
+mod allocation;
 #[path = "dxgk/ended.rs"]
 mod ended;
 #[path = "dxgk/opening.rs"]
@@ -191,13 +193,13 @@ use nv_win_core::gpu::pci_cfg;
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::gpu::ProbedIdentity;
-use nv_win_core::mmu::{wddm_allocation_alignment, wddm_leaf_entries, Aperture, Protection, Pte};
+use nv_win_core::mmu::{wddm_leaf_entries, Aperture, Protection, Pte};
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4_at,
     fill_umdriver_private_with_vram, RmServer,
 };
-use nv_win_core::wddm_state::{publish_cuda_allocation, WddmAllocationDesc, WddmState};
+use nv_win_core::wddm_state::{publish_cuda_allocation, WddmState};
 
 /// Kernel `dxgkrnl!DxgkInitialize` entry function returned by `\Device\DxgKrnl`
 /// internal IOCTL `0x00230047` (or fallback `0x0023003F`).
@@ -446,6 +448,8 @@ pub struct WddmAdapterContext {
     pub rm_server: RmServer,
     pub wddm_state: WddmState,
     pub display: DisplayEngine,
+    /// What the memory system can do with surfaces, read once per start.
+    surface_memory: allocation::Memory,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -472,15 +476,6 @@ struct WddmContextWrapper {
 struct WddmProcessWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
-}
-
-/// NonPagedPool wrapper handed back to `dxgkrnl` as `hAllocation` from `DxgkDdiCreateAllocation`.
-#[repr(C)]
-struct WddmAllocationWrapper {
-    adapter: *mut WddmAdapterContext,
-    handle: u32,
-    _pad: u32,
-    size: u64,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hHwQueue` from `DxgkDdiCreateHwQueue`.
@@ -1812,6 +1807,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.rm_server.init_zeroed();
         c.wddm_state.init_zeroed();
         c.display.init_zeroed();
+        c.surface_memory = allocation::Memory::new(None);
         *miniport_device_context = raw;
     }
     LIVE_ADAPTER_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -2454,6 +2450,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                     unsafe { (*ctx.hw_exec).identity = Some(identity) };
                                 }
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
+                                ctx.surface_memory = surface_memory(gsp, &mut ctx.bar0_map);
                                 let bar1_size = ctx.adapter.bar1.size;
                                 let seg_base = gsp.ga10x.vram_segment_base(bar1_size);
                                 crate::hw_exec::own_vram(gsp.ga10x.vram_own(bar1_size));
@@ -2508,6 +2505,27 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
+}
+
+/// Asks GSP-RM what the memory system can do with compressed surfaces. Klog "MemSys": status, the switches (raw mode is byte
+/// 2), size and shift of a compression page, and the level 2 caches.
+#[inline(never)]
+fn surface_memory(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) -> allocation::Memory {
+    /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG`
+    const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
+    let mut config = [0u8; 0x28];
+    let status = gsp
+        .forward_rm_control_live(bar0, MEMSYS_GET_STATIC_CONFIG, &mut config)
+        .unwrap_or_else(|status| status);
+    let word = |at: usize| u64::from_le_bytes(config[at..at + 8].try_into().unwrap());
+    klog::record(
+        b"MemSys",
+        u64::from(status.0),
+        word(0),
+        word(0x14),
+        word(0x20),
+    );
+    allocation::Memory::new((status == NvStatus::OK).then_some(&config))
 }
 
 unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -> NtStatusRaw {
@@ -3595,223 +3613,15 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let adapter_ptr = miniport_device_context.cast::<WddmAdapterContext>();
-    let ctx = unsafe { &mut *adapter_ptr };
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &mut *args.cast::<DxgkArgCreateAllocation>() };
     if arg.num_allocations == 0 || arg.p_allocation_info.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let count = arg.num_allocations as usize;
-    let infos = unsafe { core::slice::from_raw_parts_mut(arg.p_allocation_info, count) };
-    let mut first_handle: u32 = 0;
-
-    for info in infos.iter_mut() {
-        let mut alloc_size: u64 = 0x1000;
-        let mut seg_pref: u32 = 1; // 1=VRAM, 2=SysMem, 3=VRAM|SysMem
-        let mut is_nvdx = false;
-        let mut is_cuda = false;
-        if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x120 {
-            let pdata = unsafe {
-                core::slice::from_raw_parts_mut(
-                    info.p_private_driver_data.cast::<u8>(),
-                    info.private_driver_data_size as usize,
-                )
-            };
-            let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
-            if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
-                let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
-                let hdr_flags = u32::from_le_bytes(pdata[0x10..0x14].try_into().unwrap());
-                // "NVDX" (D3D12/DXGI), "NVGL" (Vulkan/OpenGL), or "NV**" with hdr_flags==0x80
-                // (`nvcuvid.dll` +0x6ecb VidMm-backed SysMem with pSystemMem==NULL).
-                is_nvdx = sub_magic == 0x4e56_4458
-                    || sub_magic == 0x4e56_474c
-                    || (sub_magic == 0x4e56_2a2a && hdr_flags == 0x80);
-                is_cuda = sub_magic == nv_win_abi::wddm::NVL_ESC_CLIENT_SIGNATURE;
-                let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
-                let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
-                let is_nvgl = sub_magic == 0x4e56_474c;
-                let sz_dx = if is_nvgl {
-                    let s70 = u64::from(u32::from_le_bytes(pdata[0x70..0x74].try_into().unwrap()));
-                    let s74 = u64::from(u32::from_le_bytes(pdata[0x74..0x78].try_into().unwrap()));
-                    s70.max(s74)
-                } else if is_nvdx || is_cuda {
-                    // CUDA gives the size of a buffer only here: bytes per page, and pages times that at +0x112.
-                    let s30 = u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
-                    let s112 =
-                        u64::from(u32::from_le_bytes(pdata[0x112..0x116].try_into().unwrap()));
-                    s30.max(s112)
-                } else {
-                    0
-                };
-                let raw_sz = if sz_hi != 0 {
-                    sz_hi
-                } else if sz_lo != 0 {
-                    sz_lo
-                } else {
-                    sz_dx
-                };
-                if raw_sz != 0 {
-                    alloc_size = (raw_sz + 0xfff) & !0xfff;
-                }
-                // For chunked NVGL allocations (e.g. 72 MiB split into 32 MiB chunks via `sz_hi`),
-                // `nvoglv64.dll` (`0xA7E207`) reads back `pdata[+0xCE]` to know how many bytes
-                // this chunk satisfied and loops to allocate remaining chunks when `< total`.
-                if is_nvdx && (sz_lo == 0 || (is_nvgl && sz_hi != 0 && sz_hi < sz_lo)) {
-                    pdata[0xce..0xd6].copy_from_slice(&alloc_size.to_le_bytes());
-                }
-                seg_pref = u32::from_le_bytes(pdata[0x72..0x76].try_into().unwrap());
-            }
-        }
-        // NVIDIA UMD private-data segment preference (+0x72):
-        //   0x01 / 0x03 = local VRAM (pSystemMem == NULL)
-        //   0x02 / 0x40 = SysMem; NVDX with seg_pref==2 uses VidMm-backed SysMem (pSystemMem==NULL),
-        //                 while CUDA / 0x40 uses ExistingSysMem (pSystemMem!=NULL).
-        // D3D (NVDX) 0x41 = local VRAM with the 0x40 flag set (D3D11 default-usage buffers): VRAM, not SysMem.
-        let sysmem_only =
-            seg_pref == 2 || ((seg_pref & 0x40) != 0 && !(is_nvdx && seg_pref & 1 != 0));
-        let existing_sysmem = !is_nvdx && sysmem_only;
-        let handle = {
-            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-            match ctx.wddm_state.create_allocation(&WddmAllocationDesc {
-                device_handle: 0,
-                size: alloc_size,
-                alignment: 0x1000,
-                prefer_vram: !sysmem_only,
-                width: 0,
-                height: 0,
-                pitch: 0,
-                format: 0,
-            }) {
-                Ok(entry) => entry.handle,
-                Err(e) => return NtStatus::from_nv_status(e).raw(),
-            }
-        };
-        if first_handle == 0 {
-            first_handle = handle;
-        }
-        let raw = unsafe {
-            ExAllocatePool2(
-                POOL_FLAG_NON_PAGED,
-                size_of::<WddmAllocationWrapper>(),
-                NVWIN_POOL_TAG,
-            )
-        };
-        if raw.is_null() {
-            return NtStatus::INSUFFICIENT_RESOURCES.raw();
-        }
-        unsafe {
-            let w = raw.cast::<WddmAllocationWrapper>();
-            (*w).adapter = adapter_ptr;
-            (*w).handle = handle;
-            (*w)._pad = 0;
-            (*w).size = alloc_size;
-        }
-        // GA10x: VRAM allocations of 64 KiB or more get 64 KiB alignment and size, for 64 KiB pages.
-        let align =
-            wddm_allocation_alignment(alloc_size, !sysmem_only && crate::hw_exec::is_ampere());
-        info.alignment = align as u32;
-        info.size = ((alloc_size + align - 1) & !(align - 1)) as usize;
-        info.pitch_aligned_size = 0;
-        info.hinted_bank = 0;
-        if (arg.flags & 0x04) != 0 {
-            // Cross-adapter: system memory, 64 KiB alignment and size granularity.
-            info.alignment = 0x10000;
-            info.size = ((alloc_size + 0xffff) & !0xffff) as usize;
-            info.preferred_segment = 2;
-            info.supported_read_segment_set = 2;
-            info.supported_write_segment_set = 2;
-            info.eviction_segment_set = 0;
-            info.flags = 0x0100_0005; // CrossAdapter (bit 24) | Cached | CpuVisible
-        } else if sysmem_only {
-            // Segment 2 = coherent SysMem Aperture (upgraded to implicit system memory Segment 0
-            // by VidMm under WDDM 2.0 GpuMmuSupported), pinning user-mode pSystemMem via
-            // ExistingSysMem (0x10) | Cached (0x4).
-            info.preferred_segment = 2;
-            info.supported_read_segment_set = 2; // bit 1 = Segment 2
-            info.supported_write_segment_set = 2;
-            info.eviction_segment_set = 0;
-            info.flags = if existing_sysmem { 0x14 } else { 0x05 }; // Cached | ExistingSysMem vs CpuVisible | Cached
-        } else if is_nvdx
-            && (seg_pref & !0x40 == 1 || (seg_pref == 3 && alloc_size >= 0x100_0000))
-            && VRAM_SEG3_BASE.load(Ordering::Relaxed) != 0
-        {
-            // D3D video memory on GA10x: VRAM past the BAR1 window first for seg_pref 1 / 0x41 (D3D11 default
-            // buffers) and for VRAM|SysMem (seg_pref 3, D3D12 default heaps) of 16 MiB or more (smaller pref-3
-            // allocations include UMD buffers it locks: with those in segment 3 D3D12CreateDevice fails).
-            // Segment 1 is only the 256 MiB BAR1 window, so without this almost every D3D resource ended up in
-            // system memory (copies at PCIe speed). Segments 1 and 2 stay allowed for VidMm to move it to.
-            info.preferred_segment = 3;
-            info.supported_read_segment_set = 0b111;
-            info.supported_write_segment_set = 0b111;
-            info.eviction_segment_set = 0;
-            info.flags = 0;
-        } else if !is_nvdx && VRAM_SEG3_BASE.load(Ordering::Relaxed) != 0 {
-            // CUDA video memory on GA10x: segment 3 first (VRAM past the BAR1 window, no CPU access; CUDA moves
-            // data with its copy engines), segment 1 when segment 3 is full.
-            info.preferred_segment = 3;
-            info.supported_read_segment_set = 0b101;
-            info.supported_write_segment_set = 0b101;
-            info.eviction_segment_set = 0;
-            info.flags = 0;
-        } else {
-            // Segment 1 = local BAR1 VRAM (`CpuVisible | LocalBudgetGroup`).
-            info.preferred_segment = 1;
-            // Segment 2 allowed too: dxgkrnl fails D3DKMTLock2 (STATUS_INVALID_PARAMETER) on allocations
-            // that can only live in segment 1, and the D3D12 UMD locks its VRAM|SysMem (pref 3) buffers.
-            info.supported_read_segment_set = 0b11;
-            info.supported_write_segment_set = 0b11;
-            info.eviction_segment_set = 0;
-            info.flags = 0x1; // CpuVisible
-        }
-        {
-            // `AllocI` (first 256 per load): magic<<32|sub_magic, private size<<32|seg_pref,
-            // size, preferred segment<<32|flags | is_nvdx<<16.
-            static ALLOCI_LOGGED: AtomicU32 = AtomicU32::new(0);
-            static ALLOCB_LOGGED: AtomicU32 = AtomicU32::new(0);
-            if ALLOCI_LOGGED.fetch_add(1, Ordering::Relaxed) < 256
-                || (alloc_size >= 0x100_0000 && ALLOCB_LOGGED.fetch_add(1, Ordering::Relaxed) < 128)
-            {
-                let (mg, sm) = if !info.p_private_driver_data.is_null()
-                    && info.private_driver_data_size >= 0x10
-                {
-                    let pd = info.p_private_driver_data.cast::<u8>();
-                    unsafe {
-                        (
-                            core::ptr::read_unaligned(pd.cast::<u32>()),
-                            core::ptr::read_unaligned(pd.add(0x0c).cast::<u32>()),
-                        )
-                    }
-                } else {
-                    (0, 0)
-                };
-                klog::record(
-                    b"AllocI",
-                    u64::from(mg) << 32 | u64::from(sm),
-                    u64::from(info.private_driver_data_size) << 32 | u64::from(seg_pref),
-                    alloc_size,
-                    u64::from(info.preferred_segment) << 32
-                        | u64::from(info.flags)
-                        | u64::from(is_nvdx) << 16,
-                );
-            }
-        }
-        info.physical_adapter_index = 0;
-        info.h_allocation = raw;
-        info.allocation_priority = 0x7800_0000; // D3DDDI_ALLOCATIONPRIORITY_NORMAL
-        if seg_pref != 1 && seg_pref != 2 && seg_pref != 3 && seg_pref != 0x40 {
-            klog::record(
-                b"CreateAl",
-                u64::from(handle),
-                alloc_size,
-                u64::from(seg_pref),
-                u64::from(info.private_driver_data_size),
-            );
-        }
+    match unsafe { allocation::create(&ctx.surface_memory, arg) } {
+        Ok(()) => NtStatus::SUCCESS.raw(),
+        Err(e) => e.raw(),
     }
-    if (arg.flags & 1) != 0 && arg.h_resource.is_null() && first_handle != 0 {
-        arg.h_resource = (0x5245_0000usize | (first_handle as usize)) as Pvoid;
-    }
-    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_destroy_allocation(
@@ -3821,21 +3631,13 @@ unsafe extern "system" fn dxgk_ddi_destroy_allocation(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args.cast::<DxgkArgDestroyAllocation>() };
     if arg.num_allocations > 0 && !arg.p_allocation_list.is_null() {
         let list = unsafe {
             core::slice::from_raw_parts(arg.p_allocation_list, arg.num_allocations as usize)
         };
-        for &h_alloc in list {
-            if !h_alloc.is_null() {
-                let w = unsafe { &*h_alloc.cast::<WddmAllocationWrapper>() };
-                {
-                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                    let _ = ctx.wddm_state.destroy_allocation(w.handle);
-                }
-                unsafe { ExFreePoolWithTag(h_alloc, NVWIN_POOL_TAG) };
-            }
+        for &h in list {
+            unsafe { allocation::release(h) };
         }
     }
     NtStatus::SUCCESS.raw()
@@ -3863,54 +3665,13 @@ unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid)
     if h_device.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let arg = unsafe { &*args.cast::<DxgkArgOpenAllocation>() };
-    if arg.num_allocations > 0 && !arg.p_open_allocation.is_null() {
-        let list = unsafe {
-            core::slice::from_raw_parts_mut(arg.p_open_allocation, arg.num_allocations as usize)
-        };
-        for item in list.iter_mut() {
-            item.h_device_specific_allocation =
-                (0x4F50_0000_0000usize | (item.h_allocation as usize)) as Pvoid;
-            if !item.p_private_driver_data.is_null() && item.private_driver_data_size >= 0x120 {
-                let pdata = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        item.p_private_driver_data.cast::<u8>(),
-                        item.private_driver_data_size as usize,
-                    )
-                };
-                let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
-                let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
-                if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE
-                    && (sub_magic == 0x4e56_4458 || sub_magic == 0x4e56_474c)
-                {
-                    let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
-                    let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
-                    let s30 = u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
-                    let s112 =
-                        u64::from(u32::from_le_bytes(pdata[0x112..0x116].try_into().unwrap()));
-                    let raw = if sz_hi != 0 {
-                        sz_hi
-                    } else if sz_lo != 0 {
-                        sz_lo
-                    } else {
-                        s30.max(s112)
-                    };
-                    let aligned = if raw != 0 {
-                        (raw + 0xfff) & !0xfff
-                    } else {
-                        0x1000
-                    };
-                    pdata[0xce..0xd6].copy_from_slice(&aligned.to_le_bytes());
-                }
-                // This buffer, not the one of CreateAllocation, is what user mode gets back.
-                if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE
-                    && sub_magic == nv_win_abi::wddm::NVL_ESC_CLIENT_SIGNATURE
-                {
-                    publish_cuda_allocation(pdata, crate::hw_exec::is_ampere());
-                }
-            }
-        }
-    }
+    let device = unsafe { &*h_device.cast::<WddmDeviceWrapper>() };
+    unsafe {
+        allocation::open(
+            &(*device.adapter).surface_memory,
+            &*args.cast::<DxgkArgOpenAllocation>(),
+        )
+    };
     NtStatus::SUCCESS.raw()
 }
 
@@ -5514,6 +5275,23 @@ fn note_64k_pte(first_va: u64, pa: u64, idx: usize) {
     }
 }
 
+/// `PgKind`: the first 32 updates with a kind of their own (depth, compressed): the kind << 32 | number of entries, GPU
+/// address, what the library asked for with the mapping, level.
+#[inline(never)]
+fn note_kind(kind: u8, upd: &DxgkBuildPagingUpdatePageTable) {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.load(Ordering::Relaxed) < 32 {
+        LOGGED.fetch_add(1, Ordering::Relaxed);
+        klog::record(
+            b"PgKind",
+            u64::from(kind) << 32 | u64::from(upd.num_page_table_entries),
+            upd.first_pte_virtual_address,
+            upd.driver_protection,
+            u64::from(upd.page_table_level),
+        );
+    }
+}
+
 /// `DXGK_PTE`: an entry of level 1 that is a page of 2 MiB, not a table.
 const PTE_LARGE_PAGE: u64 = 0x400;
 
@@ -5534,6 +5312,32 @@ impl Drop for MarkPtDirty {
     fn drop(&mut self) {
         crate::hw_exec::mark_pt_dirty();
     }
+}
+
+/// VIRTUAL_FILL as copy-engine methods, with a stack frame of its own.
+#[inline(never)]
+unsafe fn emit_fill(
+    arg: &mut DxgkArgBuildPagingBuffer,
+    dst: u64,
+    size: u64,
+    pattern: u32,
+) -> Result<(), NtStatusRaw> {
+    let mut w = [0u32; PG_MAX_WORDS];
+    let n = paging_fill_methods(&mut w, dst, size, pattern);
+    unsafe { paging_emit(arg, &w[..n]) }
+}
+
+/// TRANSFER_VIRTUAL as copy-engine methods, with a stack frame of its own.
+#[inline(never)]
+unsafe fn emit_copy(
+    arg: &mut DxgkArgBuildPagingBuffer,
+    src: u64,
+    dst: u64,
+    size: u64,
+) -> Result<(), NtStatusRaw> {
+    let mut w = [0u32; PG_MAX_WORDS];
+    let n = paging_copy_methods(&mut w, src, dst, size);
+    unsafe { paging_emit(arg, &w[..n]) }
 }
 
 unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
@@ -5560,6 +5364,11 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             let repeat = (upd.flags & 1) != 0;
             // Use64KBPages (bit 3): a level-0 update of a 64 KiB page table (GA10x only, see GpuMmuCaps).
             let use_64k = (upd.flags & 8) != 0;
+            let kinds = unsafe { allocation::kinds(upd.h_allocation) };
+            let kind = |local: bool| kinds.of_mapping(upd.driver_protection, local);
+            if kind(true) != 6 {
+                note_kind(kind(true), upd);
+            }
             if upd.update_mode == 0 && !pt_cpu.is_null() && !upd.p_page_table_entries.is_null() {
                 let count = upd.num_page_table_entries as usize;
                 let start = upd.start_index as usize;
@@ -5601,7 +5410,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 note_64k_pte(upd.first_pte_virtual_address, pa, idx);
                             }
                             let val = if valid && !(use_64k && pa & 0xffff != 0) {
-                                crate::hw_exec::mmu_pte_kind(
+                                crate::hw_exec::mmu_page(
                                     Pte {
                                         address: pa,
                                         aperture: ap,
@@ -5613,7 +5422,12 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                         cached,
                                         access_counters_disabled: true,
                                     },
-                                    6, // NV_MMU_PTE_KIND_GENERIC_MEMORY (required on GB202 VID_MEM)
+                                    if use_64k {
+                                        nv_win_core::mmu::K64
+                                    } else {
+                                        nv_win_core::mmu::K4
+                                    },
+                                    kind(ap == Aperture::Video),
                                 )
                                 .unwrap_or(0)
                             } else {
@@ -5663,10 +5477,10 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     cached: aperture == Aperture::Video,
                                     access_counters_disabled: false,
                                 };
-                                let pte = nv_win_core::mmu::encode_pte(
-                                    nv_win_core::mmu::Architecture::Ampere,
+                                let pte = nv_win_core::mmu::encode_page_v2(
                                     page,
                                     nv_win_core::mmu::M2,
+                                    kind(aperture == Aperture::Video),
                                 );
                                 let va = upd
                                     .first_pte_virtual_address
@@ -5772,6 +5586,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             // c = bytes filled, d = pattern. "PgFillX" (only if anything was skipped):
             // a = dest VA, b = bytes not mapped in the shadow, c = bytes in system memory.
             let fv = unsafe { &*(arg.payload.as_ptr().cast::<DxgkBuildPagingFillVirtual>()) };
+            unsafe { allocation::moved(fv.h_allocation, fv.allocation_offset_in_bytes, true) };
             if crate::hw_exec::is_ampere() {
                 // GA10x: VRAM past the 256 MiB BAR1 window is not CPU-reachable, so fill on the copy engine
                 // (methods run by the paging context's channel in SubmitCommandVirtual).
@@ -5787,9 +5602,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     u64::from(pat),
                     u64::from(arg.dma_size),
                 );
-                let mut w = [0u32; PG_MAX_WORDS];
-                let n = paging_fill_methods(&mut w, dst, size, pat);
-                if let Err(st) = unsafe { paging_emit(arg, &w[..n]) } {
+                if let Err(st) = unsafe { emit_fill(arg, dst, size, pat) } {
                     return st;
                 }
             } else {
@@ -5826,6 +5639,16 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 tv.destination_virtual_address,
                 tv.transfer_size_in_bytes,
             );
+            // DXGK_MEMORY_TRANSFER_DIRECTION: 0 to system memory, 1 to video memory, 2 stays where it is.
+            if tv.transfer_direction <= 1 {
+                unsafe {
+                    allocation::moved(
+                        tv.h_allocation,
+                        tv.allocation_offset_in_bytes,
+                        tv.transfer_direction == 1,
+                    )
+                };
+            }
             klog::record(
                 b"PgXfer",
                 src,
@@ -5836,26 +5659,24 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             if !crate::hw_exec::is_ampere() {
                 return NtStatus::SUCCESS.raw();
             }
-            let mut w = [0u32; PG_MAX_WORDS];
-            let n = paging_copy_methods(&mut w, src, dst, size);
-            if let Err(st) = unsafe { paging_emit(arg, &w[..n]) } {
+            if let Err(st) = unsafe { emit_copy(arg, src, dst, size) } {
                 return st;
             }
         }
-        _ => {
-            // Any other paging operation is not executed. Klog "BuildPg": a = operation.
-            // DISCARD_CONTENT (2) needs no work and arrives hundreds of times per process, so it
-            // is not logged (it used to push everything else out of the 16 KiB ring).
-            if arg.operation != 2 {
-                klog::record(
-                    b"BuildPg",
-                    u64::from(arg.operation),
-                    u64::from(arg.dma_size),
-                    0,
-                    0,
-                );
-            }
-        }
+        // DXGK_OPERATION_DISCARD_CONTENT: the first field is the allocation. It arrives hundreds of times per process, so it
+        // is not logged (it used to push everything else out of the ring).
+        2 => unsafe {
+            let h = arg.payload.as_ptr().cast::<Pvoid>().read();
+            allocation::moved(h, 0, false);
+        },
+        // Any other paging operation is not executed. Klog "BuildPg": a = operation.
+        _ => klog::record(
+            b"BuildPg",
+            u64::from(arg.operation),
+            u64::from(arg.dma_size),
+            0,
+            0,
+        ),
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let _ = ctx
@@ -6996,6 +6817,8 @@ pub(crate) unsafe fn run_escape(
             klog::record(b"GspLkBsy", u64::from(esc_id), u64::from(esc_sub), 0, 0);
             return STATUS_DEVICE_BUSY;
         };
+        ctx.rm_server
+            .set_resident_bytes(allocation::resident_bytes());
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
             let bar0 = &mut ctx.bar0_map;

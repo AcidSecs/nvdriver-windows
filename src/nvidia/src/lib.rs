@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod allocation;
 pub mod channels;
 pub mod fifo;
 pub mod gpu;

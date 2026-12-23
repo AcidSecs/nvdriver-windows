@@ -104,6 +104,8 @@ pub struct RmServer {
     vram_total: u64,
     vram_probed: bool,
     vram_used: u64,
+    /// Bytes of the WDDM allocations that are in video memory now.
+    resident_bytes: u64,
     gpu_id: u32,
     clients: [u32; MAX_CLIENTS],
     /// The process that made each client, 0 when it is not known.
@@ -126,6 +128,7 @@ impl RmServer {
             vram_total: DEFAULT_VRAM_BYTES,
             vram_probed: false,
             vram_used: 0,
+            resident_bytes: 0,
             gpu_id: 0x0100,
             clients: [0; MAX_CLIENTS],
             owners: [0; MAX_CLIENTS],
@@ -145,6 +148,7 @@ impl RmServer {
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_probed = false;
         self.vram_used = 0;
+        self.resident_bytes = 0;
         self.gpu_id = 0x0100;
         self.cpu = cpu::CpuInfo::EMPTY;
         self.system_memory = 0;
@@ -308,6 +312,12 @@ impl RmServer {
     }
 
     /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length` or BAR0 probe.
+    /// What `nvidia-smi` shows as memory in use. RM's own objects are not part of it (621.47 1418cb608, #145 of the
+    /// author's repository).
+    pub fn set_resident_bytes(&mut self, bytes: u64) {
+        self.resident_bytes = bytes;
+    }
+
     pub fn set_vram_total(&mut self, bytes: u64) {
         if bytes != 0 {
             self.vram_total = bytes;
@@ -883,7 +893,7 @@ impl RmServer {
                 let total_kb = (self.vram_total >> 10) as u32;
                 let reserved_kb = 420u32 * 1024;
                 let usable_kb = total_kb.saturating_sub(reserved_kb);
-                let used_kb = (self.vram_used >> 10) as u32;
+                let used_kb = u32::try_from(self.resident_bytes >> 10).unwrap_or(u32::MAX);
                 let free_kb = usable_kb.saturating_sub(used_kb);
                 let mem = KmdVramMemoryInfo {
                     total_vram_kb: total_kb,
@@ -998,7 +1008,7 @@ impl RmServer {
                     power_limit_mw: if chip_id == 0x1b2 { 575_000 } else { 300_000 },
                     pcie_gen: if chip_id == 0x1b2 { 5 } else { 3 },
                     pcie_width: 16,
-                    vram_used_mb: (self.vram_used >> 20) as u32,
+                    vram_used_mb: (self.resident_bytes >> 20) as u32,
                     vram_total_mb: (self.vram_total >> 20) as u32,
                     pstate: 0,
                     ecc_errors: 0,
@@ -3475,6 +3485,10 @@ mod tests {
         assert_eq!(mem.total_vram_kb, 32 * 1024 * 1024);
         assert!(mem.usable_vram_kb < mem.total_vram_kb);
         assert_eq!(mem.free_vram_kb, mem.usable_vram_kb);
+        srv.set_resident_bytes(6 << 30);
+        srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
+        let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
+        assert_eq!(mem.usable_vram_kb - mem.free_vram_kb, 6 << 20);
 
         let mut tel_pkt = [0u8; 0x78];
         make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
