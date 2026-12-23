@@ -3,9 +3,8 @@
 use super::{Bus, ADDRESS, BUS_NUMBER, TAG};
 use crate::nt::{
     DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag, IoEnumerateDeviceObjectList,
-    IoGetAttachedDeviceReference,
-    IoGetDeviceAttachmentBaseRef, IoGetDeviceObjectPointer, IoGetDeviceProperty,
-    ObfDereferenceObject, UnicodeString, POOL_FLAG_NON_PAGED,
+    IoGetAttachedDeviceReference, IoGetDeviceAttachmentBaseRef, IoGetDeviceObjectPointer,
+    IoGetDeviceProperty, ObfDereferenceObject, UnicodeString, POOL_FLAG_NON_PAGED,
 };
 use core::{
     mem::{offset_of, size_of},
@@ -65,12 +64,16 @@ pub(crate) unsafe fn started_nvidia_displays() -> u32 {
                 buf.fill(0);
                 let mut used = 0u32;
                 // DevicePropertyHardwareID = 1, DevicePropertyClassName = 5.
-                let id = unsafe { IoGetDeviceProperty(pdo, 1, 1024, buf.as_mut_ptr().cast(), &mut used) };
+                let id = unsafe {
+                    IoGetDeviceProperty(pdo, 1, 1024, buf.as_mut_ptr().cast(), &mut used)
+                };
                 let nvidia = id >= 0 && starts(buf, used, br"PCI\VEN_10DE");
                 if nvidia {
                     buf.fill(0);
                     used = 0;
-                    let class = unsafe { IoGetDeviceProperty(pdo, 5, 1024, buf.as_mut_ptr().cast(), &mut used) };
+                    let class = unsafe {
+                        IoGetDeviceProperty(pdo, 5, 1024, buf.as_mut_ptr().cast(), &mut used)
+                    };
                     if class >= 0 && starts(buf, used, b"Display") {
                         let top = unsafe { IoGetAttachedDeviceReference(pdo) };
                         if !top.is_null() {

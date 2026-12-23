@@ -1871,10 +1871,14 @@ pub fn fill_umdriver_private_with_inventory(
         .copy_from_slice(&gpu_instance.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
-    out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(
-            &(if pci_dev_id == 0x2c34 { 0x2052_1028u32 } else { 0x1761_19dau32 }).to_le_bytes(),
-        );
+    out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4].copy_from_slice(
+        &(if pci_dev_id == 0x2c34 {
+            0x2052_1028u32
+        } else {
+            0x1761_19dau32
+        })
+        .to_le_bytes(),
+    );
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -1916,7 +1920,10 @@ pub fn fill_umdriver_private_with_inventory(
     // The live 621.01 GB202 profile is a single physical device with no
     // linked GPU group. Keep the legacy 582 format and other chips separate.
     let single_gb202 = out.len() == UMDRIVERPRIVATE_SIZE_621
-        && matches!((arch_id, impl_id, pci_dev_id), (0x1b0, 2, 0x2b85) | (0x1b0, 3, 0x2c34));
+        && matches!(
+            (arch_id, impl_id, pci_dev_id),
+            (0x1b0, 2, 0x2b85) | (0x1b0, 3, 0x2c34)
+        );
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         // Cached `NV2080_CTRL_GR_INFO[63]` table at `+0x01EB..+0x03E3` (63 * 8B `(index, data)`),
         // read directly by `nvoglv64.dll` (`0x180a79e0d`) to serve `NV2080_CTRL_CMD_GR_GET_INFO`.
@@ -2343,8 +2350,7 @@ pub fn video_node(ordinal: u32) -> Option<VideoEngine> {
     VIDEO_ENGINES.into_iter().find(|e| e.role == role)
 }
 
-pub(crate) const NODE_COUNT: usize =
-    BASE_NODES.len() + COPY_ALIASES.count() + VIDEO_NODES.len();
+pub(crate) const NODE_COUNT: usize = BASE_NODES.len() + COPY_ALIASES.count() + VIDEO_NODES.len();
 const NODES: [EngineNode; NODE_COUNT] = {
     let mut nodes = [BASE_NODES[0]; NODE_COUNT];
     let mut i = 0;
@@ -5435,7 +5441,9 @@ mod tests {
         assert_eq!((gr(&ours, 7), gr(&base, 7)), ((7, 6), (7, 11)));
         let gpcs = word(&ours, 0x18bb);
         assert_eq!(gpcs.count_ones(), gr(&ours, 7).1);
-        let tpcs: u32 = (0..32).map(|g| word(&ours, 0x18db + g * 4).count_ones()).sum();
+        let tpcs: u32 = (0..32)
+            .map(|g| word(&ours, 0x18db + g * 4).count_ones())
+            .sum();
         assert_eq!((tpcs, tpcs * 2), (35, gr(&ours, 0x22).1));
         for logical in 0..6 {
             let physical = word(&ours, 0x1adb + logical * 4);
@@ -5475,8 +5483,7 @@ mod tests {
 
     #[test]
     fn node_list_escape_repeats_the_node_table() {
-        let inv =
-            engines::EngineInventory::from_compact_mask([0x0008_1044_3028_6202, 0]).unwrap();
+        let inv = engines::EngineInventory::from_compact_mask([0x0008_1044_3028_6202, 0]).unwrap();
         let mut list = [0xa5u8; 0x2ec];
         write_node_list(&mut list, &inv);
         let row = |n: usize| {
@@ -5543,7 +5550,10 @@ mod tests {
         }
         let mut table = [0; 0x4dc];
         write_node_table(&mut table, &ad107);
-        assert_eq!([9, 10, 11, 12, 13].map(|n| table[n * 40 + 4]), [1, 0, 0, 0, 1]);
+        assert_eq!(
+            [9, 10, 11, 12, 13].map(|n| table[n * 40 + 4]),
+            [1, 0, 0, 0, 1]
+        );
         assert!((0..9).all(|n| table[n * 40 + 4] == 1 && video_node(n as u32).is_none()));
         assert_eq!(video_node(10).unwrap().falcon_descriptor(), 0x8f99_e102);
     }

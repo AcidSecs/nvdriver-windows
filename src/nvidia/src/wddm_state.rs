@@ -820,7 +820,11 @@ pub fn context_members(data: &[u8], role: u32) -> u32 {
     let owner = role == 0x17
         && data.get(0x0c..0x10) == Some(&NVGL[..])
         && GpContext::decode(data).is_some_and(|c| c.mode == 0 && c.index == 0);
-    if listed == 0 && owner { 1 << 1 } else { listed }
+    if listed == 0 && owner {
+        1 << 1
+    } else {
+        listed
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4082,15 +4086,24 @@ mod tests {
         let p = falcon_promotion(&mut raw, 29, 7, 9, Some((0x1234_5000, 0x3000)), None).unwrap();
         assert_eq!(p.len(), GrPromotion::SIZE);
         // engineType, hClient, ChID, hChanClient, hObject, hVirtMemory
-        assert_eq!([0, 4, 8, 12, 16, 20].map(|at| word(p, at)), [29, 7, 0, 7, 9, 0]);
+        assert_eq!(
+            [0, 4, 8, 12, 16, 20].map(|at| word(p, at)),
+            [29, 7, 0, 7, 9, 0]
+        );
         // virtAddress, size, entryCount
         assert_eq!([0x18, 0x20, 0x28].map(|at| word(p, at)), [0, 0x3000, 1]);
         // PA, VA, size, coherent uncached, buffer 0, bInitialize, bNonmapped
         let entry = [0x30, 0x38, 0x40, 0x48, 0x4c].map(|at| word(p, at));
         assert_eq!(entry, [0x1234_5000, 0, 0x3000, 5, 0x0101_0000]);
         let p = falcon_promotion(&mut raw, 29, 7, 9, None, Some(0xff_e400_0000)).unwrap();
-        assert_eq!([0, 4, 0x20, 0x28, 0x30].map(|at| word(p, at)), [29, 0, 0, 1, 0]);
-        assert_eq!([0x38, 0x3c, 0x40, 0x48, 0x4c].map(|at| word(p, at)), [0xe400_0000, 0xff, 0, 0, 0]);
+        assert_eq!(
+            [0, 4, 0x20, 0x28, 0x30].map(|at| word(p, at)),
+            [29, 0, 0, 1, 0]
+        );
+        assert_eq!(
+            [0x38, 0x3c, 0x40, 0x48, 0x4c].map(|at| word(p, at)),
+            [0xe400_0000, 0xff, 0, 0, 0]
+        );
         assert!(falcon_promotion(&mut raw, 0, 7, 9, None, Some(1)).is_none());
         assert!(falcon_promotion(&mut raw, 29, 7, 9, None, None).is_none());
     }
@@ -4099,9 +4112,13 @@ mod tests {
     fn falcon_context_reads_only_listed_rows() {
         let mut reply = [0u8; 4 + 0x40 * 0x14];
         reply[..4].copy_from_slice(&2u32.to_le_bytes());
-        for (i, row) in [[0x1000, 1, 0x100, 3, 0], [0x2000, 1, 0x2000, 4, 0], [0x3000, 1, 0x40, 5, 0]]
-            .into_iter()
-            .enumerate()
+        for (i, row) in [
+            [0x1000, 1, 0x100, 3, 0],
+            [0x2000, 1, 0x2000, 4, 0],
+            [0x3000, 1, 0x40, 5, 0],
+        ]
+        .into_iter()
+        .enumerate()
         {
             for (k, v) in row.into_iter().enumerate() {
                 let at = 4 + i * 0x14 + k * 4;

@@ -498,12 +498,12 @@ unsafe fn handle_admin_rm_control_nvos54(
                     } else {
                         None
                     };
-                    let gpu_name: &[u8] =
-                        if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) {
-                            b"NVIDIA RTX PRO 4000 Blackwell\0"
-                        } else {
-                            b"NVIDIA GeForce RTX 5090\0"
-                        };
+                    let gpu_name: &[u8] = if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3)
+                    {
+                        b"NVIDIA RTX PRO 4000 Blackwell\0"
+                    } else {
+                        b"NVIDIA GeForce RTX 5090\0"
+                    };
                     let _ = unsafe { copy_to_user(p_name, gpu_name) };
                 }
             }

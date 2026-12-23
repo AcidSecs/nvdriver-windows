@@ -164,7 +164,10 @@ pub fn diag_fifo_table(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
         let entry = (words + 5) * 4 + 16;
         let total = 12 + 32 * entry;
         let buf = unsafe {
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(DIAG_FIFO_BUF).cast::<u8>(), total)
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(DIAG_FIFO_BUF).cast::<u8>(),
+                total,
+            )
         };
         buf.fill(0);
         let result = gsp.forward_rm_control_obj_live(bar0, client, subdevice, 0x2080_1112, buf);
@@ -172,7 +175,8 @@ pub fn diag_fifo_table(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
             Ok(s) => s.0,
             Err(e) => 0x8000_0000 | e.0,
         };
-        let rd = |off: usize| u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let rd =
+            |off: usize| u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
         let count = rd(4).min(32) as usize;
         klog::record(
             b"FifoT",
@@ -205,7 +209,13 @@ pub fn diag_fifo_table(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
             if w(2) == 1 {
                 let mut k = 0usize;
                 while k < words + 5 {
-                    let g = |j: usize| if k + j < words + 5 { u64::from(w(k + j)) } else { 0 };
+                    let g = |j: usize| {
+                        if k + j < words + 5 {
+                            u64::from(w(k + j))
+                        } else {
+                            0
+                        }
+                    };
                     klog::record(b"FifoG", g(0), g(1), g(2), g(3));
                     k += 4;
                 }
@@ -296,8 +306,16 @@ pub fn diag_fifo_stall(bar0: &mut impl MmioAccess, token: u32) {
             let rl = DIAG_RL_BASE[i].load(Ordering::Acquire);
             let ca = DIAG_CHRAM_A[i].load(Ordering::Acquire);
             let cb = DIAG_CHRAM_B[i].load(Ordering::Acquire);
-            let va = if plausible(ca) { bar0.read32(ca + chid * 4) } else { 0xdead_0000 };
-            let vb = if plausible(cb) { bar0.read32(cb + chid * 4) } else { 0xdead_0000 };
+            let va = if plausible(ca) {
+                bar0.read32(ca + chid * 4)
+            } else {
+                0xdead_0000
+            };
+            let vb = if plausible(cb) {
+                bar0.read32(cb + chid * 4)
+            } else {
+                0xdead_0000
+            };
             klog::record(
                 b"HwChram",
                 u64::from(va),
@@ -329,7 +347,13 @@ pub fn diag_fifo_stall(bar0: &mut impl MmioAccess, token: u32) {
         }
         i += 1;
     }
-    klog::record(b"HwChram", 0xdead_ffff, u64::from(runlist), u64::from(chid), 0);
+    klog::record(
+        b"HwChram",
+        0xdead_ffff,
+        u64::from(runlist),
+        u64::from(chid),
+        0,
+    );
 }
 
 #[inline]
@@ -1503,7 +1527,8 @@ impl HwExecManager {
             }
         }
 
-        let packet = falcon_promotion(&mut self.rpc_buf, engine.id, client, chan_h, None, Some(va))?;
+        let packet =
+            falcon_promotion(&mut self.rpc_buf, engine.id, client, chan_h, None, Some(va))?;
         let st = code(gsp.forward_rm_control_obj_live(
             bar0,
             client,
@@ -1808,7 +1833,13 @@ impl HwExecManager {
             r
         });
         if status.is_none() {
-            klog::record(b"HwEn", u64::from(group), 0, u64::from(descriptor), 0xffff_ffff);
+            klog::record(
+                b"HwEn",
+                u64::from(group),
+                0,
+                u64::from(descriptor),
+                0xffff_ffff,
+            );
         }
         // This provider submits to firmware directly. A failed or absent
         // enable is no evidence of runnable hardware. Retain ownership.
@@ -3164,7 +3195,13 @@ impl HwExecManager {
         let (pa, ap) = match walked {
             Ok(v) => v,
             Err(e) => {
-                klog::record(b"HwPbW", 0xdead_0000 | u64::from(e), 0, va & 0xffff_ffff, va >> 32);
+                klog::record(
+                    b"HwPbW",
+                    0xdead_0000 | u64::from(e),
+                    0,
+                    va & 0xffff_ffff,
+                    va >> 32,
+                );
                 return;
             }
         };
@@ -3527,7 +3564,10 @@ impl HwExecManager {
     pub fn members_present(&self, id: usize, counts: &[u32]) -> bool {
         let siblings = &self.channels[id].siblings;
         counts.iter().enumerate().skip(1).all(|(slot, &n)| {
-            n == 0 || siblings.get(slot - 1).is_some_and(|s| s.ready && s.chan_handle != 0)
+            n == 0
+                || siblings
+                    .get(slot - 1)
+                    .is_some_and(|s| s.ready && s.chan_handle != 0)
         })
     }
 
@@ -3656,7 +3696,11 @@ impl HwExecManager {
         } else {
             (setup, &[][..])
         };
-        let aux_lim = if inline_aux { sub_n.min(GP_CHANNELS) } else { 0 };
+        let aux_lim = if inline_aux {
+            sub_n.min(GP_CHANNELS)
+        } else {
+            0
+        };
         let sub_n = if inline_aux { 0 } else { sub_n };
         let lim = sub_n.min(GP_CHANNELS);
         {

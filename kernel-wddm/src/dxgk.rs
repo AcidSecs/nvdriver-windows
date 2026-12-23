@@ -2627,7 +2627,9 @@ unsafe fn start_runtime(
             // after CE class filtering. Preserve the per-association
             // status for local 906F0101 and reuse the WDDM selection in
             // channel construction. Both belong to this adapter attach.
-            if matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3) && status == nv_win_abi::NvStatus::OK {
+            if matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3)
+                && status == nv_win_abi::NvStatus::OK
+            {
                 ctx.rm_server.engines.discover_associations(|cmd, p| {
                     gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
                 });
@@ -4087,7 +4089,10 @@ unsafe fn create_allocation_record(
     );
     if !placement.fits(
         input.size,
-        segments::local_bytes(segments::local_span(ctx.adapter.bar1.size, ctx.rm_server.vram_total())),
+        segments::local_bytes(segments::local_span(
+            ctx.adapter.bar1.size,
+            ctx.rm_server.vram_total(),
+        )),
         segments::aperture_bytes(aperture),
     ) {
         return Err(NtStatus::NO_MEMORY);
@@ -4799,7 +4804,8 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                         unsafe { core::ptr::write_volatile(sem_va as *mut u64, u64::from(sub)) };
                         let mut rs = 0usize;
                         while rs < ch.siblings.len() {
-                            if let Some(t) = ch.siblings[rs].submitted_fence.load(Ordering::Acquire) {
+                            if let Some(t) = ch.siblings[rs].submitted_fence.load(Ordering::Acquire)
+                            {
                                 let sv = ch.siblings[rs].sem_cpu_va.load(Ordering::Acquire);
                                 if sv != 0 {
                                     unsafe {
