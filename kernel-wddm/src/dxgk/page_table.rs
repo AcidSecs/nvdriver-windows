@@ -134,8 +134,12 @@ pub(super) unsafe fn apply(
         allocation_offset: u.allocation_offset_in_bytes,
         first_va: u.first_pte_virtual_address,
     };
+    // 621.47 1418bf6e0: capability 37h is set and 58h is clear for
+    // architecture 1B0h outside a virtual GPU guest. Other chips keep
+    // the allocation kind 6, so the flag has no effect there.
     let policy = Policy {
         system,
+        cap55: true,
         ..Policy::default()
     };
     if physical {
@@ -204,6 +208,40 @@ pub(super) unsafe fn apply(
     if !active {
         return Ok(());
     }
+    // 621.47 1419b22a0 and 1419b1fb0. The allocation supplies B+7d for a
+    // compression-eligible mapping and B+7e otherwise (1400a64d0). Usage
+    // bit 25 takes the adapter +C18C path, which is zero on this adapter,
+    // so such an allocation is never eligible.
+    let alloc_placement = if !u.h_allocation.is_null()
+        && (level == Level::Middle || level == Level::Leaf)
+    {
+        let (kinds, usage) =
+            unsafe { allocation::pte_kinds(core::ptr::from_mut(ctx), u.h_allocation) }.unwrap_or((
+                nv_win_core::wddm_state::allocation::kinds::PteKinds::PLAIN,
+                0,
+            ));
+        Some(nv_win_core::mmu::update::Placement {
+            kind: kinds.kinds[2],
+            alternate_kind: kinds.kinds[1],
+            alternate: kinds.compressed,
+            special: usage & (1 << 25) != 0,
+            // GB203 bring-up (build 2537): system-memory leaves must use the
+            // coherent aperture (2) when Windows sets CacheCoherent. With
+            // masks == 0 the encoder downgraded every such leaf to the
+            // non-coherent aperture (3), so GPU DMA skipped the CPU cache
+            // snoop on bare-metal Intel: device-to-host copies were hidden
+            // or overwritten by stale cache lines and host-to-device copies
+            // read RAM before the CPU had written its lines back (corrupt
+            // model weights). Per-allocation cache attributes are not
+            // tracked here, so take the safe encoding for every allocation:
+            // coherent (masks bit 6) and not GPU-cached (cache == 0).
+            cache: 0,
+            masks: 0x40,
+            ..nv_win_core::mmu::update::Placement::default()
+        })
+    } else {
+        None
+    };
     let mut tables = CpuTable {
         input: Input(&u),
         dst,
@@ -211,28 +249,6 @@ pub(super) unsafe fn apply(
     };
     // fill_page_table_level_desc currently publishes 4096 bytes for every
     // level. The 44-bit OS root spans multiple hardware pages on stock.
-    let alloc_placement =
-        if !u.h_allocation.is_null() && (level == Level::Middle || level == Level::Leaf) {
-            Some(nv_win_core::mmu::update::Placement {
-                kind: 6,
-                alternate_kind: 6,
-                // GB203 bring-up (build 2537): system-memory leaves must use the
-                // coherent aperture (2) when Windows sets CacheCoherent. With
-                // masks == 0 the encoder downgraded every such leaf to the
-                // non-coherent aperture (3), so GPU DMA skipped the CPU cache
-                // snoop on bare-metal Intel: device-to-host copies were hidden
-                // or overwritten by stale cache lines and host-to-device copies
-                // read RAM before the CPU had written its lines back (corrupt
-                // model weights). Per-allocation cache attributes are not
-                // tracked here, so take the safe encoding for every allocation:
-                // coherent (masks bit 6) and not GPU-cached (cache == 0).
-                cache: 0,
-                masks: 0x40,
-                ..nv_win_core::mmu::update::Placement::default()
-            })
-        } else {
-            None
-        };
     let result = request
         .write(
             &mut tables,
