@@ -3672,6 +3672,18 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         }
                         private_facts::adapter_number(before, out);
                         unsafe { fill_os_version(out) };
+                        private_facts::display_formats(out);
+                        private_facts::memory_segments(
+                            segments::aperture_bytes(nv_win_core::rmapi::coherent_aperture_bytes(
+                                ctx.adapter.identity,
+                                ctx.rm_server.system_memory_bytes,
+                            )),
+                            segments::local_bytes(segments::local_span(
+                                ctx.adapter.bar1.size,
+                                ctx.rm_server.vram_total(),
+                            )),
+                            out,
+                        );
                         if out.len() == UMDRIVERPRIVATE_SIZE_621 {
                             let fields = {
                                 // SAFETY: QueryAdapterInfo runs at PASSIVE_LEVEL; lock_raise_to_dpc

@@ -228,9 +228,12 @@ const GB203_PRIVATE: &[(usize, u32)] = &[
     (0x6fd3, 0x1755),
     (0x6fdb, 0xc0),
     (0x6feb, 0x230),
-    // "GB203-A"
+    // No PCI address for another copy of the card (only with bit 27 of +0x189f).
+    (0x18a7, 0),
+    // "GB203GL-A"
     (0xcd78, u32::from_le_bytes(*b"GB20")),
-    (0xcd7c, u32::from_le_bytes(*b"3-A\0")),
+    (0xcd7c, u32::from_le_bytes(*b"3GL-")),
+    (0xcd80, u32::from_le_bytes(*b"A\0\0\0")),
 ];
 /// `NV2080_CTRL_GR_INFO` entries that differ: (index, value).
 const GB203_GR: &[(usize, u32)] = &[(0x00, 8), (0x07, 6), (0x33, 2), (0x35, 2), (0x36, 6)];
@@ -282,6 +285,11 @@ pub(super) fn refine_gb203(out: &mut [u8]) {
     }
     for &(index, value) in GB203_BUS {
         put(0x13d3 + index * 8 + 4, value);
+    }
+    // Workstation board: the information 0x20 of NV2080_CTRL_CMD_GPU_GET_INFO, which nvoglv64 answers from this bit
+    // (0x180a79eb0).
+    if let Some(flags) = out.get_mut(0x189f..0x18a3) {
+        flags[0] |= 0x20;
     }
 }
 

@@ -5524,7 +5524,11 @@ mod tests {
             out
         };
         let (ours, base) = (build(Some(gb203())), build(None));
-        assert_eq!(&ours[0xcd78..0xcd80], b"GB203-A\0");
+        assert_eq!(&ours[0xcd78..0xcd82], b"GB203GL-A\0");
+        assert_eq!(
+            (word(&ours, 0x189f) & 0x20, word(&base, 0x189f) & 0x20),
+            (0x20, 0)
+        );
         assert_eq!(&base[0xcd78..0xcd80], b"GB202-A\0");
         let gr = |b: &[u8], i: usize| (word(b, 0x1eb + i * 8), word(b, 0x1ef + i * 8));
         let fb = |b: &[u8], i: usize| (word(b, 0x11ab + i * 8), word(b, 0x11af + i * 8));
