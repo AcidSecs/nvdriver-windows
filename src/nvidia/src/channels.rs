@@ -2,6 +2,12 @@
 //!
 //! Ported from `nvdriver/src/nvidia/src/channels.rs` (Maxwell -> Hopper/Blackwell).
 
+mod in_memory;
+mod ring;
+
+pub use in_memory::{JobInMemory, MemoryList};
+pub use ring::RingUse;
+
 use crate::gpu::chip_arch::ArchFamily;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +102,11 @@ impl GpEntry {
 
     pub const fn to_le_bytes(self) -> [u8; 8] {
         self.0.to_le_bytes()
+    }
+
+    /// Length of its pushbuffer in words of 32 bits. 0: it is no work.
+    pub const fn words(self) -> u32 {
+        (self.0 >> 42) as u32 & 0x1f_ffff
     }
 }
 

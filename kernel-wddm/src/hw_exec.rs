@@ -19,7 +19,9 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
-use nv_win_core::channels::{GpEntry, HostFormat, JobLists, JOB_LISTS};
+use nv_win_core::channels::{
+    GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse, JOB_LISTS,
+};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
@@ -99,7 +101,7 @@ const _: () = {
 };
 const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000; // 128 KiB per sibling channel
 const GR0_SIBLING_COUNT: usize = JOB_LISTS - 1;
-const SIB_GPFIFO_RING_BYTES: usize = 0x4000; // 16 KiB = 2,048 GPFIFO entries per sibling
+const SIB_GPFIFO_RING_BYTES: usize = 0x8000; // 32 KiB = 4,096 GPFIFO entries per sibling
 const SIB_GPFIFO_ENTRIES: u32 = (SIB_GPFIFO_RING_BYTES / 8) as u32;
 const SIB_GPFIFO_MASK: u32 = SIB_GPFIFO_ENTRIES - 1;
 const KMD_GR_PD0_START: usize = 128;
@@ -133,6 +135,8 @@ const GB202_SUBCTX_HEADER_BYTES: usize = 64 * 0x1000;
 const GPFIFO_RING_BYTES: usize = 0x1_0000;
 const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
 const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
+/// What the driver adds to a job: the entry that reports its end.
+const JOB_ENDS: u32 = 1;
 
 /// RM class IDs verified against `NVIDIA/open-gpu-kernel-modules` `621.73.03` for `GB202` (RTX 5090).
 const CLASS_FERMI_VASPACE_A: u32 = 0x90f1;
@@ -655,6 +659,13 @@ pub struct GrGlobalCtx {
     pub golden_done: bool,
 }
 
+/// The last fence that a channel has written into its semaphore.
+fn last_fence(semaphore: Option<&DmaAllocation>) -> u32 {
+    semaphore.map_or(0, |s| unsafe {
+        ptr::read_volatile(s.as_ptr().cast::<u32>())
+    })
+}
+
 /// Slots of 64 bytes in a channel's fence pushbuffer. The rest of the page (from 0xF80) holds its init methods.
 const FENCE_SLOTS: u32 = 62;
 
@@ -709,6 +720,16 @@ unsafe fn write_fence(
     offset
 }
 
+/// Whether the rings of a group have room for a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    Now,
+    /// When the host has read more of what stands in them.
+    Later,
+    /// The job is longer than a ring.
+    Never,
+}
+
 /// Which channel of its group runs an entry of a job.
 #[derive(Clone, Copy)]
 pub enum Lists<'a> {
@@ -730,6 +751,7 @@ pub struct SiblingChannel {
     pub copy_handle: u32,
     pub work_submit_token: u32,
     pub gp_put: u32,
+    pub ring: RingUse,
     /// Slot of the next job in the fence pushbuffer, see [`write_fence`].
     pub fence_slot: u32,
     pub gpfifo_va: u64,
@@ -770,6 +792,7 @@ pub struct HwChannel {
     pub engine_type: u32,
     pub cid: u32,
     pub gp_put: u32,
+    pub ring: RingUse,
     /// Slot of the next job in the fence pushbuffer, see [`write_fence`].
     pub fence_slot: u32,
     pub gpfifo_va: u64,
@@ -974,8 +997,6 @@ pub struct HwExecManager {
     pub channels: [HwChannel; MAX_HW_CHANNELS],
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (largest: `0xfc0` B KGR_GET_INFO).
     pub rpc_buf: [u8; 0x1000],
-    /// Off-stack scratch buffer for D3D12 GPU-resident GPFIFO entries.
-    pub d3d_gp_scratch: [u64; 256],
     /// The last [`Self::ensure_channel_live`] built a channel that did not finish its self-test: it must be
     /// destroyed, never used.
     pub self_test_failed: bool,
@@ -2240,6 +2261,7 @@ impl HwExecManager {
             sib.copy_handle = ce_h;
             sib.work_submit_token = 0;
             sib.gp_put = 0;
+            sib.ring = RingUse::default();
             sib.gpfifo_va = gp_va;
             sib.fence_pb_va = fpb_va;
             sib.sem_va = sem_va;
@@ -2352,9 +2374,9 @@ impl HwExecManager {
                     }
                     unsafe { ptr::write_volatile(p, 0) };
                     fence(Ordering::SeqCst);
-                    self.channels[ch_idx].siblings[s]
-                        .sem_cpu_va
-                        .store(p as u64, Ordering::Release);
+                    let sib = &mut self.channels[ch_idx].siblings[s];
+                    sib.ring = RingUse::empty(sib.gp_put);
+                    sib.sem_cpu_va.store(p as u64, Ordering::Release);
                 }
             }
             s += 1;
@@ -2368,13 +2390,15 @@ impl HwExecManager {
         );
     }
 
-    /// Enqueues a slice of GPFIFO entries + WFI `SEM_RELEASE(fence_id)` on `siblings[s]` and rings doorbell.
+    /// Enqueues a slice of GPFIFO entries + WFI `SEM_RELEASE(fence_id)` on `siblings[s]` and rings doorbell. `staged`: how many
+    /// entries of the job [`Self::stage_list`] has put into the ring already.
     #[inline(never)]
     unsafe fn ring_sibling_slice(
         &mut self,
         bar0: &mut MappedBar0,
         ch_idx: usize,
         s: usize,
+        staged: u32,
         entries: impl Iterator<Item = u64>,
         fence_id: u32,
     ) {
@@ -2387,7 +2411,7 @@ impl HwExecManager {
             return;
         };
         let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
-        let mut put = sib.gp_put;
+        let mut put = (sib.gp_put + staged) & SIB_GPFIFO_MASK;
         for entry in entries.filter(|&entry| entry != 0) {
             unsafe { ptr::write_volatile(gp_ptr.add((put & SIB_GPFIFO_MASK) as usize), entry) };
             put = (put + 1) & SIB_GPFIFO_MASK;
@@ -2404,6 +2428,8 @@ impl HwExecManager {
             put = (put + 1) & SIB_GPFIFO_MASK;
         }
         sib.gp_put = put;
+        sib.ring
+            .add(last_fence(sib.sem_dma.as_ref()), fence_id, put);
         fence(Ordering::SeqCst);
         unsafe {
             ptr::write_volatile(
@@ -2424,7 +2450,7 @@ impl HwExecManager {
         entry: u64,
         fence_id: u32,
     ) {
-        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, [entry].into_iter(), fence_id) };
+        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, 0, [entry].into_iter(), fence_id) };
     }
 
     /// Ensures the `HwVaSpace` has a live GSP-RM `FERMI_VASPACE_A` bound to `PD4 -> PD3 -> root_pd2_pa`.
@@ -3059,6 +3085,7 @@ impl HwExecManager {
         ch.work_submit_token = work_submit_token;
         ch.cid = cid;
         ch.gp_put = 0;
+        ch.ring = RingUse::default();
         ch.gpfifo_va = gpfifo_va;
         ch.fence_pb_va = fence_pb_va;
         ch.sem_va = sem_va;
@@ -3636,6 +3663,9 @@ impl HwExecManager {
         };
         let pb_get = unsafe { ptr::read_volatile(userd.as_mut_ptr().add(0x44).cast::<u32>()) };
         let elapsed = now_us().saturating_sub(start);
+        if cur_sem >= target {
+            ch.ring = RingUse::empty(put);
+        }
         if cur_sem < target {
             klog::record(
                 b"HwTout",
@@ -3698,6 +3728,7 @@ impl HwExecManager {
             self.submit_async_ex(
                 bar0,
                 ch_idx,
+                0,
                 entries,
                 fence_id,
                 engine_ordinal,
@@ -3707,11 +3738,14 @@ impl HwExecManager {
         }
     }
 
+    /// `staged`: how many entries of the job [`Self::stage_list`] has put into the ring of the channel already. `entries` come
+    /// behind them.
     #[inline(never)]
     pub unsafe fn submit_async_ex(
         &mut self,
         bar0: &mut MappedBar0,
         ch_idx: usize,
+        staged: u32,
         entries: &[u64],
         fence_id: u32,
         engine_ordinal: u32,
@@ -3779,21 +3813,22 @@ impl HwExecManager {
                 0
             }
         };
-        self.channels[ch_idx]
-            .last_gp_count
-            .store(entries.len() as u32, Ordering::Release);
-        self.channels[ch_idx].last_gp0.store(
-            if !entries.is_empty() { entries[0] } else { 0 },
-            Ordering::Release,
-        );
-        self.channels[ch_idx].last_gp1.store(
-            if entries.len() > 1 { entries[1] } else { 0 },
-            Ordering::Release,
-        );
-        self.channels[ch_idx].last_gp2.store(
-            if entries.len() > 2 { entries[2] } else { 0 },
-            Ordering::Release,
-        );
+        {
+            let ch = &self.channels[ch_idx];
+            let entry = |n: u32| match (&ch.gpfifo_dma, n.checked_sub(staged)) {
+                (_, Some(n)) => entries.get(n as usize).copied().unwrap_or(0),
+                (Some(ring), None) => unsafe {
+                    let ring = ring.as_ptr().cast::<u64>();
+                    ptr::read_volatile(ring.add((ch.gp_put.wrapping_add(n) & GPFIFO_MASK) as usize))
+                },
+                (None, None) => 0,
+            };
+            ch.last_gp_count
+                .store(staged + entries.len() as u32, Ordering::Release);
+            ch.last_gp0.store(entry(0), Ordering::Release);
+            ch.last_gp1.store(entry(1), Ordering::Release);
+            ch.last_gp2.store(entry(2), Ordering::Release);
+        }
 
         // 1. Enqueue all slot-0 (primary) entries + WFI semaphore release and ring primary doorbell.
         let node = self.channels[ch_idx].node_ordinal;
@@ -3808,7 +3843,7 @@ impl HwExecManager {
                 return true;
             };
             let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
-            let mut put = ch.gp_put;
+            let mut put = (ch.gp_put + staged) & GPFIFO_MASK;
             for (i, &e) in entries.iter().enumerate() {
                 if e != 0 && channel_of(i, e) == 0 {
                     unsafe { ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), e) };
@@ -3827,6 +3862,7 @@ impl HwExecManager {
                 put = (put + 1) & GPFIFO_MASK;
             }
             ch.gp_put = put;
+            ch.ring.add(last_fence(ch.sem_dma.as_ref()), fence_id, put);
             fence(Ordering::SeqCst);
             unsafe {
                 ptr::write_volatile(
@@ -3849,7 +3885,7 @@ impl HwExecManager {
                 self.channels[ch_idx].siblings[s]
                     .submitted_fence
                     .store(fence_id, Ordering::Release);
-                unsafe { self.ring_sibling_slice(bar0, ch_idx, s, of_sibling, fence_id) };
+                unsafe { self.ring_sibling_slice(bar0, ch_idx, s, 0, of_sibling, fence_id) };
             }
         }
 
@@ -4396,147 +4432,181 @@ impl HwExecManager {
         }
     }
 
-    /// Reads up to 256 pre-encoded 64-bit Blackwell GPFIFO entries from GPU VA `gp_va`
-    /// into `self.d3d_gp_scratch`. Must be called at PASSIVE_LEVEL.
-    #[inline(never)]
-    pub unsafe fn read_d3d_gpfifo(
-        &mut self,
-        ch_idx: usize,
-        gp_va: u64,
-        count: u32,
-        bar1_pa: u64,
-        bar1_size: u64,
-    ) -> usize {
-        if gp_va == 0 || count == 0 {
-            return 0;
+    /// The channel of the group that runs list `list` of a job: number 0 is that of the context, `n` is sibling `n - 1`. The one of
+    /// the context runs what is for a channel that is not there.
+    fn channel_of_list(&self, ch_idx: usize, list: usize) -> usize {
+        let ch = &self.channels[ch_idx];
+        let there = (1..=usize::from(ch.num_siblings)).contains(&list)
+            && ch.siblings.get(list - 1).is_some_and(|s| s.ready);
+        if there {
+            list
+        } else {
+            0
         }
-        let max_n = (count as usize).min(self.d3d_gp_scratch.len());
-        let mut out_n = 0usize;
-        let mut cur_va_page = u64::MAX;
-        let mut cur_map: *mut u8 = ptr::null_mut();
-
-        let mut i = 0usize;
-        while i < max_n {
-            let va = gp_va.wrapping_add((i as u64) * 8);
-            let va_page = va & !0xfffu64;
-            if va_page != cur_va_page {
-                if !cur_map.is_null() {
-                    unsafe { crate::nt::MmUnmapIoSpace(cur_map.cast(), 0x1000) };
-                    cur_map = ptr::null_mut();
-                }
-                cur_va_page = va_page;
-                if let Some((pa, ap)) =
-                    unsafe { self.walk_va_to_pa(ch_idx, va_page, bar1_pa, bar1_size) }
-                {
-                    let hpa = match ap {
-                        2 | 3 => pa & !0xfffu64,
-                        0 | 1 if bar1_pa != 0 && pa < bar1_size => (bar1_pa + pa) & !0xfffu64,
-                        _ => 0,
-                    };
-                    if hpa != 0 {
-                        cur_map = unsafe {
-                            crate::nt::MmMapIoSpaceEx(hpa, 0x1000, crate::nt::PAGE_READWRITE)
-                                .cast::<u8>()
-                        };
-                    }
-                }
-            }
-            if !cur_map.is_null() {
-                let qidx = ((va & 0xfff) as usize) / 8;
-                let entry = unsafe { ptr::read_volatile(cur_map.cast::<u64>().add(qidx)) };
-                if entry != 0 {
-                    self.d3d_gp_scratch[out_n] = entry;
-                    out_n += 1;
-                }
-            }
-            i += 1;
-        }
-        if !cur_map.is_null() {
-            unsafe { crate::nt::MmUnmapIoSpace(cur_map.cast(), 0x1000) };
-        }
-        out_n
     }
 
-    /// Reads D3D12 GPFIFO entries from GPU memory and submits them in-order to the channel.
-    /// Must be called at PASSIVE_LEVEL.
+    /// Whether the rings of a group have room for a job with `counts[n]` entries for channel `n` of it.
+    #[inline(never)]
+    pub fn room_for(&mut self, ch_idx: usize, counts: &[u32; JOB_LISTS]) -> Room {
+        let mut need = [JOB_ENDS; JOB_LISTS];
+        for (list, &count) in counts.iter().enumerate() {
+            let need = &mut need[self.channel_of_list(ch_idx, list)];
+            *need = need.saturating_add(count);
+        }
+        let ch = &mut self.channels[ch_idx];
+        let mut room = Room::Now;
+        for (n, need) in need.into_iter().enumerate() {
+            let (free, places) = if n == 0 {
+                let done = last_fence(ch.sem_dma.as_ref());
+                (
+                    ch.ring.free(done, ch.gp_put, GPFIFO_ENTRIES),
+                    GPFIFO_ENTRIES,
+                )
+            } else if need != JOB_ENDS {
+                let sib = &mut ch.siblings[n - 1];
+                let done = last_fence(sib.sem_dma.as_ref());
+                (
+                    sib.ring.free(done, sib.gp_put, SIB_GPFIFO_ENTRIES),
+                    SIB_GPFIFO_ENTRIES,
+                )
+            } else {
+                continue;
+            };
+            if need >= places {
+                return Room::Never;
+            }
+            if need > free {
+                room = Room::Later;
+            }
+        }
+        room
+    }
+
+    /// Copies a list out of GPU memory into the ring of channel `to` of a group, `behind` places behind the last entry that the
+    /// host knows. It does not know the new ones either before PUT moves. Returns how many places they take, or `None` with a
+    /// `ListVoid` in the klog if a page of the list is not there.
+    ///
+    /// # Safety
+    /// PASSIVE_LEVEL, and nobody else hands jobs to this group meanwhile. The ring has room ([`Self::room_for`]).
+    #[inline(never)]
+    unsafe fn stage_list(
+        &mut self,
+        ch_idx: usize,
+        to: usize,
+        behind: u32,
+        list: MemoryList,
+        bar1_pa: u64,
+        bar1_size: u64,
+    ) -> Option<u32> {
+        let old_host = is_ampere();
+        let mut n = 0;
+        let mut va = list.address;
+        let end = va.saturating_add(u64::from(list.count) * 8);
+        while va < end {
+            let page = va & !0xfff;
+            let next = end.min(page + 0x1000);
+            let place = unsafe { self.walk_va_to_pa(ch_idx, page, bar1_pa, bar1_size) };
+            let hpa = match place {
+                Some((pa, 2 | 3)) => pa & !0xfff,
+                Some((pa, 0 | 1)) if bar1_pa != 0 && pa < bar1_size => (bar1_pa + pa) & !0xfff,
+                _ => 0,
+            };
+            let map = if hpa != 0 && va & 7 == 0 {
+                unsafe { crate::nt::MmMapIoSpaceEx(hpa, 0x1000, crate::nt::PAGE_READWRITE) }
+            } else {
+                ptr::null_mut()
+            };
+            let ch = &mut self.channels[ch_idx];
+            let context = ch.context_handle;
+            let (ring, put, mask) = if to == 0 {
+                (ch.gpfifo_dma.as_mut(), ch.gp_put, GPFIFO_MASK)
+            } else {
+                let sib = &mut ch.siblings[to - 1];
+                (sib.gpfifo_dma.as_mut(), sib.gp_put, SIB_GPFIFO_MASK)
+            };
+            let (Some(ring), false) = (ring, map.is_null()) else {
+                klog::record(
+                    b"ListVoid",
+                    u64::from(context),
+                    va,
+                    u64::from(list.count),
+                    place.map_or(u64::MAX, |(pa, aperture)| pa | aperture),
+                );
+                return None;
+            };
+            let ring = ring.as_mut_ptr().cast::<u64>();
+            while va < next {
+                let from = unsafe { map.cast::<u64>().add((va & 0xfff) as usize / 8) };
+                let entry = GpEntry(unsafe { ptr::read_volatile(from) });
+                if entry != GpEntry::NOP && !(old_host && entry.sets_segment_base()) {
+                    let at = put.wrapping_add(behind + n) & mask;
+                    unsafe { ptr::write_volatile(ring.add(at as usize), entry.0) };
+                    n += 1;
+                }
+                va += 8;
+            }
+            unsafe { crate::nt::MmUnmapIoSpace(map, 0x1000) };
+        }
+        Some(n)
+    }
+
+    /// Hands a job to its group whose entries stand in memory of the GPU. `ends` come behind the list of the context. `None`: the
+    /// job is lost, for its lists cannot be read or are longer than a ring. `Some(true)`: it has ended.
+    ///
+    /// # Safety
+    /// As for [`Self::stage_list`]. [`Self::room_for`] has said that the job does not have to wait.
     #[inline(never)]
     pub unsafe fn submit_d3d_async(
         &mut self,
         bar0: &mut MappedBar0,
         ch_idx: usize,
-        gp_va: u64,
-        gp_count: u32,
-        sub_gp_va: u64,
-        sub_gp_count: u32,
-        extra_gp: u64,
+        job: &JobInMemory,
+        ends: &[u64],
         fence_id: u32,
         engine_ordinal: u32,
         bar1_pa: u64,
         bar1_size: u64,
-    ) -> bool {
-        let mut sub_entries = [0u64; 8];
-        let mut sub_n = 0usize;
-        if sub_gp_count > 0 && sub_gp_va != 0 && self.channels[ch_idx].siblings[0].ready {
-            let rn = unsafe {
-                self.read_d3d_gpfifo(ch_idx, sub_gp_va, sub_gp_count.min(8), bar1_pa, bar1_size)
-            };
-            let mut k = 0usize;
-            while k < rn && k < 8 {
-                sub_entries[k] = self.d3d_gp_scratch[k];
-                k += 1;
+    ) -> Option<bool> {
+        let mut staged = [0u32; JOB_LISTS];
+        for (n, &list) in job.lists.iter().enumerate() {
+            if list.count != 0 {
+                let to = self.channel_of_list(ch_idx, n);
+                let behind = staged[to];
+                staged[to] +=
+                    unsafe { self.stage_list(ch_idx, to, behind, list, bar1_pa, bar1_size)? };
             }
-            sub_n = k;
         }
-        let mut n = unsafe { self.read_d3d_gpfifo(ch_idx, gp_va, gp_count, bar1_pa, bar1_size) };
-        // `D3dNoGp`: part of the GPFIFO list could not be read, so that work is lost (context, fence, list VA,
-        // wanted << 32 | read).
-        if (n as u32) < gp_count {
-            let want = u64::from(gp_count) << 32 | n as u64;
-            klog::record(
-                b"D3dNoGp",
-                u64::from(self.channels[ch_idx].context_handle),
-                u64::from(fence_id),
-                gp_va,
-                want,
-            );
-        }
-        // GA10x copy/compute queues: the submission's epilogue entry (fence releases) runs after the main list.
-        if extra_gp != 0 && n > 0 && n < self.d3d_gp_scratch.len() {
-            self.d3d_gp_scratch[n] = extra_gp;
-            n += 1;
-        }
-        if n > 0 || sub_n > 0 {
+        if staged != [0; JOB_LISTS] || !ends.is_empty() {
             flush_before_job(bar0);
-        }
-        let in_flight = self.channels[ch_idx]
-            .submitted_fence
-            .load(Ordering::Acquire)
-            > self.channels[ch_idx].notified_fence.load(Ordering::Acquire);
-        if n == 0 && sub_n == 0 && !in_flight {
-            return true;
-        }
-        if sub_n > 0 && self.channels[ch_idx].siblings[0].ready {
-            self.channels[ch_idx].siblings[0]
-                .submitted_fence
-                .store(fence_id, Ordering::Release);
-            unsafe {
-                let entries = sub_entries[..sub_n].iter().copied();
-                self.ring_sibling_slice(bar0, ch_idx, 0, entries, fence_id);
+        } else {
+            let ch = &self.channels[ch_idx];
+            if ch.submitted_fence.load(Ordering::Acquire)
+                <= ch.notified_fence.load(Ordering::Acquire)
+            {
+                return Some(true);
             }
         }
-        let ptr = self.d3d_gp_scratch.as_ptr();
-        let entries = unsafe { core::slice::from_raw_parts(ptr, n) };
-        unsafe {
+        for (s, &count) in staged[1..].iter().enumerate() {
+            if count != 0 {
+                self.channels[ch_idx].siblings[s]
+                    .submitted_fence
+                    .store(fence_id, Ordering::Release);
+                let none = core::iter::empty();
+                unsafe { self.ring_sibling_slice(bar0, ch_idx, s, count, none, fence_id) };
+            }
+        }
+        Some(unsafe {
             self.submit_async_ex(
                 bar0,
                 ch_idx,
-                entries,
+                staged[0],
+                ends,
                 fence_id,
                 engine_ordinal,
                 0,
                 Lists::Own,
             )
-        }
+        })
     }
 
     /// Tears down all live channels & VASpaces and frees the `HwExecManager` pool block.

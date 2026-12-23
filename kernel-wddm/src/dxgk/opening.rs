@@ -2,7 +2,8 @@
 //! them, and most never see a job, while GSP-RM takes 10 ms and more for each channel.
 //!
 //! `DxgkDdiSetRootPageTable` notes the root of such a context here. Its first jobs go to the completion poller, which starts
-//! a thread that makes the channel, keeps the jobs meanwhile, and goes on with those of other contexts.
+//! a thread that makes the channel, keeps the jobs meanwhile, and goes on with those of other contexts. A job that has no room in
+//! the ring of its channel waits in the same line.
 
 use super::*;
 use nv_win_core::gpu::opening::Way;
@@ -15,16 +16,39 @@ pub(super) use nv_win_core::gpu::opening::{Root, Roots};
 /// The completion poller only, with `hw_exec` there.
 pub(super) unsafe fn take(ctx: &mut WddmAdapterContext, place: usize) -> bool {
     let job = &raw const ctx.d3d_q[place];
-    if !unsafe { waits(ctx, job, ctx.waiting_n) } {
+    let before = ctx.waiting_n.load(Ordering::Relaxed);
+    if !unsafe { waits(ctx, job, before) } {
         unsafe { run(ctx, job) };
         return true;
     }
-    if ctx.waiting_n == ctx.waiting.len() {
+    if before == ctx.waiting.len() {
         return false;
     }
-    ctx.waiting[ctx.waiting_n] = ctx.d3d_q[place];
-    ctx.waiting_n += 1;
+    ctx.waiting[before] = ctx.d3d_q[place];
+    ctx.waiting_n.store(before + 1, Ordering::Release);
     true
+}
+
+/// Whether a job that brings its entries itself, or has none, has to go to the completion poller too: another job of its context
+/// is still there, or its ring has no room now. `DxgkDdiSubmitCommandVirtual` hands it to the channel otherwise, and nobody else
+/// hands jobs to that channel meanwhile.
+///
+/// # Safety
+/// `DxgkDdiSubmitCommandVirtual` only, with `hw_exec` there. `channel` is that of `context`.
+pub(super) unsafe fn has_to_queue(
+    ctx: &mut WddmAdapterContext,
+    context: u32,
+    channel: Option<usize>,
+    counts: &[u32; JOB_LISTS],
+) -> bool {
+    let head = ctx.d3d_q_head.load(Ordering::Acquire);
+    let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
+    // The queue first: a job is among those that wait before its place in the queue is free.
+    (0..tail.wrapping_sub(head)).any(|i| {
+        let place = (head.wrapping_add(i) & 63) as usize;
+        ctx.d3d_q[place].ch == context
+    }) || ctx.waiting_n.load(Ordering::Acquire) != 0
+        || channel.is_some_and(|i| unsafe { (*ctx.hw_exec).room_for(i, counts) } == Room::Later)
 }
 
 /// Hands the jobs whose channel is there now to it, and fails those whose channel will not come. True while others wait.
@@ -36,7 +60,7 @@ pub(super) unsafe fn serve(ctx: &mut WddmAdapterContext) -> bool {
         return false;
     }
     let mut kept = 0;
-    for i in 0..ctx.waiting_n {
+    for i in 0..ctx.waiting_n.load(Ordering::Relaxed) {
         let job = &raw const ctx.waiting[i];
         if !unsafe { waits(ctx, job, kept) } {
             unsafe { run(ctx, job) };
@@ -47,12 +71,12 @@ pub(super) unsafe fn serve(ctx: &mut WddmAdapterContext) -> bool {
         }
         kept += 1;
     }
-    ctx.waiting_n = kept;
+    ctx.waiting_n.store(kept, Ordering::Release);
     kept != 0
 }
 
-/// Whether a job has to wait: for its channel, which somebody makes from now on, or behind one of the first `before` jobs
-/// that wait.
+/// Whether a job has to wait: for its channel, which somebody makes from now on, for room in the ring of it, or behind one of the
+/// first `before` jobs that wait.
 unsafe fn waits(ctx: &mut WddmAdapterContext, job: *const PendingD3dSub, before: usize) -> bool {
     let (context, counted) = unsafe { ((*job).ch, (*job).waits) };
     let way = if counted {
@@ -64,7 +88,13 @@ unsafe fn waits(ctx: &mut WddmAdapterContext, job: *const PendingD3dSub, before:
     if way == Way::Waits(true) {
         unsafe { start(ctx, context) };
     }
-    matches!(way, Way::Waits(_)) || ctx.waiting[..before].iter().any(|w| w.ch == context)
+    matches!(way, Way::Waits(_))
+        || ctx.waiting[..before].iter().any(|w| w.ch == context)
+        || unsafe {
+            let hw = &mut *ctx.hw_exec;
+            let channel = hw.find_channel(context);
+            channel.map(|i| hw.room_for(i, &(*job).counts())) == Some(Room::Later)
+        }
 }
 
 unsafe fn run(ctx: &mut WddmAdapterContext, job: *const PendingD3dSub) {

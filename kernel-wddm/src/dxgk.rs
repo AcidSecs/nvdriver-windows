@@ -19,7 +19,7 @@ use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
     hook_major_functions, set_active_adapter_ctx,
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nv_win_core::gpu::submit_fence::{self, fence_after, raise_watermark, NodeFifo};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -164,7 +164,7 @@ impl Drop for GspLockGuard<'_> {
 use crate::gsp_session::{
     GspRuntimeSession, PERF_BOOST_CMD_BOOST_TO_MAX, PERF_BOOST_CUDA, PERF_BOOST_DURATION_INFINITE,
 };
-use crate::hw_exec::HwExecManager;
+use crate::hw_exec::{HwExecManager, Room};
 use crate::klog;
 use crate::nt::{
     copy_from_user, copy_to_user, CmResourceList, DbgPrintEx, DeviceObject, DriverObject,
@@ -190,7 +190,7 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::{NtStatus, NvStatus};
-use nv_win_core::channels::{JobLists, JOB_LISTS};
+use nv_win_core::channels::{JobInMemory, JobLists, JOB_LISTS};
 use nv_win_core::gpu::board_info;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::chip_arch::NV_PMC_BOOT_0;
@@ -413,13 +413,9 @@ pub struct PendingD3dSub {
     pub node_ord: u32,
     pub eng_ord: u32,
     pub fence_id: u32,
-    pub gp_va: u64,
-    pub gp_count: u32,
-    pub sub_gp_count: u32,
-    pub sub_gp_va: u64,
-    /// GA10x D3D12: the submission's epilogue GPFIFO entry (private data [0x170]: fence and sync releases),
-    /// run after the main list; 0 = none.
-    pub extra_gp: u64,
+    /// Its entries stand in memory of the GPU: `job` says where, and `inline_gp` has those that come behind the first list.
+    pub in_memory: bool,
+    pub job: JobInMemory,
     /// The context had no channel yet, or jobs that waited for it (`opening`).
     pub waits: bool,
     /// GPFIFO entries that came with the submission itself (CUDA), for a job that waits for its channel, and how many of them
@@ -436,16 +432,32 @@ impl PendingD3dSub {
             node_ord: 0,
             eng_ord: 0,
             fence_id: 0,
-            gp_va: 0,
-            gp_count: 0,
-            sub_gp_count: 0,
-            sub_gp_va: 0,
-            extra_gp: 0,
+            in_memory: false,
+            job: JobInMemory::NONE,
             waits: false,
             inline_n: 0,
             inline_lists: [0; JOB_LISTS],
             inline_gp: [0; 64],
         }
+    }
+
+    /// How many entries each channel of the group gets at most.
+    fn counts(&self) -> [u32; JOB_LISTS] {
+        if !self.in_memory {
+            return inline_counts(&self.inline_lists, self.inline_n);
+        }
+        let mut counts = self.job.counts();
+        counts[0] = counts[0].saturating_add(self.inline_n);
+        counts
+    }
+}
+
+/// How many of `n` entries that came with a job each channel of the group gets at most.
+fn inline_counts(lists: &[u8; JOB_LISTS], n: u32) -> [u32; JOB_LISTS] {
+    if *lists == [0; JOB_LISTS] {
+        [n; JOB_LISTS]
+    } else {
+        lists.map(u32::from)
     }
 }
 
@@ -469,9 +481,10 @@ pub struct WddmAdapterContext {
     pub d3d_q_tail: AtomicU32,
     /// See `opening`. Guarded by `state_lock`.
     roots: opening::Roots,
-    /// Jobs that wait for the channel of their context, oldest first. The completion poller only.
+    /// Jobs that wait for the channel of their context, or for room in its ring, oldest first. The completion poller only, but
+    /// everybody may ask how many there are.
     waiting: [PendingD3dSub; 64],
-    waiting_n: usize,
+    waiting_n: AtomicUsize,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     pub poller_thread: Pvoid,
@@ -2029,7 +2042,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.roots.clear();
-    ctx.waiting_n = 0;
+    ctx.waiting_n.store(0, Ordering::Release);
     ctx.gsp_lock.store(0, Ordering::Release);
     ctx.rm_server.init_zeroed();
     ctx.rm_server
@@ -4367,22 +4380,36 @@ unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSu
         if let Some(fifo) = fifo {
             fifo.mark_on_gpu(item.fence_id, crate::nt::qpc_us());
         }
-        if inline.is_empty() {
-            unsafe {
-                hw.submit_d3d_async(
-                    &mut ctx.bar0_map,
-                    ch_idx,
-                    item.gp_va,
-                    item.gp_count,
-                    item.sub_gp_va,
-                    item.sub_gp_count,
-                    item.extra_gp,
-                    item.fence_id,
-                    item.eng_ord,
-                    ctx.bar1_pa,
-                    ctx.bar1_size,
-                )
+        if item.in_memory || inline.is_empty() {
+            let fits = hw.room_for(ch_idx, &item.counts()) != Room::Never;
+            let done = if fits {
+                unsafe {
+                    hw.submit_d3d_async(
+                        &mut ctx.bar0_map,
+                        ch_idx,
+                        &item.job,
+                        inline,
+                        item.fence_id,
+                        item.eng_ord,
+                        ctx.bar1_pa,
+                        ctx.bar1_size,
+                    )
+                }
+            } else {
+                // `ListBig`: a list is longer than the ring of its channel. Context, node << 32 | fence, first and second list.
+                klog::record(
+                    b"ListBig",
+                    u64::from(item.ch),
+                    u64::from(item.node_ord) << 32 | u64::from(item.fence_id),
+                    u64::from(item.counts()[0]),
+                    u64::from(item.counts()[1]),
+                );
+                None
+            };
+            if done.is_none() {
+                fail_lost_work(item.fence_id, item.node_ord);
             }
+            done == Some(true)
         } else {
             let bar0 = &mut ctx.bar0_map;
             crate::hw_exec::flush_before_job(bar0);
@@ -4404,10 +4431,10 @@ unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSu
             b"D3dNoCh",
             u64::from(item.ch),
             u64::from(item.node_ord) << 32 | u64::from(item.fence_id),
-            u64::from(item.gp_count),
+            u64::from(item.in_memory),
             inline.len() as u64,
         );
-        let work = item.gp_count != 0 || !inline.is_empty();
+        let work = item.in_memory || !inline.is_empty();
         if work {
             fail_lost_work(item.fence_id, item.node_ord);
         }
@@ -6263,11 +6290,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let mut gp_entries = [0u64; 64];
     let mut gp_lists = JobLists::default();
     let mut gp_count = 0usize;
-    let mut d3d_gp_va = 0u64;
-    let mut d3d_gp_count = 0u32;
-    let mut d3d_sub_gp_va = 0u64;
-    let mut d3d_sub_gp_count = 0u32;
-    let mut d3d_extra_gp = 0u64;
+    let mut job = JobInMemory::NONE;
+    let mut in_memory = false;
+    // Entries in `gp_entries` that come behind the first list in memory.
+    let mut ends = 0usize;
     let umd_priv_sz = if arg.dma_buffer_umd_private_data_size != 0 {
         arg.dma_buffer_umd_private_data_size
             .min(arg.dma_buffer_private_data_size)
@@ -6295,70 +6321,21 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 }
             }
             if gp_count == 0 && (off == 0x180 || off == 0x354) {
-                // D3D12 nvwgf2umx.dll NVDA private data: GPU-resident GPFIFO array at pdata[0x20], count at pdata[0x18].
-                let h18 = if pdata.len() >= 0x1c {
-                    u32::from_le_bytes(pdata[0x18..0x1c].try_into().unwrap())
-                } else {
-                    0
-                };
-                let h20 = if pdata.len() >= 0x28 {
-                    u64::from_le_bytes(pdata[0x20..0x28].try_into().unwrap())
-                } else {
-                    0
-                };
-                // GPFIFO lists: list 0 = [0x18] entries at [0x20]; [0x274] = list count; list i >= 1 = {count
-                // [0x27c + 8i], offset from [0x20] [0x280 + 8i]}. Compute queues (node 4) leave list 0 empty and put
-                // their work in a list of their own, the first queue of a device in list 2, the next one in list 3
-                // and so on: run that as the main list (not on the sibling channel).
-                let mut list1_is_main = false;
-                let (h18, h20) = if h18 == 0 && h20 != 0 && pdata.len() >= 0x290 {
-                    let rd = |o: usize| {
-                        pdata
-                            .get(o..o + 4)
-                            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
-                    };
-                    let lists = (rd(0x274) as usize).min(64);
-                    let own = (1..lists)
-                        .map(|i| (rd(0x27c + 8 * i), u64::from(rd(0x280 + 8 * i))))
-                        .find(|&(count, _)| count != 0);
-                    match own {
-                        Some((count, offset)) if count <= 256 && offset < 0x10_0000 => {
-                            list1_is_main = true;
-                            (count, h20.wrapping_add(offset))
-                        }
-                        _ => (0, h20),
-                    }
-                } else {
-                    (h18, h20)
-                };
-                // GA10x copy/compute queues (nodes 3/4): [0x170] holds one epilogue GPFIFO entry that releases the
-                // queue's fences (D3D12 fence, per-queue progress semaphores the next submission acquires).
-                if crate::hw_exec::is_ampere()
-                    && (node_ord == 3 || node_ord == 4)
-                    && pdata.len() >= 0x178
-                {
-                    let x = u64::from_le_bytes(pdata[0x170..0x178].try_into().unwrap());
-                    if x != 0 && (x >> 42) & 0x1f_ffff != 0 {
-                        d3d_extra_gp = x;
-                    }
-                }
-                if h18 > 0 && h20 != 0 {
-                    d3d_gp_va = h20;
-                    d3d_gp_count = h18;
-                    if (node_ord == 3 || node_ord == 4) && !list1_is_main && pdata.len() >= 0x290 {
-                        let sub_n = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
-                        let sub_cnt = u32::from_le_bytes(pdata[0x284..0x288].try_into().unwrap());
-                        let sub_off = u64::from_le_bytes(pdata[0x288..0x290].try_into().unwrap());
-                        if sub_n >= 2 && sub_cnt > 0 && sub_off != 0 {
-                            d3d_sub_gp_count = sub_cnt;
-                            d3d_sub_gp_va = h20.wrapping_add(sub_off);
-                            klog::record_u64x2(
-                                b"D3dSub",
-                                (u64::from(fence_id) << 32) | u64::from(sub_cnt),
-                                d3d_sub_gp_va,
-                            );
-                        }
-                    }
+                // Nodes 3 and 4 have the graphics group and the compute queues of a program.
+                let queue = crate::hw_exec::is_ampere() && (node_ord == 3 || node_ord == 4);
+                let table = off == JobLists::NAMED;
+                ends = job.read(pdata, table, queue, &mut gp_entries);
+                in_memory = ends != 0 || !job.is_empty();
+                static LOGGED: AtomicU32 = AtomicU32::new(0);
+                if job.left != 0 && LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    // `JobLeft`: context, node << 32 | fence, how much of the job nobody runs, its flags.
+                    klog::record(
+                        b"JobLeft",
+                        u64::from(ch),
+                        (u64::from(node_ord) << 32) | u64::from(fence_id),
+                        u64::from(job.left),
+                        pdata.get(0x28).map_or(0, |&flags| u64::from(flags)),
+                    );
                 }
             } else if gp_count == 0 {
                 // Unknown/D3D11/DWM NVDA layout: log and complete cleanly without slamming
@@ -6384,7 +6361,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     }
     // The DMA buffer of a present (`present.rs`) is the work itself. It goes behind the jobs of its context in the queue.
     let presents = gp_count == 0
-        && d3d_gp_count == 0
+        && !in_memory
         && arg.dma_buffer_size != 0
         && !arg.dma_buffer_private_data.is_null()
         && umd_priv_sz as usize >= size_of_val(&present::MARK)
@@ -6415,21 +6392,27 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         }
     }
     // The context has no channel yet, or jobs that waited for it: this one goes to the poller, behind them.
-    let waits = (gp_count > 0 || d3d_gp_count > 0) && {
+    let waits = (gp_count > 0 || in_memory) && {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.roots.has_to_wait(ch)
     };
-    if gp_count > 0 && !waits && !presents {
+    let channel = if ctx.hw_exec.is_null() {
+        None
+    } else {
+        unsafe { (*ctx.hw_exec).find_channel(ch) }
+    };
+    let queued = !ctx.hw_exec.is_null()
+        && (waits || presents || in_memory || {
+            let counts = inline_counts(&gp_lists.counts, gp_count as u32);
+            unsafe { opening::has_to_queue(ctx, ch, channel, &counts) }
+        });
+    if gp_count > 0 && !queued {
         // TLB (and on GB202 L2) flush right before the doorbell, so freshly written PTEs/pushbuffers are visible.
         crate::hw_exec::flush_before_job(&mut ctx.bar0_map);
     }
 
     let mut completed_now = true;
-    let q_non_empty =
-        ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire);
-    if !ctx.hw_exec.is_null()
-        && (waits || presents || d3d_gp_count > 0 || (gp_count == 0 && q_non_empty))
-    {
+    if queued {
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         if tail.wrapping_sub(head) < 64 {
@@ -6438,15 +6421,13 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.node_ord = node_ord;
             slot.eng_ord = eng_ord;
             slot.fence_id = fence_id;
-            slot.gp_va = d3d_gp_va;
-            slot.gp_count = d3d_gp_count;
-            slot.sub_gp_count = d3d_sub_gp_count;
-            slot.sub_gp_va = d3d_sub_gp_va;
-            slot.extra_gp = d3d_extra_gp;
+            slot.in_memory = in_memory;
+            slot.job = job;
             slot.waits = waits;
-            slot.inline_n = gp_count as u32;
+            let inline = if in_memory { ends } else { gp_count };
+            slot.inline_n = inline as u32;
             slot.inline_lists = gp_lists.counts;
-            slot.inline_gp[..gp_count].copy_from_slice(&gp_entries[..gp_count]);
+            slot.inline_gp[..inline].copy_from_slice(&gp_entries[..inline]);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
             completed_now = false;
@@ -6459,7 +6440,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 u64::from(fence_id),
                 0,
             );
-            if waits || presents || d3d_gp_count > 0 {
+            if gp_count > 0 || in_memory {
                 fail_lost_work(fence_id, node_ord);
                 completed_now = false;
             }
@@ -6470,7 +6451,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         }
     } else if !ctx.hw_exec.is_null() {
         let hw = unsafe { &mut *ctx.hw_exec };
-        if let Some(ch_idx) = hw.find_channel(ch) {
+        if let Some(ch_idx) = channel {
             let in_flight = hw.channels[ch_idx].submitted_fence.load(Ordering::Acquire)
                 > hw.channels[ch_idx].notified_fence.load(Ordering::Acquire);
             if gp_count > 0 || in_flight {
