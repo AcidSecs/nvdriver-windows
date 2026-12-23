@@ -207,7 +207,8 @@ pub struct DxgkArgCbNotifyInterruptData {
     pub node_ordinal: u32,
     pub engine_ordinal: u32,
     pub _pad1: u32,
-    pub payload_tail: [u64; 5],
+    /// The rest of the 64-byte union, then `Flags` and its padding.
+    pub payload_tail: [u64; 7],
 }
 
 const _: () = {
@@ -215,7 +216,45 @@ const _: () = {
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, submission_fence_id) == 0x08);
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, node_ordinal) == 0x0c);
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, engine_ordinal) == 0x10);
+    assert!(offset_of!(DxgkArgCbNotifyInterruptData, payload_tail) == 0x18);
+    assert!(size_of::<DxgkArgCbNotifyInterruptData>() == 0x50);
 };
+
+/// `DXGK_INTERRUPT_DMA_PAGE_FAULTED`: a packet failed. `dxgkrnl` takes the packets before it as completed, stops the
+/// device it came from and hands `D3DKMTGetDeviceState` what follows here; the other devices go on.
+const INTERRUPT_DMA_PAGE_FAULTED: u32 = 9;
+
+/// `DmaPageFaulted` of `DXGKARGCB_NOTIFY_INTERRUPT_DATA` (d3dkmddi.h of the WDK, WDDM 2.0 and later).
+fn page_fault_data(
+    fence: u32,
+    node: u32,
+    engine: u32,
+    fault: nv_win_core::gpu::submit_fence::Fault,
+) -> DxgkArgCbNotifyInterruptData {
+    // `DXGK_FAULT_ERROR_CODE`: 0 = page fault, else bit 0 = "code of this driver" and the code above it.
+    let code = if fault.address != 0 {
+        0
+    } else {
+        fault.code << 1 | 1
+    };
+    DxgkArgCbNotifyInterruptData {
+        interrupt_type: INTERRUPT_DMA_PAGE_FAULTED,
+        _pad0: 0,
+        submission_fence_id: fence, // +0x08 FaultedFenceId
+        node_ordinal: 0,
+        engine_ordinal: 0, // +0x10 FaultedPrimitiveAPISequenceNumber: unknown
+        _pad1: 0,
+        payload_tail: [
+            0,                      // +0x18 FaultedPipelineStage, FaultedBindTableEntry: unknown
+            u64::from(fault.write), // +0x20 PageFaultFlags
+            fault.address,          // +0x28 FaultedVirtualAddress
+            u64::from(engine) << 32 | u64::from(node), // +0x30 NodeOrdinal, EngineOrdinal
+            u64::from(code) << 32,  // +0x38 PageTableLevel, FaultErrorCode
+            0,                      // +0x40 FaultedProcessHandle: the fence names the packet
+            0,
+        ],
+    }
+}
 
 /// Exact x64 WDDM `DXGKRNL_INTERFACE` (`dispmprt.h`) passed as arg 3 to `DxgkDdiStartDevice`.
 #[repr(C)]
@@ -3874,8 +3913,12 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         return 0;
     }
     let s = unsafe { &mut *context.cast::<SyncNotifyCtx>() };
-    if s.data.interrupt_type == 1 {
-        let node = s.data.node_ordinal as usize;
+    if matches!(s.data.interrupt_type, 1 | INTERRUPT_DMA_PAGE_FAULTED) {
+        let node = if s.data.interrupt_type == 1 {
+            s.data.node_ordinal as usize
+        } else {
+            s.data.payload_tail[3] as u32 as usize
+        };
         let fence = s.data.submission_fence_id;
         if node < 8 {
             let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
@@ -3999,9 +4042,19 @@ unsafe fn report_finished_packets(ctx: &WddmAdapterContext, now_us: u64) -> bool
             LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire),
             now_us,
         );
-        if let Some((fence, eng)) = fifo.drain(prev, limit) {
+        if let Some(f) = fifo.drain(prev, limit) {
             STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
-            unsafe { notify_dma_completed_sync(ctx, fence, node as u32, eng) };
+            if let Some(fault) = f.fault {
+                // `DmaFault`: node << 32 | fence, GPU address, error number of GSP-RM.
+                klog::record(
+                    b"DmaFault",
+                    (node as u64) << 32 | u64::from(f.fence),
+                    fault.address,
+                    u64::from(fault.code),
+                    0,
+                );
+            }
+            unsafe { notify_dma_finished_sync(ctx, f.fence, node as u32, f.engine, f.fault) };
         }
         // `FenHeld` (first 32): node, oldest unfinished fence, younger fence that is already done.
         static HELD_LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -4200,6 +4253,18 @@ unsafe fn notify_dma_completed_sync(
     node_ordinal: u32,
     engine_ordinal: u32,
 ) {
+    unsafe { notify_dma_finished_sync(ctx, fence_id, node_ordinal, engine_ordinal, None) };
+}
+
+/// Reports `fence_id` as completed, or as failed with `fault`.
+#[inline(never)]
+unsafe fn notify_dma_finished_sync(
+    ctx: &WddmAdapterContext,
+    fence_id: u32,
+    node_ordinal: u32,
+    engine_ordinal: u32,
+    fault: Option<nv_win_core::gpu::submit_fence::Fault>,
+) {
     if (node_ordinal as usize) < 8 {
         let prev = LAST_NOTIFIED_NODE_FENCE[node_ordinal as usize].load(Ordering::Acquire);
         if fence_id <= prev && prev.wrapping_sub(fence_id) < 0x8000_0000 {
@@ -4214,14 +4279,17 @@ unsafe fn notify_dma_completed_sync(
     };
     let mut payload = SyncNotifyCtx {
         dxgk_interface: &ctx.dxgk_interface,
-        data: DxgkArgCbNotifyInterruptData {
-            interrupt_type: 1, // DXGK_INTERRUPT_DMA_COMPLETED
-            _pad0: 0,
-            submission_fence_id: fence_id,
-            node_ordinal,
-            engine_ordinal,
-            _pad1: 0,
-            payload_tail: [0; 5],
+        data: match fault {
+            Some(fault) => page_fault_data(fence_id, node_ordinal, engine_ordinal, fault),
+            None => DxgkArgCbNotifyInterruptData {
+                interrupt_type: 1, // DXGK_INTERRUPT_DMA_COMPLETED
+                _pad0: 0,
+                submission_fence_id: fence_id,
+                node_ordinal,
+                engine_ordinal,
+                _pad1: 0,
+                payload_tail: [0; 7],
+            },
         },
     };
     let mut ret: u8 = 0;
@@ -4236,10 +4304,13 @@ unsafe fn notify_dma_completed_sync(
     }
 }
 
-/// How long a channel with pending work may stand still (no semaphore of its group moves) before its waiters are let
-/// go, see [`release_stuck_channel`].
-const STUCK_RELEASE_US: u64 = 4_000_000;
-/// The stuck-work watch looks at the channels at most this often; the poller itself spins on GA10x.
+/// How long a channel with pending work may stand still (no semaphore of its group moves) before the driver gives it up
+/// although GSP-RM reports no error. A job may take that long, so this is only here for a PC whose own GPU watchdog
+/// (TDR) is off: there a job that never ends would freeze the desktop.
+const GIVE_UP_US: u64 = 60_000_000;
+/// While a channel stands still, the error reports of GSP-RM are read this often.
+const READ_ERRORS_US: u64 = 20_000;
+/// The watch looks at the channels at most this often; the poller itself spins on GA10x.
 const STUCK_WATCH_US: u64 = 1_000;
 
 /// Stuck-work watch of one channel slot: the sum of the semaphores of its group as last seen, and when that changed.
@@ -4256,11 +4327,11 @@ static STUCK_WATCH: [StuckWatch; crate::hw_exec::MAX_HW_CHANNELS] = [const {
 };
     crate::hw_exec::MAX_HW_CHANNELS];
 
-/// Whether the channel in `slot` has had pending work for [`STUCK_RELEASE_US`] without any progress. A long queue
-/// that keeps moving is never stuck, however long it takes to drain.
-fn channel_is_stuck(slot: usize, ch: &crate::hw_exec::HwChannel, sem_va: u64, now_us: u64) -> bool {
+/// How long the channel in `slot` has had pending work without any progress, in us. A long queue that keeps moving does
+/// not stand still, however long it takes to drain.
+fn standing_still_us(slot: usize, ch: &crate::hw_exec::HwChannel, sem_va: u64, now_us: u64) -> u64 {
     let Some(w) = STUCK_WATCH.get(slot) else {
-        return false;
+        return 0;
     };
     let read = |va: u64| u64::from(unsafe { core::ptr::read_volatile(va as *const u64) } as u32);
     let mut sum = read(sem_va);
@@ -4274,15 +4345,14 @@ fn channel_is_stuck(slot: usize, ch: &crate::hw_exec::HwChannel, sem_va: u64, no
     if since == 0 || w.seen.swap(sum, Ordering::Relaxed) != sum {
         w.seen.store(sum, Ordering::Relaxed);
         w.since_us.store(now_us, Ordering::Relaxed);
-        return false;
+        return 0;
     }
-    now_us.saturating_sub(since) > STUCK_RELEASE_US
+    now_us.saturating_sub(since)
 }
 
-/// Publishes the fences of a stuck channel from the CPU, so that its waiters are released and its process can end.
-/// Without this, and with the Windows GPU watchdog (TDR) off, one job that never finishes freezes the desktop. The
-/// work was NOT executed: whatever that process computed is invalid.
-fn release_stuck_channel(ch: &crate::hw_exec::HwChannel, sem_va: u64, sub: u32) {
+/// Publishes the fences of a dead channel from the CPU, so that the driver does not wait for them any more. The work was
+/// not executed: the packet it stopped at is reported as failed (`NodeFifo::fail_context`), which stops the device.
+fn release_dead_channel(ch: &crate::hw_exec::HwChannel, sem_va: u64, sub: u32) {
     for sib in &ch.siblings {
         let (sv, target) = (
             sib.sem_cpu_va.load(Ordering::Acquire),
@@ -4352,6 +4422,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut stat_t0_us = crate::nt::qpc_us();
     let mut boost_done = false;
     let mut next_watch_us = 0u64;
+    let mut next_errors_us = 0u64;
+    let mut read_errors = false;
     let mut clk = ClkLogState::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
@@ -4362,6 +4434,13 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             let watch = now_us >= next_watch_us;
             if watch {
                 next_watch_us = now_us + STUCK_WATCH_US;
+            }
+            if read_errors && now_us >= next_errors_us && !ctx.gsp_session.is_null() {
+                if let Some(_g) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
+                    unsafe { &mut *ctx.gsp_session }.drain_events_to_klog(&mut ctx.bar0_map);
+                    next_errors_us = now_us + READ_ERRORS_US;
+                    read_errors = false;
+                }
             }
             for (ch_idx, ch) in hw.channels.iter().enumerate() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
@@ -4375,14 +4454,20 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     STUCK_WATCH[ch_idx].since_us.store(0, Ordering::Relaxed);
                 } else {
                     any_pending = true;
-                    if watch && channel_is_stuck(ch_idx, ch, sem_va, now_us) {
-                        if !ctx.gsp_session.is_null() {
-                            if let Some(_g) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
-                                unsafe { &mut *ctx.gsp_session }
-                                    .drain_events_to_klog(&mut ctx.bar0_map);
-                            }
+                    let still_us = if watch {
+                        standing_still_us(ch_idx, ch, sem_va, now_us)
+                    } else {
+                        0
+                    };
+                    read_errors |= still_us >= READ_ERRORS_US;
+                    let fault = if watch { ch.failure() } else { None };
+                    if let Some(fault) =
+                        fault.or_else(|| (still_us > GIVE_UP_US).then(Default::default))
+                    {
+                        if let Some(fifo) = NODE_FIFO.get(ch.node_ordinal as usize) {
+                            fifo.fail_context(ch.context_handle, fault);
                         }
-                        release_stuck_channel(ch, sem_va, sub);
+                        release_dead_channel(ch, sem_va, sub);
                         STUCK_WATCH[ch_idx].since_us.store(0, Ordering::Relaxed);
                         klog::record(
                             b"HwRel",
@@ -6088,7 +6173,7 @@ unsafe fn notify_dma_preempted_sync(
             node_ordinal: last_completed_fence_id,
             engine_ordinal: node_ordinal,
             _pad1: engine_ordinal,
-            payload_tail: [0; 5],
+            payload_tail: [0; 7],
         },
     };
     let mut ret: u8 = 0;

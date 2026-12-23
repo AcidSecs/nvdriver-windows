@@ -657,6 +657,8 @@ pub struct HwChannel {
     pub twod_handle: u32,
     pub copy_handle: u32,
     pub work_submit_token: u32,
+    /// `NV2080_ENGINE_TYPE` the channel was made for.
+    pub engine_type: u32,
     pub cid: u32,
     pub gp_put: u32,
     /// Slot of the next job in the fence pushbuffer, see [`write_fence`].
@@ -693,6 +695,21 @@ pub struct HwChannel {
     pub patch_ctx_dma: Option<DmaAllocation>,
     pub num_siblings: u8,
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
+}
+
+impl HwChannel {
+    /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
+    pub fn failure(&self) -> Option<nv_win_core::gpu::submit_fence::Fault> {
+        let errors = &crate::ga10x::os::CHANNEL_ERRORS;
+        errors
+            .find(self.engine_type, self.work_submit_token)
+            .or_else(|| {
+                self.siblings
+                    .iter()
+                    .filter(|s| s.ready)
+                    .find_map(|s| errors.find(ENGINE_GR0, s.work_submit_token))
+            })
+    }
 }
 
 /// BAR1's CPU physical address once BAR1 is a 1:1 window onto VRAM (GA10x after `ga10x_bar1_physical`), else 0.
@@ -1900,6 +1917,7 @@ impl HwExecManager {
             let tok = u32::from_le_bytes(self.rpc_buf[0..4].try_into().unwrap());
             let sib = &mut self.channels[ch_idx].siblings[s];
             sib.work_submit_token = tok;
+            crate::ga10x::os::CHANNEL_ERRORS.clear(ENGINE_GR0, tok);
             sib.ready = tok != 0
                 && (matches!(r_tok, Ok(NvStatus::OK)) || matches!(r_tok, Ok(NvStatus(0x40))));
             if sib.ready {
@@ -2661,6 +2679,7 @@ impl HwExecManager {
             && (matches!(r_tok, Ok(NvStatus::OK)) || matches!(r_tok, Ok(NvStatus(0x40))));
         ch.context_handle = context_handle;
         ch.node_ordinal = node_ordinal;
+        ch.engine_type = engine_type;
         ch.vaspace_idx = va_idx;
         ch.tsg_handle = tsg_h;
         ch.chan_handle = chan_h;
@@ -2741,7 +2760,7 @@ impl HwExecManager {
                 }
             }
             flush_tlb_gb202(bar0);
-            crate::ga10x::os::clear_channel_error(work_submit_token & GA10X_TOKEN_CHID_MASK);
+            crate::ga10x::os::CHANNEL_ERRORS.clear(engine_type, work_submit_token);
             let (mut sv, gg, mut el) = unsafe {
                 self.submit_and_wait(bar0, ch_idx, &init_gp[..init_cnt], 0x55aa, 100_000)
             };
@@ -2926,7 +2945,7 @@ impl HwExecManager {
                     break;
                 }
                 gsp.drain_events_to_klog(bar0);
-                dead = crate::ga10x::os::channel_error_seen(chid);
+                dead = ch.failure().is_some();
                 if !dead {
                     sleep_100us();
                 }

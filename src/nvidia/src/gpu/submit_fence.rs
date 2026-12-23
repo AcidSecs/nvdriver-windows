@@ -10,7 +10,7 @@
 //!
 //! Fence ids are 32-bit and wrap: `a` is "after" `b` when `a - b` (mod 2^32) is in `1..2^31`.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Grace period (us) after the submit DDI returned before its own fence may be reported.
 pub const RETURNED_GRACE_US: u64 = 50;
@@ -81,12 +81,40 @@ pub const NODE_FIFO_LEN: usize = 256;
 const SLOT_WAITING: u32 = 0;
 const SLOT_ON_GPU: u32 = 1;
 const SLOT_DONE: u32 = 2;
+/// The GPU gave up on this packet: it is reported with its [`Fault`] and never as completed.
+const SLOT_FAILED: u32 = 3;
 
 struct FifoSlot {
     fence: AtomicU32,
     context: AtomicU32,
     engine: AtomicU32,
     state: AtomicU32,
+    /// [`Fault`] of a failed packet.
+    fault_address: AtomicU64,
+    fault_code: AtomicU32,
+}
+
+/// Bit 31 of `FifoSlot::fault_code`: [`Fault::write`].
+const FAULT_WRITE: u32 = 1 << 31;
+
+/// Why the GPU gave up on a packet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fault {
+    /// GPU virtual address of a page fault, 0 for any other error.
+    pub address: u64,
+    /// The access that faulted was a write.
+    pub write: bool,
+    /// Error number of GSP-RM (its "Xid"), 0 when it reported none.
+    pub code: u32,
+}
+
+/// What [`NodeFifo::drain`] takes from the front of a queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Finished {
+    pub fence: u32,
+    pub engine: u32,
+    /// Set for a packet that failed. `None`: this packet and all before it are done.
+    pub fault: Option<Fault>,
 }
 
 /// Packets of one node in submission order.
@@ -121,6 +149,8 @@ impl NodeFifo {
                     context: AtomicU32::new(0),
                     engine: AtomicU32::new(0),
                     state: AtomicU32::new(SLOT_WAITING),
+                    fault_address: AtomicU64::new(0),
+                    fault_code: AtomicU32::new(0),
                 }
             }; NODE_FIFO_LEN],
         }
@@ -190,6 +220,26 @@ impl NodeFifo {
         });
     }
 
+    /// The channel of `context` is dead: its oldest packet on the GPU failed with `fault`. Returns the fence of that
+    /// packet. The later ones never run; the caller marks them done, for `dxgkrnl` stops the device anyway.
+    pub fn fail_context(&self, context: u32, fault: Fault) -> Option<u32> {
+        let mut failed = None;
+        self.for_each(|s| {
+            if failed.is_none()
+                && s.context.load(Ordering::Relaxed) == context
+                && s.state.load(Ordering::Acquire) == SLOT_ON_GPU
+            {
+                let write = if fault.write { FAULT_WRITE } else { 0 };
+                s.fault_address.store(fault.address, Ordering::Relaxed);
+                s.fault_code
+                    .store((fault.code & !FAULT_WRITE) | write, Ordering::Relaxed);
+                s.state.store(SLOT_FAILED, Ordering::Release);
+                failed = Some(s.fence.load(Ordering::Relaxed));
+            }
+        });
+        failed
+    }
+
     /// The context is gone: none of its packets will run any more.
     pub fn mark_context_gone(&self, context: u32) {
         self.for_each(|s| {
@@ -199,10 +249,10 @@ impl NodeFifo {
         });
     }
 
-    /// Removes the finished packets at the front and returns the fence and engine to report, if any.
-    /// Packets at or before `last_notified` (already reported, or aborted by a reset) are dropped silently;
-    /// nothing after `limit` (0 = nothing) is removed, see [`reportable_fence`].
-    pub fn drain(&self, last_notified: u32, limit: u32) -> Option<(u32, u32)> {
+    /// Removes the finished packets at the front and returns what to report, if anything. A failed packet comes alone,
+    /// after the ones before it. Packets at or before `last_notified` (already reported, or aborted by a reset) are
+    /// dropped silently; nothing after `limit` (0 = nothing) is removed, see [`reportable_fence`].
+    pub fn drain(&self, last_notified: u32, limit: u32) -> Option<Finished> {
         let mut report = None;
         let tail = self.tail.load(Ordering::Acquire);
         let mut head = self.head.load(Ordering::Acquire);
@@ -210,13 +260,33 @@ impl NodeFifo {
             let s = &self.slots[head as usize % NODE_FIFO_LEN];
             let fence = s.fence.load(Ordering::Relaxed);
             if fence_after(fence, last_notified) {
-                if s.state.load(Ordering::Acquire) != SLOT_DONE
-                    || limit == 0
-                    || fence_after(fence, limit)
-                {
+                let state = s.state.load(Ordering::Acquire);
+                let finished = matches!(state, SLOT_DONE | SLOT_FAILED);
+                if !finished || limit == 0 || fence_after(fence, limit) {
                     break;
                 }
-                report = Some((fence, s.engine.load(Ordering::Relaxed)));
+                let engine = s.engine.load(Ordering::Relaxed);
+                if state == SLOT_FAILED {
+                    if report.is_some() {
+                        break;
+                    }
+                    let code = s.fault_code.load(Ordering::Relaxed);
+                    self.head.store(head.wrapping_add(1), Ordering::Release);
+                    return Some(Finished {
+                        fence,
+                        engine,
+                        fault: Some(Fault {
+                            address: s.fault_address.load(Ordering::Relaxed),
+                            write: code & FAULT_WRITE != 0,
+                            code: code & !FAULT_WRITE,
+                        }),
+                    });
+                }
+                report = Some(Finished {
+                    fence,
+                    engine,
+                    fault: None,
+                });
             }
             head = head.wrapping_add(1);
         }
@@ -224,7 +294,7 @@ impl NodeFifo {
         report
     }
 
-    /// The oldest packet: (fence, context, state: 0 waiting, 1 on the GPU, 2 done).
+    /// The oldest packet: (fence, context, state: 0 waiting, 1 on the GPU, 2 done, 3 failed).
     pub fn front(&self) -> Option<(u32, u32, u32)> {
         if self.is_empty() {
             return None;
@@ -382,6 +452,46 @@ mod tests {
         );
     }
 
+    fn done(fence: u32, engine: u32) -> Option<Finished> {
+        Some(Finished {
+            fence,
+            engine,
+            fault: None,
+        })
+    }
+
+    /// A failed packet is reported by itself, after the ones before it and before the ones behind it.
+    #[test]
+    fn fifo_reports_a_failed_packet_alone() {
+        let q = NodeFifo::new();
+        for (fence, context) in [(1, 0xB), (2, 0xA), (3, 0xA), (4, 0xB)] {
+            assert!(q.push(fence, context, 0));
+            q.mark_on_gpu(fence);
+        }
+        let fault = Fault {
+            address: 0x7_0000_0000,
+            write: true,
+            code: 31,
+        };
+        assert_eq!(q.fail_context(0xC, fault), None);
+        assert_eq!(q.fail_context(0xA, fault), Some(2));
+        q.mark_context_done_to(0xA, 3);
+        // Another context's older packet is still running.
+        assert_eq!(q.drain(0, 4), None);
+        q.mark_context_done_to(0xB, 4);
+        assert_eq!(q.drain(0, 4), done(1, 0));
+        assert_eq!(
+            q.drain(1, 4),
+            Some(Finished {
+                fence: 2,
+                engine: 0,
+                fault: Some(fault),
+            })
+        );
+        assert_eq!(q.drain(2, 4), done(4, 0));
+        assert!(q.is_empty());
+    }
+
     /// Two processes on one node: the younger packet finishes first and must wait for the older one.
     #[test]
     fn fifo_holds_back_out_of_order_completions() {
@@ -394,7 +504,7 @@ mod tests {
         assert_eq!(q.held_back(), Some((10, 11)));
         q.mark_context_done_to(0xA, 10);
         assert_eq!(q.held_back(), None);
-        assert_eq!(q.drain(9, 11), Some((11, 1)));
+        assert_eq!(q.drain(9, 11), done(11, 1));
         assert!(q.is_empty());
     }
 
@@ -407,10 +517,10 @@ mod tests {
         q.mark_on_gpu(1);
         assert_eq!(q.front(), Some((1, 0xA, 1)));
         q.mark_context_done_to(0xA, 2);
-        assert_eq!(q.drain(0, 2), Some((1, 0)));
+        assert_eq!(q.drain(0, 2), done(1, 0));
         assert_eq!(q.drain(1, 2), None);
         q.mark_context_gone(0xA);
-        assert_eq!(q.drain(1, 2), Some((2, 0)));
+        assert_eq!(q.drain(1, 2), done(2, 0));
     }
 
     /// Nothing above the returned-DDI limit is reported; fences a reset already covered are dropped silently.
@@ -422,7 +532,7 @@ mod tests {
             q.mark_done(f);
         }
         assert_eq!(q.drain(4, 0), None);
-        assert_eq!(q.drain(4, 6), Some((6, 0)));
+        assert_eq!(q.drain(4, 6), done(6, 0));
         assert_eq!(q.drain(8, 8), None);
         assert!(q.is_empty());
     }
@@ -442,8 +552,8 @@ mod tests {
             }
             let mut last = base.wrapping_sub(1);
             let end = base.wrapping_add(NODE_FIFO_LEN as u32 - 1);
-            while let Some((f, _)) = q.drain(last, if end == 0 { 1 } else { end }) {
-                last = f;
+            while let Some(f) = q.drain(last, if end == 0 { 1 } else { end }) {
+                last = f.fence;
             }
             assert_eq!(last, end);
             assert!(q.is_empty());

@@ -228,23 +228,9 @@ pub unsafe fn nv_rs_ga10x_note(_pci: *mut c_void, what: *const u8, a: u64, b: u6
     klog::record(b"G10v", a, b, c, d);
 }
 
-/// One bit per hardware channel id GSP-RM has reported an error on ("RC triggered") since the bit was cleared.
-static RC_CHANNELS: [core::sync::atomic::AtomicU32; 128] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 128];
-
-/// Forgets earlier errors of channel `chid`, before the id is used again.
-pub(crate) fn clear_channel_error(chid: u32) {
-    if let Some(w) = RC_CHANNELS.get((chid / 32) as usize) {
-        w.fetch_and(!(1 << (chid % 32)), core::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-/// GSP-RM has shut channel `chid` down since [`clear_channel_error`]. Only as fresh as the last event drain.
-pub(crate) fn channel_error_seen(chid: u32) -> bool {
-    RC_CHANNELS
-        .get((chid / 32) as usize)
-        .is_some_and(|w| w.load(core::sync::atomic::Ordering::Acquire) & (1 << (chid % 32)) != 0)
-}
+/// Channels GSP-RM has shut down. Only as fresh as the last event drain.
+pub(crate) static CHANNEL_ERRORS: nv_win_core::gpu::channel_errors::ChannelErrors =
+    nv_win_core::gpu::channel_errors::ChannelErrors::new();
 
 pub unsafe fn nv_rs_ga10x_error(
     _pci: *mut c_void,
@@ -256,9 +242,7 @@ pub unsafe fn nv_rs_ga10x_error(
 ) {
     klog::record_str(b"G10ERR", text_of(what));
     if text_of(what).windows(12).any(|w| w == b"RC triggered") {
-        if let Some(w) = RC_CHANNELS.get((b / 32) as usize) {
-            w.fetch_or(1 << (b % 32), core::sync::atomic::Ordering::AcqRel);
-        }
+        CHANNEL_ERRORS.report(a as u32, b as u32, c as u32, d);
     }
     klog::record(b"G10ERRv", a, b, c, d);
 }

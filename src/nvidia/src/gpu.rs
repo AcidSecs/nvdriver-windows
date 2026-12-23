@@ -3,6 +3,7 @@
 
 pub mod ada_tensor_unlock;
 pub mod board_info;
+pub mod channel_errors;
 pub mod chip_arch;
 pub mod clk_pmumon;
 pub mod display;
