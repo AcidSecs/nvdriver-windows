@@ -11,9 +11,8 @@ pub const fn uses_ga10x_boot(family: ArchFamily, implementation: u32) -> bool {
     }
 }
 
-/// Whether the adapter goes on to WDDM after GSP-RM is up. GA106 ran on a card with this driver; AD102 ran with an
-/// equivalent local change (issue #105). GA107 and AD107 have not run yet: same firmware and Booters as those two,
-/// board values from the stock driver.
+/// Whether the adapter goes on to WDDM after GSP-RM is up: the chips that ran on a card, with board values from the stock
+/// driver (GA106 in issue #55, AD102 in #87, GA107 and AD107 in this branch).
 pub const fn admitted(family: ArchFamily, implementation: u32) -> bool {
     match family {
         ArchFamily::Ampere => matches!(implementation, 6 | 7),
