@@ -23,6 +23,25 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · A compute queue is time-sliced against the graphics queue here and not on stock; stock sets per-role group timeslices this driver never issues (measurement build 20.0.16.2531, pre-flight)
+
+- VM run, stock `32.0.16.2147` with hardware scheduling off against `20.0.16.2530`, same VM (`C:\Temp\agentwork\gap\par.py`, `par2.py`; `stock_nohws_par2.json`, `nv2530_par2.json`). A DIRECT queue keeps two 2.05 ms packets in flight while a COMPUTE queue submits packets of N copies of 256 MiB:
+
+  | Case | stock alone | stock with graphics load | 2530 alone | 2530 with graphics load |
+  |---|---:|---:|---:|---:|
+  | compute, 8 copies | 2.913 ms | 2.923 ms | 2.886 ms | 9.160 ms |
+  | compute, 32 copies | 11.23 ms | 11.28 ms | 11.21 ms | 30.20 ms |
+  | graphics packet during 8 / 32 | | 5.43 / 6.20 ms | | 3.06 / 3.36 ms |
+  | copy queue, 8 copies | 15.57 ms | 15.55 ms | 15.52 ms | 15.52 ms |
+
+  On stock the compute packet is not delayed by the graphics queue; here it takes about three times as long. A second DIRECT queue is serialized behind the first on both drivers (4.22 / 4.20 ms), a COPY queue runs in parallel on both.
+- VM run, DxgKrnl traces of Solar Bay Extreme (`C:\Temp\agentwork\prof\svc_stock_nohws_sbe.txt`, `svc_nv2530_sbe.txt`): the benchmark's second context submits 625 to 677 packets of about 158 us per second on both drivers; stock with hardware scheduling off scores 49,144 to 49,657 against 44,605 here. Steel Nomad traces (`frame_stock_nohws_sn.txt`, `frame_nv2530_sn2.txt`): GPU time of the main context per frame 7.09 ms on stock, 7.78 ms here; the whole Steel Nomad gap is execution time of that context.
+- `[D]` 621.47 (`C:\Temp\agentwork\gap\rea_tsg_share.md`, `ctx\f_140e33f20.txt`, `f_14198c970.txt`): on the software-scheduler path every context has its own channel object, RM client and channel group (`1418b4400`, `14198bec0`; group handle `FF0E0000h`); only hardware-queue channels borrow a group. Context setup `140e33f20` then issues `A06C0103h` (8-byte value) on the context's group through `14198c970`: 4000 for role 18h when the create argument `+18h` bit 0 is set and the provider query `140df9f90` is true (`140e34045`); 125 for roles 1 and 17h when that query is true, or when context `+2D0h` bit 0 is set and adapter `+3B6Ch` bit 3 is clear (`140e34154`); 1000 when context `+235h` bit 1 is set. `A06C0107h` = 2 only for a context with `+235h` bit 0 (`14198f4f0`). A second table at `140e708f0` gives copy roles 4000.
+- Not derived: what `140df9f90` tests (it walks a global list at `141419858` and compares an identifier with `240Dh`), which create-context bits feed the conditions, and therefore whether stock issues either value on this guest. This driver issues no timeslice control at all.
+- Build `2531` is a measurement build, no change without a switch: with `Trial\Timeslice` at device start, bit 0 issues 4000 on the group of a role 18h context and bit 1 issues 125 on the group of a role 1 or 17h context, after the group enable (`TsSet` in the log: node, value, status). The question it answers: does either value reproduce stock's `par2.py` figures, and does the suite move.
+- `[V]` `validate_all.ps1` 6/6 (`C:\Temp\agentwork\gap\validate_2531.log`); unit test for the role and switch selection.
+- Plan: guarded trial (marker 0, last good `C:\Temp\pkg_2530`), hot install, depth probe. Then the volatile switch with a device restart for values 1, 2 and 3, `par2.py` after each. If a value reproduces stock: that value non-volatile for one guarded boot, the suite, value deleted afterwards.
+
 ## 2026-12-23 · 736 · 20.0.16.2530 measured as installed: host aperture on by default holds the gain; Steel Nomad's remaining gap is inside the GPU, Wukong's is hardware scheduling
 
 - VM run, `20.0.16.2530` (`f9c8829`), guarded cold boot: Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, host aperture maps and unmaps in the log, marker removed after five minutes. This boot still had `Trial\Bar1` = 1 and `Trial\HostAperture` = 1 in the registry (the same values as the built-in default); they were deleted after the boot, so a start with the key absent has not been observed yet.

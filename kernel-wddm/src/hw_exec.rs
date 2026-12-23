@@ -148,6 +148,9 @@ const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 /// RM class IDs verified against `NVIDIA/open-gpu-kernel-modules` `621.73.03` for `GB202` (RTX 5090).
 const CLASS_FERMI_VASPACE_A: u32 = 0x90f1;
 const CLASS_KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
+
+/// `Trial\Timeslice` at device start; 0 when absent.
+pub static TIMESLICE_TRIAL: AtomicU32 = AtomicU32::new(0);
 const CLASS_BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
 const CLASS_BLACKWELL_COMPUTE_B: u32 = 0xcec0;
 const CLASS_BLACKWELL_B: u32 = 0xce97;
@@ -2536,6 +2539,21 @@ impl HwExecManager {
             unsafe { view.attach(ch, va.paging_backing.get()?).ok()? };
         }
         let enabled = provisioned && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
+        // Measurement switch of build 2531, see `rmapi::trial_timeslice`.
+        if enabled {
+            let switch = TIMESLICE_TRIAL.load(Ordering::Relaxed);
+            if let Some(us) = nv_win_core::rmapi::trial_timeslice(node_ordinal, switch) {
+                let mut value = us.to_le_bytes();
+                let client = gsp.static_info.internal_client;
+                let status =
+                    gsp.forward_rm_control_obj_live(bar0, client, tsg_h, 0xa06c_0103, &mut value);
+                let code = match status {
+                    Ok(s) => u64::from(s.0),
+                    Err(e) => (1 << 63) | u64::from(e.0),
+                };
+                crate::klog::record(b"TsSet", u64::from(node_ordinal), us, code, 0);
+            }
+        }
         if service.is_some() {
             if !enabled {
                 return None;

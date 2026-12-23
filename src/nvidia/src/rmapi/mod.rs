@@ -2306,6 +2306,21 @@ pub fn role_ordinal(role: u32) -> Option<u32> {
         .map(|i| i as u32)
 }
 
+/// Group timeslice of 621.47 context setup (140e33f20), as the 8-byte
+/// parameter of control `A06C_0103h`: 4000 for role 18h (140e34045), 125
+/// for roles 1 and 17h (140e34154). Stock applies each only under
+/// conditions that are not derived (the create-context flag at args+18h
+/// bit 0 and the provider query 140df9f90), so this is a measurement
+/// switch, off unless `Trial\Timeslice` selects it: bit 0 the compute
+/// value, bit 1 the graphics value.
+pub fn trial_timeslice(ordinal: u32, switch: u32) -> Option<u64> {
+    match NODES.get(ordinal as usize)?.id {
+        0x18 if switch & 1 != 0 => Some(4000),
+        1 | 0x17 if switch & 2 != 0 => Some(125),
+        _ => None,
+    }
+}
+
 /// Physical scheduling consumes the same +04 word exported to the UMD.
 /// The compact GB202 descriptors all have zero in the +08 option word.
 pub fn schedule_descriptor(ordinal: u32) -> Option<(u32, u32)> {
@@ -3599,6 +3614,24 @@ pub fn dispatch_native_escape(
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn trial_timeslice_follows_role_and_switch() {
+        let graphics = role_ordinal(0x17).unwrap();
+        let compute = role_ordinal(0x18).unwrap();
+        let base = role_ordinal(1).unwrap();
+        let copy = role_ordinal(0xb).unwrap();
+        for node in 0..NODE_COUNT as u32 {
+            assert_eq!(trial_timeslice(node, 0), None);
+        }
+        assert_eq!(trial_timeslice(compute, 1), Some(4000));
+        assert_eq!(trial_timeslice(graphics, 1), None);
+        assert_eq!(trial_timeslice(graphics, 2), Some(125));
+        assert_eq!(trial_timeslice(base, 2), Some(125));
+        assert_eq!(trial_timeslice(compute, 2), None);
+        assert_eq!(trial_timeslice(copy, 3), None);
+        assert_eq!(trial_timeslice(NODE_COUNT as u32, 3), None);
+    }
     use crate::gpu::chip_arch::{ArchFamily, BootId};
     use crate::gpu::gsp_boot::GspAbiVersion;
     use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_VERSION_1_2};

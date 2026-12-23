@@ -2336,6 +2336,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let peek = unsafe { driver_settings::trial_dword("Peek") }.unwrap_or(0);
     crate::admin::PEEK_TRIAL.store(peek, Ordering::Relaxed);
     klog::record(b"TrialPeek", u64::from(peek), 0, 0, 0);
+    let timeslice = unsafe { driver_settings::trial_dword("Timeslice") }.unwrap_or(0);
+    crate::hw_exec::TIMESLICE_TRIAL.store(timeslice, Ordering::Relaxed);
+    klog::record(b"TrialTs", u64::from(timeslice), 0, 0, 0);
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
