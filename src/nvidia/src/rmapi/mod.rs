@@ -1368,6 +1368,8 @@ impl RmServer {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
                 payload[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+                // Same word as `+0xD7C` of the context private data: always 1 on stock.
+                payload[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
                 payload[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
                 // Command/DMA buffer size in bytes at +0x6c (payload[0x3c..0x40]), checked >= 0x100 by nvwgf2umx.
                 if payload.len() >= 0x40 {

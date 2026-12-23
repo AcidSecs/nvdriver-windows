@@ -5486,7 +5486,10 @@ unsafe extern "system" fn dxgk_ddi_create_context(
                 id_130: 0,
                 id_08: 0,
                 id_10: 0,
-                channel_flags: 0,
+                // Bit 2 -> `+0xD7C = 1`. Stock 621.47 sets it for every context on every
+                // node. With 0 the NVENC part of the UMD gives up right after its first
+                // allocations (`NvEncInitializeEncoder` status 20) without a failed call.
+                channel_flags: 4,
                 engine_flags,
                 role: request.class,
                 provider_value,
