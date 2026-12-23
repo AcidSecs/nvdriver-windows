@@ -286,7 +286,7 @@ pub unsafe fn before(ctx: &mut WddmAdapterContext, buf: &mut [u8]) -> Option<NtS
     if word(buf, 0) != u32::from_le_bytes(*b"ADVN")
         || buf.len() < 0x40
         || escape >> 8 != 0x0500_0000 >> 8
-        || client == 0
+        || (client == 0 && (escape != RM_CONTROL_INLINE || word(buf, 0x34) != 0))
     {
         return None;
     }
@@ -305,7 +305,8 @@ pub unsafe fn before(ctx: &mut WddmAdapterContext, buf: &mut [u8]) -> Option<NtS
             ctx.rm_server.knows_object(client, object),
         )
     };
-    if !client_known {
+    // Client 0 is the driver's own one, which every image has.
+    if !client_known && client != 0 {
         if !peers().any(|p| p.ask(CLIENT, client, 0, &mut []).is_some()) {
             return None;
         }

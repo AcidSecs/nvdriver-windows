@@ -54,6 +54,16 @@ pub fn control(identity: Option<ProbedIdentity>, cmd: u32, p: &mut [u8]) -> Opti
     Some(NvStatus::OK)
 }
 
+/// Tables of a control that has the address for them in its packet: `NV0080_CTRL_CMD_NVENC_GET_CAPS`, `NV0080_CTRL_CMD_BSP_GET_CAPS`.
+/// The same on all three cards.
+pub fn caps_table(cmd: u32) -> Option<&'static [u8]> {
+    match cmd {
+        0x0080_1b01 => Some(&[0; 6]),
+        0x0080_1c01 => Some(&[1, 0, 0, 0, 0x16, 0, 0, 0]),
+        _ => None,
+    }
+}
+
 /// The number in the header when the RM refused a control.
 const RM_REFUSED: i32 = -19;
 
