@@ -10,6 +10,10 @@
 
         {"label": "stock-B", "workloads": ["cp", "wk", "sn", "sbedx"], "reps": 3}
 
+    A quick single-workload check is the same file with one workload, one rep and no warm-up:
+
+        {"label": "quick-sn", "workloads": ["sn"], "reps": 1, "warmup": false}
+
     and writes <OutRoot>\<label>\ (default C:\Temp\bench): log.txt, meta.json (driver, hashes, display), the game
     reports, .3dmark-result files, events.json (display/driver/application errors during the
     suite) and DONE. Per workload: one warm-up run (discarded; the only run with screenshots),
@@ -85,6 +89,8 @@ function Displays { [DD]::List() }
 $cfg = gc $Config -raw | ConvertFrom-Json
 $label = $cfg.label; $workloads = @($cfg.workloads); $reps = [int]$cfg.reps
 if ($reps -lt 1) { throw 'reps must be at least 1' }
+# "warmup": false skips the discarded warm-up run (quick checks only; published runs keep it).
+$warmup = -not ($cfg.PSObject.Properties.Name -contains 'warmup' -and $cfg.warmup -eq $false)
 $out = Join-Path $OutRoot $label; New-Item -ItemType Directory -Force $out | Out-Null
 function Log($m){ Add-Content "$out\log.txt" ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) }
 function Fail($m){ Log "FAIL $m"; Set-Content "$out\DONE" "FAIL $m"; exit 1 }
@@ -127,9 +133,11 @@ function Run-CP($tag) {
     if (-not $focused -and $el -ge 15) { $focused = Focus 'Cyberpunk2077'; if ($focused) { MoveTo 1919 1079; Start-Sleep 1; Log "cp $tag $(Fg)" } }
     if ($tag -eq 'warm' -and $shots.Count -and $el -ge $shots[0]) { MoveTo 1919 1079; Snap "$out\cp_shot_$($shots[0]).png"; $shots = @($shots | select -Skip 1) }
     if (Get-Process CrashReporter -ea 0) { Log "cp $tag CRASH at $([int]$el)s"; Get-Process CrashReporter,Cyberpunk2077 -ea 0 | Stop-Process -Force; return $false }
-    # Look for the report before testing for exit: the game exits right after writing it.
+    # The game exits right after writing its report, so "process gone" is only a failure if
+    # the report is still missing when looked for after the exit was seen.
+    $gone = -not (Get-Process Cyberpunk2077 -ea 0)
     $found = ls $r -Directory -ea 0 | ? { $before -notcontains $_.Name -and (Test-Path "$($_.FullName)\summary.json") } | select -First 1
-    if (-not $found -and -not (Get-Process Cyberpunk2077 -ea 0)) { Log "cp $tag EXITED at $([int]$el)s"; return $false }
+    if (-not $found -and $gone) { Log "cp $tag EXITED at $([int]$el)s"; return $false }
   }
   if (-not $found) { Log "cp $tag TIMEOUT"; Get-Process Cyberpunk2077 -ea 0 | Stop-Process -Force; return $false }
   Start-Sleep 3
@@ -195,7 +203,7 @@ $evStart = Get-Date
 # workloads are not started, and the suite reports FAIL so the cause is inspected first.
 $failed = $null
 foreach ($w in $workloads) {
-  $tags = @('warm') + (1..$reps | % { "r$_" })
+  $tags = @(if ($warmup) { 'warm' }) + (1..$reps | % { "r$_" })
   foreach ($tag in $tags) {
     $ok = switch ($w) { 'cp' { Run-CP $tag } 'wk' { Run-WK $tag } 'sn' { Run-3DM 'sn' $tag } 'sbe' { Run-3DM 'sbe' $tag } 'sbedx' { Run-3DM 'sbedx' $tag } default { Log "unknown workload $w"; $false } }
     if (-not $ok) { $failed = "$w $tag"; break }
