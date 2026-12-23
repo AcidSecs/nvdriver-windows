@@ -122,6 +122,7 @@ use nv_win_abi::wddm::{
 use nv_win_abi::{NtStatus, NvStatus};
 use nv_win_core::gpu::channel_errors::Fault;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::clock_boost;
 use nv_win_core::gpu::cpu_intr::{
     Found, Notifications, Silent, CMD_KERNEL_TABLE, KERNEL_TABLE_SIZE,
 };
@@ -425,6 +426,9 @@ pub struct WddmAdapterContext {
     /// `gsp_session` with every call to GSP-RM, and `rm_server`. A call takes 0.1 ms and more, so this lock is taken at
     /// PASSIVE_LEVEL, before `state_lock` and never inside of it.
     pub gsp_lock: AtomicU32,
+    /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
+    boosted_us: AtomicU64,
+    boosts: AtomicU32,
     /// The channels of `hw_exec`: their rings, and that they stay. Apart from the threads that make or free channels,
     /// which own `gsp_lock` too and take it first, nobody keeps it for long. So jobs start and end while another program
     /// asks GSP-RM something.
@@ -4823,6 +4827,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut silent = Silent::NONE;
     let mut interrupts_seen = 0;
     let mut slept = false;
+    let mut load = clock_boost::Load::default();
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -4848,6 +4853,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = was_pending != 0;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
+        unsafe { boost_under_load(ctx, any_pending, &mut load) };
         // The poller spins while short jobs come and go, so that a D3D12 frame of many passes never waits for a
         // 15.6 ms clock tick. It rests during a long job, whose end may be seen half a millisecond late, and when
         // there is nothing to do. New work ends a rest at once (`WakeAfter`), so no processor core is kept busy.
@@ -4900,6 +4906,56 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     }
     unsafe { (*ptr).poller.close_timer() };
     unsafe { PsTerminateSystemThread(0) };
+}
+
+/// Asks GSP-RM for its highest clocks when work goes on after a pause (`clock_boost`). `working`: there is work on the card
+/// now.
+///
+/// # Safety
+/// PASSIVE_LEVEL, from the poller only.
+unsafe fn boost_under_load(
+    ctx: &mut WddmAdapterContext,
+    working: bool,
+    load: &mut clock_boost::Load,
+) {
+    let now = crate::nt::qpc_us();
+    if !load.note(now, working) || !clock_boost::due(now, ctx.boosted_us.load(Ordering::Relaxed)) {
+        return;
+    }
+    // While somebody else has the session, the load is looked at again soon.
+    let ptr: *mut WddmAdapterContext = ctx;
+    if let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) {
+        unsafe { boost_clocks(ptr) };
+    }
+}
+
+/// Asks GSP-RM for its highest clocks for a moment, unless it has just been asked.
+///
+/// # Safety
+/// PASSIVE_LEVEL. The caller owns `gsp_lock`.
+unsafe fn boost_clocks(ptr: *mut WddmAdapterContext) {
+    let ctx = unsafe { &mut *ptr };
+    let began = crate::nt::qpc_us();
+    if !clock_boost::due(began, ctx.boosted_us.load(Ordering::Relaxed)) {
+        return;
+    }
+    let Some(session) = (unsafe { ctx.gsp_session.as_mut() }) else {
+        return;
+    };
+    let status = session.boost_clocks(&mut ctx.bar0_map).0;
+    let done = crate::nt::qpc_us();
+    ctx.boosted_us.store(done, Ordering::Relaxed);
+    let times = ctx.boosts.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() || status != 0 {
+        // `Boost`: NV status, how long the answer took in us, how often so far.
+        klog::record(
+            b"Boost",
+            u64::from(status),
+            done - began,
+            u64::from(times),
+            0,
+        );
+    }
 }
 
 /// One read-side interval per pass. 140E00760 and 1418B2390
@@ -5348,7 +5404,6 @@ fn take_unopened(unopened: &mut [ContextRoot], context: u32) -> Option<ContextRo
 #[inline(never)]
 unsafe fn open_with_first_job(ptr: *mut WddmAdapterContext, context: u32) {
     let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });
-    let _exec_guard = GspLockGuard::acquire(unsafe { &(*ptr).exec_lock });
     let root = {
         let _guard = unsafe { (*ptr).state_lock.lock_raise_to_dpc() };
         take_unopened(unsafe { &mut (*ptr).unopened }, context)
@@ -5356,6 +5411,9 @@ unsafe fn open_with_first_job(ptr: *mut WddmAdapterContext, context: u32) {
     let Some(root) = root else {
         return;
     };
+    // A program begins to work: the clocks are up by the time the channel is there.
+    unsafe { boost_clocks(ptr) };
+    let _exec_guard = GspLockGuard::acquire(unsafe { &(*ptr).exec_lock });
     let began = crate::nt::qpc_us();
     let retired = unsafe { open_context(ptr, &root) };
     // `Opened`: context, node, time in us.

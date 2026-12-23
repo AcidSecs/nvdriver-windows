@@ -18,6 +18,7 @@ use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::channel_errors::ChannelErrors;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::clock_boost;
 use nv_win_core::gpu::fsp::{self, COT_PACKET_BYTES, FRTS_BYTES};
 use nv_win_core::gpu::ga10x_gsp::{
     align_up, parse_riscv_bootloader, write_libos3_rmargs_r620_full, LibosR620InitArgs, Queues,
@@ -2093,6 +2094,27 @@ impl GspRuntimeSession {
             cmd,
             params,
         )
+    }
+
+    /// Asks GSP-RM for its highest clocks (`clock_boost`): `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X`, with the flags and
+    /// the seconds. The kernel RM of the open modules makes it out of `NV2080_CTRL_CMD_PERF_BOOST` (`kern_perf_boost.c`).
+    #[inline(never)]
+    pub fn boost_clocks(&mut self, bar0: &mut MappedBar0) -> NvStatus {
+        const PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+        const LIMIT_US: u64 = 50_000;
+        let mut params = [0u8; 8];
+        params[0] = clock_boost::FLAGS;
+        params[4..].copy_from_slice(&clock_boost::SECONDS.to_le_bytes());
+        let (client, object) = (self.static_info.internal_client, self.internal_subdevice);
+        self.forward_rm_control_for(
+            bar0,
+            client,
+            object,
+            PERF_BOOST_SET_2X,
+            &mut params,
+            LIMIT_US,
+        )
+        .unwrap_or_else(|e| e)
     }
 
     /// Translates `0x2080_9004` (`NV2080_CTRL_CMD_CLK_GET_INFO_V2`, stride `0x30`) to
