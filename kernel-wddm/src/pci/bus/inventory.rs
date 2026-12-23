@@ -36,7 +36,7 @@ fn starts_with(mut text: impl Iterator<Item = u16>, want: &[u8]) -> bool {
 }
 
 /// Whether `driver` is an image of this driver: its name begins with `\Driver\nvdriver`.
-unsafe fn is_this_driver(driver: *const DriverObject) -> bool {
+pub(crate) unsafe fn is_this_driver(driver: *const DriverObject) -> bool {
     let Some(driver) = (unsafe { driver.as_ref() }) else {
         return false;
     };

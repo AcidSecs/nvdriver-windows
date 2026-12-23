@@ -351,7 +351,7 @@ pub struct WddmAdapterContext {
     pub bar0_map: MappedBar0,
     resources: DeviceResources,
     pci_bus: Option<crate::pci::bus::Bus>,
-    pci_snapshot: crate::pci::bus::Snapshot,
+    pub(crate) pci_snapshot: crate::pci::bus::Snapshot,
     pub adapter_luid: u64,
     emulator: bool,
     emulator_clock: bool,
@@ -2032,6 +2032,9 @@ unsafe extern "system" fn dxgk_ddi_add_device(
     }
     LIVE_ADAPTER_COUNT.fetch_add(1, Ordering::AcqRel);
     let admin_st = unsafe { ensure_admin_device_created() };
+    unsafe { &mut *ctx }
+        .rm_server
+        .set_client_range(crate::admin::name_index() as u32);
     klog::record(b"AddDevice", u64::from(admin_st.raw() as u32), 0, 0, 0);
     NtStatus::SUCCESS.raw()
 }
@@ -7582,6 +7585,56 @@ unsafe fn registry_text_value(pdo: *mut DeviceObject, name: &[u8], out: &mut [u8
 }
 
 unsafe extern "system" fn dxgk_ddi_escape(
+    miniport_device_context: Pvoid,
+    escape: *const DxgkArgEscape,
+) -> NtStatusRaw {
+    unsafe { escape_with_peers(miniport_device_context, escape) }
+}
+
+/// The adapter and the packet of an escape, when it has both.
+unsafe fn escape_packet<'a>(
+    miniport_device_context: Pvoid,
+    escape: *const DxgkArgEscape,
+) -> Option<(&'a mut WddmAdapterContext, &'a mut [u8])> {
+    let esc = unsafe { escape.as_ref() }?;
+    let ctx = unsafe {
+        miniport_device_context
+            .cast::<WddmAdapterContext>()
+            .as_mut()
+    }?;
+    if esc.private_driver_data.is_null() || esc.private_driver_data_size == 0 {
+        return None;
+    }
+    let packet = unsafe {
+        core::slice::from_raw_parts_mut(
+            esc.private_driver_data.cast::<u8>(),
+            esc.private_driver_data_size as usize,
+        )
+    };
+    Some((ctx, packet))
+}
+
+/// [`run_escape`] with the answers of the other images of this driver.
+unsafe fn escape_with_peers(
+    miniport_device_context: Pvoid,
+    escape: *const DxgkArgEscape,
+) -> NtStatusRaw {
+    if let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
+        && let Some(status) = unsafe { crate::peers::before(ctx, packet) }
+    {
+        return status;
+    }
+    let status = unsafe { run_escape(miniport_device_context, escape) };
+    if status == NtStatus::SUCCESS.raw()
+        && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
+    {
+        unsafe { crate::peers::after(ctx, packet) };
+    }
+    status
+}
+
+/// Answers an escape for our own adapter.
+pub(crate) unsafe fn run_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
 ) -> NtStatusRaw {

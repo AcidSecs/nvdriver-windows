@@ -15,7 +15,7 @@ use crate::nt::{
     ExFreePoolWithTag, IoCreateDevice, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink,
     IofCompleteRequest, Irp, NtStatusRaw, RtlInitUnicodeString, UnicodeString,
     DO_DEVICE_INITIALIZING, IO_NO_INCREMENT, IRP_MJ_CLOSE, IRP_MJ_COUNT, IRP_MJ_CREATE,
-    IRP_MJ_DEVICE_CONTROL, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    IRP_MJ_DEVICE_CONTROL, IRP_MJ_INTERNAL_DEVICE_CONTROL, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::sync::SpinLock;
 use core::mem::size_of;
@@ -70,7 +70,7 @@ const fn utf16z<const N: usize>(text: &[u8]) -> [u16; N] {
 
 /// Names of the control device and its link, in the order they are tried: another driver may hold the first ones, NVIDIA's
 /// own or a second image of this one.
-static NAMES: [([u16; 28], [u16; 32]); 4] = [
+pub(crate) static NAMES: [([u16; 28], [u16; 32]); 4] = [
     (
         utf16z(br"\Device\NvAdminDevice"),
         utf16z(br"\DosDevices\NvAdminDevice"),
@@ -88,6 +88,39 @@ static NAMES: [([u16; 28], [u16; 32]); 4] = [
         utf16z(br"\DosDevices\NvAdminDeviceDiag3"),
     ),
 ];
+
+/// Which of [`NAMES`] our control device has. Every image of this driver has another one.
+pub(crate) fn name_index() -> usize {
+    if ADMIN_DEVICE_OBJ.load(Ordering::Acquire).is_null() {
+        usize::MAX
+    } else {
+        ADMIN_NAME.load(Ordering::Acquire)
+    }
+}
+
+/// A question of another image, see `peers.rs`.
+unsafe fn handle_peer(irp: *mut Irp) -> NtStatusRaw {
+    let (stack, buf) = unsafe { ((*irp).current_stack_location, (*irp).system_buffer) };
+    let (code, len) = unsafe {
+        (
+            (*stack).io_control_code,
+            (*stack)
+                .input_buffer_length
+                .min((*stack).output_buffer_length) as usize,
+        )
+    };
+    if code != crate::peers::IOCTL_PEER || buf.is_null() {
+        return unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) };
+    }
+    let status = unsafe {
+        crate::peers::serve(
+            ACTIVE_ADAPTER_CTX.load(Ordering::Acquire),
+            core::slice::from_raw_parts_mut(buf.cast::<u8>(), len),
+        )
+    };
+    let given = if status.is_success() { len } else { 0 };
+    unsafe { complete_irp(irp, status, given) }
+}
 
 unsafe fn complete_irp(irp: *mut Irp, status: NtStatus, info: usize) -> NtStatusRaw {
     unsafe {
@@ -520,6 +553,12 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     } else {
         (0, 0)
     };
+    if ioctl == IOCTL_NV_ADMIN_ESCAPE && !ctx_ptr.is_null() {
+        let packet = &mut buf[NvAdminIoctlHeader::SIZE.min(buf_len)..];
+        if let Some(status) = unsafe { crate::peers::before(&mut *ctx_ptr, packet) } {
+            return unsafe { complete_irp(irp, NtStatus(status), buf_len) };
+        }
+    }
     let res = if ioctl == IOCTL_NV_ADMIN_ESCAPE && esc_id == esc_id::RM_CONTROL {
         unsafe { handle_admin_rm_control_nvos54(ctx_ptr, buf) }
     } else if !ctx_ptr.is_null() {
@@ -545,6 +584,10 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             srv.dispatch_admin_mode(None, buf, mode)
         }
     };
+
+    if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS && res.is_ok() && !ctx_ptr.is_null() {
+        unsafe { crate::peers::after_enumeration(&*ctx_ptr, buf) };
+    }
 
     // For pointer-based root client allocation (`0x05000003`), write the allocated
     // `h_client` into `*pAllocParms` back at PASSIVE_LEVEL so `nvml.dll` / `nvcuda64.dll` receive it.
@@ -605,6 +648,7 @@ unsafe extern "system" fn nvwin_major_dispatch(
         return match mj as u8 {
             IRP_MJ_CREATE | IRP_MJ_CLOSE => unsafe { complete_irp(irp, NtStatus::SUCCESS, 0) },
             IRP_MJ_DEVICE_CONTROL => unsafe { handle_admin_device_control(irp) },
+            IRP_MJ_INTERNAL_DEVICE_CONTROL => unsafe { handle_peer(irp) },
             _ => unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) },
         };
     }

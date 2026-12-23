@@ -14,6 +14,7 @@ mod intrinsics;
 pub mod klog;
 pub mod nt;
 pub mod pci;
+mod peers;
 pub mod sync;
 
 #[cfg(test)]
