@@ -6,8 +6,25 @@ use crate::gpu::{chip_arch::ArchFamily, ProbedIdentity};
 
 /// 3D, copy, paging, compute and the second copy node.
 pub const BASE_NODES: u32 = 5;
-/// The per-node arrays of the kernel driver hold eight nodes.
-pub const MAX_NODES: u32 = BASE_NODES + 3;
+/// The node for the kernels of CUDA, behind the video engines. It is the graphics engine once more: Windows gives a node the job
+/// of another program only when the running one is done or interrupted, so on the 3D node every Direct3D program waited for a
+/// long kernel. The engine itself shares its time between the channels of both nodes. Stock 621.47 names it "Cuda", and
+/// `nvcuda64.dll` takes the 3D node when no node has this role.
+pub const CUDA_NODE: u32 = BASE_NODES + 3;
+/// Role of that node in the tables user mode reads.
+pub const CUDA_ROLE: u32 = 0x24;
+/// The per-node arrays of the kernel driver hold at least this many.
+pub const MAX_NODES: u32 = CUDA_NODE + 1;
+
+/// Nodes whose channels belong to the graphics engine.
+pub const fn is_graphics(node: u32) -> bool {
+    matches!(node, 0 | 3 | 4 | CUDA_NODE)
+}
+
+/// Nodes whose contexts can have further channels for lists of their own, which a job names.
+pub const fn has_lists(node: u32) -> bool {
+    matches!(node, 0 | CUDA_NODE)
+}
 
 /// A video engine as the RM names it: public engine ID, class of the object that drives it, and the `ENGDESC` of its
 /// falcon in `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO`.
@@ -132,13 +149,15 @@ mod tests {
             (board(0x177, ArchFamily::Ampere), [0xc7b0, 0xc7b7, 0xc7fa]),
             (board(0x197, ArchFamily::Ada), [0xc9b0, 0xc9b7, 0xc9fa]),
         ] {
-            assert_eq!(node_count(id), 8);
+            assert_eq!(node_count(id), 9);
             let e = [5, 6, 7].map(|n| engine(id, n).unwrap());
             assert_eq!(e.map(|e| e.class), classes);
             assert_eq!(e.map(|e| e.id), [0x13, 0x1b, 0x33]);
             assert_eq!(e.map(|e| e.role), [0x1a, 0x13, 0x21]);
-            assert!(engine(id, 4).is_none() && engine(id, 8).is_none());
+            assert!(engine(id, 4).is_none() && engine(id, CUDA_NODE).is_none());
         }
+        assert_eq!((0..MAX_NODES).filter(|&n| is_graphics(n)).count(), 4);
+        assert!(has_lists(0) && has_lists(CUDA_NODE) && !has_lists(3) && !has_lists(4));
         assert_eq!(node_count(board(0x176, ArchFamily::Ampere)), 5);
         assert_eq!(node_count(None), 5);
     }

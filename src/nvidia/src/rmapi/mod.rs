@@ -1677,9 +1677,12 @@ fn write_node_list(identity: Option<ProbedIdentity>, payload: &mut [u8]) {
         return;
     };
     list.fill(0);
-    let video = (video::BASE_NODES..video::node_count(identity))
-        .filter_map(|n| video::engine(identity, n))
-        .map(|e| (e.role, false));
+    let video = (video::BASE_NODES..video::node_count(identity)).map(|n| {
+        match video::engine(identity, n) {
+            Some(e) => (e.role, false),
+            None => (video::CUDA_ROLE, true),
+        }
+    });
     for (row, (etype, flag)) in list
         .as_chunks_mut::<24>()
         .0
@@ -2094,7 +2097,7 @@ pub fn fill_umdriver_private_with_vram(
             out[0x73cf..0x73d3].copy_from_slice(&0u32.to_le_bytes());
             out[0x73d3..0x73d7].copy_from_slice(&0u32.to_le_bytes());
             // Boards with stock tables: every row as stock has it (`+0x0c` a graphics class node, `+0x14` page table
-            // levels, `+0x18` a node user mode copies or draws on), and the video nodes.
+            // levels, `+0x18` a node user mode copies or draws on), the video nodes and the one for CUDA.
             if stock_tables::engines(specs.pci_device_id).is_some() {
                 let mut put = |ordinal: u32, words: [u32; 7]| {
                     let row = &mut out[0x7327 + ordinal as usize * 0x28..][..0x1c];
@@ -2109,8 +2112,9 @@ pub fn fill_umdriver_private_with_vram(
                 put(4, [0x18, 1, 0, 1, 0, 4, 0]);
                 let nodes = video::node_count(identity);
                 for n in video::BASE_NODES..nodes {
-                    if let Some(e) = video::engine(identity, n) {
-                        put(n, [e.role, 1, 0, 0, 0, 4, 0]);
+                    match video::engine(identity, n) {
+                        Some(e) => put(n, [e.role, 1, 0, 0, 0, 4, 0]),
+                        None => put(n, [video::CUDA_ROLE, 1, 0, 1, 0, 4, 1]),
                     }
                 }
                 out[0x77ff..0x7803].copy_from_slice(&nodes.to_le_bytes());
@@ -2374,6 +2378,7 @@ pub fn fill_node_metadata(
         // them). Replaces VideoDecode, which had no engine behind it.
         4 => (5, b"Copy"),
         5 => (3, b"VideoEncode"),
+        video::CUDA_NODE => (0, b"Cuda"),
         _ => (7, b"Compute"),
     };
     out[0..4].copy_from_slice(&eng_type.to_le_bytes());
@@ -4608,8 +4613,8 @@ mod tests {
         let mut list = [0xffu8; 0x2ec];
         write_node_list(id, &mut list);
         let at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        assert_eq!((at(&umd, 0x77ff), at(&list, 0x2e8)), (8, 8));
-        for (i, role) in [1, 0x0b, 0x0c, 0x17, 0x18, 0x1a, 0x13, 0x21]
+        assert_eq!((at(&umd, 0x77ff), at(&list, 0x2e8)), (9, 9));
+        for (i, role) in [1, 0x0b, 0x0c, 0x17, 0x18, 0x1a, 0x13, 0x21, 0x24]
             .into_iter()
             .enumerate()
         {
@@ -4619,7 +4624,7 @@ mod tests {
             );
             assert_eq!((at(&umd, 0x732b + i * 0x28), at(&list, i * 24 + 4)), (1, 1));
         }
-        assert_eq!((at(&umd, 0x7327 + 8 * 0x28), at(&list, 8 * 24)), (0, 0));
+        assert_eq!((at(&umd, 0x7327 + 9 * 0x28), at(&list, 9 * 24)), (0, 0));
     }
 
     #[test]
