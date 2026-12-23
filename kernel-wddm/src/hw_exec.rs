@@ -843,6 +843,45 @@ unsafe fn ring_readiness(
     Readiness::Ready
 }
 
+/// Methods that report a job done: `fence_id` into the channel's semaphore, then the host's
+/// NON_STALL_INTERRUPT.
+///
+/// A video engine writes the semaphore itself, with a method that runs after the EXECUTE before
+/// it. It gets its next job while one is still running, and between the two it looks idle to the
+/// host, so a host release that waits for idle comes one job too early. Seen on the RTX 4060: the
+/// encoder's status for a picture was read before the picture was finished.
+unsafe fn write_completion(at: *mut u32, sem_va: u64, fence_id: u32, node: u32) {
+    let (hi, lo) = ((sem_va >> 32) as u32, sem_va as u32);
+    let words = if nv_win_core::rmapi::video_node(node).is_some() {
+        // Subchannel 4: SEMAPHORE_A..C (0x240), SEMAPHORE_D (0x304) = release of 32 bits.
+        [
+            0x2003_8090,
+            hi,
+            lo,
+            fence_id,
+            0x2001_80c1,
+            0,
+            0x2001_0008,
+            0,
+        ]
+    } else {
+        // SEM_ADDR_LO..SEM_EXECUTE = release of 64 bits (bit 24) once the engine is idle (bit 20).
+        [
+            0x2005_0017,
+            lo,
+            hi,
+            fence_id,
+            0,
+            0x0110_0001,
+            0x2001_0008,
+            0,
+        ]
+    };
+    for (i, word) in words.into_iter().enumerate() {
+        unsafe { ptr::write_volatile(at.add(i), word) };
+    }
+}
+
 #[inline(never)]
 unsafe fn progress_before_completion(
     pb: &mut DmaAllocation,
@@ -3188,16 +3227,7 @@ impl HwExecManager {
             let slot_off = gp_completion_offset(fence_id);
             let pb_ptr =
                 unsafe { progress_before_completion(fence_pb, slot_off, ch.fence_pb_va, put) };
-            unsafe {
-                ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
-                ptr::write_volatile(pb_ptr.add(1), ch.sem_va as u32);
-                ptr::write_volatile(pb_ptr.add(2), (ch.sem_va >> 32) as u32);
-                ptr::write_volatile(pb_ptr.add(3), fence_id);
-                ptr::write_volatile(pb_ptr.add(4), 0);
-                ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
-                ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
-                ptr::write_volatile(pb_ptr.add(7), 0);
-            }
+            unsafe { write_completion(pb_ptr, ch.sem_va, fence_id, ch.node_ordinal) };
             let pb_va = ch.fence_pb_va + (slot_off as u64);
             if let Ok(gp_fence) =
                 GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 56, false)
@@ -4064,16 +4094,7 @@ impl HwExecManager {
                 let slot_off = gp_completion_offset(fence_id);
                 let pb_ptr =
                     unsafe { progress_before_completion(fence_pb, slot_off, ch.fence_pb_va, put) };
-                unsafe {
-                    ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
-                    ptr::write_volatile(pb_ptr.add(1), ch.sem_va as u32);
-                    ptr::write_volatile(pb_ptr.add(2), (ch.sem_va >> 32) as u32);
-                    ptr::write_volatile(pb_ptr.add(3), fence_id);
-                    ptr::write_volatile(pb_ptr.add(4), 0);
-                    ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
-                    ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
-                    ptr::write_volatile(pb_ptr.add(7), 0);
-                }
+                unsafe { write_completion(pb_ptr, ch.sem_va, fence_id, ch.node_ordinal) };
                 let pb_va = ch.fence_pb_va + (slot_off as u64);
                 if let Ok(gp_fence) =
                     GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 56, false)
