@@ -23,6 +23,26 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Build 20.0.16.2524 measured: the allocation wait is gone, the suite does not move; each allocation now costs about 50 us of submission time (diagnostic build 20.0.16.2525, pre-flight)
+
+- VM run, `20.0.16.2524` (`a1fd17c`, `.sys` SHA-256 `51976758...`, guarded trial, boot 02:23 PST): Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, marker removed after five minutes. No fault record in klog after the whole suite (the `2450` fault did not return in three Cyberpunk runs).
+- `gpubench3.py` (`C:\Temp\agentwork\gap\nv2524_b3.json`), stock with hardware scheduling off / `2520` / `2524`: create + release per second under two queued 7 ms frames 1,363 / 28 / **1,834**; create 411 / 3,704 / 320 us; release 319 / 1,909 / 221 us. The wait for the frame in flight is gone.
+- The same probe shows a new cost. Frame rate of the 7 ms frames with the allocation thread running: 141.3 / 140.4 / **130.2** FPS (without it 141.8 / 141.9 / 141.9). Round trip of a 1 ms submission with the allocation thread: 1.169 / 1.153 / **1.247** ms. That is about 50 us of submission or GPU time per create + release pair on `2524` against 3 to 11 us on stock.
+- Suite (labels `gap-2524-wk`, `gap-2524-rest`; `2520` from `nvdriver-E`):
+
+  | Workload | stock 32.0.16.2147 | 2520 | 2524 |
+  |---|---:|---:|---:|
+  | Wukong 1080p Cinematic | 121 FPS (110 with hardware scheduling off) | 101 | 104 / 103 / 101 (5th percentile 93 / 92 / 91, minimum 62..64) |
+  | Cyberpunk 2077 | 67.56 FPS | 70.79 | 70.02 / 70.31 / 69.87 |
+  | Steel Nomad | 14,147 | 12,585 | 12,615 / 12,613 / 12,622 |
+  | Solar Bay Extreme DX12 | 51,483 | 43,854 | 43,651 / 43,348 / 43,446 |
+
+  `2524` is level with `2520` (Wukong +2%, Solar Bay -0.9%, Cyberpunk -1%). The last-good package stays `C:\Temp\pkg_2520` for now.
+- Candidate cause, from the source, not measured yet: `hw_exec::flush_for_submit_gb202` runs before the first submission after any CPU page-table store. It writes the frame-buffer flush register, then the invalidate register with all address spaces and all addresses and waits for it, then waits for the L2 system-memory invalidate. This sequence is this driver's own (build 2508), it has no stock counterpart in the submission path: stock orders its page-table stores and the invalidate as paging commands (`DXGK_OPERATION_FLUSH_TLB`, 141995cc0), which this driver also emits from `page_table::flush`.
+- Build `2525` is a diagnostic build, no change of behaviour without a switch: time stamp counter ticks spent in the three waits are summed and written to klog every 2,048 flushes (`TlbFl` a = count, b = frame-buffer flush, c = invalidate, d = L2 wait); `TrialTlb` records the switch at start. With the volatile value `Services\nvdriver_wddm\Trial` `SubmitTlb` = 1 at device start, the first submission after a page-table store does the frame-buffer flush and the L2 wait but not the register invalidate, so the invalidate is left to the `FLUSH_TLB` paging operations. The switch exists to measure; whether the register invalidate may be dropped is not derived.
+- `[V]` `validate_all.ps1` 6/6 (`C:\Temp\agentwork\gap\validate_2525.log`).
+- Plan: guarded trial (marker 0, last good `C:\Temp\pkg_2520`), reboot, five minutes up with the depth probe, marker removed. `gpubench3.py` without the switch and `TlbFl` from klog (time per flush). Then the switch, device restart, depth probe, `upcheck.py`, `gpubench3.py`, klog fault records. A fault or timeout with the switch costs one reboot into the state without it.
+
 ## 2026-12-23 · 736 · Allocation map and free wait for the render work in flight: `DXGK_GPUMMUCAPS` bit 5 is set here and clear in stock (build 20.0.16.2524, pre-flight)
 
 - VM run, hardware scheduling on stock (`C:\Temp\agentwork\prof`, `gap\hwsch.py`): stock `32.0.16.2147` reports `KMTQAITYPE_WDDM_2_7_CAPS` `0Bh` (hardware scheduling supported and enabled), nvdriver 0. With `HwSchMode` = 1 (off) on stock, same VM: Wukong 110 FPS (5th percentile 99, minimum 78) against 121 (108, 75..77) with it on and 101 (89, 62) on `2520`; Steel Nomad 13,953..14,004 against 14,147; 1000 queued 0.1 ms submissions 0.124..0.130 ms each against 0.111..0.116 with it on and 0.128..0.147 on `2520`. So hardware scheduling is about half of the Wukong gap and 1% of Steel Nomad; the other half of Wukong is specific to nvdriver. The registry value was removed again.

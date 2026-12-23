@@ -193,15 +193,52 @@ pub fn flush_l2_sysmem_gb202(bar0: &mut impl MmioAccess) {
 #[inline(never)]
 pub fn flush_for_submit_gb202(bar0: &mut impl MmioAccess) {
     if PT_DIRTY.swap(false, Ordering::AcqRel) {
-        flush_tlb_gb202(bar0);
+        if SUBMIT_TLB_TRIAL.load(Ordering::Relaxed) == 1 {
+            // Experiment only (volatile `Trial\SubmitTlb` = 1): leave the
+            // translation invalidate to the FlushTlb paging operations.
+            let t0 = ticks();
+            flush_fb_gb202(bar0);
+            flush_l2_sysmem_gb202(bar0);
+            flush_note(ticks().wrapping_sub(t0), 0, 0);
+        } else {
+            flush_tlb_gb202(bar0);
+        }
     } else {
         flush_l2_sysmem_gb202(bar0);
     }
 }
 
-#[inline(never)]
-pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
-    PT_DIRTY.store(false, Ordering::Release);
+/// 0: the full invalidate on the first submission after a page-table
+/// store. 1: experiment, see `flush_for_submit_gb202`. Read once at start.
+pub static SUBMIT_TLB_TRIAL: AtomicU32 = AtomicU32::new(0);
+static FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+static FLUSH_TICKS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+#[inline]
+fn ticks() -> u64 {
+    // SAFETY: RDTSC has no preconditions on x86-64.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Diagnostic: time stamp counter ticks spent in the three waits of the
+/// flush, written to the klog once per 2048 flushes.
+fn flush_note(fb: u64, invalidate: u64, l2: u64) {
+    FLUSH_TICKS[0].fetch_add(fb, Ordering::Relaxed);
+    FLUSH_TICKS[1].fetch_add(invalidate, Ordering::Relaxed);
+    FLUSH_TICKS[2].fetch_add(l2, Ordering::Relaxed);
+    let n = FLUSH_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n & 0x7ff == 0 {
+        klog::record(
+            b"TlbFl",
+            n,
+            FLUSH_TICKS[0].load(Ordering::Relaxed),
+            FLUSH_TICKS[1].load(Ordering::Relaxed),
+            FLUSH_TICKS[2].load(Ordering::Relaxed),
+        );
+    }
+}
+
+fn flush_fb_gb202(bar0: &mut impl MmioAccess) {
     fence(Ordering::SeqCst);
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
     bar0.write32(BAR0_UFLUSH_FB_FLUSH, 1);
@@ -210,6 +247,14 @@ pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
         core::hint::spin_loop();
         fb_spins += 1;
     }
+}
+
+#[inline(never)]
+pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
+    PT_DIRTY.store(false, Ordering::Release);
+    let t0 = ticks();
+    flush_fb_gb202(bar0);
+    let t1 = ticks();
     let mut attempt = 0u32;
     while attempt < 2 {
         let mut spins = 0u32;
@@ -232,6 +277,7 @@ pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
         }
         attempt += 1;
     }
+    let t2 = ticks();
     // This path still has a local spin bound. It has no RM deadline
     // or device-state provider. Share only the verified read predicate.
     let wait = nv_win_core::mmu::progress::Progress::new(bar0.read32(BAR0_L2_SYSMEM_INVALIDATE));
@@ -242,6 +288,11 @@ pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
         core::hint::spin_loop();
     }
     fence(Ordering::SeqCst);
+    flush_note(
+        t1.wrapping_sub(t0),
+        t2.wrapping_sub(t1),
+        ticks().wrapping_sub(t2),
+    );
 }
 
 /// Engine types (`NV2080_ENGINE_TYPE_*`, `621.73.03`).
