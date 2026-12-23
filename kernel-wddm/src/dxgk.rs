@@ -2954,6 +2954,9 @@ unsafe extern "system" fn dxgk_ddi_query_dependent_engine_group(
     }
     NtStatus::SUCCESS.raw()
 }
+/// Windows asks this when a job runs longer than its time limit and the device of the program allows that
+/// (`D3DKMT_CREATEDEVICEFLAGS::DisableGpuTimeout`, as CUDA sets it). "Responsive" lets the job go on. The stock driver has no
+/// limit for compute jobs either. A channel that GSP-RM has given up is the business of the completion poller.
 unsafe extern "system" fn dxgk_ddi_query_engine_status(
     _miniport_device_context: Pvoid,
     p_args: Pvoid,
@@ -2965,6 +2968,8 @@ unsafe extern "system" fn dxgk_ddi_query_engine_status(
     }
     NtStatus::SUCCESS.raw()
 }
+/// Stops everything that runs on one node. When a channel cannot be made again this fails, and Windows resets the whole card
+/// ([`dxgk_ddi_reset_from_timeout`]).
 unsafe extern "system" fn dxgk_ddi_reset_engine(
     miniport_device_context: Pvoid,
     p_args: Pvoid,
@@ -2978,6 +2983,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     let eng = unsafe { *w.add(1) };
     let mut last_fence = 0u32;
     let mut n_hung = 0;
+    let mut rebuilt = true;
     if !miniport_device_context.is_null() {
         let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
         // Windows asked for a preemption just before, and answers it itself after the reset. A report of ours would then come for
@@ -3014,36 +3020,45 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
                 }
             }
         }
-        unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], Some(node)) };
+        rebuilt = unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], Some(node)) };
     }
     unsafe { *w.add(2) = last_fence };
+    // `ResetEng`: node, engine, last fence that is taken back, channels << 1 | whether all of them are there again.
     klog::record(
         b"ResetEng",
         u64::from(node),
         u64::from(eng),
         u64::from(last_fence),
-        n_hung as u64,
+        (n_hung as u64) << 1 | u64::from(rebuilt),
     );
-    NtStatus::SUCCESS.raw()
+    if rebuilt {
+        NtStatus::SUCCESS.raw()
+    } else {
+        NtStatus::UNSUCCESSFUL.raw()
+    }
 }
 
 /// Reporting the fences of hung work done is not enough: the GPU would keep running it (or stay stuck on it), so the
 /// next submission of that context hangs again or the system freezes. Tears the stuck channels down in GSP-RM and gives
-/// their contexts fresh ones; with `only_node`, those of that node. `hung` is from `collect_hung_channels`.
+/// their contexts fresh ones; with `only_node`, those of that node. `hung` is from `collect_hung_channels`. True when every one
+/// of them has a channel again.
 #[inline(never)]
 unsafe fn rebuild_hung_channels(
     ctx: &mut WddmAdapterContext,
     hung: &[(u32, u8, u8)],
     only_node: Option<u32>,
-) {
+) -> bool {
+    if hung.is_empty() {
+        return true;
+    }
     // Both reset DDIs run at PASSIVE_LEVEL, which GSP RPCs require; check anyway.
-    if hung.is_empty()
-        || ctx.hw_exec.is_null()
+    if ctx.hw_exec.is_null()
         || ctx.gsp_session.is_null()
         || unsafe { crate::nt::KeGetCurrentIrql() } != 0
     {
-        return;
+        return false;
     }
+    let mut all = true;
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
@@ -3053,6 +3068,7 @@ unsafe fn rebuild_hung_channels(
             continue;
         }
         let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
+        all &= ok;
         if ok {
             TDR_LAST_REBUILT.fetch_add(1, Ordering::AcqRel);
         }
@@ -3066,6 +3082,7 @@ unsafe fn rebuild_hung_channels(
         );
     }
     gsp.drain_events_to_klog(&mut ctx.bar0_map);
+    all
 }
 
 unsafe extern "system" fn dxgk_ddi_unload() {

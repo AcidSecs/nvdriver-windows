@@ -2432,6 +2432,11 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
         // +0x218: SupportNonVGA = TRUE (secondary GPU alongside VirtIO fallback display)
         out[0x218] = 1;
     }
+    if out.len() >= 0x21b {
+        // +0x21a: SupportPerEngineTDR, as stock. Only then Windows asks `DxgkDdiQueryEngineStatus` before it ends a long job.
+        // Without it, every CUDA kernel of more than about 3 seconds was reset (seen by Olifff on an RTX 4090).
+        out[0x21a] = 1;
+    }
     if out.len() >= 0x220 {
         // +0x21f: HybridDiscrete. 621.47 reports it for all three cards of a desktop PC whose monitors are on the Intel GPU
         // (D3DKMTQueryAdapterInfo, ADAPTERTYPE = 0x2313): DXGI presents a window across the two GPUs then.
@@ -4023,7 +4028,7 @@ mod tests {
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
             0x476
         );
-        assert_eq!(caps_raw[0x218..0x220], [1, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(caps_raw[0x218..0x220], [1, 0, 1, 0, 0, 0, 0, 1]);
         assert_eq!(caps_raw[0x228..0x230], [0; 8]);
         assert_eq!(
             u64::from_le_bytes(caps_raw[0x230..0x238].try_into().unwrap()),
