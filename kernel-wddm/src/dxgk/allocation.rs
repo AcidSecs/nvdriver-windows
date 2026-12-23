@@ -212,7 +212,7 @@ impl Drop for Pin {
                 if (*self.0).charge.active {
                     let _guard = (*self.1).state_lock.lock_raise_to_dpc();
                     (*self.0).charge.finalize(
-                        (*self.0).input.size as u32,
+                        (*self.0).input.size,
                         &mut (*self.1).allocations.bytes,
                     );
                 }
@@ -357,7 +357,7 @@ unsafe fn charge(ctx: *mut WddmAdapterContext, a: *mut Backing, mode: accounting
         let _state = (*ctx).state_lock.lock_raise_to_dpc();
         (*a).charge.update(
             mode,
-            (*a).input.size as u32,
+            (*a).input.size,
             &mut (*ctx).allocations.bytes,
             None,
         );
