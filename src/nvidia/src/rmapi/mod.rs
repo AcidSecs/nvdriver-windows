@@ -2235,6 +2235,11 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
         // +0x218: SupportNonVGA = TRUE (secondary GPU alongside VirtIO fallback display)
         out[0x218] = 1;
     }
+    if out.len() >= 0x220 {
+        // +0x21f: HybridDiscrete. 621.47 reports it for all three cards of a desktop PC whose monitors are on the Intel GPU
+        // (D3DKMTQueryAdapterInfo, ADAPTERTYPE = 0x2313): DXGI presents a window across the two GPUs then.
+        out[0x21f] = 1;
+    }
     if out.len() >= 0x239 {
         // +0x228, +0x230: InternalGpuVirtualAddressRangeStart and InternalGpuVirtualAddressRangeEnd (621.47 14195e2f1..312: 0
         // and 2^40 - 1). Windows takes the addresses of its own DMA buffers and staging surfaces from there. An entry of
@@ -3669,6 +3674,7 @@ mod tests {
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
             0x476
         );
+        assert_eq!(caps_raw[0x218..0x220], [1, 0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(caps_raw[0x228..0x230], [0; 8]);
         assert_eq!(
             u64::from_le_bytes(caps_raw[0x230..0x238].try_into().unwrap()),
