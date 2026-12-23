@@ -6339,6 +6339,7 @@ unsafe fn dispatch_paging(
             let src_base = tv.source_virtual_address;
             let dst_base = tv.destination_virtual_address;
             let total = tv.transfer_size_in_bytes;
+            unsafe { allocation::account_transfer(ctx, arg, &tv) };
             if total != 0 {
                 let cmd = paging::Command::Transfer {
                     src: src_base,
@@ -8360,6 +8361,11 @@ pub(crate) unsafe fn run_escape(
     // Without `state_lock`: at DISPATCH_LEVEL a call to GSP-RM keeps the processor from everything else, audio and
     // network included, and one that takes long ends in a bug check 0x133 (`clinfo` did that on an RTX 5090).
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let resident = {
+        let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.allocations.bytes.current
+    };
+    ctx.rm_server.set_resident_bytes(resident);
     let (esc_id, esc_sub) = if buf.len() >= 0x30 {
         // NvlEscapeHeader: +0x00 sig, +0x04 ver, +0x08 size, +0x0c client_sig, +0x10 escape_id
         let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
