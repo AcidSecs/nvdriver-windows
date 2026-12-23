@@ -113,13 +113,15 @@ impl NtStatus {
 /// Windows target driver version string (aligned with 621.47 R620 primary baseline).
 pub const DRIVER_VERSION: &[u8] = b"621.47";
 
-/// `FILEVERSION` of the kernel driver: `20.0.16.2147` for `621.47`, where the stock file has `32.0.16.2147`.
+/// `FILEVERSION` of the kernel driver: `20.0.16.2147` for `621.47`, where the stock file has
+/// `32.0.16.2147`.
 ///
 /// dxgkrnl returns it for `KMTQAITYPE_KMD_DRIVER_VERSION`, and NVML shows its last five digits as
 /// the driver version.
 ///
-/// The first number stays below 21: from 21 (WDDM 2.1) on, in the file or in the INF, dxgkrnl compares all four numbers
-/// with `DriverVer` of the INF, which counts our builds, and AddDevice fails with `0xC0000182` (code 31) when they differ.
+/// The first number has to stay below 21. From 21 (WDDM 2.1) on, in the file or in the INF, dxgkrnl
+/// wants all four numbers to equal `DriverVer` of the INF, which counts our builds. Otherwise
+/// AddDevice fails with `0xC0000182` (code 31).
 pub const KMD_FILE_VERSION: [u16; 4] = kmd_file_version(DRIVER_VERSION);
 
 const fn kmd_file_version(version: &[u8]) -> [u16; 4] {
