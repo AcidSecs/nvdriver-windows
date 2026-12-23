@@ -746,6 +746,38 @@ impl Default for WddmState {
     }
 }
 
+/// Fills in what `nvcuda64.dll` reads back from the private data of an allocation it asked for (`NV**`): size, last
+/// byte, priority and the memory kind. Without the size it maps with a length of 0 and NVENC runs out of buffers.
+/// Offsets and values as stock 621.47 returns them on the RTX 4060. `size` is what the allocation really takes up.
+pub fn publish_cuda_allocation(p: &mut [u8], size: u64) {
+    let Some(p) = p.get_mut(..0x10e) else {
+        return;
+    };
+    let read = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+    let quad = |p: &[u8], at: usize| u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+    // Depth, layers and samples of a plain buffer.
+    for (at, mask) in [(0x38, 0xffff), (0x3c, 0xff), (0x40, 0xfff)] {
+        let n = (read(p, at) & mask).max(1);
+        p[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    if read(p, 0x8a) == 0 {
+        p[0x8a..0x8e].copy_from_slice(&0x7810_0000u32.to_le_bytes());
+    }
+    if quad(p, 0xce) == 0 {
+        p[0xce..0xd6].copy_from_slice(&size.to_le_bytes());
+    }
+    let last = quad(p, 0xce).wrapping_sub(1);
+    p[0xd6..0xde].copy_from_slice(&last.to_le_bytes());
+    // Neither of the two segment preferences names video memory.
+    if (p[0x72] | p[0x76]) & 1 == 0 {
+        let kind = read(p, 0xde) | 0x0200_0000;
+        p[0xde..0xe2].copy_from_slice(&kind.to_le_bytes());
+    }
+    if quad(p, 0xf6) == 0 {
+        p[0xf6..0xfe].fill(0xff);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,5 +969,43 @@ mod tests {
         assert_eq!(st.unmap_cpu_host_aperture(0x10), NvStatus::OK);
         assert_eq!(st.destroy_hw_queue(hwq), NvStatus::OK);
         assert_eq!(st.destroy_process(proc_h), NvStatus::OK);
+    }
+
+    #[test]
+    fn cuda_allocations_report_their_size() {
+        // A two-page system memory buffer as nvcuda64.dll 621.47 asks for it, and what stock makes of it.
+        let mut p = [0u8; 0x24a];
+        for (at, v) in [
+            (0x10, 0x80u32),
+            (0x30, 0x2000),
+            (0x34, 1),
+            (0x72, 2),
+            (0x76, 2),
+            (0xc6, 1),
+        ] {
+            p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let word = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+        let before = p;
+        publish_cuda_allocation(&mut p, 0x2000);
+        assert_eq!([0x38, 0x3c, 0x40].map(|at| word(&p, at)), [1, 1, 1]);
+        assert_eq!(p[0x8c..0x8e], [0x10, 0x78]);
+        assert_eq!(
+            [0xce, 0xd2, 0xd6, 0xda].map(|at| word(&p, at)),
+            [0x2000, 0, 0x1fff, 0]
+        );
+        assert_eq!(p[0xe1], 2);
+        assert_eq!(p[0xf6..0xfe], [0xff; 8]);
+        assert_eq!(p[0x10..0x38], before[0x10..0x38]);
+        assert_eq!(p[0xfe..], before[0xfe..]);
+        // A size user mode gave stays; video memory has no system memory flag.
+        let mut p = [0u8; 0x24a];
+        p[0x72] = 1;
+        p[0x76] = 1;
+        p[0xce..0xd6].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        publish_cuda_allocation(&mut p, 0x20_0000);
+        assert_eq!([0xce, 0xd6].map(|at| word(&p, at)), [0x20_0000, 0x1f_ffff]);
+        assert_eq!(p[0xe1], 0);
+        publish_cuda_allocation(&mut [0; 0x100], 1);
     }
 }

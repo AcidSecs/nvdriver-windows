@@ -169,7 +169,7 @@ use nv_win_core::rmapi::{
     fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4_at,
     fill_umdriver_private_with_vram, RmServer,
 };
-use nv_win_core::wddm_state::{WddmAllocationDesc, WddmState};
+use nv_win_core::wddm_state::{publish_cuda_allocation, WddmAllocationDesc, WddmState};
 
 /// Kernel `dxgkrnl!DxgkInitialize` entry function returned by `\Device\DxgKrnl`
 /// internal IOCTL `0x00230047` (or fallback `0x0023003F`).
@@ -3452,6 +3452,7 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         let mut alloc_size: u64 = 0x1000;
         let mut seg_pref: u32 = 1; // 1=VRAM, 2=SysMem, 3=VRAM|SysMem
         let mut is_nvdx = false;
+        let mut is_cuda = false;
         if !info.p_private_driver_data.is_null() && info.private_driver_data_size >= 0x120 {
             let pdata = unsafe {
                 core::slice::from_raw_parts_mut(
@@ -3468,6 +3469,7 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                 is_nvdx = sub_magic == 0x4e56_4458
                     || sub_magic == 0x4e56_474c
                     || (sub_magic == 0x4e56_2a2a && hdr_flags == 0x80);
+                is_cuda = sub_magic == nv_win_abi::wddm::NVL_ESC_CLIENT_SIGNATURE;
                 let sz_hi = u64::from_le_bytes(pdata[0x116..0x11e].try_into().unwrap());
                 let sz_lo = u64::from_le_bytes(pdata[0xce..0xd6].try_into().unwrap());
                 let is_nvgl = sub_magic == 0x4e56_474c;
@@ -3475,7 +3477,8 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                     let s70 = u64::from(u32::from_le_bytes(pdata[0x70..0x74].try_into().unwrap()));
                     let s74 = u64::from(u32::from_le_bytes(pdata[0x74..0x78].try_into().unwrap()));
                     s70.max(s74)
-                } else if is_nvdx {
+                } else if is_nvdx || is_cuda {
+                    // CUDA gives the size of a buffer only here: bytes per page, and pages times that at +0x112.
                     let s30 = u64::from(u32::from_le_bytes(pdata[0x30..0x34].try_into().unwrap()));
                     let s112 =
                         u64::from(u32::from_le_bytes(pdata[0x112..0x116].try_into().unwrap()));
@@ -3632,6 +3635,27 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                     u64::from(info.preferred_segment) << 32
                         | u64::from(info.flags)
                         | u64::from(is_nvdx) << 16,
+                );
+            }
+        }
+        if is_cuda {
+            let p = unsafe {
+                core::slice::from_raw_parts_mut(
+                    info.p_private_driver_data.cast::<u8>(),
+                    info.private_driver_data_size as usize,
+                )
+            };
+            publish_cuda_allocation(p, info.size as u64);
+            // `AllocC` (first 96 per load): header flags << 32 | segment preference, size, private +0xce, placement.
+            static ALLOCC_LOGGED: AtomicU32 = AtomicU32::new(0);
+            if ALLOCC_LOGGED.fetch_add(1, Ordering::Relaxed) < 96 {
+                let word = |at: usize| u64::from(u32::from_le_bytes(p[at..at + 4].try_into().unwrap()));
+                klog::record(
+                    b"AllocC",
+                    word(0x10) << 32 | u64::from(seg_pref),
+                    info.size as u64,
+                    word(0xd2) << 32 | word(0xce),
+                    u64::from(info.preferred_segment) << 32 | u64::from(info.flags),
                 );
             }
         }
