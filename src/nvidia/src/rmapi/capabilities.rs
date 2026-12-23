@@ -198,6 +198,14 @@ const GB203_PRIVATE: &[(usize, u32)] = &[
     (0x00cc, 2_055_000),
     (0x00d0, 14_001_000),
     (0x00d4, 600_000),
+    // L2 in KiB.
+    (0x00fc, 0xc000),
+    // GR caps where they differ from GB202, then NVENC (the byte at 0x143) and BSP caps.
+    (0x012c, 0x2eb0),
+    (0x013c, 0x0080_0010),
+    (0x0140, 0x1400_0004),
+    (0x0144, 1),
+    (0x0148, 0x16),
     // Present GPCs, TPCs of each physical GPC, logical to physical GPC.
     (0x18bb, 0x7e),
     (0x18df, 0x3e),
@@ -248,6 +256,13 @@ const GB203_FB: &[(usize, u32)] = &[
     (0x2b, 0xcf),
 ];
 
+/// `NV2080_CTRL_BUS_INFO` entries that differ: link capabilities of the board (PCIe 5.0 x16).
+const GB203_BUS: &[(usize, u32)] = &[
+    (0x03, 0x0047_f905),
+    (0x05, 0x0047_f905),
+    (0x16, 0x0047_f905),
+];
+
 /// Replaces the GB202 chip facts of a finished 621 reply.
 #[inline(never)]
 pub(super) fn refine_gb203(out: &mut [u8]) {
@@ -264,6 +279,9 @@ pub(super) fn refine_gb203(out: &mut [u8]) {
     }
     for &(index, value) in GB203_FB {
         put(0x11ab + index * 8 + 4, value);
+    }
+    for &(index, value) in GB203_BUS {
+        put(0x13d3 + index * 8 + 4, value);
     }
 }
 
