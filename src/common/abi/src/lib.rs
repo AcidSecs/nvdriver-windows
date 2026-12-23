@@ -69,6 +69,7 @@ impl NtStatus {
     pub const PRIVILEGED_INSTRUCTION: Self = Self(0xC000_0096_u32 as i32);
     pub const GRAPHICS_DRIVER_MISMATCH: Self = Self(0xC01E_0009_u32 as i32);
     pub const BUFFER_TOO_SMALL: Self = Self(0xC000_0023_u32 as i32);
+    pub const OBJECT_NAME_COLLISION: Self = Self(0xC000_0035_u32 as i32);
     pub const REVISION_MISMATCH: Self = Self(0xC000_0059_u32 as i32);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0xC000_009A_u32 as i32);
     pub const NOT_SUPPORTED: Self = Self(0xC000_00BB_u32 as i32);

@@ -498,7 +498,7 @@ mod tests {
         if let Some(status) = crate::host::worker::try_close(key) {
             return status;
         }
-        if crate::firmware::tests::close_file(key) {
+        if crate::start_guard::tests::close(key) || crate::firmware::tests::close_file(key) {
             return 0;
         }
         if boot::active() {

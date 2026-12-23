@@ -18,6 +18,7 @@ pub mod nt;
 pub mod pci;
 pub mod peers;
 pub mod process_exit;
+mod start_guard;
 pub mod sync;
 
 #[cfg(test)]

@@ -154,14 +154,21 @@ unsafe extern "system" fn ZwCreateFile(
     ea: Pvoid,
     n: u32,
 ) -> i32 {
-    if access & crate::nt::GENERIC_WRITE != 0 {
-        return 0xc0000022u32 as i32;
-    }
     let a = unsafe { &*attrs };
     let name = unsafe { &*a.object_name };
     let path = String::from_utf16_lossy(unsafe {
         core::slice::from_raw_parts(name.buffer, usize::from(name.length / 2))
     });
+    if access & crate::nt::GENERIC_WRITE != 0 {
+        return match crate::start_guard::tests::create(&path, options) {
+            Some(Ok(file)) => {
+                unsafe { out.write(file) };
+                0
+            }
+            Some(Err(status)) => status,
+            None => 0xc0000022u32 as i32,
+        };
+    }
     let bit = if path.contains("ucodes_") {
         4
     } else if path.contains("gsp_log_") {

@@ -429,6 +429,8 @@ pub struct WddmAdapterContext {
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
+    /// From the start of GSP-RM until the card has proved itself.
+    start_guard: crate::start_guard::StartGuard,
     /// `gsp_session` with every call to GSP-RM, and `rm_server`. A call takes 0.1 ms and more, so this lock is taken at
     /// PASSIVE_LEVEL, before `state_lock` and never inside of it.
     pub gsp_lock: AtomicU32,
@@ -2768,6 +2770,10 @@ unsafe fn start_runtime(
     // error on this path cannot fall through to adapter publication.
     let mut uuid = None;
     if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
+        if !unsafe { ctx.start_guard.enter(ctx.pci_snapshot.bus as u8) } {
+            // The last start took Windows down, or the PC was switched off in its first minute.
+            return NtStatus::UNSUCCESSFUL.raw();
+        }
         let board = boot_board(ctx, platform, device);
         let result = unsafe {
             start_gsp(ctx, |session, bar| {
@@ -2959,6 +2965,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
 /// the lifetime gate for every adapter field accessed by the worker.
 #[inline(never)]
 unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
+    unsafe { (*ctx_ptr).start_guard.passed() };
     unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
     unsafe { (*ctx_ptr).interrupts.disable(&mut (*ctx_ptr).bar0_map) };
@@ -4896,6 +4903,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut interrupts_seen = 0;
     let mut slept = false;
     let mut load = clock_boost::Load::default();
+    let started_us = moved_us;
+    let mut proved = false;
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -4928,6 +4937,10 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let now_us = crate::nt::qpc_us();
         if called || fences_advanced {
             moved_us = now_us;
+        }
+        if !proved && now_us.saturating_sub(started_us) > crate::start_guard::PROVED_US {
+            proved = true;
+            unsafe { ctx.start_guard.passed() };
         }
         let quiet_us = now_us.saturating_sub(moved_us);
         // With interrupts it only spins for a moment, as a job that small ends before a sleeping thread is awake

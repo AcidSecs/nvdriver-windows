@@ -81,7 +81,9 @@ EXPORTS
     RtlInitUnicodeString
     ZwClose
     ZwCreateFile
+    ZwDeleteFile
     ZwEnumerateValueKey
+    ZwFlushBuffersFile
     ZwOpenKey
     ZwQueryInformationFile
     ZwQueryKey
