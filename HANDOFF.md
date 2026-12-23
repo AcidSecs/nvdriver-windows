@@ -4,6 +4,157 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 00:10 UTC · Paired benchmark suite published: `20.0.16.2519` vs. stock `32.0.16.2147`
+
+- VM runs on `win10` (RTX 5090 `GB202`), same 621.47 UMD, MTT 1920×1080 as the only display, warm-up + 3 scored runs, no display/driver/application error events on either driver. Medians, stock → nvdriver: Cyberpunk 2077 67.56 → 70.35 FPS (1.04×); Wukong 121 → 100 FPS (0.83×); Steel Nomad 14,147 → 11,914 (0.84×); Solar Bay Extreme DX12 51,483 → 39,408 (0.77×). Full tables, method and build history (`2516`/`2518`/`2519`) in `perf/scoreboard.md`; summaries in `perf/results/2026-12-22/`; scripts `perf/harness/paired_suite.ps1` and `summarize_suite.py`.
+- The guest had 621.01 `System32` NVAPI/NVML loaders next to the 621.47 DriverStore UMD; on that mix Cyberpunk died at start (`0x887a0020`) and `nvidia-smi` could not reach the driver. After installing stock 621.47 completely and then nvdriver over it, both worked. Install nvdriver over a complete, matching stock install.
+- Installer fix: `tools/umd_registry.ps1` registers every UMD path (Vulkan, OpenCL, display list, 32-bit) from one DriverStore package; before, stale paths from an older package were left on the class key.
+- On stock, the TV on the card's HDMI output becomes a second display; it is detached for paired runs. The Xbox/Gaming Services apps were removed from the guest (sign-in pop-ups over the benchmarks) and UAC prompting is off (3DMark SystemInfo).
+- Open, with issues: GPU-bound gap #131 (next concrete difference: graphics preemption bind `0x2080_1211`), Vulkan `vkCreateDevice` #130, DLSS #129, NVML/VRAM reporting #132, RM client table leak #133.
+- State left: nvdriver `20.0.16.2519` installed and cold-booted (`nvdriver_wddm.sys` SHA-256 `B798D3397B59147E05C474948BC84E156A6FCAB2C8E81D700015B4E07D0B48CE`), MTT display only.
+
+---
+
+## 2026-12-22 · 736 · `MAIN` image in video memory measured: Steel Nomad +3.7% (build 20.0.16.2519)
+
+- VM run, `20.0.16.2519` (`80fbdf3`, `.sys` SHA-256 `B798D3397B59147E05C474948BC84E156A6FCAB2C8E81D700015B4E07D0B48CE`), installed in place and then cold-booted (boot 14:44 PST), MTT 1920x1080 only:
+  - klog: `GrMainFb` on every graphics channel (size `0x377000`), no `GrMainSys`, `GrCtxOk` status 0 for the initialise call (2 entries) and the bind call (8 entries), `GrZcOk` status 0. The firmware accepts `MAIN` as a physical video-memory range with attribute 4. The `QaiErr` lines are also in the `2518` log.
+  - D3D12 depth probe pixel `0x00ff00`. `nvidia-smi` answers (run once). No TDR, no display or dxgkrnl events since boot.
+- VM run, Steel Nomad (label `ctx-check1`): **12,082 warm-up, 12,097 and 12,055 scored**. `2518`: 11,617 / 11,649. Stock: 14,087..14,233 (14,147 in the task brief). That is +3.7% over `2518`; the ratio to stock moves from 0.82 to 0.85. Mid-run frame `sn_shot_50.png` is correct. No klog errors after the run.
+- The `MAIN` move does not close the gap. About 15% remains.
+- `[D]` 621.47 `nvlddmkm.sys`, `0x0080_1707` on a GSP client: export record `140ed8d98` -> thunk `14017c0f0` (object `+148h`) -> `14041b950` (selected at `14175d3b1`). The engine id is masked with `1Fh`; ids 0, 8, `0Bh..0Fh` and `19h` are answered, the rest return `0x56` (byte table `14041baf4`). Size is the static table dword at `+C0ACh + id * 8` as stored, alignment is the dword at `+C0B0h + id * 8` raised to at least `1000h`. So stock's `MAIN` allocation is the raw id-0 size. nvdriver rounds the same raw size to 4 KiB and adds 64 header pages (`0x40000`): its image is `0x377000`, stock's is at most `0x337000`. Not changed: whether the firmware's id-0 size already covers the subcontext headers is not derived, and the larger image is accepted.
+- `[D]` 621.47 `141924d60` (called from `141924450`) fills the mapping record from the allocation descriptor, creates the allocation through the adapter object at `+1980h` (virtual `+18h` -> `+B8h`), reserves a GPU virtual range with `1400a98c0` (page count = size >> 12, flags `11h`; released with `1400a9710` on failure) and stores the address at mapping `+20h`. The routine itself makes no CPU write to the image. The callees are not followed. nvdriver zeroes the image through BAR1 before the promote; the promote entry carries the initialise byte in both drivers' forms.
+- `[D]` 621.47 `141924140` / `140e725c0` are the graphics preemption bind, which nvdriver does not issue at all (no `0x2080_1211` in the tree):
+  - `141924910`, type-2 (`MAIN`) record only: when adapter feature bit `2Eh` is set and the device object (`+A8h`) has `+1D9h == 0`, the allocation flag field at `+30h` bits 30:29 is set to 2 when feature bit `2Fh` is set, otherwise to 1 (and adapter `+3A24h` is incremented).
+  - `1418df182..1418df290`: with field value 1 the `MAIN` allocation is not just adapter `+39D4h` bytes. Five more buffers follow it, each aligned up: sizes `+39DCh`, `+39E4h`, `+39ECh`, `+39F4h`, `+39FCh` with alignments `+39E0h`, `+39E8h`, `+39F0h`, `+39F8h`, `+3A00h`. These are the `0x0080_1707` ids `0Bh..0Fh` that `14041b950` answers.
+  - `140e725c0` builds a 70h block and issues `0x2080_1211` (`140e728c6`) on the context's channel: `+0 = 2`, `+4` context `+B4h`, `+8` context `+124h`, `+58h` the selector. Selector 1: `+10h..+30h` are the five addresses laid out after `MAIN address + +39D4h` with the same alignment arithmetic as the allocation size. Selector 2: `+38h`, `+40h`, `+48h` are three caller addresses built from device `+1C0h/+1C8h` and adapter `+3A28h/+3A38h/+3AF0h[engine]`. Success sets context `+4Ah` bit 7; failure returns `C000000Dh` and clears the flag field (`and 9FFFFFFFh`). `14198fc..14198fd2c` is a second issuer with the same two forms.
+  - Public `ctrl2080gr.h` names `0x2080_1211` `GR_CTXSW_PREEMPTION_BIND` (flags bit 1 = set graphics preemption, mode 1 = GFXP with per-context buffers, mode 2 = GFXP with a pool).
+  - So on a GPU with feature bit `2Eh`, every stock graphics context has a graphics preemption mode bound with its buffers placed behind `MAIN` in the same video-memory allocation (or the shared pool). nvdriver contexts keep the firmware default. Not derived: the values of feature bits `2Eh`/`2Fh` on GB202, the host RM and firmware handlers of `0x2080_1211`, whether this affects throughput. Not measured.
+- Still not derived: who allocates `PATCH` in stock and in which memory.
+- Not verified: Wukong, Solar Bay Extreme and Cyberpunk on `2519`; the system-page fallback (`GrMainSys`, never taken in this run); any chip other than GB202.
+
+---
+
+## 2026-12-22 · 736 · `MAIN` context image moved to local video memory (build 20.0.16.2519, pre-flight)
+
+- Commit `80fbdf3`. Not yet run on the card. Before: `2518` Steel Nomad 11,617 / 11,649, stock 14,087..14,233.
+- `[D]` 621.47 `nvlddmkm.sys` (cdb static disassembly, listings in `C:\Temp\agentwork\ctx`):
+  - The WDDM layer issues `0x2080_012b` at `1419a5837` with a zeroed 230h block: `+0` engine, `+4`, `+8`, `+0Ch`, `+10h` handles, `+18h` the mapped address of the `MAIN` allocation (mapping `+20h`), `+20h` adapter `+39D4h` (size). No memory handle (`+14h`), no entries. `1419a570c` issues `0x2080_012d` with the same size at `+30h`.
+  - Host RM `1404e3220` -> `140471910` does not read the address or the size. It resolves the channel and its address space. When the address space's virtual `+B8h` is true it only removes address-list records and returns 0. Otherwise `14046f330` runs per channel of the group (`402bdee0`, `402b7520` with engine `0xD334DF00 | index`). Neither path builds entries.
+  - Host RM `140473b60` is a consumer of entries (per-id jump table `140474d9c`, decoder through object `+110h`), not the builder.
+  - Host RM `140465c09` is the builder used when host RM owns a buffer: `140465c3a` starts the attribute at 4. For a descriptor in the framebuffer address space (`401c11c0` returns 2) it stays 4. For system memory (1) it is 5 when descriptor `+74h` is 0 and 6 when it is 1. Entry: `+0` address (`401c1430`), `+10h` descriptor `+30h` (size), `+18h` attribute, `+1Ch` id, `+1Eh` word `0101h` (initialise, unmapped).
+- `[D]` GSP firmware loaded by nvdriver (`System32\drivers\gsp_ga10x.bin`, SHA-256 `6c4de07c...533d`, RV64 image at file offset `0x1e3040`, load base `0x1000000`, `llvm-objdump` listings in `C:\Temp\agentwork\ctx\gsp`):
+  - `13690f0` (`0x2080_012b`): more than 10h entries is refused. With a memory handle (`+14h`) the descriptor comes from that object (`+120h`). With no handle and no entries, size `+20h` must be non-zero and `1346224` / `13465b8` build a descriptor of address-space type 4 (virtual) from address `+18h` and size `+20h` (`13691b2..13691c4`). That is the stock form.
+  - With that descriptor the graphics case calls `19a3b40`, which requires context field `+660h` to be set, attaches the descriptor to each channel of the group with `12d4334` (engine `0xD334DF00 | index`; a type-4 descriptor is also added to the channel's address list) and runs `139fe1c` once per context (flag `+65Bh`). What sets `+660h` is not derived.
+  - With entries and no descriptor, id 0 with the initialise byte calls `13839c8(address, size, attribute)` and attaches the result with the same `12d4334`, storing it at context `+1A0h` (`136a012..136a066`).
+  - `13839c8`: attribute bits 1:0 equal to 1 or 2 give a system-memory descriptor (type 1; CPU cache argument 0 for 1, 1 for 2). Any other value gives a framebuffer descriptor (type 2) at the given framebuffer offset. Bit 2 is stored as the descriptor's GPU cache attribute (`+6Ch`).
+- Implemented: each graphics channel takes a 4 MiB video-memory slot at `0x7_8c00_0000 + slot * 4 MiB` (above the ZCull window, outside the 30 GiB VidMm segment, bounded by the firmware's framebuffer length and by BAR1), zeroes it through BAR1, maps it with the video context PTE and promotes it as entry id 0 with attribute 4. No slot or no BAR1 keeps system pages (`GrMainSys` in klog; `GrMainFb` otherwise). A firmware refusal fails that channel as before and makes later channels use system pages. `PATCH` is unchanged (system pages).
+- Different from stock: stock describes `MAIN` by mapped address and size and lets VidMm place it; nvdriver describes a fixed physical range by entry. The memory type and the mapping aperture match.
+- Not derived: who allocates `PATCH` in stock and in which memory (host RM owns it; the allocator was not followed), what `141924d60` writes into a fresh `MAIN` image (nvdriver zeroes it and the firmware initialises it), whether the `0x0080_1707` size (`14017c0f0` is a thunk through object `+148h`) equals nvdriver's `main_size`.
+- `[V]` `tools\validate_all.ps1` 6/6 on `80fbdf3` (log `C:\Temp\agentwork\ctx\validate_1.log`). New tests: `gr_promotion_states_the_memory_type_of_each_physical_range`, `main_context_image_takes_a_video_memory_slot_when_bar1_reaches_it`.
+- Next: package `C:\Temp\pkg_ctx`, install in place, klog `GrMainFb` / `GrCtxOk`, cold boot, D3D12 depth probe, Steel Nomad (label `ctx-check1`). Rollback: `C:\Temp\pkg_zc` (`2518`).
+
+---
+
+## 2026-12-22 · 736 · Per-context GR images in 621.47: `MAIN` is a video-memory VidMm allocation, `PATCH` is not allocated by the WDDM layer (REA only, no build)
+
+- No code change, no new build, no benchmark. `20.0.16.2518` (`458476b`, `.sys` SHA-256 `D63320B0...4A44`) is still the installed driver. The session stopped at the REA finding because the time box ran out before the promote encoding for a video-memory image was derived.
+- `[D]` 621.47 `nvlddmkm.sys` (cdb static disassembly, listings in `C:\Temp\agentwork\ctx`):
+  - `1419238e0` sets context `+18h` to 1 when the context object's flag byte `+48h` has bit 7, or to 2 when `+49h` has bit 0. Only mode 1 calls `141923bb0`, `141924140`, `141923d20`, in that order. Nothing else in the routine allocates.
+  - `141923bb0` (`MAIN`): returns at once when a record already exists at context `+20h` or adapter `+39D4h` is 0. Otherwise it builds a 50h record: `+0 = 2`, `+24h = 1`, `+28h =` adapter `+39D4h`, `+38h = 1` only when adapter feature bit `27h` is set and the context type (`+8Ch`) is 3 or 4. It then calls `141924450`.
+  - `141924910` for a type-2 record: allocation private `+72h/+76h/+7Ah =` record `+24h` (selector 1, the local video-memory segment), `+112h =` record `+28h` (size), `+8Ah = 78100000h`, `+122h = 9`, `+20h = 40000h` (`48000h` when record `+38h` is 1), `+10h` bit 11 set, `+18h` bit 2 cleared. ZCull (type 1) differs only in `+20h = 200000h`.
+  - `141978e5c..141978f0c`: adapter `+39D4h` (size) and `+39D8h` (alignment) come from `0x0080_1707` with engine id 0, the same 0Ch form as the ZCull query (`+8` size, `+4` alignment). The size is used as returned.
+  - `141924140` allocates nothing. It reads the `MAIN` allocation's flags (`+8 -> +30h`, mask `60000000h`). For `20000000h` it calls `140e725c0(object, MAIN address + adapter +39D4h, 0, 0, 1)`. For `40000000h` it passes three addresses built from device object `+1C0h/+1C8h` and adapter `+3A28h/+3A38h/+3AF0h[engine]` with selector 2. What `140e725c0` registers is not derived.
+  - So there is no `PATCH` record. The WDDM layer creates exactly two per-context images, `MAIN` and ZCull, both with selector 1.
+  - Host RM: export record `140ede3f0` maps `0x2080_012b` (230h bytes) to `1404e3220`, whose graphics case calls `140471910`. For an externally owned address space (`gvaspace` virtual `+B8h` true) `140471910` only walks the context's address lists (10 globals at unicast `+168h` stride 40h, `+30h`, `+C0h`, shared `+8`) with `1406df910`/`1406df120` and returns 0. Otherwise it calls `14046f330`.
+  - `140473b60` is the entry-form consumer: entry `+0` physical address, `+10h` size, `+18h` attribute dword, `+1Ch` id word, `+1Eh` initialise, `+1Fh` unmapped. The `PATCH` case (unicast `+28h`) hands address, size and attribute to the object's function pointer at `+110h`.
+- Not derived:
+  - Who allocates `PATCH` in stock and in which memory. It is host RM or the firmware, reached from the legacy `0x2080_012b` form (address and size, no entries). nvdriver sends entries 0 and 2 with physical addresses instead.
+  - The attribute value for a video-memory entry. `GrPromotion::add` hard-codes 5, derived for coherent system pages on 621.01 (`140460118`). No nvdriver path promotes a video-memory buffer by physical address: globals 3..7 in video memory are bound by address only. The decoder behind `+110h` was not located in 621.47.
+  - How stock maps and initialises `MAIN` (`141924d60`, called from `141924450`).
+- nvdriver today (`promote_gr_channel_ctx`): `MAIN` (`main_raw` rounded to 4 KiB plus 64 subcontext header pages) and `PATCH` are coherent system pages. `MAIN` therefore differs from stock in memory type. Whether the `0x0080_1707` size equals nvdriver's `main_size` is not checked.
+- Steel Nomad is unchanged from the entry below: `2518` 11,617 / 11,649, stock 14,087..14,233 (0.82x). The hypothesis that system-memory context images cost the remaining 18% is still not measured.
+- Estimate to finish: 2 to 3 hours. Derive the video-memory attribute (find the `+110h` routine or the firmware-side decoder), or derive the legacy form end to end; then a `MAIN` window above the ZCull reserve (64 x 4 MiB, bounded by the firmware framebuffer length as ZCull is), `Span::vram` mapping, build `2519`, cold boot, Steel Nomad. Moving `PATCH` needs the first "not derived" item answered first.
+
+---
+
+## 2026-12-22 · 736 · ZCull image in video memory measured: Steel Nomad +2%; real graphics clock is not the gap (build 20.0.16.2518)
+
+- VM run, `20.0.16.2518` (`458476b`, `.sys` SHA-256 `D63320B0...4A44`), cold boot, MTT 1920x1080 only: `GrZcOk` status 0 and `GrZcOff` status 0 in klog, D3D12 depth probe pixel `0x00ff00`, no TDR, no display or application error events.
+- VM run, Steel Nomad on `2518` (label `zc-nv-2518b`): **11,613 warm-up, 11,617 and 11,649 scored**. Unbound (`2513`/`2516`): 11,314..11,435. System-memory image (`2517`): 10,467. Stock: 14,087..14,233. The bind is worth about 2%. The ratio to stock moves from 0.81 to 0.82. Mid-run frame `sn_shot_50.png` is correct.
+- The only difference between `2517` and `2518` is where one 1.7 MiB context-switched image lives, and it moves the score by 11%. `MAIN` and `PATCH` are still system-memory images in nvdriver and video-memory VidMm allocations in stock (`[D]` `141923bb0`, entry below). That is the best-supported next cause. It is not measured.
+- VM run, clocks: `0x2080_1002` through `\\.\NvAdminDevice` (answered from GSP-RM `0x2080_1037`) reads graphics 2745..2775 MHz, memory 14001 MHz under Steel Nomad and 195 / 405 MHz idle (`C:\Temp\agentwork\zc\clk_nv2518.txt`, probe `admclk.py`). `[O]` stock `nvidia-smi` showed 2610..2685 MHz at the 575 W limit. nvdriver draws 545..560 W. The performance state switches (P8 idle, P0 loaded). The clock is not the cause of the gap.
+- `nvidia-smi` prints 2407 MHz because `clocks.gr` comes from UMDRIVERPRIVATE `+A8h`, which `fill_umd_private` writes as a per-family constant. `ClockTelemetry::write` (the `14194e550` serializer) exists and the miniport never calls `set_clock_telemetry`. Not changed: the scaling factor (`0x2080_9064`) and rows (`0x2080_a028`) are not fetched live.
+- Found while sampling: `nvidia-smi` fails with "insufficient permissions" after about 120 invocations in one boot (seen on `2517` and `2518`; first failure at sample 114 of a 2 s loop). klog shows the root-client allocation (`0x0500_002a`, class `41h`) failing. `RmServer` holds 128 clients and releases one only on an explicit free (`rmapi/mod.rs:623`); nothing reclaims a client when its process exits. Inferred from the code and the count, not traced. A reboot clears it. Stock's reclamation path is not derived.
+- Docs: `docs/REA_4DRIVER_PARITY_MATRIX.md` and `README.md` named `0x2080_1207` as the ZCull bind; corrected to `0x2080_1208`.
+- Not verified: Wukong, Solar Bay Extreme and Cyberpunk on `2518`; ZCull on any chip other than GB202.
+
+---
+
+## 2026-12-22 · 736 · ZCull bind measured: system-memory image is 8% slower; image moved to video memory (build 20.0.16.2518, pre-flight)
+
+- VM run, `20.0.16.2517` (`7552fc8`, `.sys` SHA-256 `1831EF2E...107E6`), cold boot, MTT 1920x1080 only: `GrZcOk` status 0 on every graphics channel (image `0x1ba000` B), `GrZcOff` status 0 on destroy, D3D12 depth probe pixel correct, `nvidia-smi` responds, no TDR.
+- VM run, Steel Nomad on `2517`: **10,489 warm-up, 10,467 scored** (label `zc-nv-2517`). Before the bind (`2513`/`2516`, 11 runs today): 11,314..11,435. Stock: 14,087..14,233. The stock-shaped bind with a system-memory image costs 8%. Mid-run frame is correct. Board power fell from 545-568 W to 512-519 W at 98-99% utilisation.
+- `[D]` 621.47 `nvlddmkm.sys`, missed in the first pass: `141923f39` writes record `+24h = 1` and `141924910` copies record `+24h` to allocation private `+72h/+76h/+7Ah` (read, write, preferred selector). Selector 1 is the local video-memory segment (`segments.rs`). The same routine sets private `+8Ah = 78100000h`, `+122h = 9`, `+20h = 200000h` (`| 8000h` for a type-1 context) and `+112h =` image size. The stock ZCull image is a VidMm allocation in video memory, not system memory.
+- `[D]` `141923bb0` builds the sibling type-2 record the same way with selector 1 and size adapter `+39D4h`. `1418df182` uses `+39D4h` for allocation flag bit 18 and `+3B40h` for bit 21, and `1419a5839`/`1419a5dce` pass `+39D4h` as the size of `0x2080_012b` (legacy form: virtual address `+18h`, size `+20h`, no entries). So the per-context GR main image is also a video-memory VidMm allocation in stock. nvdriver keeps `MAIN` and `PATCH` in system memory (`promote_gr_channel_ctx`).
+- `[D]` `1419794f1`: adapter `+3B40h/+3B44h` come from `0x0080_1707` (0Ch bytes; size at `+8`, alignment at `+4`).
+- Build `2518`: the ZCull image is taken from `0x7_8400_0000..0x7_8c00_0000` (above the GR global reserve, outside the 30 GiB VidMm segment, bounded by the firmware's framebuffer length), zeroed through BAR1, mapped with the video context PTE and bound as before. No slot or no BAR1 leaves ZCull unbound. The system-memory path is removed.
+- `[V]` `tools\validate_all.ps1` 6/6 (log `C:\Temp\agentwork\zc\validate_4.log`).
+- Not derived: what a fresh stock image contains (nvdriver zeroes it), the eviction and re-promotion path of the stock VidMm-owned images, the shared image for type-1 contexts.
+- Next: package `C:\Temp\pkg_zc`, install in place, Steel Nomad (label `zc-nv-2518`).
+
+---
+
+## 2026-12-22 · 736 · ZCull context-switch image bound per graphics context (build 20.0.16.2517, pre-flight)
+
+- Correction to the entry below: `0x2080_1207` is `GR_CTXSW_PM_MODE`. The ZCull bind is `0x2080_1208`. The handler ending at `1419124b6` (`141912220`) is escape `0x0100_016d` (dispatch table `1418ca3a4`, index `16Ch`) and issues PM mode, not ZCull.
+- `[O]` stock `32.0.16.2147` (621.47), Steel Nomad started under cdb through an IFEO hook (removed afterwards), `win32u!NtGdiDdDDIEscape` logged from process start to exit, score 14,203 traced and 14,154 untraced: 4 node-0, 1 node-3 and 3 node-4 contexts, 245 escapes, no `0x2080_1207`/`0x2080_1208` control and no `0x0100_016c`/`0x0100_016d`. The UMD does not bind ZCull. Trace: `C:\Temp\agentwork\zc\sn_trace.log`.
+- `[D]` 621.47 `nvlddmkm.sys` (cdb static disassembly):
+  - `1419238e0` runs for virtual contexts (context flag byte `+48h` bit 7) and calls `141923bb0`, `141924140`, `141923d20` in that order.
+  - `141923d20` requires a channel, a graphics engine descriptor (`+4` bit 8, type in mask `1001C00002h`), adapter `+3B40h != 0` and context type `!= 3`. It builds a 50h record with size adapter `+3B40h`, allocates and maps it (`141924450`), and calls `14198d2d0(context, mapping)`. Type-1 contexts publish the record in a per-device slot (`+228h`) that later contexts reuse.
+  - `14198d2d0` takes the address from mapping `+20h` and calls `14198d0e0`.
+  - `14198d0e0` issues `0x2080_1208`, 18h bytes: `+0` context `+B4h`, `+4` context `+120h`, `+8` address, `+10h` 2 when the address is non-zero and 1 otherwise. Address 0 is skipped when context `+360h` bit 8 is set.
+  - `14198d890` is the unbind: `14198d0e0(context, 0)`. Its 9 callers ignore the result.
+  - Host RM: export record `140ee1b00` -> `1403cff40` forwards the 18h bytes as `0x2080_0a04` (record `140edf800` -> `1403caca0`, which resolves the channel and returns `0x56` when the engine has no ZCull).
+  - Public `ctrl2080gr.h`: `0x2080_1208` is `{ hClient, hChannel, vMemPtr, zcullMode }`, mode 1 `NO_CTXSW`, mode 2 `SEPARATE_BUFFER`. `ctrl0080fifo.h`: engine-context id 8 is `GRAPHICS_ZCULL`.
+- Implemented in `7552fc8`: the ZCull pair is read from `0x2080_0a32` slot 8. Each graphics channel gets a zeroed system-memory image at `0xff_f920_0000 + slot * stride`, mapped with the context PTE encoding, then `0x2080_0a04` with mode 2 right after the promotion bind. Mode 1 with address 0 is sent before the channel objects are freed. Any failure logs `GrZcSkip`/`GrZcErr` and leaves the channel as before.
+- Not derived, so different from stock: memory type of the stock image (`141924450`), the shared image for type-1 contexts, the second issuer in `1418e07e0` (mode 2, address rounded with adapter `+3B44h`), UMDRIVERPRIVATE `+6FC3h`/`+6FC7h` (still zero).
+- `[V]` `tools\validate_all.ps1` 6/6 on `7552fc8`.
+- Next: package `C:\Temp\pkg_zc`, install, cold boot, read `GrZcBuf`/`GrZcOk` from klog, run Steel Nomad (before: 11,397, stock: 14,147).
+
+---
+
+## 2026-12-22 23:10 UTC · 736 · 621.47 Vulkan ICD enumerates the RTX 5090; `vkCreateDevice` still faults (build 20.0.16.2516)
+
+- VM run, `20.0.16.2516` installed in place on `win10` (signed `nvdriver_wddm.sys` SHA-256 `7C100329EF4C7BFE44FD7D5947F7C91BF936DA976C0E66E09F4B840501B3C3AB`, no VM reboot): `vkEnumeratePhysicalDevices` = `VK_SUCCESS`, 1 device, `NVIDIA GeForce RTX 5090`, 10de:2b85, API 1.4.357, driver 621.47, 293 device extensions including `VK_KHR_ray_tracing_pipeline`, `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`. No stock 621.47 extension list exists to diff against.
+- Three controls blocked enumeration, found in order with cdb on `vulkaninfo.exe` (`win32u!NtGdiDdDDIEscape` in/out):
+  1. `0x2080_0102` index `0x3b` -> `0x1f` (build 2514 entry below).
+  2. `0x0080_1806` with `hClient = 0`, object `ff020000h`, `hVASpace = 0` -> `0x57`. Since `a543a86` the control is answered locally and resolved through the owner's client table, which has no entry for the miniport's private Device seed (`14197f032`, flags `38h`). `dispatch_control_params` now answers `0x801806`/`0x80180d` from the adapter identity when `hClient` is 0.
+  3. `0x2080_0102` index `0x45` -> `0x1f`, then index `0x2a` -> `0x1f`. `[D]` `1404ad9e0` stores constant 1. `[D]` `1404adaa5` -> `1404adb27` zeroes a dword, issues physical control `0x2080_0a4c` (4 B) with the internal client and subdevice, stores the returned word, and ends the walk with the control's status on failure. Live GSP-RM answers `0x2080_0a4c` with status 0, value 0.
+- `gpu_info::host_pass` now takes a copied `Static` view and an internal-control callback. Added cases: `0x30/3d/48` zero, `0x1f/36/37/45` one, `0x47` static configuration `+616`, `0x2a` internal control, and firmware-owned `0x08..11`, `0x14..17`, `0x1a`, `0x2e`, `0x32`, `0x39`, `0x3e`, `0x40`.
+- `[V]` 8 `gpu_info` tests, 1 new VA caps test; `tools\validate_all.ps1` 6/6.
+- Open, `vulkaninfo --summary` exits `c0000005` inside `vkCreateDevice` (`nvoglv64+...DrvPresentBuffers+0x143ebf`, `mov [rdx+rdi*8], r14d` with `rdx = 0`). The escapes just before it:
+  - `0x906f_0101` on private channel `ff040000h` for objects `ff1fe026h`, `ff1fe02ch`, `ff1fe01ah` -> `0x57` each. nvdriver has no object table behind those private handles for an `hClient = 0` caller.
+  - `0x0100_007c` and `0x0100_0088` are zero-fill placeholders in `rmapi/mod.rs`. `0x0100_0088` (`0x34` B, object handle at `+20h`, selector 5 at `+30h`) returns escape status 1 with a device handle and 0 without one.
+  - Also failing but survived: `0x2080_012f` (`0x720` B) `0x56`, `0x0080_1b01` `0x56`, `0x2080_2a03` `0x56`, `0x0073_0101`/`0x0073_0102` on `ff0a0000h` `0x56`.
+- GPU-bound gap vs stock (Wukong 0.78x, Steel Nomad 0.80x), diagnosis only, nothing changed:
+  - VM run (cdb on a D3D12 probe, `win32u!NtGdiDdDDIMapGpuVirtualAddress`): `nvwgf2umx` maps 4K RGBA8, RGBA16F, D32, D24S8 and 4x MSAA targets with `DriverProtection = 0`. `Placement::kind` (`1419a4cc0`/`4ac0`) then returns the allocation's own kind or alternate kind. `dxgk/page_table.rs` passes a fixed `Placement { kind: 6, alternate_kind: 6, cache: 4 }` with `alternate = false`, so every user PTE is kind 6 and kinds 8/9 are never written. What stock stores per allocation for these targets is not captured.
+  - `[D]` 621.47 `nvlddmkm.sys` holds a WDDM-side escape handler ending at `1419124b6` that issues `0x2080_1207` (`0x18` B) for the caller's context and writes the escape status at `+2Ch`. `HwExec::bind_gr_zcull_ctx` has no caller and `0x2080_1207` from a UMD is answered `OK` locally in `rmapi/controls.rs` without reaching GSP-RM. Promotion binds buffers 0 and 2 plus the globals only.
+  - Neither effect is measured against frame rate yet.
+- Next: REA stock `0x0100_007c`, `0x0100_0088` and the `hClient = 0` `906f0101` path, and record a stock 621.47 `vkCreateDevice` escape transcript, before implementing any of them.
+
+---
+## 2026-12-22 19:30 UTC · 736 · Host-side `GPU_GET_INFO_V2` walk so the 621.47 Vulkan ICD enumerates the RTX 5090 (build 20.0.16.2514)
+
+- Symptom on `20.0.16.2513` + 621.47 UMD: `vulkaninfo --summary` -> `setup_loader_term_phys_devs: Failed to detect any valid GPUs`, `vkEnumeratePhysicalDevices` = `ERROR_INITIALIZATION_FAILED`. klog showed no escape errors.
+- VM run (cdb on `vulkaninfo.exe`, `win32u!NtGdiDdDDIEscape` in/out dumps): the last RM control `nvoglv64.dll` issues before tearing the adapter down is `0x0500_002b` / `NV2080 0x2080_0102` (`0x24c` B) with one entry, index `0x3b`. nvdriver returned RM status `0x1f`. Patching the index in the debugger (`0x01`, `0x23`, `0x8000_003b`, `0x8000_0023`) still returned `0x1f`: the unmarked list was forwarded flat to GSP-RM, which rejects it.
+- `[D]` 621.47 `nvlddmkm.sys`: export record `140ede280` -> `1404b0c50` (`r8b = 1`) -> `1404ad0d0`, case table `1404ae158` (0x49 entries). Host RM walks the list itself. Index `0x3b` (`1404ade7a`) is owner `+5486 != 0`, which on a GSP client is copied from the resident static configuration `+614` (`140687de0`). Only entries the host marks with bit 31 (`1404ae05e`) are sent to the firmware, once, after the walk (`1404ae0af`).
+- Added `src/nvidia/src/rmapi/gpu_info.rs` (`host_pass`) with the derived cases (`0x00/03/07/1e` zero, `0x05/06/19/1d` -> `0x56`, `0x01/02/1b` static configuration words, `0x3b`, firmware-owned `0x0f/10/21/23/24/26/33`) and wired it ahead of the flat forward in `GspSession::dispatch_escape`. Lists naming an underived index keep the previous behaviour untouched.
+- `[V]` 6 new unit tests; `tools\validate_all.ps1` 6/6.
+- Not derived yet: the other 55 cases of `1404ae158`, and why GSP-RM answers `0x1f` to marked entries sent through the internal client (stock sends them with the caller's handles through `1402fb500`).
+- Next: package `C:\Temp\pkg_vk`, install in place on `win10`, re-run `vulkaninfo`.
+---
+
 ## 2026-12-20 23:02 UTC · 732 · VRAM GR global context buffers, L2-cached user APERTURE/GR PTEs, 64 KiB/2 MiB VRAM pages, PT_DIRTY submit flush, and live R620 hardware clocks (build 20.0.16.2508)
 
 - Root-caused the 6–10× 3D FPS gap between custom `2486` (`11.0 FPS` Cyberpunk 2077, `73.8 FPS` at `95% GPU` Togges) and stock `621.01` (`69.75 FPS` Cyberpunk 2077, `124.2 FPS` at `13% GPU` Togges) using targeted D3D12 hardware microbenchmarks:

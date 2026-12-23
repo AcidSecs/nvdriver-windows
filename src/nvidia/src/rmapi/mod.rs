@@ -34,6 +34,7 @@ pub mod controls;
 pub mod cpu;
 pub mod engines;
 pub mod escape_table;
+pub mod gpu_info;
 pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;
@@ -977,6 +978,13 @@ impl RmServer {
             controls::cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS
                 | controls::cmd::NV0080_CTRL_CMD_DMA_GET_CAPS
         ) {
+            // A KMT escape with no client names the miniport's private Device
+            // (seed ff020000h, 14197f032: flags 38h, base 0, no page selector).
+            // Its objects are not in this table and its implicit space reports
+            // the default lower bound and page.
+            if h_client == 0 {
+                return dma::control(identity, cmd, params, None);
+            }
             return dma::control(identity, cmd, params, Some((self, h_client, h_object)));
         }
         if cmd == channel::GET_CLASS_ENGINE_ID && capabilities::gb202(identity) {
@@ -4251,13 +4259,15 @@ mod tests {
             32 * 1024 * 1024
         );
 
-        // ZCull (0x2080_1206/1207/1208), Clock (0x2080_1001/9009/9064), and Perf/LGC (0x2080_e0af)
+        // ZCull (0x2080_1206/1208), PM mode (0x2080_1207), Clock (0x2080_1001/9009/9064), and Perf/LGC (0x2080_e0af)
         let mut zinfo = [0u8; 40];
         run_ctrl(&mut srv, gb202, 0x2080_1206, &mut zinfo);
         assert_eq!(u32::from_le_bytes(zinfo[0..4].try_into().unwrap()), 0x550);
+        let mut pm_mode = [0u8; 24];
+        run_ctrl(&mut srv, gb202, 0x2080_1207, &mut pm_mode);
         let mut zbind = [0u8; 24];
         zbind[0x10..0x14].copy_from_slice(&2u32.to_le_bytes()); // SEPARATE_BUFFER
-        run_ctrl(&mut srv, gb202, 0x2080_1207, &mut zbind);
+        run_ctrl(&mut srv, gb202, 0x2080_1208, &mut zbind);
         let mut clk_dom = [0u8; 8];
         run_ctrl(&mut srv, gb202, 0x2080_1001, &mut clk_dom);
         assert_ne!(u32::from_le_bytes(clk_dom[0..4].try_into().unwrap()), 0);

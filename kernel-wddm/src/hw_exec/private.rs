@@ -6,7 +6,8 @@ use super::{
     encode_dual_pde0_v3, fence, gr_page_entry, gr_vram_page_entry, Aperture, DmaAllocation,
     ExAllocatePool2, ExFreePoolWithTag, HwChannel, HwVaSpace, Ordering, AUX_VA_COUNT,
     DEFAULT_DMA_MAX_PHYS, GR0_SIBLING_COUNT, K4, KMD_GR_VA_BASE, KMD_SIB_SLOT_STRIDE,
-    KMD_SIB_VA_BASE, KMD_WINDOW_END, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    KMD_SIB_VA_BASE, KMD_WINDOW_END, KMD_ZCULL_VA_BASE, KMD_ZCULL_VA_END, NVWIN_POOL_TAG,
+    POOL_FLAG_NON_PAGED,
 };
 use core::{ptr, ptr::NonNull};
 
@@ -89,7 +90,7 @@ impl Span {
             || (start | len) & (K4 - 1) != 0
             || phys == 0
             || start < KMD_GR_VA_BASE
-            || end > KMD_SIB_VA_BASE
+            || (end > KMD_SIB_VA_BASE && !(start >= KMD_ZCULL_VA_BASE && end <= KMD_ZCULL_VA_END))
         {
             return None;
         }
@@ -113,7 +114,13 @@ impl Span {
         {
             return None;
         }
-        let context = start < KMD_SIB_VA_BASE;
+        // ZCull images are context pages in their own window. A span may
+        // not straddle either edge of it.
+        let zcull = start >= KMD_ZCULL_VA_BASE && end <= KMD_ZCULL_VA_END;
+        if !zcull && start < KMD_ZCULL_VA_END && end > KMD_ZCULL_VA_BASE {
+            return None;
+        }
+        let context = start < KMD_SIB_VA_BASE || zcull;
         let first = gr_page_entry(phys, context)?;
         let last = len - K4;
         // Ver3 encodes the page address in bits 51:12. Only those bits
@@ -268,10 +275,31 @@ mod tests {
                 (start, start + K4, last_pa | flags)
             );
         }
+        // ZCull images take the context encoding inside their own window
+        // and may not straddle either edge of it.
+        for (start, flags) in [
+            (KMD_ZCULL_VA_BASE - K4, 0x68d),
+            (KMD_ZCULL_VA_BASE, 0x695),
+            (KMD_ZCULL_VA_END - K4, 0x695),
+            (KMD_ZCULL_VA_END, 0x68d),
+        ] {
+            let span = Span::new(start, last_pa, 4096).unwrap();
+            assert_eq!(span.first, last_pa | flags);
+        }
+        for start in [KMD_ZCULL_VA_BASE - K4, KMD_ZCULL_VA_END - K4] {
+            assert!(Span::new(start, K4, 8192).is_none());
+        }
         let vram = Span::vram(KMD_GR_VA_BASE, 0x7_8000_0000, 4096).unwrap();
         assert_eq!(
             (vram.start, vram.end, vram.first),
             (KMD_GR_VA_BASE, KMD_GR_VA_BASE + K4, 0x7_8000_0691)
         );
+        // Video-memory spans end at the sibling window, except inside
+        // the ZCull window.
+        let zcull = Span::vram(KMD_ZCULL_VA_BASE, 0x7_8400_0000, 8192).unwrap();
+        assert_eq!(zcull.first, 0x7_8400_0691);
+        assert!(Span::vram(KMD_SIB_VA_BASE, 0x7_8400_0000, 4096).is_none());
+        assert!(Span::vram(KMD_ZCULL_VA_BASE - K4, 0x7_8400_0000, 8192).is_none());
+        assert!(Span::vram(KMD_ZCULL_VA_END - K4, 0x7_8400_0000, 8192).is_none());
     }
 }
