@@ -4352,6 +4352,8 @@ unsafe fn notify_dma_finished_sync(
 const GIVE_UP_US: u64 = 60_000_000;
 /// While a channel stands still, the error reports of GSP-RM are read this often.
 const READ_ERRORS_US: u64 = 20_000;
+/// Nothing has finished for this long: the job is a long one, and the poller sleeps between two looks.
+const LONG_JOB_US: u64 = 3_000;
 /// The watch looks at the channels at most this often; the poller itself spins on GA10x.
 const STUCK_WATCH_US: u64 = 1_000;
 
@@ -4462,6 +4464,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     // kernel instead of 4.0).
     let fine_tick = !crate::hw_exec::is_ampere() && submit_fence::poller_can_sleep(timer_res);
     let mut stat_t0_us = crate::nt::qpc_us();
+    // What the busy channels showed at the last look, and since when it has not changed.
+    let mut marks_seen = 0u64;
+    let mut moved_us = 0u64;
     let mut boost_done = false;
     let mut next_watch_us = 0u64;
     let mut next_errors_us = 0u64;
@@ -4469,6 +4474,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut clk = ClkLogState::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
+        let mut marks = 0u64;
         if !ctx.hw_exec.is_null() {
             let hw = unsafe { &*ctx.hw_exec };
             hw.poller_epoch.fetch_add(1, Ordering::AcqRel);
@@ -4520,6 +4526,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         );
                     }
                     let cur = unsafe { core::ptr::read_volatile(sem_va as *const u64) } as u32;
+                    marks = marks
+                        .rotate_left(7)
+                        .wrapping_add(u64::from(sub) << 32 | u64::from(cur));
                     let mut all_sibs_done = true;
                     let mut s = 0usize;
                     while s < ch.siblings.len() {
@@ -4713,12 +4722,28 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             // System drops from one full core to 0-6% during token generation. (The spin never
             // lasted 50 us: KeQueryUnbiasedInterruptTime only advances once per clock tick, so
             // each spin ran until the next tick.) Without the fine tick, keep the bounded spin.
+            let now_us = crate::nt::qpc_us();
+            if marks != marks_seen {
+                marks_seen = marks;
+                moved_us = now_us;
+            }
             if fine_tick {
                 let interval: i64 = -1_000;
                 unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            } else if now_us.saturating_sub(moved_us) > LONG_JOB_US
+                && submit_fence::poller_can_sleep(timer_res)
+            {
+                // A long job: half a millisecond at its end does not matter, and the processor core is free
+                // meanwhile. New work ends the sleep.
+                let interval: i64 = -5_000;
+                unsafe { KeWaitForSingleObject(POLLER_WAKE.0.get().cast(), 0, 0, 0, &interval) };
             } else {
-                let spin_dl = crate::nt::qpc_us().saturating_add(50);
-                while crate::nt::qpc_us() < spin_dl && ctx.poller_stop.load(Ordering::Acquire) == 0
+                // Until new work comes in: it starts at once, not at the end of the 50 us.
+                let spin_dl = now_us.saturating_add(50);
+                while crate::nt::qpc_us() < spin_dl
+                    && ctx.poller_stop.load(Ordering::Acquire) == 0
+                    && ctx.d3d_q_head.load(Ordering::Acquire)
+                        == ctx.d3d_q_tail.load(Ordering::Acquire)
                 {
                     core::hint::spin_loop();
                 }
@@ -6713,6 +6738,7 @@ pub(crate) unsafe fn run_escape(
     } else {
         (0, 0)
     };
+    let caller = crate::process_exit::current_process();
     let res = {
         let Some(_gsp_guard) = GspLockGuard::acquire_timeout(&ctx.gsp_lock, 5_000_000) else {
             klog::record(b"GspLkBsy", u64::from(esc_id), u64::from(esc_sub), 0, 0);
@@ -6720,16 +6746,14 @@ pub(crate) unsafe fn run_escape(
         };
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
-            unsafe {
-                gsp.dispatch_escape(
-                    &mut ctx.bar0_map,
-                    &mut ctx.rm_server,
-                    ctx.adapter.identity,
-                    buf,
-                )
-            }
+            let bar0 = &mut ctx.bar0_map;
+            ctx.rm_server.with_caller(caller, |server| unsafe {
+                gsp.dispatch_escape(bar0, server, ctx.adapter.identity, buf)
+            })
         } else {
-            dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf)
+            ctx.rm_server.with_caller(caller, |server| {
+                dispatch_escape(server, ctx.adapter.identity, buf)
+            })
         }
     };
     if let Err(nv_err) = res {

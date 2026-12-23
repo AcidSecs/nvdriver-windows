@@ -74,6 +74,9 @@ pub const NVWIN_POOL_TAG: u32 = u32::from_le_bytes(*b"NVWN");
 /// `nvdriver-windows` bugcheck code for unrecoverable Rust panic in kernel mode.
 pub const NVWIN_PANIC_BUGCHECK: u32 = 0xDEAD_4E56;
 
+/// WDK `PCREATE_PROCESS_NOTIFY_ROUTINE_EX`: process, process ID and creation info, which is null when the process ends.
+pub type CreateProcessNotifyEx = unsafe extern "system" fn(Pvoid, Handle, Pvoid);
+
 /// NT `PDRIVER_DISPATCH` signature.
 pub type DriverDispatchFn = unsafe extern "system" fn(*mut DeviceObject, *mut Irp) -> NtStatusRaw;
 
@@ -520,6 +523,11 @@ unsafe extern "system" {
         start_context: Pvoid,
     ) -> NtStatusRaw;
 
+    pub fn PsGetCurrentProcessId() -> Handle;
+    pub fn PsSetCreateProcessNotifyRoutineEx(
+        notify_routine: CreateProcessNotifyEx,
+        remove: u8,
+    ) -> NtStatusRaw;
     pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
 
     pub fn ObReferenceObjectByHandle(

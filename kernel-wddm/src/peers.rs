@@ -190,6 +190,13 @@ unsafe fn all_gpus(ctx: &WddmAdapterContext, list: &mut [(u32, u32); MAX_GPUS]) 
     n
 }
 
+/// Makes a client of another image known here. It belongs to the process that asks, and goes when that one ends.
+fn adopt(ctx: &mut WddmAdapterContext, client: u32) {
+    let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
+    let pid = crate::process_exit::current_process();
+    ctx.rm_server.with_caller(pid, |s| s.adopt_client(client));
+}
+
 /// Answers another image. `buf` is the system buffer of its request.
 ///
 /// # Safety
@@ -223,10 +230,7 @@ pub unsafe fn serve(ctx: *mut WddmAdapterContext, buf: &mut [u8]) -> NtStatus {
             true
         }
         RUN_GPU if a == ctx.rm_server.gpu_id() => {
-            {
-                let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-                ctx.rm_server.adopt_client(word(packet, 0x30));
-            }
+            adopt(ctx, word(packet, 0x30));
             status = unsafe { run(ctx, packet) };
             unsafe { after(ctx, packet) };
             true
@@ -301,8 +305,7 @@ pub unsafe fn before(ctx: &mut WddmAdapterContext, buf: &mut [u8]) -> Option<NtS
         if !peers().any(|p| p.ask(CLIENT, client, 0, &mut []).is_some()) {
             return None;
         }
-        let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-        ctx.rm_server.adopt_client(client);
+        adopt(ctx, client);
     }
     if object != client && !object_known {
         return peers().find_map(|p| p.ask(RUN_OBJECT, client, object, buf).map(|a| a.status));

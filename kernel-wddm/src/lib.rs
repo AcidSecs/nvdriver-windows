@@ -18,6 +18,7 @@ pub mod nt;
 pub mod paging_fill;
 pub mod pci;
 mod peers;
+mod process_exit;
 pub mod sync;
 
 use core::panic::PanicInfo;

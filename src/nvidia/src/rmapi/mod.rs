@@ -105,6 +105,10 @@ pub struct RmServer {
     vram_used: u64,
     gpu_id: u32,
     clients: [u32; MAX_CLIENTS],
+    /// The process that made each client, 0 when it is not known.
+    owners: [u64; MAX_CLIENTS],
+    /// The process whose request runs now. Only set inside `with_caller`.
+    caller: u64,
     objects: [RmObjectEntry; MAX_OBJECTS],
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
     cpu: cpu::CpuInfo,
@@ -123,6 +127,8 @@ impl RmServer {
             vram_used: 0,
             gpu_id: 0x0100,
             clients: [0; MAX_CLIENTS],
+            owners: [0; MAX_CLIENTS],
+            caller: 0,
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
             cpu: cpu::CpuInfo::EMPTY,
@@ -355,6 +361,37 @@ impl RmServer {
         self.next_client_handle = 0xC1D0_0001 + (image & 3) * 0x4000;
     }
 
+    /// Runs a request of process `pid`: the clients it makes belong to that process.
+    pub fn with_caller<R>(&mut self, pid: u64, run: impl FnOnce(&mut Self) -> R) -> R {
+        self.caller = pid;
+        let result = run(self);
+        self.caller = 0;
+        result
+    }
+
+    /// Frees what process `pid`, which has ended, still has here. Returns the number of clients.
+    pub fn release_process_clients(&mut self, pid: u64) -> usize {
+        let mut n = 0;
+        if pid != 0 {
+            for i in 0..MAX_CLIENTS {
+                let client = self.clients[i];
+                if client != 0 && self.owners[i] == pid {
+                    let _ = self.free_object(client, client);
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// The oldest client, other than `keep`, that nobody is known to use any more: one without a process. The clients of
+    /// running programs are never taken away.
+    fn stale_client(&self, keep: u32) -> Result<usize, NvStatus> {
+        (0..MAX_CLIENTS)
+            .find(|&i| self.clients[i] != 0 && self.clients[i] != keep && self.owners[i] == 0)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)
+    }
+
     fn has_client(&self, h_client: u32) -> bool {
         h_client != 0 && self.clients.contains(&h_client)
     }
@@ -363,12 +400,12 @@ impl RmServer {
         let slot_idx = if let Some(i) = self.clients.iter().position(|c| *c == 0) {
             i
         } else {
-            // Recycle slot 0 (oldest client) when crashed processes leak RM handles.
-            let stale = self.clients[0];
+            let i = self.stale_client(0)?;
+            let stale = self.clients[i];
             self.free_client_objects(stale);
-            self.clients[0] = 0;
-            0
+            i
         };
+        self.owners[slot_idx] = self.caller;
         let slot = &mut self.clients[slot_idx];
         let handle = if requested != 0 {
             requested
@@ -410,12 +447,10 @@ impl RmServer {
         let slot_idx = if let Some(i) = self.objects.iter().position(|o| !o.in_use) {
             i
         } else {
-            // Recycle objects belonging to the oldest other client if crashed processes leaked handles.
-            if let Some(ci) = self.clients.iter().position(|&c| c != 0 && c != h_root) {
-                let stale = self.clients[ci];
-                self.free_client_objects(stale);
-                self.clients[ci] = 0;
-            }
+            let ci = self.stale_client(h_root)?;
+            let stale = self.clients[ci];
+            self.free_client_objects(stale);
+            self.clients[ci] = 0;
             self.objects
                 .iter()
                 .position(|o| !o.in_use)
@@ -2535,6 +2570,40 @@ mod tests {
     use crate::gpu::gsp_boot::GspAbiVersion;
     use nv_win_abi::wddm::NVL_ESC_VERSION_1_2;
     use std::vec;
+
+    #[test]
+    fn a_process_that_ends_leaves_nothing_behind() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let a = srv.with_caller(100, |s| s.alloc_root(0)).unwrap();
+        let b = srv.with_caller(200, |s| s.alloc_root(0)).unwrap();
+        let adopted = 0xc1d0_4001;
+        srv.with_caller(100, |s| s.adopt_client(adopted));
+        srv.alloc_object(a, a, 0x5c00_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        srv.alloc_object(b, b, 0x5c00_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        assert_eq!(srv.release_process_clients(100), 2);
+        assert!(!srv.has_client(a) && !srv.has_client(adopted));
+        assert!(!srv.has_object(a, 0x5c00_0001) && srv.has_object(b, 0x5c00_0001));
+        assert_eq!(srv.release_process_clients(100), 0);
+        assert_eq!(srv.release_process_clients(0), 0);
+    }
+
+    #[test]
+    fn a_full_table_never_takes_the_client_of_a_running_program() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let first = srv.alloc_root(0).unwrap(); // nobody is known to use this one
+        let kept: std::vec::Vec<u32> = (1..MAX_CLIENTS as u64)
+            .map(|pid| srv.with_caller(pid, |s| s.alloc_root(0)).unwrap())
+            .collect();
+        let last = srv.with_caller(900, |s| s.alloc_root(0)).unwrap();
+        assert!(!srv.has_client(first) && srv.has_client(last));
+        let refused = srv.with_caller(901, |s| s.alloc_root(0));
+        assert_eq!(refused, Err(NvStatus::INSUFFICIENT_RESOURCES));
+        assert!(kept.iter().all(|&c| srv.has_client(c)));
+        assert_eq!(srv.release_process_clients(900), 1);
+        assert!(srv.with_caller(901, |s| s.alloc_root(0)).is_ok());
+    }
 
     #[test]
     fn rm_server_alloc_dup_control_free_over_admin_ioctl() {
