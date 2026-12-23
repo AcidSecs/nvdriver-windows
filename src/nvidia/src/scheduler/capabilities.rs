@@ -82,7 +82,7 @@ impl Capabilities {
     pub fn context_flags(self, role: u32) -> Option<u32> {
         let mid = self.bits & MID_BUFFER != 0;
         let bit6 = match role {
-            1 | 0x13 | 0x16..=0x18 | 0x1a => !mid,
+            1 | 0x13..=0x15 | 0x16..=0x18 | 0x1a | 0x20 | 0x21 => !mid,
             0x0b..=0x0d | 0x1d => !mid || self.bits & COPY == 0,
             2 => return Some(1),
             _ => return None,

@@ -5324,6 +5324,13 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     else {
         return rejected;
     };
+    // Do not accept a context for a video engine this board does not have.
+    if nv_win_core::rmapi::video_node(arg.node_ordinal).is_some()
+        && nv_win_core::rmapi::channel_engine(arg.node_ordinal, Some(&ctx.rm_server.engines))
+            .is_none()
+    {
+        return rejected;
+    }
     if arg.engine_affinity & 1 == 0
         || Factory::select(arg.flags, false, descriptor) != Some(Factory::Ordinary)
     {
@@ -7139,7 +7146,17 @@ unsafe fn service_deferred_submissions_ex(
                             u64::from(item.ch),
                             u64::from(item.sequence),
                         );
-                        None
+                        // A rejected record never reports its fence and waits for an engine
+                        // reset. Video channels can fail to start on their own (firmware
+                        // limits, a missing context buffer), and with the watchdog off that
+                        // blocks the node and the device stop behind it. Retire the skipped
+                        // work so the process can be closed. Nothing was executed.
+                        if !withdrawn && nv_win_core::rmapi::video_node(item.node_ord).is_some() {
+                            issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
+                                .then_some(true)
+                        } else {
+                            None
+                        }
                     };
                     {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };

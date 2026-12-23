@@ -405,6 +405,38 @@ impl<'a> GrPromotion<'a> {
     }
 }
 
+/// Promotes the context buffer of a video falcon. Same control as `GrPromotion`, with the
+/// one-buffer form `kflcnAllocContext` uses for an externally owned address space: the
+/// physical pages first, then their address once the engine object exists. Buffer ID zero
+/// carries no meaning for falcons.
+pub fn falcon_promotion(
+    out: &mut [u8],
+    engine: u32,
+    client: u32,
+    channel: u32,
+    pages: Option<(u64, u64)>,
+    mapping: Option<u64>,
+) -> Option<&mut [u8]> {
+    let mut packet = GrPromotion::new(out, engine.checked_sub(1)?, client, channel)?;
+    packet.add(0, pages, mapping)?;
+    if let Some((_, size)) = pages {
+        packet.bytes[4..8].copy_from_slice(&client.to_le_bytes());
+        packet.bytes[0x20..0x28].copy_from_slice(&size.to_le_bytes());
+    }
+    packet.finish()
+}
+
+/// Reads one `NV2080_CTRL_GPU_CONSTRUCTED_FALCON_INFO` row: context bytes and the packed
+/// address-space preference.
+pub fn falcon_context(reply: &[u8], descriptor: u32) -> Option<(u32, u32)> {
+    let word = |at: usize| Some(u32::from_le_bytes(reply.get(at..at + 4)?.try_into().ok()?));
+    let count = (word(0)? as usize).min(0x40);
+    (0..count).find_map(|i| {
+        let at = 4 + i * 0x14;
+        (word(at)? == descriptor).then_some((word(at + 8)?, word(at + 12)?))
+    })
+}
+
 /// Standard surface fields used in the NVKM private allocation descriptor.
 #[derive(Debug, PartialEq, Eq)]
 pub struct StandardSurface {
@@ -3995,5 +4027,45 @@ mod tests {
         assert_eq!(shut_lower, Some((0x16, 6, 1, false))); // saw pre-commit state 1
         assert_eq!(m.current_state, 6);
         assert_eq!(m.previous_state, 1);
+    }
+
+    #[test]
+    fn falcon_promotion_matches_the_open_kernel_modules() {
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let mut raw = [0xa5; 0x700];
+        let p = falcon_promotion(&mut raw, 29, 7, 9, Some((0x1234_5000, 0x3000)), None).unwrap();
+        assert_eq!(p.len(), GrPromotion::SIZE);
+        // engineType, hClient, ChID, hChanClient, hObject, hVirtMemory
+        assert_eq!([0, 4, 8, 12, 16, 20].map(|at| word(p, at)), [29, 7, 0, 7, 9, 0]);
+        // virtAddress, size, entryCount
+        assert_eq!([0x18, 0x20, 0x28].map(|at| word(p, at)), [0, 0x3000, 1]);
+        // PA, VA, size, coherent uncached, buffer 0, bInitialize, bNonmapped
+        let entry = [0x30, 0x38, 0x40, 0x48, 0x4c].map(|at| word(p, at));
+        assert_eq!(entry, [0x1234_5000, 0, 0x3000, 5, 0x0101_0000]);
+        let p = falcon_promotion(&mut raw, 29, 7, 9, None, Some(0xff_e400_0000)).unwrap();
+        assert_eq!([0, 4, 0x20, 0x28, 0x30].map(|at| word(p, at)), [29, 0, 0, 1, 0]);
+        assert_eq!([0x38, 0x3c, 0x40, 0x48, 0x4c].map(|at| word(p, at)), [0xe400_0000, 0xff, 0, 0, 0]);
+        assert!(falcon_promotion(&mut raw, 0, 7, 9, None, Some(1)).is_none());
+        assert!(falcon_promotion(&mut raw, 29, 7, 9, None, None).is_none());
+    }
+
+    #[test]
+    fn falcon_context_reads_only_listed_rows() {
+        let mut reply = [0u8; 4 + 0x40 * 0x14];
+        reply[..4].copy_from_slice(&2u32.to_le_bytes());
+        for (i, row) in [[0x10, 1, 0x100, 3, 0], [0x20, 1, 0x2000, 4, 0], [0x30, 1, 0x40, 5, 0]]
+            .into_iter()
+            .enumerate()
+        {
+            for (k, v) in row.into_iter().enumerate() {
+                let at = 4 + i * 0x14 + k * 4;
+                reply[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+            }
+        }
+        assert_eq!(falcon_context(&reply, 0x20), Some((0x2000, 4)));
+        assert_eq!(falcon_context(&reply, 0x30), None);
+        reply[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(falcon_context(&reply, 0x30), Some((0x40, 5)));
+        assert_eq!(falcon_context(&reply[..0x20], 0x30), None);
     }
 }

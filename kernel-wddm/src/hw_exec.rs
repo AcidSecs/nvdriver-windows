@@ -106,6 +106,9 @@ const CLASS_BLACKWELL_B: u32 = 0xce97;
 const CLASS_BLACKWELL_DMA_COPY_B: u32 = 0xcab5;
 const CLASS_BLACKWELL_INLINE_TO_MEMORY: u32 = 0xcd40;
 const CLASS_FERMI_TWOD_A: u32 = 0x902d;
+const CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
+/// Count and 64 rows of five words.
+const FALCON_INFO_BYTES: usize = 4 + 0x40 * 0x14;
 
 /// RM control commands verified against `621.73.03` / `620.85.02`.
 const CTRL_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
@@ -1393,6 +1396,125 @@ impl HwExecManager {
         Self::send_promotion(gsp, bar0, packet, channel, 2)
     }
 
+    /// Context buffer, engine object and address binding of a video channel, in the order
+    /// of `kflcnAllocContext` and `nvGpuOpsBindChannelResources` (open-gpu-kernel-modules
+    /// 620.85.02). Everything created here stays reachable from the channel, so a partial
+    /// start is torn down with it.
+    #[inline(never)]
+    unsafe fn start_video_engine(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        va_idx: usize,
+        ch_idx: usize,
+        chan_h: u32,
+        engine: nv_win_core::rmapi::VideoEngine,
+    ) -> Option<()> {
+        use nv_win_core::wddm_state::{falcon_context, falcon_promotion};
+        let client = gsp.static_info.internal_client;
+        let subdevice = gsp.static_info.internal_subdevice;
+        let log = |step: u64, status: u32| {
+            klog::record(
+                b"HwVid",
+                u64::from(engine.id) | (u64::from(engine.class) << 16),
+                step,
+                u64::from(status),
+                u64::from(chan_h),
+            );
+        };
+        let code = |r: Result<NvStatus, NvStatus>| match r {
+            Ok(s) => s.0,
+            Err(e) => 0x8000_0000 | e.0,
+        };
+        let reply = &mut self.rpc_buf[..FALCON_INFO_BYTES];
+        zero_slice(reply);
+        let st = code(gsp.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO,
+            reply,
+        ));
+        let row = falcon_context(reply, engine.falcon_descriptor());
+        let (bytes, spaces) = row.unwrap_or((0, 0));
+        klog::record(
+            b"HwVidCx",
+            u64::from(engine.falcon_descriptor()),
+            u64::from(bytes),
+            u64::from(spaces),
+            u64::from(st),
+        );
+        if st != 0 || bytes == 0 || u64::from(bytes) > KMD_CH_GR_STRIDE {
+            return None;
+        }
+        let pages = (bytes as usize).next_multiple_of(0x1000);
+        let dma = unsafe { DmaAllocation::alloc_coherent(pages, DEFAULT_DMA_MAX_PHYS)? };
+        let va = KMD_CH_GR_VA_BASE + ch_idx as u64 * KMD_CH_GR_STRIDE;
+        let phys = dma.phys_addr();
+        unsafe { self.vaspaces[va_idx].map_private(&[Span::dma(va, &dma)?])? };
+        let ch = &mut self.channels[ch_idx];
+        ch.main_ctx_dma = Some(dma);
+        ch.main_ctx_va = va;
+        flush_tlb_gb202(bar0);
+
+        let packet = falcon_promotion(
+            &mut self.rpc_buf,
+            engine.id,
+            client,
+            chan_h,
+            Some((phys, pages as u64)),
+            None,
+        )?;
+        let st = code(gsp.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            CTRL_GPU_PROMOTE_CTX,
+            packet,
+        ));
+        log(1, st);
+        if st != 0 {
+            return None;
+        }
+
+        let object = self.alloc_rm_handle();
+        // NV_NVENC/NVDEC/OFA_ALLOCATION_PARAMETERS: size, prohibitMultipleInstances,
+        // engineInstance.
+        zero_slice(&mut self.rpc_buf[..12]);
+        self.rpc_buf[..4].copy_from_slice(&12u32.to_le_bytes());
+        self.rpc_buf[8..12].copy_from_slice(&engine.instance.to_le_bytes());
+        let receipt = gsp.forward_rm_alloc_live(
+            bar0,
+            client,
+            chan_h,
+            object,
+            engine.class,
+            &mut self.rpc_buf[..12],
+        );
+        log(2, receipt.status().0);
+        let ch = &mut self.channels[ch_idx];
+        match receipt {
+            AllocReceipt::Accepted => ch.copy_handle = object,
+            AllocReceipt::Absent(_) => return None,
+            _ => {
+                ch.copy_handle = object;
+                ch.owner = release::Owner::Unresolved;
+                return None;
+            }
+        }
+
+        let packet = falcon_promotion(&mut self.rpc_buf, engine.id, client, chan_h, None, Some(va))?;
+        let st = code(gsp.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            CTRL_GPU_PROMOTE_CTX,
+            packet,
+        ));
+        log(3, st);
+        (st == 0).then_some(())
+    }
+
     /// Resolve both runqueues once per live adapter under the GSP lock.
     #[inline(never)]
     fn gr_objects(
@@ -2373,6 +2495,9 @@ impl HwExecManager {
                     )
                 };
             }
+        } else if let nv_win_core::rmapi::ChannelEngine::Video(engine) = route {
+            unsafe { self.start_video_engine(gsp, bar0, va_idx, ch_idx, chan_h, engine)? };
+            primary_token = Self::submit_token(gsp, bar0, chan_h);
         } else if service.is_some() && !self.vaspaces[va_idx].paging.software(chan_h, &mut objects)
         {
             // Preserve the channel and any created child for reverse teardown.
@@ -2500,7 +2625,14 @@ impl HwExecManager {
                     push_set_obj(3, CLASS_FERMI_TWOD_A);
                 }
                 if self.channels[ch_idx].copy_handle != 0 {
-                    push_set_obj(4, CLASS_BLACKWELL_DMA_COPY_B);
+                    // Video streams address their engine through the same subchannel.
+                    push_set_obj(
+                        4,
+                        match route {
+                            nv_win_core::rmapi::ChannelEngine::Video(engine) => engine.class,
+                            _ => CLASS_BLACKWELL_DMA_COPY_B,
+                        },
+                    );
                 }
                 if nw > 0 {
                     fence(Ordering::SeqCst);

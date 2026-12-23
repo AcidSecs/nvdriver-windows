@@ -2016,7 +2016,7 @@ pub fn fill_umdriver_private_with_inventory(
             .write(out, |i| (i == 0).then_some(GB202_ZCULL_SLOT0));
         }
         if out.len() >= 0x7803 {
-            write_node_table(&mut out[0x7327..0x7803]);
+            write_node_table(&mut out[0x7327..0x7803], engines);
         }
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
@@ -2267,15 +2267,68 @@ const COPY_ALIASES: crate::scheduler::topology::CopyAliases = {
     }
 };
 
-// GB203 bring-up (build 2551): video decode (role 0x1a) and encode (role
-// 0x13) nodes. Stock 621.47 lists both roles in the node table with an empty
-// attachment record. nvoglv64.dll offers Vulkan video queue families from the
-// RM engine list and crashes in vkCreateDevice when the roles are missing.
-// Appended after the copy aliases so existing ordinals do not move.
-const VIDEO_NODES: [EngineNode; 2] = [
-    EngineNode::base(0x1a, 2, b"", 0x1000a, 0),
-    EngineNode::base(0x13, 3, b"", 0x1000a, 0),
+/// A video engine as the RM names it: public engine ID, class of the object that
+/// drives it, and the instance passed in the class allocation parameters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VideoEngine {
+    pub role: u32,
+    pub id: u32,
+    pub class: u32,
+    pub instance: u32,
+    /// `ENGDESC` class of the falcon in `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO`.
+    falcon: u32,
+}
+
+impl VideoEngine {
+    /// `MKENGDESC(class, instance)`.
+    pub const fn falcon_descriptor(self) -> u32 {
+        (self.falcon << 8) | self.instance
+    }
+}
+
+const FALCON_NVDEC: u32 = 0x8f_99e1;
+const FALCON_NVENC: u32 = 0xe9_7b6c;
+const FALCON_OFA: u32 = 0xdd_7bab;
+
+const fn video_engine(role: u32, id: u32, class: u32, instance: u32, falcon: u32) -> VideoEngine {
+    VideoEngine {
+        role,
+        id,
+        class,
+        instance,
+        falcon,
+    }
+}
+
+/// Stock 621.47 on the RTX PRO 4000 Blackwell (GB203). The firmware lists NVDEC0,
+/// NVDEC2, NVENC1, NVENC2 and OFA0; the private node table pairs them with roles 1Ah,
+/// 20h, 14h, 15h and 21h in that order. The roles are tied to the instance: AD107 and
+/// GA107 have NVENC0 and list role 13h instead.
+const VIDEO_ENGINES: [VideoEngine; 5] = [
+    video_engine(0x1a, 19, 0xcfb0, 0, FALCON_NVDEC),
+    video_engine(0x20, 21, 0xcfb0, 2, FALCON_NVDEC),
+    video_engine(0x14, 28, 0xcfb7, 1, FALCON_NVENC),
+    video_engine(0x15, 29, 0xcfb7, 2, FALCON_NVENC),
+    video_engine(0x21, 51, 0xcffa, 0, FALCON_OFA),
 ];
+
+// Stock leaves the attachment record of these nodes empty. nvoglv64.dll offers its
+// Vulkan video queue families from the RM engine list and dereferences a missing
+// context in vkCreateDevice when the matching role is absent. Appended after the copy
+// aliases so existing ordinals do not move.
+const VIDEO_NODES: [EngineNode; VIDEO_ENGINES.len()] = [
+    EngineNode::base(0x1a, 2, b"", 0x1000a, 0),
+    EngineNode::base(0x20, 2, b"", 0x1000a, 0),
+    EngineNode::base(0x14, 3, b"", 0x1000a, 0),
+    EngineNode::base(0x15, 3, b"", 0x1000a, 0),
+    EngineNode::base(0x21, 0, b"OFA_0", 0x1000a, 0),
+];
+
+/// Video engine behind a node ordinal, whether or not this board has it.
+pub fn video_node(ordinal: u32) -> Option<VideoEngine> {
+    let role = NODES.get(ordinal as usize)?.id;
+    VIDEO_ENGINES.into_iter().find(|e| e.role == role)
+}
 
 pub(crate) const NODE_COUNT: usize =
     BASE_NODES.len() + COPY_ALIASES.count() + VIDEO_NODES.len();
@@ -2383,6 +2436,7 @@ pub fn schedule_descriptor(ordinal: u32) -> Option<(u32, u32)> {
 pub enum ChannelEngine {
     Graphics,
     Copy(u32),
+    Video(VideoEngine),
 }
 
 impl ChannelEngine {
@@ -2390,6 +2444,7 @@ impl ChannelEngine {
         match self {
             Self::Graphics => 1,
             Self::Copy(id) => id,
+            Self::Video(engine) => engine.id,
         }
     }
 }
@@ -2402,7 +2457,12 @@ pub fn channel_engine(
     match role {
         1 | 0x16..=0x18 | 0x24 => Some(ChannelEngine::Graphics),
         0x0b..=0x0d => Some(ChannelEngine::Copy(inventory?.copy_map()?.ordinary(role)?)),
-        _ => None,
+        _ => {
+            let engine = video_node(ordinal)?;
+            inventory?
+                .registered(engines::internal_id(engine.id))
+                .then_some(ChannelEngine::Video(engine))
+        }
     }
 }
 
@@ -2430,6 +2490,8 @@ fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory)
                 partner
             }
             ChannelEngine::Copy(id) => id,
+            // Stock keeps the whole record zero for the video roles.
+            ChannelEngine::Video(_) => continue,
         };
         area[8 + ordinal] = node.source;
         let flags = node.attachment;
@@ -2448,7 +2510,7 @@ fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory)
 /// GB202 R620 with hardware queues off. QueryAdapterInfo(0) on 621.01
 /// uses role-based records including the cloned copy roles. Use engine IDs for
 /// lookup, as nvwgf2umx does at 0x18021b4a7. Clear unused rows as well.
-fn write_node_table(table: &mut [u8]) {
+fn write_node_table(table: &mut [u8], engines: &engines::EngineInventory) {
     table.fill(0);
     for (index, (node, row)) in NODES
         .iter()
@@ -2456,7 +2518,11 @@ fn write_node_table(table: &mut [u8]) {
         .enumerate()
     {
         row[..4].copy_from_slice(&node.id.to_le_bytes());
-        row[4] = 1;
+        // Stock keeps an absent engine in the table with this flag clear
+        // (role 2 on AD107).
+        row[4] = u8::from(
+            video_node(index as u32).is_none_or(|e| engines.registered(engines::internal_id(e.id))),
+        );
         // 0x1419443b7..c0, bit 7 in the source node flags.
         row[0x0c] = u8::from(node.flags & 0x80 != 0);
         // The software branch uses four levels on this adapter.
@@ -4867,7 +4933,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
-            9
+            crate::wddm_state::SCHEDULER_NODES
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),
@@ -5220,10 +5286,13 @@ mod tests {
     fn gb202_software_node_pairs_match_stock_by_engine_id() {
         let mut private = vec![0xa5; 0x4dc];
         assert_eq!((PAGING.ordinal, PAGING.mirror), (5, Some(5)));
-        write_node_table(&mut private);
-        assert_eq!(&private[0x4d8..], &9u32.to_le_bytes());
-        assert!(private[9 * 40..0x4d8].iter().all(|&b| b == 0));
-        let rows: [([u32; 10], u32, &str); 9] = [
+        // The engine list of the RTX PRO 4000 Blackwell.
+        let inv = engines::EngineInventory::from_compact_mask([0x0008_1044_3028_6202, 0]).unwrap();
+        write_node_table(&mut private, &inv);
+        assert_eq!(&private[0x4d8..], &14u32.to_le_bytes());
+        assert!(private[14 * 40..0x4d8].iter().all(|&b| b == 0));
+        // Rows and names as captured from stock 621.47 on that card.
+        let rows: [([u32; 10], u32, &str); 14] = [
             ([1, 1, 0, 1, 0, 4, 1, 0, 0, 0], 1, ""),
             ([11, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
             ([12, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
@@ -5233,6 +5302,11 @@ mod tests {
             ([14, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
             ([15, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
             ([16, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([0x1a, 1, 0, 0, 0, 4, 0, 0, 0, 0], 2, ""),
+            ([0x20, 1, 0, 0, 0, 4, 0, 0, 0, 0], 2, ""),
+            ([0x14, 1, 0, 0, 0, 4, 0, 0, 0, 0], 3, ""),
+            ([0x15, 1, 0, 0, 0, 4, 0, 0, 0, 0], 3, ""),
+            ([0x21, 1, 0, 0, 0, 4, 0, 0, 0, 0], 0, "OFA_0"),
         ];
         for (i, (row, kind, name)) in rows.into_iter().enumerate() {
             let start = 40 * i;
@@ -5253,7 +5327,7 @@ mod tests {
         }
         let mut guard = [0x55; 0x4a];
         assert_eq!(
-            fill_node_metadata(9, &mut guard),
+            fill_node_metadata(14, &mut guard),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
@@ -5265,6 +5339,42 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(guard, [0x55; 0x4a]);
+    }
+
+    #[test]
+    fn video_nodes_follow_the_engine_inventory() {
+        let gb203 =
+            engines::EngineInventory::from_compact_mask([0x0008_1044_3028_6202, 0]).unwrap();
+        let seen: std::vec::Vec<_> = (0..NODE_COUNT as u32)
+            .filter_map(|n| match channel_engine(n, Some(&gb203)) {
+                Some(ChannelEngine::Video(e)) => Some((n, e.role, e.id, e.class, e.instance)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (9, 0x1a, 19, 0xcfb0, 0),
+                (10, 0x20, 21, 0xcfb0, 2),
+                (11, 0x14, 28, 0xcfb7, 1),
+                (12, 0x15, 29, 0xcfb7, 2),
+                (13, 0x21, 51, 0xcffa, 0),
+            ]
+        );
+        // AD107 has NVDEC0, NVENC0 and OFA0. The absent engines keep their row with the
+        // flag clear and never resolve to a channel.
+        let ad107 =
+            engines::EngineInventory::from_compact_mask([0x0008_0044_0808_1e02, 0]).unwrap();
+        for (node, present) in [(9, true), (10, false), (11, false), (12, false), (13, true)] {
+            assert_eq!(channel_engine(node, Some(&ad107)).is_some(), present);
+            assert_eq!(channel_engine(node, None), None);
+            assert!(video_node(node).is_some());
+        }
+        let mut table = [0; 0x4dc];
+        write_node_table(&mut table, &ad107);
+        assert_eq!([9, 10, 11, 12, 13].map(|n| table[n * 40 + 4]), [1, 0, 0, 0, 1]);
+        assert!((0..9).all(|n| table[n * 40 + 4] == 1 && video_node(n as u32).is_none()));
+        assert_eq!(video_node(10).unwrap().falcon_descriptor(), 0x8f99_e102);
     }
 
     #[test]
