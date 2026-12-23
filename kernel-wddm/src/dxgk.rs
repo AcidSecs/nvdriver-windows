@@ -8205,6 +8205,27 @@ unsafe fn answer_who_uses_the_card(ctx: &WddmAdapterContext, packet: &mut [u8]) 
     true
 }
 
+/// The controls of [`stock_answers::caps_table`], whose packet has the size of the table and an address for it. False: something
+/// else is asked.
+unsafe fn answer_caps_table(packet: &mut [u8]) -> bool {
+    let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+    if packet.len() != 0x54 || word(0x10) != 0x0500_002b {
+        return false;
+    }
+    let Some(table) = stock_answers::caps_table(word(0x38)) else {
+        return false;
+    };
+    let to = u64::from(word(0x50)) << 32 | u64::from(word(0x4c));
+    let status = if word(0x44) as usize == table.len() {
+        pointer_status(unsafe { copy_to_user(to, table) })
+    } else {
+        NvStatus::INVALID_ARGUMENT
+    };
+    packet[0x40..0x44].copy_from_slice(&status.0.to_le_bytes());
+    packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+    true
+}
+
 /// Answers an escape for our own adapter.
 pub(crate) unsafe fn run_escape(
     miniport_device_context: Pvoid,
@@ -8264,7 +8285,7 @@ unsafe fn run_packet(
     // GB203 bring-up (build 2543): stock answers KMD_QUERY_REGISTRY (0x0100_0003) from the
     // adapter's driver key. Fill it in here at PASSIVE_LEVEL; dispatch leaves the value alone.
     unsafe { registry_query_fill(ctx.physical_device_object, buf) };
-    if unsafe { answer_who_uses_the_card(ctx, buf) } {
+    if unsafe { answer_who_uses_the_card(ctx, buf) || answer_caps_table(buf) } {
         return NtStatus::SUCCESS.raw();
     }
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
