@@ -5522,12 +5522,14 @@ unsafe fn open_context(
     let ctx = unsafe { &mut *ptr };
     let (ctx_h, node_ord) = (root.context, root.node);
     let ap = segments::gmmu_aperture(root.segment);
-    let (members, children) = {
+    let wish = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        (
-            ctx.wddm_state.gp_members(ctx_h),
-            ctx.wddm_state.gp_children(ctx_h),
-        )
+        let state = &ctx.wddm_state;
+        crate::hw_exec::ChannelWish {
+            members: state.gp_members(ctx_h),
+            children: state.gp_children(ctx_h),
+            interruptible: state.context_policy(ctx_h).is_some_and(|p| p.interruptible),
+        }
     };
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
@@ -5557,17 +5559,8 @@ unsafe fn open_context(
         // are backed by real GSP-RM allocations rather than LocalChildren
         // (start_service binds subchannel 5 with local handle 1, which hangs
         // Node 5 on real GB202 PBDMA: 2474/2475 WATCHDOG 0x141).
-        let ch = unsafe {
-            hw.ensure_channel_live(
-                gsp,
-                &mut ctx.bar0_map,
-                ctx_h,
-                node_ord,
-                idx,
-                members,
-                children,
-            )
-        }?;
+        let ch =
+            unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, idx, wish) }?;
         hw.channels[ch].process = root.process;
         let installed = hw.installed_directory(ch)?;
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -5587,7 +5580,7 @@ unsafe fn open_context(
             b"RootFail",
             u64::from(ctx_h),
             u64::from(node_ord),
-            u64::from(members),
+            u64::from(wish.members),
             u64::from(binding.is_some()),
         );
     }
@@ -6007,6 +6000,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         primary_flags: request.primary_flags(),
         grants,
         limit_ms,
+        interruptible: request.interruptible(),
     };
     let gp = match private.as_deref() {
         Some(p) if request.class != 0 => {

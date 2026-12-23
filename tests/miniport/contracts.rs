@@ -185,6 +185,7 @@ fn context(ctx: &mut WddmAdapterContext) -> WddmContextWrapper {
             grants: 0,
             primary_flags: 4,
             limit_ms: 2000,
+            interruptible: false,
         },
         adapter: from_mut(ctx),
         handle: 0xc0000001,
