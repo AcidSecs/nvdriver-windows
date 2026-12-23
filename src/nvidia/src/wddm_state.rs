@@ -2381,7 +2381,7 @@ impl WddmState {
     /// 621.47 1419a4876..1419a4881: every run that
     /// `DxgkDdiMapCpuHostAperture` programs adds its bytes.
     pub fn add_cpu_aperture_bytes(&mut self, bytes: u64) {
-        self.host_aperture_bytes = self.host_aperture_bytes.wrapping_add(bytes);
+        self.host_aperture_bytes = self.host_aperture_bytes.saturating_add(bytes);
     }
 
     /// `DxgkDdiUnmapCpuHostAperture` subtracts the bytes of a call that

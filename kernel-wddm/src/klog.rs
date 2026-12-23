@@ -241,7 +241,11 @@ unsafe fn flush_to(path: &[u16], durable: bool) {
         FILE_WRITE_THROUGH, GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
     };
 
-    if crate::sync::SpinLock::at_or_above_dpc() || path.last() != Some(&0) {
+    // ZwCreateFile and ZwWriteFile are PASSIVE_LEVEL routines; at
+    // APC_LEVEL the completion of the synchronous write cannot be
+    // delivered.
+    if crate::sync::SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL || path.last() != Some(&0)
+    {
         return;
     }
 

@@ -372,14 +372,17 @@ impl Bar1 {
         let Some(tables) = self.tables else {
             return false;
         };
-        if va
-            .checked_add(pages << 16)
+        // Checked: `pages` at or above 2^48 must not wrap past the bound.
+        if pages
+            .checked_mul(fmt::BIG_PAGE)
+            .and_then(|bytes| va.checked_add(bytes))
             .is_none_or(|end| end > self.span)
         {
             return false;
         }
         let mut done = 0u64;
         while done < pages {
+            // Below `span` by the check above.
             let at = va + done * fmt::BIG_PAGE;
             let Some(slot) = fmt::slot(at) else {
                 return false;
@@ -395,10 +398,10 @@ impl Bar1 {
             while i < n {
                 let value = match fb {
                     Some(base) => {
-                        match fmt::video_entry(
-                            base + (done + i as u64) * fmt::BIG_PAGE,
-                            KIND_GENERIC,
-                        ) {
+                        let Some(fb) = base.checked_add((done + i as u64) * fmt::BIG_PAGE) else {
+                            return false;
+                        };
+                        match fmt::video_entry(fb, KIND_GENERIC) {
                             Ok(v) => v,
                             Err(_) => return false,
                         }
@@ -464,15 +467,24 @@ impl Bar1 {
         let first = fb & !(fmt::BIG_PAGE - 1);
         let end = fb.checked_add(len as u64)?;
         let pages = (end - first).div_ceil(fmt::BIG_PAGE);
-        if pages << 16 > self.span - self.aperture {
+        let room = self.span.checked_sub(self.aperture)?;
+        if pages
+            .checked_mul(fmt::BIG_PAGE)
+            .is_none_or(|bytes| bytes > room)
+        {
             return None;
         }
+        let window_pages = u32::try_from(pages).ok()?;
+        let cpu = self
+            .physical
+            .checked_add(self.aperture)?
+            .checked_add(fb - first)?;
         if !self.put(bar0, self.aperture, pages, Some(first)) {
             let _ = self.put(bar0, self.aperture, pages, None);
             return None;
         }
-        self.window_pages = pages as u32;
-        Some(self.physical + self.aperture + (fb - first))
+        self.window_pages = window_pages;
+        Some(cpu)
     }
 
     pub fn close_window(&mut self, bar0: &mut impl MmioAccess) {

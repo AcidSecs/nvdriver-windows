@@ -38,7 +38,7 @@ pub fn map_runs<'a>(aperture: &'a [u32], segment: &'a [u64]) -> impl Iterator<It
         i += 1;
         while i < len
             && u64::from(aperture[i]) == u64::from(aperture[i - 1]) + 1
-            && segment[i] == segment[i - 1].wrapping_add(1)
+            && segment[i - 1].checked_add(1) == Some(segment[i])
         {
             i += 1;
         }
@@ -126,6 +126,26 @@ mod tests {
                     aperture_page: 9,
                     segment_page: 202,
                     pages: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn map_run_does_not_continue_across_the_end_of_the_segment_page_range() {
+        let runs: Vec<_> = map_runs(&[1, 2], &[u64::MAX, 0]).collect();
+        assert_eq!(
+            runs,
+            [
+                MapRun {
+                    aperture_page: 1,
+                    segment_page: u64::MAX,
+                    pages: 1
+                },
+                MapRun {
+                    aperture_page: 2,
+                    segment_page: 0,
+                    pages: 1
                 },
             ]
         );

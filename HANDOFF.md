@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Review findings of PR #147 resolved (build 20.0.16.2534, pre-flight)
+
+- Lifetime of the control device's requests: every request that reads the published adapter context (`Trial\Peek` and the RM escape path) is counted before it reads the pointer; `stop_runtime` withdraws the pointer and waits for the count to reach zero before the channel manager, BAR1, the GSP session, the BAR0 mapping or the context are released. `PEEK_BUSY` is gone. The peek reads BAR0 through a by-value view of the mapping (`pci::RawBar0`), takes `bar1_mutex` for the window register and bounds register reads by the mapped BAR0 length.
+- `DispatchMutex::acquire_resident` refusals are handled at the three sites that ignored them: the peek fails, StartDevice leaves BAR1 as the firmware left it (`Bar1NoLock` 0), StopDevice records `Bar1NoLock` 1 and still restores the root entry (every other BAR1 user is gone by then). The log flush of StartDevice runs after the mutex is released.
+- `Bar1::put` and `Bar1::open_window` use checked arithmetic for page count times 64 KiB and for the CPU address of the window.
+- No `.try_into().unwrap()` in the peek request decode and the `GfxpBuf` log.
+- The map and unmap DDIs borrow only `bar1` (under `bar1_mutex`), `wddm_state` (under `state_lock`) and a by-value BAR0 view, not the whole context. `zero_fb` takes the bound state from inside its window access and `walk_va_to_pa` reads it under `bar1_mutex` (`bound` changes only under that mutex, in StartDevice and StopDevice).
+- Both DDIs refuse a segment other than the local one (`HostApSeg`; stock only asserts, 1419a9c1f..1419a9c28). The log is written to a file only at PASSIVE_LEVEL. `add_cpu_aperture_bytes` saturates. A map run does not continue from segment page `u64::MAX` to 0.
+- Not changed: the unmap DDI still defers its invalidate. `[D]` 621.47: unmap fills with flags 10041h (1419a9d56); bit 6 (14066a530) is the seventeenth argument of the address space update (14066addf), which then skips the bus flush and the invalidate (14066c77b, 14066c798, 14066c7c0); after the last fill 1419a9ac0 only adjusts `+D018h` and returns (1419a9ed7..1419a9fe5); the control numbers `0080_180Ch` and `0080_1805h` occur in the image only in the export table and in the RPC marshaller's comparisons (1402ecbbd, 1402ed426). Stock's stale translations therefore last until the next fill that does not defer, the next map (10003h). Here they end at the next map or the next submission, whichever is first. Not derived: an issuer that builds the control number at run time.
+- `[V]` `validate_all.ps1` 6/6 (`C:\Temp\agentwork\b0\validate_2534.log`, largest stack frame 984); new cases: window ranges that would wrap, a map run across the end of the page range.
+- Plan: package to `C:\Temp\pkg_2534`, guarded install (marker 0, last good `C:\Temp\pkg_2533`), cold boot, five-minute check, D3D12 depth probe, `upcheck.py`, one quick Steel Nomad run (2533: 12,662 to 12,765), then `pkg_2534` becomes the last good package.
+
 ## 2026-12-23 14:30 UTC · Paired suite on `20.0.16.2533` published
 
 - VM run, full paired suite on `20.0.16.2533` (`.sys` SHA-256 `1DD0BA074A960825FF90E9054FF33EA3EDEED6A5E3337F563876E68CE66D8EEE`, guest commit `315c798`), cold boot `2026-12-23T05:38:32` guest time, warm-up + 3 scored runs, no display/driver/application events, `LogonUI` 0. Medians vs. stock `32.0.16.2147` (pass of 2026-12-22): Cyberpunk 70.89 FPS (1.049×), Wukong 110 FPS (0.909×), Steel Nomad 12,758 (0.902×), Solar Bay Extreme DX12 44,450 (0.863×). `compare_cyberpunk.py`: 58 fields matched. Results in `perf/results/2026-12-23/nvdriver-F.json`.

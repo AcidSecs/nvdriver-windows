@@ -2686,15 +2686,28 @@ unsafe fn start_runtime(
                 // publish the host aperture.
                 let publish = unsafe { driver_settings::trial_dword("HostAperture") } != Some(0);
                 let root = gsp.static_info.bar1_pde_base;
-                let _guard = unsafe {
+                // Without the mutex BAR1 stays as the firmware left it:
+                // no tables, no host aperture.
+                match unsafe {
                     crate::sync::DispatchMutex::acquire_resident(&raw const ctx.bar1_mutex)
-                };
-                let _ = unsafe {
-                    ctx.bar1
-                        .start(&mut ctx.bar0_map, pa, size, tables, root, scratch, publish)
-                };
+                } {
+                    Some(_guard) => {
+                        let _ = unsafe {
+                            ctx.bar1.start(
+                                &mut ctx.bar0_map,
+                                pa,
+                                size,
+                                tables,
+                                root,
+                                scratch,
+                                publish,
+                            )
+                        };
+                    }
+                    None => klog::record(b"Bar1NoLock", 0, 0, 0, 0),
+                }
                 // The self-test result must outlive a bugcheck of the
-                // same boot.
+                // same boot. Written after the mutex is released.
                 unsafe { klog::flush_to_file() };
             }
         }
@@ -2783,6 +2796,9 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
 unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
+    // Requests of the control device that read the context before it was
+    // withdrawn finish before BAR0 is unmapped or the context is freed.
+    unsafe { crate::admin::drain_adapter_users() };
     let status = unsafe { (*ctx_ptr).poller.stop() };
     if status != 0 {
         return status;
@@ -2808,8 +2824,15 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
         ctx.hw_exec = core::ptr::null_mut();
     }
     {
-        let _guard =
+        // The device stops either way. Every other user of BAR1 is gone
+        // by now (the control device drained, the channel manager freed,
+        // Dxgkrnl issues no DDI during StopDevice), so a refused wait
+        // still leaves this the only writer; it is recorded.
+        let guard =
             unsafe { crate::sync::DispatchMutex::acquire_resident(&raw const ctx.bar1_mutex) };
+        if guard.is_none() {
+            klog::record(b"Bar1NoLock", 1, 0, 0, 0);
+        }
         ctx.bar1.stop(&mut ctx.bar0_map);
     }
     if !ctx.gsp_session.is_null() {
@@ -5025,6 +5048,19 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     drop(retired);
 }
 
+/// Only the local segment publishes a host aperture, so only it can be
+/// named by the two DDIs below. A refusal is recorded.
+fn host_aperture_segment(segment_id: u16) -> bool {
+    let local = u32::from(segment_id) == segments::LOCAL;
+    if !local {
+        static REFUSED: AtomicU32 = AtomicU32::new(0);
+        if REFUSED.fetch_add(1, Ordering::Relaxed) < 8 {
+            klog::record(b"HostApSeg", u64::from(segment_id), 0, 0, 0);
+        }
+    }
+    local
+}
+
 /// `DxgkDdiMapCpuHostAperture`, PASSIVE_LEVEL. 621.47 1419a41e0: every
 /// run of consecutive aperture pages over consecutive segment pages is
 /// one fill of the BAR1 address space; a failed fill returns
@@ -5043,7 +5079,12 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
     if arg.number_of_pages == 0 {
         return NtStatus::SUCCESS.raw();
     }
-    if arg.p_cpu_host_aperture_pages.is_null() || arg.p_memory_segment_pages.is_null() {
+    // Only the local segment has a host aperture. Stock compares the
+    // segment with its own (1419a9c1f..1419a9c28) and only asserts.
+    if arg.p_cpu_host_aperture_pages.is_null()
+        || arg.p_memory_segment_pages.is_null()
+        || !host_aperture_segment(arg.segment_id)
+    {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let n = arg.number_of_pages as usize;
@@ -5059,7 +5100,6 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
     else {
         return NtStatus::UNSUCCESSFUL.raw();
     };
-    let ctx = unsafe { &mut *ctx };
     if HOST_APERTURE_MAPS.fetch_add(1, Ordering::Relaxed) < HOST_APERTURE_TRACE {
         klog::record(
             b"HostApMap",
@@ -5069,12 +5109,19 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
             u64::from(arg.segment_id),
         );
     }
-    let limit = segments::local_bytes(ctx.adapter.bar1.size);
+    // Only the fields this DDI uses are borrowed; other DDIs run on the
+    // rest of the context at the same time. `bar1` belongs to the mutex
+    // held here. The register mapping is read by value: its base and
+    // length do not change between StartDevice and StopDevice.
+    // SAFETY: Dxgkrnl keeps the context alive across the call.
+    let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
+    let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
+    let limit = segments::local_bytes(unsafe { (&raw const (*ctx).adapter.bar1.size).read() });
     let mut bytes = 0u64;
     let mut ok = true;
     for run in map_runs(aperture, segment) {
-        if !ctx.bar1.map(
-            &mut ctx.bar0_map,
+        if !bar1.map(
+            &mut bar0,
             run.aperture_page,
             run.segment_page,
             run.pages,
@@ -5093,10 +5140,11 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
         bytes += u64::from(run.pages) << 16;
     }
     // The fills of 1419a41e0 do not defer their invalidate (flags 10003h).
-    crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+    crate::hw_exec::flush_tlb_gb202(&mut bar0);
     {
-        let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.add_cpu_aperture_bytes(bytes);
+        // SAFETY: `wddm_state` is only reached under `state_lock`.
+        let _state = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        unsafe { (*(&raw mut (*ctx).wddm_state)).add_cpu_aperture_bytes(bytes) };
     }
     if ok {
         NtStatus::SUCCESS.raw()
@@ -5107,8 +5155,22 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
 
 /// `DxgkDdiUnmapCpuHostAperture`, PASSIVE_LEVEL. 621.47 1419a9ac0: every
 /// run of consecutive aperture pages is cleared with the invalidate
-/// deferred (flags 10041h); a call whose runs all succeeded subtracts
-/// its bytes from adapter `+D018h`.
+/// deferred (flags 10041h at 1419a9d56); a call whose runs all succeeded
+/// subtracts its bytes from adapter `+D018h`.
+///
+/// The deferred invalidate: flag bit 6 (14066a530) reaches the address
+/// space update as its seventeenth argument (14066addf), and 14066c77b
+/// skips both the bus flush (14066c798) and the invalidate (14066c7c0)
+/// when it is set. After its last fill 1419a9ac0 only adjusts `+D018h` and
+/// returns (1419a9ed7..1419a9fe5); the image holds no issuer of the
+/// invalidate control `0080_180Ch` or the flush control `0080_1805h`
+/// outside the RM export table. So on stock the stale translations of an
+/// unmapped aperture page live until the next update of the BAR1 address
+/// space that does not defer, which is the next map (flags 10003h). Here
+/// they end at the next map as well (it invalidates before it returns) or
+/// at the next submission of any channel, whichever comes first: never
+/// later than stock. Nothing reads through an unmapped aperture page in
+/// between; VidMm hands the page out again only through a map.
 unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
     miniport_device_context: Pvoid,
     args: *const DxgkArgUnmapCpuHostAperture,
@@ -5122,7 +5184,7 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
     if arg.number_of_pages == 0 {
         return NtStatus::SUCCESS.raw();
     }
-    if arg.p_cpu_host_aperture_pages.is_null() {
+    if arg.p_cpu_host_aperture_pages.is_null() || !host_aperture_segment(arg.segment_id) {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     // SAFETY: Dxgkrnl supplies `NumberOfPages` entries.
@@ -5134,7 +5196,6 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
     else {
         return NtStatus::UNSUCCESSFUL.raw();
     };
-    let ctx = unsafe { &mut *ctx };
     if HOST_APERTURE_UNMAPS.fetch_add(1, Ordering::Relaxed) < HOST_APERTURE_TRACE {
         klog::record(
             b"HostApUnmap",
@@ -5144,17 +5205,22 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
             0,
         );
     }
+    // Field borrows as in the map DDI.
+    // SAFETY: Dxgkrnl keeps the context alive across the call.
+    let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
+    let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
     let mut ok = true;
     for run in unmap_runs(aperture) {
-        ok &= ctx
-            .bar1
-            .unmap(&mut ctx.bar0_map, run.aperture_page, run.pages);
+        ok &= bar1.unmap(&mut bar0, run.aperture_page, run.pages);
     }
     crate::hw_exec::mark_pt_dirty();
     if ok {
-        let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state
-            .sub_cpu_aperture_bytes(u64::from(arg.number_of_pages) << 16);
+        // SAFETY: `wddm_state` is only reached under `state_lock`.
+        let _state = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        unsafe {
+            (*(&raw mut (*ctx).wddm_state))
+                .sub_cpu_aperture_bytes(u64::from(arg.number_of_pages) << 16)
+        };
         NtStatus::SUCCESS.raw()
     } else {
         NtStatus::UNSUCCESSFUL.raw()

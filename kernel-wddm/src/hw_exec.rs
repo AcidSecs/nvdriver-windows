@@ -1053,9 +1053,11 @@ impl HwExecManager {
         // adapter +39DCh..+3A00h). Logged only; nothing uses them yet.
         for id in 0x0b..=0x0f_usize {
             let word = |o: usize| {
-                u64::from(u32::from_le_bytes(
-                    self.rpc_buf[id * 8 + o..id * 8 + o + 4].try_into().unwrap(),
-                ))
+                let at = id * 8 + o;
+                self.rpc_buf
+                    .get(at..)
+                    .and_then(|tail| tail.first_chunk::<4>())
+                    .map_or(0, |w| u64::from(u32::from_le_bytes(*w)))
             };
             klog::record(b"GfxpBuf", id as u64, word(0), word(4), 0);
         }
@@ -1273,17 +1275,37 @@ impl HwExecManager {
         unsafe { self.zero_fb(bar0, pa, len) }.then_some(pa)
     }
 
+    /// Whether BAR1 still is the flat image of video memory the firmware
+    /// left, read under `bar1_mutex`. `bound` changes only under that
+    /// mutex (StartDevice sets it, StopDevice clears it). A caller above
+    /// PASSIVE_LEVEL cannot take the mutex and gets `false`: it then does
+    /// not touch video memory through BAR1 at all.
+    unsafe fn bar1_flat(&self) -> bool {
+        if self.bar1.is_null() || self.bar1_mutex.is_null() {
+            return false;
+        }
+        let Some(_guard) =
+            (unsafe { crate::sync::DispatchMutex::acquire_resident(self.bar1_mutex) })
+        else {
+            return false;
+        };
+        // SAFETY: resident while this manager exists; read under the mutex.
+        !unsafe { (*self.bar1).bound() }
+    }
+
     /// Run `f` on a CPU mapping of video memory `[fb, fb + len)` made
     /// through the BAR1 driver window. `None` when BAR1 is not bound, the
-    /// caller is above PASSIVE_LEVEL or the range does not fit.
+    /// caller is above PASSIVE_LEVEL or the range does not fit. The flag
+    /// beside the result says that BAR1 was not bound to this driver's
+    /// tables (read under `bar1_mutex`) and the flat image was used.
     #[inline(never)]
-    unsafe fn with_fb<R>(
+    unsafe fn with_fb_flat<R>(
         &self,
         bar0: &mut impl MmioAccess,
         fb: u64,
         len: usize,
         f: impl FnOnce(*mut u8) -> R,
-    ) -> Option<R> {
+    ) -> Option<(R, bool)> {
         if self.bar1.is_null() || self.bar1_mutex.is_null() {
             return None;
         }
@@ -1330,7 +1352,18 @@ impl HwExecManager {
         if !flat {
             bar1.close_window(bar0);
         }
-        result
+        result.map(|r| (r, flat))
+    }
+
+    /// [`Self::with_fb_flat`] without the flag.
+    unsafe fn with_fb<R>(
+        &self,
+        bar0: &mut impl MmioAccess,
+        fb: u64,
+        len: usize,
+        f: impl FnOnce(*mut u8) -> R,
+    ) -> Option<R> {
+        unsafe { self.with_fb_flat(bar0, fb, len, f) }.map(|(r, _)| r)
     }
 
     /// Zero `len` bytes of video memory at framebuffer offset `pa` through
@@ -1341,7 +1374,7 @@ impl HwExecManager {
             return false;
         }
         let back = unsafe {
-            self.with_fb(bar0, pa, len, |map| {
+            self.with_fb_flat(bar0, pa, len, |map| {
                 let words = map.cast::<u64>();
                 let mut i = 0usize;
                 while i < len / 8 {
@@ -1353,13 +1386,13 @@ impl HwExecManager {
             })
         };
         // An unbacked BAR1 page reads back a bus pattern, not zero.
-        if back != Some(0) {
-            klog::record(b"FbZeroBad", pa, len as u64, back.unwrap_or(u64::MAX), 0);
+        let value = back.map(|(v, _)| v);
+        if value != Some(0) {
+            klog::record(b"FbZeroBad", pa, len as u64, value.unwrap_or(u64::MAX), 0);
         }
         // Builds up to 20.0.16.2520 did not read back; an unbound BAR1
         // keeps their result.
-        let unbound = !self.bar1.is_null() && !unsafe { (*self.bar1).bound() };
-        back == Some(0) || (unbound && back.is_some())
+        matches!(back, Some((v, flat)) if v == 0 || flat)
     }
 
     // 621.01 0x1405b3d83..0x1405b3db3 tests the control result before
@@ -3127,13 +3160,14 @@ impl HwExecManager {
         }
         // Page tables in video memory are not walked: BAR1 is no flat
         // image of it.
+        // Read once, under `bar1_mutex`.
+        let unbound = unsafe { self.bar1_flat() };
         let host_pa = |pa: u64, ap: u64| -> Option<u64> {
             static VIDEO: AtomicU32 = AtomicU32::new(0);
             if ap == 1 && VIDEO.fetch_add(1, Ordering::Relaxed) < 8 {
                 klog::record(b"PtVideo", va, pa, 0, 0);
             }
             let (base, size) = self.fb_cpu;
-            let unbound = !self.bar1.is_null() && !unsafe { (*self.bar1).bound() };
             match ap {
                 2 | 3 => Some(pa),
                 1 if unbound && base != 0 && pa < size => Some(base + pa),

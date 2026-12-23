@@ -2638,6 +2638,12 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             std::boxed::Box::leak(std::boxed::Box::new(crate::sync::DispatchMutex::uninit()));
         unsafe { mutex.init() };
         assert!(bar1.usable() && bar1.host_aperture().is_none());
+        // A range whose page count times 64 KiB leaves 64 bits is refused
+        // before any entry is stored.
+        assert!(bar1.open_window(&mut card, 0, usize::MAX).is_none());
+        assert!(bar1
+            .open_window(&mut card, u64::MAX - 0xfff, 0x2000)
+            .is_none());
         hw.bar1 = bar1;
         hw.bar1_mutex = mutex;
         s.static_info.fb_length = 0x7_f000_0000;
