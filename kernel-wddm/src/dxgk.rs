@@ -103,12 +103,13 @@ use crate::gsp_session::GspRuntimeSession;
 use crate::hw_exec::{HwChannel, HwExecManager, STOP_ASKED, STOP_DONE, STOP_NONE};
 use crate::klog;
 use crate::nt::{
-    copy_from_user, copy_to_user, CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
-    FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
-    IofCallDriver, KEvent, KeDelayExecutionThread, KeInitializeEvent, KeQueryUnbiasedInterruptTime,
-    KeSetPriorityThread, KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw,
-    ObfDereferenceObject, PsGetCurrentThread, PsTerminateSystemThread, Pvoid, RtlInitUnicodeString,
-    UnicodeString, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    copy_from_user, copy_to_user, CmResourceList, DbgPrintEx, DeviceObject, DriverObject,
+    ExAllocatePool2, ExFreePoolWithTag, FileObject, Handle, IoBuildDeviceIoControlRequest,
+    IoGetDeviceObjectPointer, IoStatusBlock, IofCallDriver, KEvent, KeDelayExecutionThread,
+    KeInitializeEvent, KeQueryUnbiasedInterruptTime, KeSetPriorityThread, KeWaitForSingleObject,
+    MmGetPhysicalAddress, NtStatusRaw, ObfDereferenceObject, PsGetCurrentThread,
+    PsTerminateSystemThread, Pvoid, RtlInitUnicodeString, UnicodeString, DPFLTR_ERROR_LEVEL,
+    DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::pci::{resources::DeviceResources, MappedBar0};
 use crate::sync::SpinLock;
@@ -136,8 +137,8 @@ use nv_win_core::mmu::{update::Entry as DxgkPte, Aperture};
 use nv_win_core::paging;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, private_facts, stock_answers,
-    RmServer,
+    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
+    private_facts, stock_answers, RmServer,
 };
 use nv_win_core::scheduler::{self, Observation, Preemption};
 use nv_win_core::segments;
@@ -2819,7 +2820,10 @@ unsafe fn start_runtime(
         .is_some_and(|product| !product.name.contains("GeForce"));
     let id = ctx.rm_server.gpu_id();
     ctx.rm_server
-        .set_gpu_properties(nv_win_core::rmapi::groups::GpuProperties::card(id, professional));
+        .set_gpu_properties(nv_win_core::rmapi::groups::GpuProperties::card(
+            id,
+            professional,
+        ));
     ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
         identity,
         ctx.preemption_settings,
@@ -4651,7 +4655,9 @@ unsafe extern "system" fn dxgk_ddi_create_process(
     });
     // Every address space has the driver's own mappings. NVIDIA's libraries ask for anything below 2^40, so Windows has to
     // know that these addresses are taken.
-    if result == NtStatus::SUCCESS && let Some(callback) = reserve {
+    if result == NtStatus::SUCCESS
+        && let Some(callback) = reserve
+    {
         let status = unsafe { callback(device, &mut Reservation::driver_window(os)) };
         if status < 0 {
             klog::record(b"VaWindow", status as u64, os, u64::from(flags), 0);
@@ -8190,8 +8196,7 @@ unsafe fn escape_with_peers(
     }
     let theirs = unsafe { escape_packet(miniport_device_context, escape) }
         .and_then(|(ctx, packet)| unsafe { crate::peers::before(ctx, packet) });
-    let status =
-        theirs.unwrap_or_else(|| unsafe { run_escape(miniport_device_context, escape) });
+    let status = theirs.unwrap_or_else(|| unsafe { run_escape(miniport_device_context, escape) });
     if status == NtStatus::SUCCESS.raw()
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
     {
@@ -8268,10 +8273,7 @@ pub(crate) unsafe fn run_escape(
     status
 }
 
-unsafe fn run_packet(
-    miniport_device_context: Pvoid,
-    escape: *const DxgkArgEscape,
-) -> NtStatusRaw {
+unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscape) -> NtStatusRaw {
     if miniport_device_context.is_null() || escape.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -8431,7 +8433,8 @@ unsafe fn run_packet(
                         vslice,
                     );
                     if rm_st == NvStatus::OK {
-                        rm_st = pointer_status(unsafe { copy_to_user(uptr, &vslice[4..4 + cnt * 8]) });
+                        rm_st =
+                            pointer_status(unsafe { copy_to_user(uptr, &vslice[4..4 + cnt * 8]) });
                     }
                     unsafe { ExFreePoolWithTag(vp, NVWIN_POOL_TAG) };
                     buf[status_off..status_off + 4].copy_from_slice(&rm_st.0.to_le_bytes());

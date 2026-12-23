@@ -36,7 +36,12 @@ fn answer(p: &mut Private, memory: &Rm) {
     let mut input = AllocationInput::decode_for(p, versions).unwrap();
     let mut m = Metadata::capture(p);
     let (_, alignment) = m.answer(&mut input, memory).unwrap();
-    assert!(alignment.is_power_of_two() && input.size % u64::from(alignment.min(0x1_0000)) == 0);
+    assert!(
+        alignment.is_power_of_two()
+            && input
+                .size
+                .is_multiple_of(u64::from(alignment.min(0x1_0000)))
+    );
     m.publish(&input, p);
 }
 

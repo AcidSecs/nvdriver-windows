@@ -13,13 +13,14 @@ pub fn write(p: &mut [u8], gpus: impl Iterator<Item = u32>) {
     let (count, places) = p.split_at_mut(4);
     let (ids, flags) = places.split_at_mut(4 * PLACES);
     let mut n = 0u32;
-    for ((id, flag), gpu) in ids
-        .chunks_exact_mut(4)
-        .zip(flags.chunks_exact_mut(4))
-        .zip(gpus)
-    {
-        id.copy_from_slice(&gpu.to_le_bytes());
-        flag.copy_from_slice(&1u32.to_le_bytes());
+    let rows = ids
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(flags.as_chunks_mut::<4>().0);
+    for ((id, flag), gpu) in rows.zip(gpus) {
+        *id = gpu.to_le_bytes();
+        *flag = 1u32.to_le_bytes();
         n += 1;
     }
     count.copy_from_slice(&n.to_le_bytes());

@@ -45,8 +45,8 @@ pub fn fill(packet: &mut [u8], mut read: impl FnMut(Clock) -> (u64, u64)) {
             return;
         }
     };
-    let pairs = packet[PAIRS..PAIRS + MOST * 16].chunks_exact_mut(16);
-    for pair in pairs.take(count) {
+    let pairs = packet[PAIRS..PAIRS + MOST * 16].as_chunks_mut::<16>().0;
+    for pair in pairs.iter_mut().take(count) {
         let (cpu, gpu) = read(clock);
         pair[..8].copy_from_slice(&cpu.to_le_bytes());
         pair[8..].copy_from_slice(&gpu.to_le_bytes());
@@ -89,7 +89,9 @@ mod tests {
 
     fn pairs(p: &[u8]) -> Vec<(u64, u64)> {
         p[PAIRS..]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|c| {
                 let at = |i: usize| u64::from_le_bytes(c[i..i + 8].try_into().unwrap());
                 (at(0), at(8))
