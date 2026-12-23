@@ -14,6 +14,7 @@ pub mod load;
 pub mod mainboard;
 pub mod private_facts;
 pub mod programs;
+pub mod pstates;
 pub mod stock_answers;
 mod stock_tables;
 pub mod time_pairs;

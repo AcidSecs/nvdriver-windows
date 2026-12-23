@@ -16,6 +16,8 @@ mod gpu_time;
 mod opening;
 #[path = "dxgk/present.rs"]
 mod present;
+#[path = "dxgk/pstates.rs"]
+mod pstates;
 
 use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
@@ -6892,7 +6894,10 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
         )
     };
     if unsafe {
-        answer_who_uses_the_card(ctx, buf) || answer_caps_table(buf) || answer_list(ctx, buf)
+        answer_who_uses_the_card(ctx, buf)
+            || answer_caps_table(buf)
+            || answer_list(ctx, buf)
+            || pstates::answer(ctx, buf)
     } {
         return NtStatus::SUCCESS.raw();
     }
