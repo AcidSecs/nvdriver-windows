@@ -6,6 +6,7 @@ pub mod controls;
 pub mod cpu;
 mod escape_table;
 pub mod gpu_list;
+pub mod private_facts;
 pub mod programs;
 pub mod stock_answers;
 mod stock_tables;
@@ -166,7 +167,7 @@ impl RmServer {
     }
 
     /// Host words of the 621 adapter private data: processor caps and MHz at `+0x40`, system memory in MiB, rounded up
-    /// to 8 MiB, at `+0x48`, and the size of the coherent aperture at `+0x4c` and `+0x50`.
+    /// to 8 MiB, at `+0x48`, the size of the coherent aperture at `+0x4c` and `+0x50`, and the processor at `+0x1573`.
     pub fn fill_host_words(&self, out: &mut [u8]) {
         if out.len() != UMDRIVERPRIVATE_SIZE_621 {
             return;
@@ -178,6 +179,7 @@ impl RmServer {
         for (i, v) in [caps, mhz, mib, aperture, aperture].into_iter().enumerate() {
             out[0x40 + i * 4..0x44 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
+        self.cpu.write_adapter_block(out);
         if self.board_uuid != [0; 16] {
             out[PRIVATE_UUID..PRIVATE_UUID + 16].copy_from_slice(&self.board_uuid);
         }

@@ -202,7 +202,7 @@ use nv_win_core::mmu::{wddm_leaf_entries, Aperture, Protection, Pte, Reservation
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4_at,
-    fill_umdriver_private_with_vram, stock_answers, RmServer,
+    fill_umdriver_private_with_vram, private_facts, stock_answers, RmServer,
 };
 use nv_win_core::wddm_state::{publish_cuda_allocation, WddmState};
 
@@ -3055,6 +3055,20 @@ fn reported_clocks() -> (
     )
 }
 
+/// Puts the version of Windows into the private data of an adapter ([`private_facts::os_version`]).
+#[inline(never)]
+unsafe fn fill_os_version(out: &mut [u8]) {
+    // SAFETY: zero is valid for every scalar and the service pack array.
+    let mut version: crate::nt::OsVersionInfoEx = unsafe { core::mem::zeroed() };
+    version.size = private_facts::OS_VERSION_BYTES as u32;
+    if unsafe { crate::nt::KeGetCurrentIrql() } == 0
+        && unsafe { crate::nt::RtlGetVersion(&mut version) } == 0
+    {
+        let bytes = (&raw const version).cast::<[u8; private_facts::OS_VERSION_BYTES]>();
+        private_facts::os_version(unsafe { &*bytes }, out);
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
     query: *mut DxgkArgQueryAdapterInfo,
@@ -3100,6 +3114,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 ) {
                     Ok(()) => {
                         ctx.rm_server.fill_host_words(out);
+                        private_facts::adapter_number(before, out);
+                        unsafe { fill_os_version(out) };
                         // The whole video memory is visible to the CPU (resizable BAR): Vulkan then offers memory that is
                         // both DEVICE_LOCAL and HOST_VISIBLE. Without this word it has none.
                         let all_visible = ctx.bar1_pa != 0

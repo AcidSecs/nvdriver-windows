@@ -57,6 +57,7 @@ EXPORTS
     PsLookupProcessByProcessId
     PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread
+    RtlGetVersion
     RtlInitUnicodeString
     ZwClose
     ZwCreateFile

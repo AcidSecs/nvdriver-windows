@@ -104,6 +104,23 @@ impl UnicodeString {
     }
 }
 
+/// RTL_OSVERSIONINFOEXW, returned by RtlGetVersion at PASSIVE_LEVEL.
+#[repr(C)]
+pub struct OsVersionInfoEx {
+    pub size: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+    pub platform: u32,
+    pub service_pack: [u16; 128],
+    pub service_pack_major: u16,
+    pub service_pack_minor: u16,
+    pub suite_mask: u16,
+    pub product_type: u8,
+    pub reserved: u8,
+}
+const _: () = assert!(core::mem::size_of::<OsVersionInfoEx>() == 0x11c);
+
 #[repr(C)]
 pub struct ObjectAttributes {
     pub length: u32,
@@ -521,6 +538,7 @@ unsafe extern "system" {
         key: *const u32,
     ) -> NtStatusRaw;
 
+    pub fn RtlGetVersion(version: *mut OsVersionInfoEx) -> NtStatusRaw;
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
     pub fn ZwDeleteFile(object_attributes: *mut ObjectAttributes) -> NtStatusRaw;
 
