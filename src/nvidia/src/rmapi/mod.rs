@@ -2096,14 +2096,14 @@ pub fn fill_gpu_mmu_caps(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mmu = QueryGpuMmuCaps {
-        // 621.01 0x141952705..728 clears bit 5 for GPU_PHYSICAL
-        // updates ordered by paging commands. Our stores and invalidates
-        // run on the CPU. Require VidMm to suspend every context sharing
-        // the address space while changing translations (WDK bit 5).
+        // 621.47 14195f810..14195f8aa: bits 0, 2, 3, 4 and 7 set, bit 5
+        // (PageTableUpdateRequireAddressSpaceIdle) cleared, bit 6 with
+        // large pages, bit 8 cleared. With bit 5 set VidMm idles every
+        // context of the address space for each map and free, which makes
+        // an allocation wait for the render work in flight.
         // ReadOnly | ZeroInPte | ExplicitInvalidation | CacheCoherent
-        // | PageTableUpdateRequireAddressSpaceIdle | LargePageSupported (2 MiB)
-        // | DualPteSupported (64 KiB).
-        flags: 0xfd,
+        // | LargePageSupported (2 MiB) | DualPteSupported (64 KiB).
+        flags: 0xdd,
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
         va_bit_count: 47,
         leaf_page_table_size_64k: 0x1000,
@@ -4782,7 +4782,7 @@ mod tests {
         fill_gpu_mmu_caps(Some(gb202), &mut mmu_raw).unwrap();
         let mmu_gb = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
         assert_eq!(mmu_gb.page_table_update_mode, 0);
-        assert_eq!(mmu_gb.flags, 0xfd);
+        assert_eq!(mmu_gb.flags, 0xdd);
         assert_eq!(mmu_gb.leaf_page_table_size_64k, 0x1000);
         assert_eq!(
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
