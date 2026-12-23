@@ -25,10 +25,25 @@ use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
     hook_major_functions, set_active_adapter_ctx,
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nv_win_core::gpu::submit_fence::{self, fence_after, raise_watermark, NodeFifo};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
+/// The card of this image. Much of the state is kept per image and not per card, so a second card needs a driver file of its
+/// own; with this one it would work in the memory of the first.
+static CARD: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
+
+/// False when this image drives another card already.
+fn claim_image(ctx: *mut WddmAdapterContext) -> bool {
+    let nobody = core::ptr::null_mut();
+    let claimed = CARD.compare_exchange(nobody, ctx, Ordering::AcqRel, Ordering::Acquire);
+    claimed.is_ok() || claimed == Err(ctx)
+}
+
+fn release_image(ctx: *mut WddmAdapterContext) {
+    let nobody = core::ptr::null_mut();
+    let _ = CARD.compare_exchange(ctx, nobody, Ordering::AcqRel, Ordering::Acquire);
+}
 
 /// `STATUS_DEVICE_BUSY` (warning severity): returned when the GSP is busy for too long.
 pub(crate) const STATUS_DEVICE_BUSY: NtStatusRaw = 0x8000_0011_u32 as i32;
@@ -2106,6 +2121,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         return NtStatus::INVALID_PARAMETER.raw();
     }
 
+    if !claim_image(miniport_device_context.cast()) {
+        klog::record(b"OneCard", miniport_device_context as u64, 0, 0, 0);
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.dxgk_interface = unsafe { *dxgk_interface };
     ctx.handles = unsafe { allocation::Handles::load(dxgk_interface) };
@@ -2658,6 +2677,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
+    release_image(ctx_ptr);
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
 }
@@ -2684,6 +2704,7 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     }
     ctx.adapter.remove();
     unsafe { ctx.bar0_map.unmap() };
+    release_image(ctx_ptr);
     unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
     if LIVE_ADAPTER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
         unsafe { destroy_admin_device() };
