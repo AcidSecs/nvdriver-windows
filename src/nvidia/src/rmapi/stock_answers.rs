@@ -153,9 +153,52 @@ pub fn finish(packet: &mut [u8]) {
     }
 }
 
+/// What the answers say about the card.
+#[derive(Clone, Copy)]
+pub struct Card {
+    /// The RM's number of the GPU.
+    pub gpu_id: u32,
+    /// An RTX PRO, a Quadro or a Tesla, and no GeForce.
+    pub professional: bool,
+}
+
+/// NVAPI's question what kind of GPU this is: the id of the GPU, the kind, and what it can do.
+pub const GPU_KIND: u32 = 0x0700_0033;
+
+/// NVAPI's question for the memory of the card, in bytes: 0x48 of them, see [`memory_info`].
+const MEMORY_INFO: u32 = 0x0100_0169;
+
+/// The numbers for the answer, in bytes.
+pub struct Memory {
+    /// On the board.
+    pub board: u64,
+    /// The part of it that programs can have.
+    pub usable: u64,
+    /// What they have now.
+    pub used: u64,
+    /// The memory of the PC.
+    pub system: u64,
+}
+
+/// Answers the question for the memory: on the board, usable, 0, the half of the PC's memory that a card can use, and the
+/// free part of the second number. The counters of evictions behind them stay 0.
+pub fn memory_info(packet: &mut [u8], now: impl FnOnce() -> Memory) {
+    if packet.len() != NVL_ESC_HEADER_BYTES + 0x48 || word(packet, 4) != MEMORY_INFO {
+        return;
+    }
+    let m = now();
+    let free = m.usable.saturating_sub(m.used);
+    let places = packet[NVL_ESC_HEADER_BYTES..].as_chunks_mut::<8>().0;
+    let numbers = [m.board, m.usable, 0, m.system / 2, free, 0, 0, 0, 0];
+    for (place, v) in places.iter_mut().zip(numbers) {
+        *place = v.to_le_bytes();
+    }
+}
+
 /// Answers the packet with this id, whose parameters are `p`. `None`: it is none of those here. An error fails the whole
 /// escape.
-pub fn answer(id: u32, gpu_id: u32, p: &mut [u8]) -> Option<Result<i32, NvStatus>> {
+pub fn answer(id: u32, card: Card, p: &mut [u8]) -> Option<Result<i32, NvStatus>> {
+    let gpu_id = card.gpu_id;
     let code = match (id, p.len()) {
         (0x0100_0083, 0xf0) if word(p, 0) == 4 && word(p, 3) == 0x12 => {
             for (i, v) in [(4, 8), (6, 1), (8, 0x0101_0101), (9, 1)] {
@@ -201,8 +244,25 @@ pub fn answer(id: u32, gpu_id: u32, p: &mut [u8]) -> Option<Result<i32, NvStatus
             gpu_list::write(p, [gpu_id].into_iter());
             1
         }
+        (gpu_list::LOGICAL_ID, gpu_list::LOGICAL_BYTES) => {
+            gpu_list::write_logical(p, [gpu_id].into_iter());
+            1
+        }
+        // The displays of a GPU that has none.
+        (0x0700_0008, 0x20) => 1,
         (0x0700_0016, 8) => {
             put(p, 1, word(p, 0));
+            1
+        }
+        (0x0700_0023, 0x20) => 0,
+        (GPU_KIND, 0xc) => {
+            let kind = if card.professional {
+                [0x11, 0x1_0101]
+            } else {
+                [1, 0x1_0000]
+            };
+            put(p, 1, kind[0]);
+            put(p, 2, kind[1]);
             1
         }
         _ => return None,
@@ -221,7 +281,11 @@ mod tests {
         for (i, w) in words.iter().enumerate() {
             put(&mut p, i, *w);
         }
-        let answer = answer(id, 0xb00, &mut p[..size]);
+        let card = Card {
+            gpu_id: 0xb00,
+            professional: false,
+        };
+        let answer = answer(id, card, &mut p[..size]);
         (answer, (0..p.len() / 4).map(|i| word(&p, i)).collect())
     }
 
@@ -240,6 +304,71 @@ mod tests {
         let words: Vec<u32> = (1..7).map(|i| word(&p, i)).collect();
         assert_eq!(words, [3, 0x100, 0x200, 0xb00, 0, 0]);
         assert_eq!([word(&p, 66), word(&p, 68), word(&p, 69)], [1, 1, 0]);
+    }
+
+    /// The words of the recording, of an RTX 4060, an RTX 3050 and an RTX PRO 4000 Blackwell.
+    #[test]
+    fn what_nvapi_asks() {
+        let mut p = vec![7u8; gpu_list::LOGICAL_BYTES];
+        gpu_list::write_logical(&mut p, [0x100, 0xb00, 0x200].into_iter());
+        let words: Vec<(usize, u32)> = (1..p.len() / 4)
+            .map(|i| (4 * i, word(&p, i)))
+            .filter(|w| w.1 != 0)
+            .collect();
+        let row = |at: usize, handle: u32, gpu: u32| {
+            [
+                (at, handle),
+                (at + 4, gpu),
+                (at + 0x204, 1),
+                (at + 0x208, gpu),
+                (at + 0x210, 1),
+            ]
+        };
+        let mut recorded = vec![(4, 3)];
+        recorded.extend(row(8, 0xaa00_0001, 0x100));
+        recorded.extend(row(0x21c, 0xaa00_0102, 0xb00));
+        recorded.extend(row(0x430, 0xaa00_0203, 0x200));
+        assert_eq!(words, recorded);
+        let (code, own) = asked(gpu_list::LOGICAL_ID, 0x8508, &[1]);
+        assert_eq!(code, Some(Ok(1)));
+        assert_eq!(own[..4], [1, 1, 0xaa00_0001, 0xb00]);
+        assert_eq!(
+            asked(GPU_KIND, 0xc, &[0xb00, 0x7fff, 1]),
+            (Some(Ok(1)), vec![0xb00, 1, 0x1_0000])
+        );
+        let mut p = [0u8; 12];
+        let card = Card {
+            gpu_id: 0x200,
+            professional: true,
+        };
+        assert_eq!(answer(GPU_KIND, card, &mut p), Some(Ok(1)));
+        assert_eq!([1, 2].map(|i| word(&p, i)), [0x11, 0x1_0101]);
+        let displays = asked(0x0700_0008, 0x20, &[0xb00, 1]);
+        assert_eq!((displays.0, displays.1[1]), (Some(Ok(1)), 1));
+        assert_eq!(asked(0x0700_0023, 0x20, &[0xb00, 2]).0, Some(Ok(0)));
+    }
+
+    #[test]
+    fn the_memory_nvapi_shows() {
+        let mut packet = vec![0u8; NVL_ESC_HEADER_BYTES + 0x48];
+        put(&mut packet, 4, 0x0100_0169);
+        // The numbers of the RTX 4060.
+        let now = || Memory {
+            board: 0x1_ffc0_0000,
+            usable: 0x1_f140_0000,
+            used: 0x1000,
+            system: 0x1f_ec3c_8000,
+        };
+        memory_info(&mut packet, now);
+        let long = |i: usize| {
+            u64::from(word(&packet, 12 + 2 * i)) | u64::from(word(&packet, 13 + 2 * i)) << 32
+        };
+        assert_eq!([0, 1, 2].map(long), [0x1_ffc0_0000, 0x1_f140_0000, 0]);
+        assert_eq!([3, 4].map(long), [0xf_f61e_4000, 0x1_f13f_f000]);
+        assert_eq!([5, 6, 7, 8].map(long), [0; 4]);
+        let mut other = vec![0u8; NVL_ESC_HEADER_BYTES + 0x48];
+        memory_info(&mut other, || unreachable!());
+        assert!(other.iter().all(|b| *b == 0));
     }
 
     #[test]

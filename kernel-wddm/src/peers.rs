@@ -18,7 +18,7 @@ use crate::nt::{
 use core::ptr::{from_mut, null, null_mut, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::NtStatus;
-use nv_win_core::rmapi::{gpu_list, Caller};
+use nv_win_core::rmapi::{gpu_list, stock_answers, Caller};
 
 /// A question from one image to another. Sent as `IRP_MJ_INTERNAL_DEVICE_CONTROL`, which user mode cannot do.
 pub const IOCTL_PEER: u32 = 0x08de_00f8;
@@ -240,7 +240,9 @@ pub unsafe fn serve(ctx: *mut WddmAdapterContext, buf: &mut [u8]) -> NtStatus {
             true
         }
         RUN_GPU if a == ctx.rm_server.gpu_id() => {
-            adopt(ctx, word(packet, 0x30), asker());
+            if word(packet, 0x10) != stock_answers::GPU_KIND {
+                adopt(ctx, word(packet, 0x30), asker());
+            }
             status = unsafe { run(ctx, packet) };
             unsafe { after(ctx, packet) };
             true
@@ -293,6 +295,13 @@ pub unsafe fn before(
 ) -> Option<NtStatusRaw> {
     let escape = word(buf, 0x10);
     let client = word(buf, 0x30);
+    if escape == stock_answers::GPU_KIND {
+        // The first word is the GPU it is about.
+        if client == ctx.rm_server.gpu_id() || unsafe { KeGetCurrentIrql() } != 0 {
+            return None;
+        }
+        return peers().find_map(|p| p.ask(RUN_GPU, client, 0, buf).map(|a| a.status));
+    }
     if word(buf, 0) != u32::from_le_bytes(*b"ADVN")
         || buf.len() < 0x40
         || escape >> 8 != 0x0500_0000 >> 8
@@ -383,10 +392,17 @@ pub unsafe fn after(ctx: &mut WddmAdapterContext, buf: &mut [u8]) {
     if unsafe { KeGetCurrentIrql() } != 0 {
         return;
     }
-    if word(buf, 0x10) == gpu_list::ID && buf.len() == 0x30 + gpu_list::BYTES {
+    let write: Option<fn(&mut [u8], _)> = match (word(buf, 0x10), buf.len()) {
+        (gpu_list::ID, size) if size == 0x30 + gpu_list::BYTES => Some(gpu_list::write),
+        (gpu_list::LOGICAL_ID, size) if size == 0x30 + gpu_list::LOGICAL_BYTES => {
+            Some(gpu_list::write_logical)
+        }
+        _ => None,
+    };
+    if let Some(write) = write {
         let mut list = [(0, 0); MAX_GPUS];
         let n = unsafe { all_gpus(ctx, &mut list) };
-        gpu_list::write(&mut buf[0x30..], list[..n].iter().map(|g| g.0));
+        write(&mut buf[0x30..], list[..n].iter().map(|g| g.0));
         return;
     }
     if word(buf, 0x10) != RM_CONTROL_INLINE

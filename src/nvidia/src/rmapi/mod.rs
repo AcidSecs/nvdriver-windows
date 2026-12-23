@@ -221,6 +221,16 @@ impl RmServer {
         self.system_memory = system_memory;
     }
 
+    /// The memory of the PC in bytes.
+    pub fn system_memory(&self) -> u64 {
+        self.system_memory
+    }
+
+    /// The memory on the board in bytes.
+    pub fn vram_total(&self) -> u64 {
+        self.vram_total
+    }
+
     /// System memory in bytes that the card may use: twice the half of it in whole pages (621.47 0x1419b4642).
     pub fn coherent_aperture(&self) -> u64 {
         ((self.system_memory >> 1) & !0xfff) * 2
@@ -962,28 +972,49 @@ impl RmServer {
         }
         let mut hdr = RmAllocInlineHeader::decode(&payload[..RmAllocInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let need = RmAllocInlineHeader::SIZE
+        // NVAPI has this number in the place of the status. Then the size of a rights mask (0 or 4) follows, the status, the
+        // mask and the parameters.
+        const LONGER: u32 = 0x77fe_f81e;
+        let longer = hdr.status == LONGER;
+        let params_at = if longer {
+            let rights = payload
+                .get(24..28)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+            match rights {
+                Some(size @ (0 | 4)) => 32 + size as usize,
+                _ => return Err(NvStatus::INVALID_ARGUMENT),
+            }
+        } else {
+            RmAllocInlineHeader::SIZE
+        };
+        let need = params_at
             .checked_add(hdr.params_size as usize)
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         if need > payload.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        match self.alloc_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class) {
+        let status = match self.alloc_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class) {
             Ok(h) => {
                 if matches!(
                     hdr.class,
                     rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
                 ) {
-                    hdr.h_root = h;
+                    if !longer {
+                        hdr.h_root = h;
+                    }
                     hdr.h_new = h;
                     if hdr.params_size >= 4 {
-                        payload[RmAllocInlineHeader::SIZE..RmAllocInlineHeader::SIZE + 4]
-                            .copy_from_slice(&h.to_le_bytes());
+                        payload[params_at..params_at + 4].copy_from_slice(&h.to_le_bytes());
                     }
                 }
-                hdr.status = NvStatus::OK.0;
+                NvStatus::OK
             }
-            Err(st) => hdr.status = st.0,
+            Err(st) => st,
+        };
+        if longer {
+            payload[28..32].copy_from_slice(&status.0.to_le_bytes());
+        } else {
+            hdr.status = status.0;
         }
         hdr.encode(&mut payload[..RmAllocInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -1387,7 +1418,11 @@ impl RmServer {
         }
 
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
-        if let Some(answer) = stock_answers::answer(hdr.escape_id, self.gpu_id, payload) {
+        let card = stock_answers::Card {
+            gpu_id: self.gpu_id,
+            professional: controls::is_professional(),
+        };
+        if let Some(answer) = stock_answers::answer(hdr.escape_id, card, payload) {
             let code = answer?;
             buf[0x2c..0x30].copy_from_slice(&code.to_le_bytes());
             return Ok(total_size);
@@ -2758,6 +2793,43 @@ mod tests {
     /// A new client of `process`, made through `device`.
     fn made_by(srv: &mut RmServer, process: u64, device: u64) -> Result<u32, NvStatus> {
         srv.with_caller(Caller { process, device }, |s| s.alloc_root(0))
+    }
+
+    /// The first request of NVAPI, with the words of a recording on 621.47.
+    #[test]
+    fn nvapi_makes_its_client_with_a_longer_header() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let mut packet = vec![0u8; 0x54];
+        make_nvl_hdr(esc_id::RM_ALLOC_INLINE, 0x54)
+            .encode(&mut packet[..0x30])
+            .unwrap();
+        let put = |p: &mut [u8], at: usize, v: u32| {
+            p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let word = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+        for (at, v) in [(0x3c, 0x41), (0x40, 4), (0x44, 0x77fe_f81e)] {
+            put(&mut packet, at, v);
+        }
+        srv.dispatch_nvl_escape(None, &mut packet).unwrap();
+        let client = word(&packet, 0x50);
+        assert!(client != 0 && srv.has_client(client));
+        let answer = [0x30, 0x34, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c].map(|at| word(&packet, at));
+        assert_eq!(answer, [0, 0, client, 0x41, 4, 0x77fe_f81e, 0, 0]);
+        // A device for a client that is not there: only the status changes.
+        let mut packet = vec![0u8; 0x88];
+        make_nvl_hdr(esc_id::RM_ALLOC_INLINE, 0x88)
+            .encode(&mut packet[..0x30])
+            .unwrap();
+        let device = [(0x30, client + 9), (0x34, client + 9), (0x38, 0xb100_0000)];
+        let rest = [(0x3c, 0x80), (0x40, 0x38), (0x44, 0x77fe_f81e), (0x50, 5)];
+        for (at, v) in device.into_iter().chain(rest) {
+            put(&mut packet, at, v);
+        }
+        let before = packet.clone();
+        srv.dispatch_nvl_escape(None, &mut packet).unwrap();
+        assert_eq!(word(&packet, 0x4c), NvStatus::INVALID_CLIENT.0);
+        assert_eq!(packet[0x30..0x4c], before[0x30..0x4c]);
+        assert_eq!(packet[0x50..], before[0x50..]);
     }
 
     #[test]

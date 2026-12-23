@@ -6719,7 +6719,9 @@ fn log_full_table(ctx: &mut WddmAdapterContext, packet: &[u8]) {
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
     let root = matches!(word(0x3c), 0 | 1 | 0x41);
-    if word(0x10) == 0x0500_002a && root && word(0x44) == NvStatus::INSUFFICIENT_RESOURCES.0 {
+    // The status is in one of two places: see `RmServer::handle_alloc_inline`.
+    let full = [0x44, 0x4c].map(|at| word(at) == NvStatus::INSUFFICIENT_RESOURCES.0);
+    if word(0x10) == 0x0500_002a && root && full != [false; 2] {
         let (used, process, most) = {
             let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
             ctx.rm_server.client_census()
@@ -6827,6 +6829,15 @@ pub(crate) unsafe fn run_escape(
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
     {
         gpu_time::fill_pairs(&ctx.bar0_map, packet);
+        stock_answers::memory_info(packet, || {
+            let (start, end) = unsafe { video_segment(ctx) };
+            stock_answers::Memory {
+                board: ctx.rm_server.vram_total(),
+                usable: end.saturating_sub(start),
+                used: allocation::resident_bytes(),
+                system: ctx.rm_server.system_memory(),
+            }
+        });
     }
     status
 }

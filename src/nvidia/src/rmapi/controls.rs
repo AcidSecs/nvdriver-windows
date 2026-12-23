@@ -166,6 +166,13 @@ pub fn set_board_pci_ids(id: u32, subsystem: u32) {
     BOARD_PCI_SUBSYS.store(if ok { subsystem } else { 0 }, Ordering::Relaxed);
 }
 
+/// Whether the started board is an RTX PRO, a Quadro or a Tesla, and no GeForce. False for one that is not known.
+pub fn is_professional() -> bool {
+    let id = BOARD_PCI_ID.load(core::sync::atomic::Ordering::Relaxed);
+    crate::hardware::admit_pci_device(id as u16, (id >> 16) as u16)
+        .is_some_and(|product| !product.name.contains("GeForce"))
+}
+
 /// The subsystem dword reported for a board with `pci_device_id`: its own when published, else the reference one.
 pub(crate) fn board_subsystem(pci_device_id: u32) -> u32 {
     use core::sync::atomic::Ordering;
