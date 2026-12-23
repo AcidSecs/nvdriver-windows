@@ -93,6 +93,9 @@ impl RmObjectEntry {
     }
 }
 
+/// Offset of the board's UUID in the long private data.
+const PRIVATE_UUID: usize = 0x15cb;
+
 /// Stateful `#![no_std]` RM client/object/DMA handle server for Windows escape dispatch.
 pub struct RmServer {
     next_client_handle: u32,
@@ -106,6 +109,8 @@ pub struct RmServer {
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
     cpu: cpu::CpuInfo,
     system_memory: u64,
+    /// UUID of the board as GSP-RM names it, all zero while unknown.
+    board_uuid: [u8; 16],
 }
 
 impl RmServer {
@@ -122,6 +127,7 @@ impl RmServer {
             dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
             cpu: cpu::CpuInfo::EMPTY,
             system_memory: 0,
+            board_uuid: [0; 16],
         }
     }
 
@@ -135,6 +141,7 @@ impl RmServer {
         self.gpu_id = 0x0100;
         self.cpu = cpu::CpuInfo::EMPTY;
         self.system_memory = 0;
+        self.board_uuid = [0; 16];
     }
 
     /// The processor as `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` reports it and the `SystemMemorySize` of
@@ -157,6 +164,15 @@ impl RmServer {
         for (i, v) in [caps, mhz, mib, aperture, aperture].into_iter().enumerate() {
             out[0x40 + i * 4..0x44 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
+        if self.board_uuid != [0; 16] {
+            out[PRIVATE_UUID..PRIVATE_UUID + 16].copy_from_slice(&self.board_uuid);
+        }
+    }
+
+    /// The UUID of the board (`NV2080_CTRL_CMD_GPU_GET_GID_INFO`, binary). CUDA compares it with
+    /// `CUDA_VISIBLE_DEVICES=GPU-...`, and Vulkan and CUDA find each other's device by it.
+    pub fn set_board_uuid(&mut self, uuid: [u8; 16]) {
+        self.board_uuid = uuid;
     }
 
     /// Whether this server answers `cmd` itself although GSP-RM would take it: GSP-RM refuses the copy engine caps, and
@@ -196,6 +212,27 @@ impl RmServer {
         match cmd {
             controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO => {
                 Some(self.cpu.write_control(params))
+            }
+            // Stock gives these boards the SLI status 0x40 (offset 0x10) where a GB202 has 1.
+            controls::cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2
+                if params.len() == 32 && stock_tables::engines(device).is_some() =>
+            {
+                let st =
+                    controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params);
+                params[0x10..0x14].copy_from_slice(&0x40u32.to_le_bytes());
+                Some(st)
+            }
+            // `NV0000_CTRL_GPU_GET_UUID_FROM_GPU_ID_PARAMS`: GPU id, flags (2 = binary), UUID, its length at 0x108.
+            controls::cmd::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID
+                if params.len() == 0x10c
+                    && word(params, 0) == self.gpu_id
+                    && word(params, 4) & 3 == 2
+                    && self.board_uuid != [0; 16] =>
+            {
+                params[8..0x108].fill(0);
+                params[8..24].copy_from_slice(&self.board_uuid);
+                params[0x108..0x10c].copy_from_slice(&16u32.to_le_bytes());
+                Some(NvStatus::OK)
             }
             // nvoglv64.dll asks for the classes of the three fixed children of the kernel-owned channel 0xff040000 and
             // binds them with SET_OBJECT at the start of the first job of a graphics or compute context. Refused, it
@@ -1703,12 +1740,13 @@ pub fn fill_umdriver_private_with_vram(
         out[0x144f..0x1453].copy_from_slice(&pci_bus.to_le_bytes());
         out[0x1457..0x145b].copy_from_slice(&0u32.to_le_bytes());
         out[0x1537..0x153b].copy_from_slice(&0u32.to_le_bytes());
-        // Non-zero 16-byte GPU UUID at `+0x15cb` (`nvdxgdmal64.dll` `0x180002bdb`).
+        // Non-zero 16-byte GPU UUID at `+0x15cb` (`nvdxgdmal64.dll` `0x180002bdb`). The kernel driver puts the
+        // board's own one there (`RmServer::set_board_uuid`).
         const DEFAULT_UUID: [u8; 16] = [
             0xa1, 0x69, 0xf5, 0x77, 0x17, 0x2e, 0xbb, 0xb9, 0xce, 0x7b, 0xdb, 0x1b, 0x79, 0x29,
             0xcf, 0xa2,
         ];
-        out[0x15cb..0x15db].copy_from_slice(&DEFAULT_UUID);
+        out[PRIVATE_UUID..PRIVATE_UUID + 16].copy_from_slice(&DEFAULT_UUID);
         // WDDM DDI version checked at `+0x1763` by `621.01` `nvcuda64.dll` (`cmp eax, 0x2900`).
         out[0x1763..0x1767].copy_from_slice(&0x3200u32.to_le_bytes());
         out[0x18a3..0x18a7].copy_from_slice(&0u32.to_le_bytes());
@@ -3998,6 +4036,11 @@ mod tests {
             [0x11, 0x12, 0x13, 0x14].map(|i| word(&umd, i)),
             [3700, 0x1fec8, 0x1fec3, 0x1fec3]
         );
+        assert_eq!(umd[PRIVATE_UUID..PRIVATE_UUID + 16], [0; 16]);
+        let uuid = 0x6818_c2b6_7e8b_fba8_fad8_0cd2_e6a3_1898u128.to_be_bytes();
+        srv.set_board_uuid(uuid);
+        srv.fill_host_words(&mut umd);
+        assert_eq!(umd[PRIVATE_UUID..PRIVATE_UUID + 16], uuid);
         for (chip, family, threed, classes, compute) in [
             (0x177, ArchFamily::Ampere, 0xc797, 125, 0xc7c0),
             (0x197, ArchFamily::Ada, 0xc997, 127, 0xc9c0),
@@ -4026,6 +4069,21 @@ mod tests {
                 let st = srv.dispatch_control_params(id, 0, 0, 0x2080_2a03, &mut p);
                 assert_eq!((st, word(&p, 1)), (NvStatus::OK, caps));
             }
+
+            let mut p = [0u8; 0x10c];
+            p[..4].copy_from_slice(&srv.gpu_id().to_le_bytes());
+            p[4] = 2;
+            assert_eq!(
+                srv.dispatch_control_params(id, 0, 0, 0x0000_0275, &mut p),
+                NvStatus::OK
+            );
+            assert_eq!((&p[8..24], word(&p, 0x42)), (&uuid[..], 16));
+            let mut p = [0u8; 32];
+            assert_eq!(
+                srv.dispatch_control_params(id, 0, 0, 0x0000_0205, &mut p),
+                NvStatus::OK
+            );
+            assert_eq!([1, 4, 7].map(|i| word(&p, i)), [1, 0x40, u32::MAX]);
 
             let mut p = [0u8; 4 + 200 * 4];
             assert_eq!(

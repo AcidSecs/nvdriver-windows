@@ -2385,6 +2385,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 if gsp.static_info.fb_length != 0 {
                                     ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
                                 }
+                                if let Some(uuid) = board_uuid(gsp, &mut ctx.bar0_map) {
+                                    ctx.rm_server.set_board_uuid(uuid);
+                                }
                                 // GA10x: Ver2 page tables, Ampere classes and TLB invalidate from here on.
                                 crate::hw_exec::ADA.store(
                                     identity.arch_family == ArchFamily::Ada,
@@ -5830,6 +5833,33 @@ pub fn log_status_summary() {
         0,
         u64::from(BOOST_STATUS.load(Ordering::Acquire)),
     );
+}
+
+/// The board's UUID from GSP-RM. Klog `Uuid`: status, its two halves as bytes in order.
+#[inline(never)]
+fn board_uuid(
+    gsp: &mut crate::gsp_session::GspRuntimeSession,
+    bar0: &mut crate::pci::MappedBar0,
+) -> Option<[u8; 16]> {
+    use nv_win_abi::NvStatus;
+    use nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO;
+    let (client, subdevice) = (gsp.static_info.internal_client, gsp.internal_subdevice);
+    // Index, flags (2 = binary SHA-1), length, data.
+    let mut p = [0u8; 268];
+    p[4] = 2;
+    let st = gsp
+        .forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            NV2080_CTRL_CMD_GPU_GET_GID_INFO,
+            &mut p,
+        )
+        .unwrap_or_else(|e| e);
+    let uuid: [u8; 16] = p[12..28].try_into().ok()?;
+    let half = |at: usize| u64::from_be_bytes(uuid[at..at + 8].try_into().unwrap());
+    klog::record(b"Uuid", u64::from(st.0), half(0), half(8), 0);
+    (st == NvStatus::OK && uuid != [0; 16]).then_some(uuid)
 }
 
 /// Maps the CPU physical address of a WDDM root page table to the GPU-side key used for
