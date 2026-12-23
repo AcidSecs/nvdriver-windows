@@ -68,9 +68,9 @@ use crate::nt::{
     CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
     IofCallDriver, KEvent, KeDelayExecutionThread, KeInitializeEvent, KeQueryUnbiasedInterruptTime,
-    KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw, ObfDereferenceObject,
-    PsTerminateSystemThread, Pvoid, RtlInitUnicodeString, UnicodeString, DPFLTR_ERROR_LEVEL,
-    DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    KeSetPriorityThread, KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw,
+    ObfDereferenceObject, PsGetCurrentThread, PsTerminateSystemThread, Pvoid, RtlInitUnicodeString,
+    UnicodeString, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::pci::{resources::DeviceResources, MappedBar0};
 use crate::sync::SpinLock;
@@ -86,6 +86,7 @@ use nv_win_abi::wddm::{
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::channel_errors::Fault;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::cpu_intr::{Notifications, CMD_KERNEL_TABLE, KERNEL_TABLE_SIZE};
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
@@ -364,6 +365,9 @@ pub struct WddmAdapterContext {
     preemption_caps: scheduler::capabilities::Capabilities,
     pub bar1_pa: u64,
     pub bar1_size: u64,
+    interrupts: crate::interrupts::Interrupts,
+    /// What `interrupts` takes, from this start of GSP-RM.
+    notifications: Notifications,
     // Reserved under state_lock across physical and virtual submission.
     gp_sequences: [u32; GP_LANES],
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
@@ -2415,6 +2419,13 @@ unsafe fn finish_start(
     unsafe {
         *number_of_video_present_sources = 1;
         *number_of_children = 1;
+        let bits = (*ptr).notifications;
+        if bits != Notifications::NONE {
+            let worker = (&raw mut (*ptr).poller).cast();
+            (*ptr)
+                .interrupts
+                .enable(&mut (*ptr).bar0_map, bits, false, job_done, worker);
+        }
         (*ptr).access.bind();
     }
     set_active_adapter_ctx(ptr);
@@ -2684,6 +2695,12 @@ unsafe fn start_runtime(
                 });
             }
             gsp.r620_engines = Some(ctx.rm_server.engines);
+            // Each finished job wakes the completion poller. Only with message-signaled interrupts.
+            ctx.notifications = if unsafe { ctx.resources.message_interrupt() } {
+                unsafe { query_notifications(gsp, &mut ctx.bar0_map) }.unwrap_or_default()
+            } else {
+                Notifications::NONE
+            };
             // 1400f6475, 1401b6db4 and 140564ee0. This physical
             // adapter's R620 client completed GSP_INIT. A PCI ID
             // or the presence of firmware alone is insufficient.
@@ -2709,6 +2726,23 @@ unsafe fn start_runtime(
         ctx.model.adapter(),
     );
     NtStatus::SUCCESS.raw()
+}
+
+/// Which interrupts the engines raise when a job is done. PASSIVE_LEVEL, StartDevice owns the GSP session.
+#[inline(never)]
+unsafe fn query_notifications(
+    gsp: &mut GspRuntimeSession,
+    bar: &mut MappedBar0,
+) -> Option<Notifications> {
+    let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, KERNEL_TABLE_SIZE, NVWIN_POOL_TAG) };
+    if raw.is_null() {
+        return None;
+    }
+    let table = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), KERNEL_TABLE_SIZE) };
+    let status = gsp.forward_rm_control_live(bar, CMD_KERNEL_TABLE, table);
+    let found = Notifications::from_table(table);
+    unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+    found.filter(|_| status == Ok(nv_win_abi::NvStatus::OK))
 }
 
 /// Kernel side of the StartDevice fail-closed refusal (`start_gate::admit_or_refuse`). Runs at
@@ -2782,6 +2816,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
 unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
+    unsafe { (*ctx_ptr).interrupts.disable(&mut (*ctx_ptr).bar0_map) };
     let status = unsafe { (*ctx_ptr).poller.stop() };
     if status != 0 {
         return status;
@@ -4588,6 +4623,8 @@ const LONG_JOB_US: u64 = 3_000;
 const LONG_JOB_REST_US: i64 = 500;
 /// The poller stays awake this long after the last job, for the next one of a burst.
 const BURST_US: u64 = 1_000;
+/// Instead of both when interrupts report the end of a job.
+const INTERRUPT_SPIN_US: u64 = 100;
 
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
@@ -4610,6 +4647,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     // Since when nothing has come in and nothing has finished, and whether something was on the card then.
     let mut moved_us = crate::nt::qpc_us();
     let mut was_pending = false;
+    let mut urgent = false;
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -4640,11 +4678,23 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             moved_us = now_us;
         }
         let quiet_us = now_us.saturating_sub(moved_us);
+        // With interrupts it only spins for a moment, as a job that small ends before a sleeping thread is awake
+        // again. It runs before ordinary threads then: they would hold up every program that waits for the GPU.
+        let interrupts = ctx.interrupts.working();
+        if interrupts && !urgent {
+            urgent = true;
+            unsafe { KeSetPriorityThread(PsGetCurrentThread(), 24) };
+        }
+        let (long_us, burst_us) = if interrupts {
+            (INTERRUPT_SPIN_US, INTERRUPT_SPIN_US)
+        } else {
+            (LONG_JOB_US, BURST_US)
+        };
         if any_pending {
-            if quiet_us < LONG_JOB_US || !unsafe { ctx.poller.rest_for(LONG_JOB_REST_US) } {
+            if quiet_us < long_us || !unsafe { ctx.poller.rest_for(LONG_JOB_REST_US) } {
                 core::hint::spin_loop();
             }
-        } else if quiet_us < BURST_US {
+        } else if quiet_us < burst_us {
             core::hint::spin_loop();
         } else {
             unsafe { ctx.poller.rest() };
@@ -4936,6 +4986,11 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     }
 
     (any_pending, any_advanced)
+}
+
+/// DISPATCH_LEVEL, after the interrupt of a finished job.
+unsafe extern "system" fn job_done(_: *mut crate::nt::KDpc, worker: Pvoid, _: Pvoid, _: Pvoid) {
+    unsafe { (*worker.cast::<poller::Worker>()).wake() };
 }
 
 unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
@@ -8081,13 +8136,21 @@ pub(crate) unsafe fn run_escape(
 }
 
 unsafe extern "system" fn dxgk_ddi_interrupt_routine(
-    _miniport_device_context: Pvoid,
+    miniport_device_context: Pvoid,
     _message_number: u32,
 ) -> u8 {
-    // The synchronous high pass owns record publication. A second
-    // consumer here could notify the same record twice or deadlock a
-    // DPC-level submitter. The interrupt routine never acquires state_lock.
-    0
+    // A finished job wakes the poller. The synchronous high pass owns
+    // record publication. A second consumer here could notify the same
+    // record twice or deadlock a DPC-level submitter. The interrupt
+    // routine never acquires state_lock.
+    let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    if adapter.is_null() {
+        return 0;
+    }
+    // Only these two fields: other code may hold references to the rest of the adapter.
+    let (interrupts, bar) =
+        unsafe { (&(*adapter).interrupts, &mut *(&raw mut (*adapter).bar0_map)) };
+    u8::from(unsafe { interrupts.take(bar) })
 }
 
 unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {

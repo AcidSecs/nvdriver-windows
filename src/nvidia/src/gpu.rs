@@ -5,6 +5,7 @@ pub mod ada_tensor_unlock;
 pub mod channel_errors;
 pub mod chip_arch;
 pub mod clock;
+pub mod cpu_intr;
 pub mod display;
 pub mod fan_cooler;
 pub mod firmware_pack;

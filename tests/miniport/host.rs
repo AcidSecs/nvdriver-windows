@@ -281,6 +281,29 @@ unsafe extern "system" fn ExDeleteTimer(
     unreachable!("no timer was handed out")
 }
 
+// No device here raises an interrupt.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeInitializeDpc(
+    _: *mut crate::nt::KDpc,
+    _: crate::nt::KDpcRoutine,
+    _: crate::nt::Pvoid,
+) {
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeInsertQueueDpc(
+    _: *mut crate::nt::KDpc,
+    _: crate::nt::Pvoid,
+    _: crate::nt::Pvoid,
+) -> u8 {
+    1
+}
+#[unsafe(no_mangle)]
+extern "system" fn KeFlushQueuedDpcs() {}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeSetPriorityThread(_: crate::nt::Pvoid, _: i32) -> i32 {
+    8
+}
+
 /// No other image of this driver runs here, so no question goes to one.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn IoBuildDeviceIoControlRequest(

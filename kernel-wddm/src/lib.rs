@@ -9,6 +9,7 @@ pub mod dxgk;
 pub mod firmware;
 pub mod gsp_session;
 pub mod hw_exec;
+mod interrupts;
 #[cfg(not(test))]
 mod intrinsics;
 pub mod klog;

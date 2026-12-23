@@ -30,10 +30,13 @@ EXPORTS
     KeBugCheckEx
     KeClearEvent
     KeDelayExecutionThread
+    KeFlushQueuedDpcs
     KeGetCurrentIrql
+    KeInitializeDpc
     KeInitializeEvent
     KeInitializeMutex
     KeInitializeSpinLock
+    KeInsertQueueDpc
     KeLowerIrql
     KeQueryActiveProcessorCountEx
     KeQueryUnbiasedInterruptTime
@@ -43,6 +46,7 @@ EXPORTS
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
     KeSetEvent
+    KeSetPriorityThread
     KeWaitForMultipleObjects
     KeWaitForSingleObject
     KfRaiseIrql

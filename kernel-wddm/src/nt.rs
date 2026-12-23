@@ -159,6 +159,12 @@ pub struct FileStandardInformation {
     pub _pad: [u8; 2],
 }
 
+/// WDK `KDPC`, only ever touched through the kernel's routines.
+#[repr(C, align(8))]
+pub struct KDpc([u64; 8]);
+
+pub type KDpcRoutine = unsafe extern "system" fn(*mut KDpc, Pvoid, Pvoid, Pvoid);
+
 #[repr(C)]
 pub struct KEvent {
     pub opaque: [u64; 3],
@@ -282,6 +288,9 @@ pub struct FileObject {
 }
 
 /// Windows PnP `CM_PARTIAL_RESOURCE_DESCRIPTOR` (20 bytes packed in WDK `pshpack4.h`).
+pub const CM_RESOURCE_TYPE_INTERRUPT: u8 = 2;
+/// Flag of an interrupt resource: message-signaled (MSI or MSI-X).
+pub const CM_RESOURCE_INTERRUPT_MESSAGE: u16 = 2;
 pub const CM_RESOURCE_TYPE_MEMORY: u8 = 3;
 pub const CM_RESOURCE_TYPE_MEMORY_LARGE: u8 = 7;
 
@@ -618,6 +627,11 @@ unsafe extern "system" {
     pub fn ExSetTimer(timer: Pvoid, due: i64, period: i64, parameters: Pvoid) -> u8;
     pub fn ExDeleteTimer(timer: Pvoid, cancel: u8, wait: u8, parameters: Pvoid) -> u8;
 
+    pub fn KeInitializeDpc(dpc: *mut KDpc, routine: KDpcRoutine, context: Pvoid);
+    pub fn KeInsertQueueDpc(dpc: *mut KDpc, argument1: Pvoid, argument2: Pvoid) -> u8;
+    /// Returns when every DPC that is queued now has run. PASSIVE_LEVEL.
+    pub fn KeFlushQueuedDpcs();
+    pub fn KeSetPriorityThread(thread: Pvoid, priority: i32) -> i32;
     pub fn PsGetCurrentThread() -> Pvoid;
     pub fn KeReadStateEvent(event: *mut KEvent) -> i32;
     pub fn KeWaitForMultipleObjects(

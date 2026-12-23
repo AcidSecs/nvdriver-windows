@@ -3,8 +3,9 @@
 //! DxgkCbGetDeviceInformation may be used after startup.
 use crate::nt::{
     CmPartialResourceDescriptor, CmResourceList, ExAllocatePool2, ExFreePoolWithTag,
-    RtlCmDecodeMemIoResource, UnicodeString, CM_RESOURCE_TYPE_MEMORY,
-    CM_RESOURCE_TYPE_MEMORY_LARGE, POOL_FLAG_PAGED,
+    RtlCmDecodeMemIoResource, UnicodeString, CM_RESOURCE_INTERRUPT_MESSAGE,
+    CM_RESOURCE_TYPE_INTERRUPT, CM_RESOURCE_TYPE_MEMORY, CM_RESOURCE_TYPE_MEMORY_LARGE,
+    POOL_FLAG_PAGED,
 };
 use core::{
     mem::size_of,
@@ -66,7 +67,9 @@ unsafe fn walk(
                 at = at.checked_add(tail).filter(|&n| n <= limit)?;
             } else if matches!(
                 kind,
-                PORT | CM_RESOURCE_TYPE_MEMORY | CM_RESOURCE_TYPE_MEMORY_LARGE
+                PORT | CM_RESOURCE_TYPE_INTERRUPT
+                    | CM_RESOURCE_TYPE_MEMORY
+                    | CM_RESOURCE_TYPE_MEMORY_LARGE
             ) && !visit(p, kind)
             {
                 return Some(at);
@@ -189,6 +192,9 @@ impl DeviceResources {
         }
         let mut i = 0;
         let mut decode = |p: *const u8, kind: u8| {
+            if kind == CM_RESOURCE_TYPE_INTERRUPT {
+                return true;
+            }
             let mut address = 0;
             let size = unsafe { RtlCmDecodeMemIoResource(p.cast(), &mut address) };
             let flags = unsafe { p.add(2).cast::<u16>().read_unaligned() };
@@ -208,6 +214,22 @@ impl DeviceResources {
         };
         unsafe { walk(self.list, self.bytes, &mut decode) }.ok_or(NtStatus::INVALID_PARAMETER)?;
         Ok(())
+    }
+
+    /// Has Windows given the device a message-signaled interrupt?
+    /// # Safety
+    /// PASSIVE_LEVEL after capture, while the paged list is owned.
+    pub(crate) unsafe fn message_interrupt(&self) -> bool {
+        let mut found = false;
+        unsafe {
+            walk(self.list, self.bytes, |p, kind| {
+                let flags = p.add(2).cast::<u16>().read_unaligned();
+                found |=
+                    kind == CM_RESOURCE_TYPE_INTERRUPT && flags & CM_RESOURCE_INTERRUPT_MESSAGE != 0;
+                !found
+            })
+        };
+        found
     }
 
     /// # Safety
@@ -239,6 +261,37 @@ mod tests {
         bytes.extend(start.to_le_bytes());
         bytes.extend(n.to_le_bytes());
         bytes.extend([0; 4]);
+    }
+
+    #[test]
+    fn only_a_message_signaled_interrupt_counts() {
+        let list_with = |flags: u16| {
+            let mut list = Vec::new();
+            for v in [1u32, 5, 0, 1, 2] {
+                list.extend(v.to_le_bytes());
+            }
+            descriptor(&mut list, 3, 3, 0, 0x1234_0000, 0x1000);
+            descriptor(&mut list, 2, 1, flags, 0, 0);
+            list
+        };
+        let path = UnicodeString {
+            length: 2,
+            maximum_length: 2,
+            buffer: [b'x' as u16].as_ptr().cast_mut(),
+        };
+        for (flags, message) in [(0u16, false), (1, false), (3, true)] {
+            let list = list_with(flags);
+            let mut r = DeviceResources::empty();
+            unsafe {
+                r.capture(list.as_ptr().cast(), &path).unwrap();
+                r.decode().unwrap();
+                assert_eq!(r.message_interrupt(), message);
+                assert_eq!(r.memory(0).physical_address, 0x1234_0000);
+                assert_eq!(r.memory(1).size, 0);
+                r.release();
+            }
+        }
+        assert!(!unsafe { DeviceResources::empty().message_interrupt() });
     }
 
     #[test]
