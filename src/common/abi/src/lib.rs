@@ -42,6 +42,7 @@ impl NvStatus {
     pub const INVALID_DATA: Self = Self(0x25);
     pub const INVALID_LOCK_STATE: Self = Self(0x2f);
     pub const INVALID_OBJECT_HANDLE: Self = Self(0x33);
+    pub const INVALID_POINTER: Self = Self(0x3d);
     pub const OBJECT_NOT_FOUND: Self = Self(0x39);
     pub const NOT_SUPPORTED: Self = Self(0x56);
     pub const STATE_IN_USE: Self = Self(0x63);

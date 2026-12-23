@@ -169,9 +169,49 @@ pub fn escape_forwards_flat(abi: GspAbiVersion, escape_id: u32, payload: &[u8]) 
     }
 }
 
+/// Whether an escape packet has the address of its parameters, or parameters with an address in them. `Some`: the offset of
+/// its RM status.
+pub fn packet_with_address(packet: &[u8]) -> Option<usize> {
+    const BUS_GET_INFO: u32 = 0x2080_1802;
+    let word = |at: usize| {
+        packet
+            .get(at..at + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let cmd = word(0x38);
+    match word(0x10) {
+        esc_id::RM_CONTROL if packet.len() >= 0x50 && word(0x48) != 0 => Some(0x4c),
+        esc_id::RM_CONTROL_INLINE
+            if packet.len() >= 0x44
+                && (cmd == BUS_GET_INFO || holds_user_pointer(GspAbiVersion::R620, cmd)) =>
+        {
+            Some(0x40)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_packets_with_an_address() {
+        let packet = |id: u32, cmd: u32, size: u32| {
+            let mut p = [0u8; 0x54];
+            p[0x10..0x14].copy_from_slice(&id.to_le_bytes());
+            p[0x38..0x3c].copy_from_slice(&cmd.to_le_bytes());
+            p[0x48..0x4c].copy_from_slice(&size.to_le_bytes());
+            packet_with_address(&p)
+        };
+        assert_eq!(packet(esc_id::RM_CONTROL, 0x2080_1802, 16), Some(0x4c));
+        assert_eq!(packet(esc_id::RM_CONTROL, 0x2080_1802, 0), None);
+        for cmd in [0x2080_1802, 0x2080_1201, 0x2080_1002] {
+            assert_eq!(packet(esc_id::RM_CONTROL_INLINE, cmd, 0), Some(0x40));
+        }
+        assert_eq!(packet(esc_id::RM_CONTROL_INLINE, 0x2080_1823, 0), None);
+        assert_eq!(packet_with_address(&[0; 8]), None);
+    }
 
     #[test]
     fn pointer_control_tables_are_sorted_and_distinguish_r580_vs_r620() {

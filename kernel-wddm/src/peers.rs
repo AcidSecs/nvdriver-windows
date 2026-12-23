@@ -193,8 +193,11 @@ unsafe fn all_gpus(ctx: &WddmAdapterContext, list: &mut [(u32, u32); MAX_GPUS]) 
 /// Makes a client of another image known here. It belongs to the process that asks, and goes when that one ends.
 fn adopt(ctx: &mut WddmAdapterContext, client: u32) {
     let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-    let pid = crate::process_exit::current_process();
-    ctx.rm_server.with_caller(pid, |s| s.adopt_client(client));
+    // One of a virtual machine comes in a thread of Windows (process 4): it belongs to nobody here and goes when its place
+    // is needed.
+    let owner = Some(crate::process_exit::current_process()).filter(|&pid| pid != 4);
+    ctx.rm_server
+        .with_caller(owner.unwrap_or(0), |s| s.adopt_client(client));
 }
 
 /// Answers another image. `buf` is the system buffer of its request.
