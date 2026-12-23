@@ -525,6 +525,10 @@ const ENGINE_GR0: u32 = 1;
 const ENGINE_COPY0: u32 = 9;
 /// The second of the two copy engines that share GR's runlist (GA10x), used by runqueue 1.
 const ENGINE_COPY1: u32 = 0x0a;
+/// `NV2080_CTRL_CMD_CE_GET_CAPS_V2`: engine type, then its capability bytes.
+const CTRL_CE_GET_CAPS_V2: u32 = 0x2080_2a03;
+/// `NV2080_CTRL_CE_CAPS_CE_GRCE`, in the first of them: shares the runlist of the graphics engine.
+const CE_CAPS_GRCE: u8 = 1;
 /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE_ONE | NVOS04_FLAGS_GROUP_CHANNEL_THREAD_ONE`: a compute channel in the group's
 /// ASYNC subcontext, fed by GR's second runqueue. The stock driver gives a group's compute child these flags.
 const COMPUTE_CHILD_FLAGS: u32 = 1 << 28 | 1 << 4;
@@ -754,6 +758,8 @@ pub struct HwExecManager {
     pub self_test_failed: bool,
     /// The board, for the video engine behind a node ordinal.
     pub identity: Option<nv_win_core::gpu::ProbedIdentity>,
+    /// The copy engines of nodes 1 and 2, see [`Self::copy_engine`]. 0 = not chosen yet.
+    pub copy_engines: [u32; 2],
 }
 
 #[inline(never)]
@@ -1702,6 +1708,46 @@ impl HwExecManager {
         }
     }
 
+    /// The copy engine of node 1 or 2. GA10x and AD10x have two copy engines on the runlist of the graphics engine:
+    /// a copy there waits until the shader work of other contexts is off the engine, and that work waits for the copy.
+    /// So the nodes get the first two engines with a runlist of their own, as in the stock driver.
+    #[inline(never)]
+    fn copy_engine(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        node_ordinal: u32,
+    ) -> u32 {
+        if !is_ampere() {
+            return ENGINE_COPY0;
+        }
+        if self.copy_engines[0] == 0 {
+            let mut found = [ENGINE_COPY0; 2];
+            let mut n = 0usize;
+            for engine in ENGINE_COPY0..ENGINE_COPY0 + 10 {
+                self.rpc_buf[..4].copy_from_slice(&engine.to_le_bytes());
+                zero_slice(&mut self.rpc_buf[4..8]);
+                let status =
+                    gsp.forward_rm_control_live(bar0, CTRL_CE_GET_CAPS_V2, &mut self.rpc_buf[..8]);
+                if matches!(status, Ok(NvStatus::OK)) && self.rpc_buf[4] & CE_CAPS_GRCE == 0 {
+                    if n < 2 {
+                        found[n..].fill(engine);
+                    }
+                    n += 1;
+                }
+            }
+            self.copy_engines = found;
+            klog::record(
+                b"CopyEng",
+                u64::from(found[0]),
+                u64::from(found[1]),
+                n as u64,
+                0,
+            );
+        }
+        self.copy_engines[usize::from(node_ordinal == 2)]
+    }
+
     /// Allocates 7 sibling `GR0` channels inside `tsg_h` before `CTRL_TSG_GPFIFO_SCHEDULE`.
     #[inline(never)]
     unsafe fn alloc_gr0_siblings(
@@ -2328,7 +2374,7 @@ impl HwExecManager {
         let video = nv_win_core::rmapi::video::engine(self.identity, node_ordinal);
         let engine_type = match video {
             Some(engine) => engine.id,
-            None if copy_node => ENGINE_COPY0,
+            None if copy_node => self.copy_engine(gsp, bar0, node_ordinal),
             None => ENGINE_GR0,
         };
 
