@@ -852,26 +852,8 @@ impl RmServer {
             // 0x0100_000f: KMD_GET_NODE_LIST (0x31c B total, 0x2ec B payload, used by `nvcuvid.dll` +0x6a6f).
             // Layout: payload[i*24..] = { engine_type: u32, reserved: u32, flags: u32, ... }, payload[0x2e8..0x2ec] = node_count.
             0x0100_000f => {
-                // The video libraries' copy of the node table (24 B a row): engine type, +4 present, +12 the flag of
-                // the 3D and plain copy nodes, +20 page table levels; the node count is at +0x2e8.
-                if payload.len() >= 0x2ec {
-                    const NODES: [(u32, bool); 5] = [
-                        (1, true),
-                        (0x0b, true),
-                        (0x0c, true),
-                        (0x17, false),
-                        (0x18, false),
-                    ];
-                    payload[..0x2ec].fill(0);
-                    for (i, &(etype, flag)) in NODES.iter().enumerate() {
-                        let row = &mut payload[i * 24..][..24];
-                        row[..4].copy_from_slice(&etype.to_le_bytes());
-                        row[4] = 1;
-                        row[12] = u8::from(flag);
-                        row[20] = 4;
-                    }
-                    payload[0x2e8..0x2ec].copy_from_slice(&(NODES.len() as u32).to_le_bytes());
-                }
+                write_node_list(payload);
+                Ok(())
             }
             0x0100_0128 => {
                 if !payload.is_empty() {
@@ -1033,18 +1015,7 @@ impl RmServer {
                     payload[8..12].copy_from_slice(&NvStatus::OK.0.to_le_bytes());
                 }
             }
-            0x0100_000f => {
-                if payload.len() >= 0x2ec {
-                    const NODE_TYPES: [u32; 8] = [1, 11, 19, 20, 21, 26, 31, 22];
-                    payload[..0x2ec].fill(0);
-                    for (i, &etype) in NODE_TYPES.iter().enumerate() {
-                        let off = i * 24;
-                        payload[off..off + 4].copy_from_slice(&etype.to_le_bytes());
-                        payload[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
-                    }
-                    payload[0x2e8..0x2ec].copy_from_slice(&(NODE_TYPES.len() as u32).to_le_bytes());
-                }
-            }
+            0x0100_000f => write_node_list(payload),
             0x0100_0128 => {
                 if !payload.is_empty() {
                     payload[0] = 1;
@@ -1261,6 +1232,29 @@ impl Default for RmServer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The video libraries' copy of the node table (escape 0x0100000f), 24 B a row: engine type, +4 present, +12 the
+/// flag of the 3D and plain copy nodes, +20 page table levels; the node count is at +0x2e8.
+fn write_node_list(payload: &mut [u8]) {
+    const NODES: [(u32, bool); 5] = [
+        (1, true),
+        (0x0b, true),
+        (0x0c, true),
+        (0x17, false),
+        (0x18, false),
+    ];
+    let Some(list) = payload.get_mut(..0x2ec) else {
+        return;
+    };
+    list.fill(0);
+    for (row, &(etype, flag)) in list.chunks_exact_mut(24).zip(NODES.iter()) {
+        row[..4].copy_from_slice(&etype.to_le_bytes());
+        row[4] = 1;
+        row[12] = u8::from(flag);
+        row[20] = 4;
+    }
+    list[0x2e8..].copy_from_slice(&(NODES.len() as u32).to_le_bytes());
 }
 
 /// Session notes of the video libraries. Stock 621.47 clears the encoder record
