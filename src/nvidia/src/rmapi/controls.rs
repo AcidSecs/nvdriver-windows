@@ -893,6 +893,23 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// The answer of GSP-RM to `NV2080_CTRL_CMD_BUS_GET_INFO_V2` with what only the PC knows, see [`super::bus_info`]. The kind of
+/// the bus (0, PCI Express) and the memory of the PC that the card may use (0dh) as well, when it says nothing about them.
+pub fn finish_bus_info(params: &mut [u8], gpu_id: u32, link: Option<super::bus_info::Link>) {
+    if params.len() < 12 {
+        return;
+    }
+    let count = rd32(params, 0) as usize;
+    for entry in params[4..].as_chunks_mut::<8>().0.iter_mut().take(count) {
+        match (rd32(entry, 0), rd32(entry, 4)) {
+            (0x00, 0) => wr32(entry, 4, 3),
+            (0x0d, 0) => wr32(entry, 4, 0x0001_0000),
+            _ => {}
+        }
+    }
+    super::bus_info::finish(params, gpu_id, link);
+}
+
 #[inline(never)]
 fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {

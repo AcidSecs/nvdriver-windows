@@ -555,3 +555,9 @@ pub unsafe fn extract_bars_from_cm_resource_list(
     let (bar0, bar1, _bar2) = unsafe { extract_all_bars_from_cm_resource_list(list) };
     (bar0, bar1)
 }
+
+/// The PCI Express link of the card right now. Turing to Ada show their config space at 088000h of BAR0.
+pub fn link(bar0: &MappedBar0) -> Option<nv_win_core::rmapi::bus_info::Link> {
+    const CONFIG: u32 = 0x0008_8000;
+    nv_win_core::rmapi::bus_info::Link::read(|at| Some(bar0.read32(CONFIG + at)))
+}

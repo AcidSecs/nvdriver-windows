@@ -315,20 +315,12 @@ unsafe fn handle_admin_rm_control_nvos54(
                     vslice,
                 )
             });
-            if s == NvStatus::OK && vslice.len() >= 12 {
-                let cnt = u32::from_le_bytes(vslice[0..4].try_into().unwrap()) as usize;
-                let max_items = (vslice.len() - 4) / 8;
-                for i in 0..cnt.min(max_items) {
-                    let base = 4 + i * 8;
-                    let idx = u32::from_le_bytes(vslice[base..base + 4].try_into().unwrap());
-                    let val = u32::from_le_bytes(vslice[base + 4..base + 8].try_into().unwrap());
-                    if idx == 0x0d && val == 0 {
-                        vslice[base + 4..base + 8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                    } else if idx == 0x0f && val == 0 {
-                        let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
-                        vslice[base + 4..base + 8].copy_from_slice(&pci_bus.to_le_bytes());
-                    }
-                }
+            if s == NvStatus::OK {
+                nv_win_core::rmapi::controls::finish_bus_info(
+                    vslice,
+                    ctx.rm_server.gpu_id(),
+                    crate::pci::link(&ctx.bar0_map),
+                );
             }
             s
         } else {
@@ -349,30 +341,12 @@ unsafe fn handle_admin_rm_control_nvos54(
                 if gsp.ready {
                     match gsp.forward_rm_control_live(&mut ctx.bar0_map, req.cmd, params_slice) {
                         Ok(gsp_st) => {
-                            if req.cmd == 0x2080_1823
-                                && gsp_st == NvStatus::OK
-                                && params_slice.len() >= 12
-                            {
-                                let cnt = u32::from_le_bytes(params_slice[0..4].try_into().unwrap())
-                                    as usize;
-                                let max_items = (params_slice.len() - 4) / 8;
-                                for i in 0..cnt.min(max_items) {
-                                    let base = 4 + i * 8;
-                                    let idx = u32::from_le_bytes(
-                                        params_slice[base..base + 4].try_into().unwrap(),
-                                    );
-                                    let val = u32::from_le_bytes(
-                                        params_slice[base + 4..base + 8].try_into().unwrap(),
-                                    );
-                                    if idx == 0x0d && val == 0 {
-                                        params_slice[base + 4..base + 8]
-                                            .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                                    } else if idx == 0x0f && val == 0 {
-                                        let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
-                                        params_slice[base + 4..base + 8]
-                                            .copy_from_slice(&pci_bus.to_le_bytes());
-                                    }
-                                }
+                            if req.cmd == 0x2080_1823 && gsp_st == NvStatus::OK {
+                                nv_win_core::rmapi::controls::finish_bus_info(
+                                    params_slice,
+                                    ctx.rm_server.gpu_id(),
+                                    crate::pci::link(&ctx.bar0_map),
+                                );
                             }
                             gsp_st
                         }

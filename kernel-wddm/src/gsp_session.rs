@@ -2302,7 +2302,7 @@ impl GspRuntimeSession {
         cmd: u32,
         size: usize,
         request: fn(&mut [u8]),
-        decode: fn(&[u8]) -> Option<T>,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<T> {
         let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size, NVWIN_POOL_TAG) };
         if raw.is_null() {
@@ -2317,6 +2317,30 @@ impl GspRuntimeSession {
         };
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         out
+    }
+
+    /// The lists about the memory and the bus, see [`nv_win_core::rmapi::info_tables`].
+    #[inline(never)]
+    pub fn read_info(
+        &mut self,
+        bar0: &mut MappedBar0,
+        info: &mut nv_win_core::rmapi::info_tables::Tables,
+    ) {
+        use nv_win_core::rmapi::{controls::cmd, info_tables as t};
+        self.pool_control(
+            bar0,
+            cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2,
+            t::BUS_QUESTION,
+            t::question::<{ t::BUS_COUNT }>,
+            |p| t::answer(p, &mut info.bus).then_some(()),
+        );
+        self.pool_control(
+            bar0,
+            cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2,
+            t::FB_QUESTION,
+            t::question::<{ t::FB_COUNT }>,
+            |p| t::answer(p, &mut info.fb).then_some(()),
+        );
     }
 
     /// GA10x: the board's highest graphics, memory and video clocks from GSP-RM's P-state table (see
@@ -2530,33 +2554,12 @@ impl GspRuntimeSession {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
                             match self.forward_rm_control_live(bar0, ch.cmd, params) {
                                 Ok(st) => {
-                                    // GSP-RM does not own the host OS GART/aperture size; patch
-                                    // `NV2080_CTRL_BUS_INFO_INDEX_GPU_GART_SIZE` (0x0d) when 0.
-                                    if ch.cmd == 0x2080_1823
-                                        && st == NvStatus::OK
-                                        && params.len() >= 12
-                                    {
-                                        let cnt =
-                                            u32::from_le_bytes(params[0..4].try_into().unwrap())
-                                                as usize;
-                                        let max_items = (params.len() - 4) / 8;
-                                        for i in 0..cnt.min(max_items) {
-                                            let base = 4 + i * 8;
-                                            let idx = u32::from_le_bytes(
-                                                params[base..base + 4].try_into().unwrap(),
-                                            );
-                                            let val = u32::from_le_bytes(
-                                                params[base + 4..base + 8].try_into().unwrap(),
-                                            );
-                                            if idx == 0x0d && val == 0 {
-                                                params[base + 4..base + 8]
-                                                    .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                                            } else if idx == 0x0f && val == 0 {
-                                                let pci_bus = (rm_server.gpu_id() >> 8) & 0xff;
-                                                params[base + 4..base + 8]
-                                                    .copy_from_slice(&pci_bus.to_le_bytes());
-                                            }
-                                        }
+                                    if ch.cmd == 0x2080_1823 && st == NvStatus::OK {
+                                        nv_win_core::rmapi::controls::finish_bus_info(
+                                            params,
+                                            rm_server.gpu_id(),
+                                            crate::pci::link(bar0),
+                                        );
                                     }
                                     ch.status = st.0;
                                     let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);

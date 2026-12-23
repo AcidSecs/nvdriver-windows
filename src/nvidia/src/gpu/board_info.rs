@@ -84,9 +84,9 @@ pub fn vbios_version(rom: &[u8]) -> Option<[u8; 5]> {
     None
 }
 
-/// Writes a version the way nvidia-smi shows it, `94.06.14.00.5F`.
+/// Writes a version the way the stock driver tells it to Windows and nvidia-smi shows it, `94.06.14.00.5f`.
 pub fn format_vbios(v: [u8; 5]) -> [u8; 14] {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = [b'.'; 14];
     for (i, b) in v.into_iter().enumerate() {
         out[i * 3] = HEX[usize::from(b >> 4)];
@@ -170,7 +170,7 @@ mod tests {
     fn vbios_version_comes_from_the_biosdata_token() {
         for size in [6, 8] {
             let v = vbios_version(&rom(size)).unwrap();
-            assert_eq!(&format_vbios(v), b"94.06.14.00.5F");
+            assert_eq!(&format_vbios(v), b"94.06.14.00.5f");
         }
         assert_eq!(vbios_version(&[0u8; 0x100]), None);
         assert_eq!(vbios_version(&rom(6)[..0x82]), None); // data past the end

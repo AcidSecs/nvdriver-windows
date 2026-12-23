@@ -2477,6 +2477,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 if let Some(uuid) = board_uuid(gsp, &mut ctx.bar0_map) {
                                     ctx.rm_server.set_board_uuid(uuid);
                                 }
+                                gsp.read_info(&mut ctx.bar0_map, ctx.rm_server.info_mut());
                                 // GA10x: Ver2 page tables, Ampere classes and TLB invalidate from here on.
                                 crate::hw_exec::ADA.store(
                                     identity.arch_family == ArchFamily::Ada,
@@ -3131,6 +3132,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 ) {
                     Ok(()) => {
                         ctx.rm_server.fill_host_words(out);
+                        ctx.rm_server.fill_info(
+                            ctx.adapter.identity,
+                            crate::pci::link(&ctx.bar0_map),
+                            out,
+                        );
                         private_facts::adapter_number(before, out);
                         unsafe { fill_os_version(out) };
                         private_facts::display_formats(out);
@@ -3513,19 +3519,15 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B)
-                let (vram_bps, pcie_bps, fan_rpm, temp_max, temp_warn) =
-                    if crate::hw_exec::is_ampere() {
-                        let (_, max) = reported_clocks();
-                        let (vram, pcie) =
-                            nv_win_core::rmapi::board_bandwidths(ctx.adapter.identity, max.mem_khz);
-                        // Slowdown and highest operating temperature as nvidia-smi shows them (RTX 3060).
-                        (vram, pcie, board_info::published_limits().1, 950u32, 930u32)
-                    } else {
-                        (1_792_000_000_000, 64_000_000_000, 3200, 900, 880)
-                    };
-                out[0x00..0x08].copy_from_slice(&vram_bps.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&pcie_bps.to_le_bytes());
+                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B). The stock driver leaves the two bandwidths at 0.
+                let (fan_rpm, (temp_max, temp_warn)) = if crate::hw_exec::is_ampere() {
+                    (
+                        board_info::published_limits().1,
+                        nv_win_core::rmapi::board_temperatures(ctx.adapter.identity),
+                    )
+                } else {
+                    (3200, (900, 880))
+                };
                 out[0x10..0x14].copy_from_slice(&fan_rpm.to_le_bytes());
                 out[0x14..0x18].copy_from_slice(&temp_max.to_le_bytes());
                 out[0x18..0x1c].copy_from_slice(&temp_warn.to_le_bytes());
@@ -3550,15 +3552,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     out[i * 2] = b;
                 }
                 let arch_str: &[u8] = match ctx.adapter.identity.map(|id| id.arch_family) {
-                    Some(ArchFamily::Turing) => b"Turing (TU10x)",
-                    Some(ArchFamily::Ampere) => b"Ampere (GA10x)",
-                    Some(ArchFamily::Ada) => b"Ada (AD10x)",
-                    Some(ArchFamily::Hopper) => b"Hopper (GH100)",
-                    Some(ArchFamily::Blackwell1) => b"Blackwell (GB10x)",
-                    Some(ArchFamily::Volta) => b"Volta (GV100)",
-                    Some(ArchFamily::Pascal) => b"Pascal (GP10x)",
-                    Some(ArchFamily::Maxwell1) | Some(ArchFamily::Maxwell2) => b"Maxwell (GM20x)",
-                    _ => b"Blackwell (GB202)",
+                    Some(ArchFamily::Turing) => b"Turing",
+                    Some(ArchFamily::Ampere) => b"Ampere",
+                    Some(ArchFamily::Ada) => b"Ada",
+                    Some(ArchFamily::Hopper) => b"Hopper",
+                    Some(ArchFamily::Volta) => b"Volta",
+                    Some(ArchFamily::Pascal) => b"Pascal",
+                    Some(ArchFamily::Maxwell1) | Some(ArchFamily::Maxwell2) => b"Maxwell",
+                    _ => b"Blackwell",
                 };
                 for (i, &b) in arch_str.iter().enumerate() {
                     out[0x40 + i * 2] = b;
@@ -6863,7 +6864,6 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
                     vslice.fill(0);
                     vslice[0..4].copy_from_slice(&(cnt as u32).to_le_bytes());
                     let readable = unsafe { copy_from_user(uptr, &mut vslice[4..4 + cnt * 8]) };
-                    let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
                     let mut rm_st = {
                         // PASSIVE_LEVEL only: never wait for `gsp_lock` while holding `state_lock`.
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
@@ -6888,20 +6888,11 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
                             )
                         })
                     };
-                    for i in 0..cnt {
-                        let base = 4 + i * 8;
-                        let idx = u32::from_le_bytes(vslice[base..base + 4].try_into().unwrap());
-                        let val =
-                            u32::from_le_bytes(vslice[base + 4..base + 8].try_into().unwrap());
-                        if idx == 0x00 && val == 0 {
-                            vslice[base + 4..base + 8].copy_from_slice(&3u32.to_le_bytes());
-                        } else if idx == 0x0d && val == 0 {
-                            vslice[base + 4..base + 8]
-                                .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                        } else if idx == 0x0f && val == 0 {
-                            vslice[base + 4..base + 8].copy_from_slice(&pci_bus.to_le_bytes());
-                        }
-                    }
+                    nv_win_core::rmapi::controls::finish_bus_info(
+                        vslice,
+                        ctx.rm_server.gpu_id(),
+                        crate::pci::link(&ctx.bar0_map),
+                    );
                     if !readable || !unsafe { copy_to_user(uptr, &vslice[4..4 + cnt * 8]) } {
                         rm_st = NvStatus::INVALID_POINTER;
                     }

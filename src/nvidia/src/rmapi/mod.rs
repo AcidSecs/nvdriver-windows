@@ -2,10 +2,12 @@
 //! core `NV0000`/`NV0080`/`NV2080` RM controls, and `KMTQAITYPE_UMDRIVERPRIVATE` serializer.
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
+pub mod bus_info;
 pub mod controls;
 pub mod cpu;
 mod escape_table;
 pub mod gpu_list;
+pub mod info_tables;
 pub mod private_facts;
 pub mod programs;
 pub mod stock_answers;
@@ -122,6 +124,7 @@ pub struct RmServer {
     system_memory: u64,
     /// UUID of the board as GSP-RM names it, all zero while unknown.
     board_uuid: [u8; 16],
+    info: info_tables::Tables,
 }
 
 impl RmServer {
@@ -142,6 +145,7 @@ impl RmServer {
             cpu: cpu::CpuInfo::EMPTY,
             system_memory: 0,
             board_uuid: [0; 16],
+            info: info_tables::Tables::EMPTY,
         }
     }
 
@@ -157,6 +161,7 @@ impl RmServer {
         self.cpu = cpu::CpuInfo::EMPTY;
         self.system_memory = 0;
         self.board_uuid = [0; 16];
+        self.info = info_tables::Tables::EMPTY;
     }
 
     /// The processor as `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` reports it and the `SystemMemorySize` of
@@ -193,6 +198,24 @@ impl RmServer {
     /// `CUDA_VISIBLE_DEVICES=GPU-...`, and Vulkan and CUDA find each other's device by it.
     pub fn set_board_uuid(&mut self, uuid: [u8; 16]) {
         self.board_uuid = uuid;
+    }
+
+    /// For what GSP-RM says about the memory and the bus.
+    pub fn info_mut(&mut self) -> &mut info_tables::Tables {
+        &mut self.info
+    }
+
+    /// Writes both into the private data. A board with a table of its own keeps that one.
+    pub fn fill_info(
+        &self,
+        identity: Option<ProbedIdentity>,
+        link: Option<bus_info::Link>,
+        out: &mut [u8],
+    ) {
+        if stock_tables::fb_info(controls::chip_specs(identity).pci_device_id).is_none() {
+            self.info.write(out);
+        }
+        info_tables::write_link(out, self.gpu_id, link);
     }
 
     /// Whether this server answers `cmd` itself although GSP-RM would take it: GSP-RM refuses the copy engine caps, and
@@ -1557,13 +1580,14 @@ pub fn fill_umdriver_private(
     fill_umdriver_private_with_vram(identity, adapter_id, gpu_id, 0, out)
 }
 
-/// Highest VRAM and PCIe bandwidth of a GDDR6 board in bytes per second: `mem_khz` is the memory clock as nvidia-smi
-/// shows it, with two transfers a clock; PCIe counts 2 GB/s a lane for gen 4, half for each generation below.
-pub fn board_bandwidths(identity: Option<ProbedIdentity>, mem_khz: u32) -> (u64, u64) {
-    let c = controls::chip_specs(identity);
-    let vram = u64::from(mem_khz) * 1000 * 2 * (c.bus_width_bits as u64) / 8;
-    let pcie = ((c.pcie_lanes as u64) * 125_000_000) << (c.pcie_gen as u64).min(6);
-    (vram, pcie)
+/// The temperature the board may reach and the one it is held at, in tenths of a degree, for `DXGK_ADAPTER_PERFDATACAPS`.
+/// 621.47 on an RTX 3050 6GB and an RTX 4060; the values of nvidia-smi on an RTX 3060 for the others.
+pub fn board_temperatures(identity: Option<ProbedIdentity>) -> (u32, u32) {
+    match controls::chip_specs(identity).pci_device_id {
+        0x2584 => (920, 830),
+        0x2882 => (900, 830),
+        _ => (950, 930),
+    }
 }
 
 /// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) buffer with an optional probed VRAM
