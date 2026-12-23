@@ -3176,7 +3176,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         if crate::hw_exec::is_ampere() {
                             // GA10x: 64 KiB pages for VRAM. DualPteSupported (bit 7), and the 64 KiB leaf table
                             // (32 entries) as a whole 4 KiB page so its address is a page number.
-                            out[0x00] |= 0x80;
+                            // LargePageSupported (bit 6): an entry of level 1 may be a page of 2 MiB.
+                            out[0x00] |= 0xc0;
                             out[0x0c..0x10].copy_from_slice(&0x1000u32.to_le_bytes());
                         }
                         NtStatus::SUCCESS.raw()
@@ -5389,6 +5390,19 @@ fn note_64k_pte(first_va: u64, pa: u64, idx: usize) {
     }
 }
 
+/// `DXGK_PTE`: an entry of level 1 that is a page of 2 MiB, not a table.
+const PTE_LARGE_PAGE: u64 = 0x400;
+
+/// `Large`: the first pages of 2 MiB (GPU address, physical address, index), and each one that could not be written
+/// (`LargeErr`).
+fn note_large_page(written: bool, va: u64, pa: u64, idx: usize) {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 || !written {
+        let name: &[u8] = if written { b"Large" } else { b"LargeErr" };
+        klog::record(name, va, pa, idx as u64, 0);
+    }
+}
+
 /// Marks the page tables as changed when it goes out of scope.
 struct MarkPtDirty;
 
@@ -5484,6 +5498,38 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                             unsafe {
                                 core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
                             };
+                        }
+                        1 if idx < 256 && valid && src.flags & PTE_LARGE_PAGE != 0 => {
+                            let page = Pte {
+                                address: pa,
+                                aperture: ap,
+                                protection: if ro {
+                                    Protection::ReadOnly
+                                } else {
+                                    Protection::ReadWriteAtomic
+                                },
+                                cached,
+                                access_counters_disabled: false,
+                            };
+                            let entry = nv_win_core::mmu::encode_pte(
+                                nv_win_core::mmu::Architecture::Ampere,
+                                page,
+                                nv_win_core::mmu::M2,
+                            );
+                            let va = upd
+                                .first_pte_virtual_address
+                                .wrapping_add(i as u64 * nv_win_core::mmu::M2);
+                            note_large_page(entry.is_ok(), va, pa, idx);
+                            unsafe {
+                                let dst = pt_cpu.cast::<u64>().add(idx * 2);
+                                core::ptr::write_volatile(dst, entry.unwrap_or(0));
+                                core::ptr::write_volatile(dst.add(1), 0);
+                                crate::paging_fill::note_large_update(
+                                    upd.h_process as usize,
+                                    va,
+                                    &src,
+                                );
+                            }
                         }
                         1 if idx < 256 => {
                             // The 64 KiB page table comes in its own list (DualPteSupported).

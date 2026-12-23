@@ -108,6 +108,23 @@ pub unsafe fn note_leaf_update(
     n
 }
 
+/// The same for one page of 2 MiB, an entry of level 1.
+///
+/// # Safety
+/// As [`note_leaf_update`].
+pub unsafe fn note_large_update(h_process: usize, va: u64, entry: &DxgkPte) {
+    if va >= SHADOW_VA_LIMIT || !is_system_process(h_process) {
+        return;
+    }
+    for i in 0..512u64 {
+        let page = DxgkPte {
+            page_address: entry.page_address + i,
+            ..*entry
+        };
+        unsafe { note_leaf_update(h_process, va + (i << 12), &page, 1, false) };
+    }
+}
+
 static FILL_COUNT: AtomicU64 = AtomicU64::new(0);
 static FILL_REQ: AtomicU64 = AtomicU64::new(0);
 static FILL_DONE: AtomicU64 = AtomicU64::new(0);
