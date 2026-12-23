@@ -47,6 +47,8 @@ pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const FILE_SHARE_READ: u32 = 0x0000_0001;
 pub const FILE_OPEN: u32 = 0x0000_0001;
 pub const FILE_OVERWRITE_IF: u32 = 0x0000_0005;
+/// WDK wdm.h `FILE_WRITE_THROUGH`: a write returns after the data reached the disk.
+pub const FILE_WRITE_THROUGH: u32 = 0x0000_0002;
 pub const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x10;
 pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
@@ -592,6 +594,11 @@ unsafe extern "system" {
     pub fn RtlGetVersion(version: *mut OsVersionInfoEx) -> NtStatusRaw;
 
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
+    /// WDK wdm.h, PASSIVE_LEVEL: sends the file's cached data and metadata to the disk.
+    pub fn ZwFlushBuffersFile(
+        file_handle: Handle,
+        io_status_block: *mut IoStatusBlock,
+    ) -> NtStatusRaw;
 
     pub fn PsCreateSystemThread(
         thread_handle: *mut Handle,

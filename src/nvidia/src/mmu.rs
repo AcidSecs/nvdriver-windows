@@ -4,13 +4,16 @@
 //! Ported from `nvdriver/src/nvidia/src/mmu.rs`.
 
 pub mod activation;
+pub mod bar1;
 pub mod deadline;
 pub mod directory;
+pub mod host_aperture;
 pub mod process;
 pub mod progress;
 pub mod root;
 pub mod update;
 pub mod wddm;
+pub mod window;
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;

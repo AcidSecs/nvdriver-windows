@@ -102,6 +102,66 @@ fn valid_length(base: u64, len: u64) -> Option<usize> {
     (base != 0 && len <= isize::MAX as u64).then_some(len as usize)
 }
 
+/// The register mapping by value: base and length read through a raw
+/// pointer, so no reference to the adapter's `MappedBar0` is formed. For a
+/// reader that holds none of the locks under which other paths borrow that
+/// field. Valid until the mapping is released; the holder must be counted
+/// by a guard that StopDevice drains first.
+#[derive(Clone, Copy)]
+pub(crate) struct RawBar0 {
+    base: *mut u8,
+    size: usize,
+}
+
+impl RawBar0 {
+    /// # Safety
+    /// `map` points to a live `MappedBar0` whose `base` and `size` are not
+    /// being written: they change only in StartDevice before the adapter
+    /// is published and in StopDevice after its users have drained.
+    pub(crate) unsafe fn of(map: *const MappedBar0) -> Self {
+        unsafe {
+            Self {
+                base: (&raw const (*map).base).read(),
+                size: (&raw const (*map).size).read(),
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        if self.base.is_null() {
+            0
+        } else {
+            self.size
+        }
+    }
+
+    fn at(&self, offset: u32) -> Option<*mut u32> {
+        let off = offset as usize;
+        if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
+            return None;
+        }
+        // SAFETY: inside the mapping.
+        Some(unsafe { self.base.add(off).cast::<u32>() })
+    }
+}
+
+impl MmioAccess for RawBar0 {
+    fn read32(&self, offset: u32) -> u32 {
+        match self.at(offset) {
+            // SAFETY: a mapped register word.
+            Some(p) => unsafe { core::ptr::read_volatile(p) },
+            None => u32::MAX,
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        if let Some(p) = self.at(offset) {
+            // SAFETY: a mapped register word.
+            unsafe { core::ptr::write_volatile(p, value) }
+        }
+    }
+}
+
 impl MmioAccess for MappedBar0 {
     fn read32(&self, offset: u32) -> u32 {
         let off = offset as usize;

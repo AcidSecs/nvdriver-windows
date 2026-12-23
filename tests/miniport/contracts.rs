@@ -827,7 +827,7 @@ fn segment_provider_exports_the_coherent_aperture_before_bar1() {
 #[test]
 fn descriptor_writes_preserve_caller_flags_and_unused_fields() {
     let mut desc = [0x55; 0x68];
-    fill_segment_descriptor4(0, 0, 0, Some(0x4_0000_0000), &mut desc).unwrap();
+    fill_segment_descriptor4(0, None, 0, Some(0x4_0000_0000), &mut desc).unwrap();
     assert_eq!(&desc[4..8], &[0x55; 4]);
     assert_eq!(desc[3], 0x55);
     assert_eq!(&desc[0x30..0x38], &[0x55; 8]);
@@ -6894,10 +6894,7 @@ fn power_component_callbacks_translate_disabled_status_and_preserve_bytes_return
 fn umdriver_private_publishes_live_vram_and_cpu_aperture_wide_fields() {
     with_adapter(|ctx| {
         ctx.rm_server.set_vram_total(0x0000_0007_f000_0000);
-        assert_eq!(
-            ctx.wddm_state.map_cpu_host_aperture(1, 0, 256),
-            nv_win_abi::NvStatus::OK
-        );
+        ctx.wddm_state.add_cpu_aperture_bytes(256 * 4096);
         let adapter = from_mut(ctx).cast();
         let mut buf = std::vec![0u8; nv_win_abi::wddm::UMDRIVERPRIVATE_SIZE_621];
         let mut q = DxgkArgQueryAdapterInfo {

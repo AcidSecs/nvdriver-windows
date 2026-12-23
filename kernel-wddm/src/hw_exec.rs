@@ -96,12 +96,20 @@ const _: () = assert!(
 /// used only while it lies below the framebuffer length the firmware
 /// reports and inside BAR1.
 const KMD_MAIN_FB_BASE: u64 = 0x0000_0007_8c00_0000;
+/// Two 64 KiB pages the BAR1 self-test may overwrite at start, before
+/// any channel exists: the first `MAIN` slot, which is zeroed again when
+/// a channel takes it.
+pub const BAR1_PROBE_FB: u64 = KMD_MAIN_FB_BASE;
 const KMD_MAIN_FB_END: u64 = KMD_MAIN_FB_BASE + MAX_HW_CHANNELS as u64 * KMD_CH_GR_STRIDE;
 const _: () = assert!(
     KMD_MAIN_FB_BASE >= KMD_ZCULL_FB_END
         && KMD_MAIN_FB_BASE & (KMD_CH_GR_STRIDE - 1) == 0
         && KMD_MAIN_FB_END == 0x0000_0007_9c00_0000
 );
+/// Local video memory behind the BAR1 directories and tables, directly
+/// above the `MAIN` window (`bar1::Bar1`): 4.4 MiB for a 32 GiB BAR1.
+pub const KMD_BAR1_FB_BASE: u64 = KMD_MAIN_FB_END;
+pub const KMD_BAR1_FB_END: u64 = KMD_BAR1_FB_BASE + 0x0080_0000;
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
 fn primary_gp_base(slot: usize) -> u64 {
@@ -140,6 +148,9 @@ const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 /// RM class IDs verified against `NVIDIA/open-gpu-kernel-modules` `621.73.03` for `GB202` (RTX 5090).
 const CLASS_FERMI_VASPACE_A: u32 = 0x90f1;
 const CLASS_KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
+
+/// `Trial\Timeslice` at device start; 0 when absent.
+pub static TIMESLICE_TRIAL: AtomicU32 = AtomicU32::new(0);
 const CLASS_BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
 const CLASS_BLACKWELL_COMPUTE_B: u32 = 0xcec0;
 const CLASS_BLACKWELL_B: u32 = 0xce97;
@@ -199,8 +210,34 @@ pub fn flush_for_submit_gb202(bar0: &mut impl MmioAccess) {
     }
 }
 
+/// One invalidate at a time: the trigger write and its busy poll are one
+/// handshake on a single register. The host aperture DDIs run it under
+/// `bar1_mutex` only, the submit and channel paths under the GSP owner, so
+/// without this lock a second trigger can land while the first is pending
+/// and its caller then reads the first one's completion as its own.
+static TLB_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::uninit();
+/// Diagnostic: a caller that found another invalidate in flight.
+static TLB_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TLB_OVERLAPS: AtomicU32 = AtomicU32::new(0);
+
+/// IRQL <= DISPATCH_LEVEL.
 #[inline(never)]
 pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
+    if TLB_BUSY.load(Ordering::Acquire) {
+        let n = TLB_OVERLAPS.fetch_add(1, Ordering::Relaxed);
+        if n < 8 {
+            crate::klog::record(b"TlbOverlap", u64::from(n), 0, 0, 0);
+        }
+    }
+    // SAFETY: a zeroed KSPIN_LOCK is an initialized one; IRQL <= DISPATCH_LEVEL.
+    let _serial = unsafe { TLB_LOCK.lock_raise_to_dpc() };
+    TLB_BUSY.store(true, Ordering::Release);
+    flush_tlb_gb202_locked(bar0);
+    TLB_BUSY.store(false, Ordering::Release);
+}
+
+#[inline(never)]
+fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) {
     PT_DIRTY.store(false, Ordering::Release);
     fence(Ordering::SeqCst);
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
@@ -518,9 +555,14 @@ pub struct HwExecManager {
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (`0x700` B >= `0x680` KGR_GET_CTX_BUFS).
     pub rpc_buf: [u8; 0x700],
     last_copy_failure: u64,
-    /// CPU physical base and length of BAR1, which GSP-RM maps 1:1 onto
-    /// video memory. Zero until `DxgkDdiStartDevice` has read the
-    /// resources.
+    /// The adapter's BAR1 address space and the mutex that serializes
+    /// it. Null until `DxgkDdiStartDevice` has bound it; video memory is
+    /// then reached through its driver window.
+    pub bar1: *mut crate::bar1::Bar1,
+    pub bar1_mutex: *const crate::sync::DispatchMutex,
+    /// CPU physical base and length of BAR1. While the address space is
+    /// not bound, video memory is reached at its own offset, as builds
+    /// up to 20.0.16.2520 did.
     pub fb_cpu: (u64, u64),
     /// Bitmask of channels (0..64) with a live `sem_cpu_va` so `scan_channel_fences`
     /// only touches active channel cache lines instead of streaming all 64 slots.
@@ -1006,6 +1048,19 @@ impl HwExecManager {
         // 621.47 141923d20 sizes each context's ZCull image from the same
         // engine-context table (adapter +3B40h). A malformed pair leaves
         // ZCull unbound and does not fail graphics bring-up.
+        // Sizes of the five graphics preemption buffers, engine-context ids
+        // 0Bh..0Fh of the same table (621.47 141976020 keeps them at
+        // adapter +39DCh..+3A00h). Logged only; nothing uses them yet.
+        for id in 0x0b..=0x0f_usize {
+            let word = |o: usize| {
+                let at = id * 8 + o;
+                self.rpc_buf
+                    .get(at..)
+                    .and_then(|tail| tail.first_chunk::<4>())
+                    .map_or(0, |w| u64::from(u32::from_le_bytes(*w)))
+            };
+            klog::record(b"GfxpBuf", id as u64, word(0), word(4), 0);
+        }
         self.gr_global.zcull = GrBufferSpec::zcull(&self.rpc_buf[..0xd0]).unwrap_or(GrBufferSpec {
             size: 0,
             alignment: 0,
@@ -1102,7 +1157,7 @@ impl HwExecManager {
         // 621.47 keeps `MAIN` in local video memory (141923bb0). A channel
         // without a usable slot keeps the system pages of earlier builds.
         let main_len = self.gr_global.main_size;
-        let main_fb = unsafe { self.main_fb_slot(gsp, ch_idx) };
+        let main_fb = unsafe { self.main_fb_slot(gsp, bar0, ch_idx) };
         let main_dma = match main_fb {
             Some(_) => None,
             None => Some(unsafe { DmaAllocation::alloc_coherent(main_len, DEFAULT_DMA_MAX_PHYS)? }),
@@ -1197,7 +1252,12 @@ impl HwExecManager {
     /// BAR1, a slot beyond the firmware's framebuffer length, an image
     /// larger than the stride, or an earlier refusal by the firmware.
     #[inline(never)]
-    unsafe fn main_fb_slot(&self, gsp: &GspRuntimeSession, ch_idx: usize) -> Option<u64> {
+    unsafe fn main_fb_slot(
+        &self,
+        gsp: &GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+    ) -> Option<u64> {
         let len = self.gr_global.main_size;
         if self.gr_global.main_fb_refused
             || len == 0
@@ -1212,34 +1272,127 @@ impl HwExecManager {
         if end > KMD_MAIN_FB_END.min(gsp.static_info.fb_length) {
             return None;
         }
-        unsafe { self.zero_fb(pa, len) }.then_some(pa)
+        unsafe { self.zero_fb(bar0, pa, len) }.then_some(pa)
+    }
+
+    /// Whether BAR1 still is the flat image of video memory the firmware
+    /// left, read under `bar1_mutex`. `bound` changes only under that
+    /// mutex (StartDevice sets it, StopDevice clears it). A caller above
+    /// PASSIVE_LEVEL cannot take the mutex and gets `false`: it then does
+    /// not touch video memory through BAR1 at all.
+    unsafe fn bar1_flat(&self) -> bool {
+        if self.bar1.is_null() || self.bar1_mutex.is_null() {
+            return false;
+        }
+        let Some(_guard) =
+            (unsafe { crate::sync::DispatchMutex::acquire_resident(self.bar1_mutex) })
+        else {
+            return false;
+        };
+        // SAFETY: resident while this manager exists; read under the mutex.
+        !unsafe { (*self.bar1).bound() }
+    }
+
+    /// Run `f` on a CPU mapping of video memory `[fb, fb + len)` made
+    /// through the BAR1 driver window. `None` when BAR1 is not bound, the
+    /// caller is above PASSIVE_LEVEL or the range does not fit. The flag
+    /// beside the result says that BAR1 was not bound to this driver's
+    /// tables (read under `bar1_mutex`) and the flat image was used.
+    #[inline(never)]
+    unsafe fn with_fb_flat<R>(
+        &self,
+        bar0: &mut impl MmioAccess,
+        fb: u64,
+        len: usize,
+        f: impl FnOnce(*mut u8) -> R,
+    ) -> Option<(R, bool)> {
+        if self.bar1.is_null() || self.bar1_mutex.is_null() {
+            return None;
+        }
+        static MISSES: AtomicU32 = AtomicU32::new(0);
+        let miss = |why: u64| {
+            if MISSES.fetch_add(1, Ordering::Relaxed) < 16 {
+                klog::record(b"FbWinErr", why, fb, len as u64, 0);
+            }
+        };
+        let Some(_guard) =
+            (unsafe { crate::sync::DispatchMutex::acquire_resident(self.bar1_mutex) })
+        else {
+            miss(1);
+            return None;
+        };
+        // SAFETY: the adapter keeps both objects resident while this
+        // manager exists, and the mutex is the only way to the window.
+        let bar1 = unsafe { &mut *self.bar1 };
+        let flat = !bar1.bound();
+        let cpu = if flat {
+            let (base, size) = self.fb_cpu;
+            if base == 0 || fb.checked_add(len as u64).is_none_or(|end| end > size) {
+                miss(3);
+                return None;
+            }
+            base + fb
+        } else {
+            let Some(cpu) = bar1.open_window(bar0, fb, len) else {
+                miss(2 | (u64::from(bar1.usable()) << 8));
+                return None;
+            };
+            flush_tlb_gb202(bar0);
+            cpu
+        };
+        let map = unsafe { crate::nt::MmMapIoSpaceEx(cpu, len, crate::nt::PAGE_READWRITE) };
+        let result = if map.is_null() {
+            None
+        } else {
+            let r = f(map.cast());
+            fence(Ordering::SeqCst);
+            unsafe { crate::nt::MmUnmapIoSpace(map, len) };
+            Some(r)
+        };
+        if !flat {
+            bar1.close_window(bar0);
+        }
+        result.map(|r| (r, flat))
+    }
+
+    /// [`Self::with_fb_flat`] without the flag.
+    unsafe fn with_fb<R>(
+        &self,
+        bar0: &mut impl MmioAccess,
+        fb: u64,
+        len: usize,
+        f: impl FnOnce(*mut u8) -> R,
+    ) -> Option<R> {
+        unsafe { self.with_fb_flat(bar0, fb, len, f) }.map(|(r, _)| r)
     }
 
     /// Zero `len` bytes of video memory at framebuffer offset `pa` through
-    /// BAR1. False when BAR1 is unknown or does not reach the range.
+    /// BAR1. False when BAR1 is not bound or does not reach the range.
     #[inline(never)]
-    unsafe fn zero_fb(&self, pa: u64, len: usize) -> bool {
-        let (bar1, bar1_len) = self.fb_cpu;
-        if bar1 == 0
-            || len == 0
-            || len & 7 != 0
-            || pa.checked_add(len as u64).is_none_or(|end| end > bar1_len)
-        {
+    unsafe fn zero_fb(&self, bar0: &mut impl MmioAccess, pa: u64, len: usize) -> bool {
+        if len == 0 || len & 7 != 0 {
             return false;
         }
-        let map = unsafe { crate::nt::MmMapIoSpaceEx(bar1 + pa, len, crate::nt::PAGE_READWRITE) };
-        if map.is_null() {
-            return false;
+        let back = unsafe {
+            self.with_fb_flat(bar0, pa, len, |map| {
+                let words = map.cast::<u64>();
+                let mut i = 0usize;
+                while i < len / 8 {
+                    ptr::write_volatile(words.add(i), 0);
+                    i += 1;
+                }
+                fence(Ordering::SeqCst);
+                ptr::read_volatile(words)
+            })
+        };
+        // An unbacked BAR1 page reads back a bus pattern, not zero.
+        let value = back.map(|(v, _)| v);
+        if value != Some(0) {
+            klog::record(b"FbZeroBad", pa, len as u64, value.unwrap_or(u64::MAX), 0);
         }
-        let words = map.cast::<u64>();
-        let mut i = 0usize;
-        while i < len / 8 {
-            unsafe { ptr::write_volatile(words.add(i), 0) };
-            i += 1;
-        }
-        fence(Ordering::SeqCst);
-        unsafe { crate::nt::MmUnmapIoSpace(map, len) };
-        true
+        // Builds up to 20.0.16.2520 did not read back; an unbound BAR1
+        // keeps their result.
+        matches!(back, Some((v, flat)) if v == 0 || flat)
     }
 
     // 621.01 0x1405b3d83..0x1405b3db3 tests the control result before
@@ -1326,7 +1479,7 @@ impl HwExecManager {
         // The image starts zeroed, as the system pages of the first
         // implementation did. What 621.47 leaves in a fresh image is not
         // derived.
-        if !unsafe { self.zero_fb(pa, spec.size) } {
+        if !unsafe { self.zero_fb(bar0, pa, spec.size) } {
             return fail(2);
         }
         let Some(span) = Span::vram(va, pa, spec.size) else {
@@ -2430,6 +2583,21 @@ impl HwExecManager {
             unsafe { view.attach(ch, va.paging_backing.get()?).ok()? };
         }
         let enabled = provisioned && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
+        // Measurement switch of build 2531, see `rmapi::trial_timeslice`.
+        if enabled {
+            let switch = TIMESLICE_TRIAL.load(Ordering::Relaxed);
+            if let Some(us) = nv_win_core::rmapi::trial_timeslice(node_ordinal, switch) {
+                let mut value = us.to_le_bytes();
+                let client = gsp.static_info.internal_client;
+                let status =
+                    gsp.forward_rm_control_obj_live(bar0, client, tsg_h, 0xa06c_0103, &mut value);
+                let code = match status {
+                    Ok(s) => u64::from(s.0),
+                    Err(e) => (1 << 63) | u64::from(e.0),
+                };
+                crate::klog::record(b"TsSet", u64::from(node_ordinal), us, code, 0);
+            }
+        }
         if service.is_some() {
             if !enabled {
                 return None;
@@ -2985,21 +3153,24 @@ impl HwExecManager {
     }
 
     #[inline(never)]
-    pub unsafe fn walk_va_to_pa(
-        &self,
-        ch_idx: usize,
-        va: u64,
-        bar1_pa: u64,
-        bar1_size: u64,
-    ) -> Result<(u64, u64), u32> {
+    pub unsafe fn walk_va_to_pa(&self, ch_idx: usize, va: u64) -> Result<(u64, u64), u32> {
         let va_i = self.channels[ch_idx].vaspace_idx;
         if va_i >= self.vaspaces.len() || !self.vaspaces[va_i].in_use {
             return Err(2);
         }
+        // Page tables in video memory are not walked: BAR1 is no flat
+        // image of it.
+        // Read once, under `bar1_mutex`.
+        let unbound = unsafe { self.bar1_flat() };
         let host_pa = |pa: u64, ap: u64| -> Option<u64> {
+            static VIDEO: AtomicU32 = AtomicU32::new(0);
+            if ap == 1 && VIDEO.fetch_add(1, Ordering::Relaxed) < 8 {
+                klog::record(b"PtVideo", va, pa, 0, 0);
+            }
+            let (base, size) = self.fb_cpu;
             match ap {
                 2 | 3 => Some(pa),
-                1 if bar1_pa != 0 && pa < bar1_size => Some(bar1_pa + pa),
+                1 if unbound && base != 0 && pa < size => Some(base + pa),
                 _ => None,
             }
         };
@@ -3065,19 +3236,14 @@ impl HwExecManager {
         setup: u32,
         wait: bool,
         fence_id: u32,
-        bar1_pa: u64,
-        bar1_size: u64,
+        bar0: &mut impl MmioAccess,
     ) -> Option<u64> {
         let mut first = 0;
         let result = nv_win_core::wddm_state::stage_gp_pages(base, main, counts, offsets, |page| {
-            let (pa, ap) = unsafe { self.walk_va_to_pa(id, page.va & !4095, bar1_pa, bar1_size) }?;
-            let hpa = match ap {
-                2 | 3 if pa != 0 => pa,
-                1 if pa.checked_add(4096).is_some_and(|end| end <= bar1_size) && bar1_pa != 0 => {
-                    bar1_pa.checked_add(pa).ok_or(7u32)?
-                }
-                _ => return Err(7),
-            };
+            let (pa, ap) = unsafe { self.walk_va_to_pa(id, page.va & !4095) }?;
+            if !matches!(ap, 1..=3) || (ap != 1 && pa == 0) {
+                return Err(7);
+            }
             let ch = &mut self.channels[id];
             let (gp, start, cap) = match page.route {
                 GpRoute::Main => (&mut ch.gpfifo_dma, ch.gp_put + setup, GPFIFO_ENTRIES),
@@ -3092,18 +3258,31 @@ impl HwExecManager {
             }
             let ptr = ring.as_mut_ptr().cast::<u64>();
             let pos = start + u32::from(wait) + page.dst;
-            let map = unsafe { crate::nt::MmMapIoSpaceEx(hpa, 4096, crate::nt::PAGE_READWRITE) };
+            let mut copy = |map: *mut u8| {
+                let src = unsafe { map.cast::<u64>().add(((page.va & 4095) / 8) as usize) };
+                for k in 0..page.count {
+                    let word = unsafe { ptr::read_volatile(src.add(k as usize)) };
+                    if page.route == GpRoute::Main && page.dst == 0 && k == 0 {
+                        first = word;
+                    }
+                    unsafe { ptr::write_volatile(ptr.add(((pos + k) & (cap - 1)) as usize), word) };
+                }
+            };
+            if ap == 1 {
+                // The list is in video memory: read it through the BAR1
+                // driver window.
+                static SEEN: core::sync::atomic::AtomicBool =
+                    core::sync::atomic::AtomicBool::new(false);
+                if !SEEN.swap(true, Ordering::Relaxed) {
+                    klog::record(b"D3dGpVideo", page.va, pa, 0, 0);
+                }
+                return unsafe { self.with_fb(bar0, pa & !4095, 4096, copy) }.ok_or(9);
+            }
+            let map = unsafe { crate::nt::MmMapIoSpaceEx(pa, 4096, crate::nt::PAGE_READWRITE) };
             if map.is_null() {
                 return Err(9);
             }
-            let src = unsafe { map.cast::<u64>().add(((page.va & 4095) / 8) as usize) };
-            for k in 0..page.count {
-                let word = unsafe { ptr::read_volatile(src.add(k as usize)) };
-                if page.route == GpRoute::Main && page.dst == 0 && k == 0 {
-                    first = word;
-                }
-                unsafe { ptr::write_volatile(ptr.add(((pos + k) & (cap - 1)) as usize), word) };
-            }
+            copy(map.cast());
             unsafe { crate::nt::MmUnmapIoSpace(map, 4096) };
             Ok(())
         });
@@ -3331,8 +3510,6 @@ impl HwExecManager {
         lane: usize,
         fence_id: u32,
         engine_ordinal: u32,
-        bar1_pa: u64,
-        bar1_size: u64,
         begin_issue: impl FnOnce() -> bool,
     ) -> Option<bool> {
         if self.channels[ch_idx].primary_bound() {
@@ -3370,8 +3547,7 @@ impl HwExecManager {
                 setup.len() as u32,
                 acquire.is_some(),
                 fence_id,
-                bar1_pa,
-                bar1_size,
+                bar0,
             )?
         };
         // Staging can still fail or request a retry. From this point

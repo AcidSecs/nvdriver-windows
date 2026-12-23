@@ -2148,14 +2148,14 @@ pub fn fill_gpu_mmu_caps(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mmu = QueryGpuMmuCaps {
-        // 621.01 0x141952705..728 clears bit 5 for GPU_PHYSICAL
-        // updates ordered by paging commands. Our stores and invalidates
-        // run on the CPU. Require VidMm to suspend every context sharing
-        // the address space while changing translations (WDK bit 5).
+        // 621.47 14195f810..14195f8aa: bits 0, 2, 3, 4 and 7 set, bit 5
+        // (PageTableUpdateRequireAddressSpaceIdle) cleared, bit 6 with
+        // large pages, bit 8 cleared. With bit 5 set VidMm idles every
+        // context of the address space for each map and free, which makes
+        // an allocation wait for the render work in flight.
         // ReadOnly | ZeroInPte | ExplicitInvalidation | CacheCoherent
-        // | PageTableUpdateRequireAddressSpaceIdle | LargePageSupported (2 MiB)
-        // | DualPteSupported (64 KiB).
-        flags: 0xfd,
+        // | LargePageSupported (2 MiB) | DualPteSupported (64 KiB).
+        flags: 0xdd,
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
         va_bit_count: 47,
         leaf_page_table_size_64k: 0x1000,
@@ -2356,6 +2356,21 @@ pub fn role_ordinal(role: u32) -> Option<u32> {
         .iter()
         .position(|node| node.id == role)
         .map(|i| i as u32)
+}
+
+/// Group timeslice of 621.47 context setup (140e33f20), as the 8-byte
+/// parameter of control `A06C_0103h`: 4000 for role 18h (140e34045), 125
+/// for roles 1 and 17h (140e34154). Stock applies each only under
+/// conditions that are not derived (the create-context flag at args+18h
+/// bit 0 and the provider query 140df9f90), so this is a measurement
+/// switch, off unless `Trial\Timeslice` selects it: bit 0 the compute
+/// value, bit 1 the graphics value.
+pub fn trial_timeslice(ordinal: u32, switch: u32) -> Option<u64> {
+    match NODES.get(ordinal as usize)?.id {
+        0x18 if switch & 1 != 0 => Some(4000),
+        1 | 0x17 if switch & 2 != 0 => Some(125),
+        _ => None,
+    }
 }
 
 /// Physical scheduling consumes the same +04 word exported to the UMD.
@@ -3307,11 +3322,13 @@ struct SegmentDescription {
     size: u64,
     limit: u64,
     cpu: u64,
+    /// `DXGK_CPUHOSTAPERTURE::Size`, in segment pages.
+    aperture_pages: Option<u32>,
 }
 
 fn segment_description(
     seg_index: u32,
-    bar1_phys: u64,
+    host: Option<crate::segments::HostAperture>,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
 ) -> Result<SegmentDescription, NvStatus> {
@@ -3319,22 +3336,29 @@ fn segment_description(
     if seg_index >= segments::COUNT {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let (flags, size, limit, cpu) = match seg_index + 1 {
+    let (flags, size, limit, cpu, aperture_pages) = match seg_index + 1 {
         segments::APERTURE => {
             // Aperture, CacheCoherent, PreservedDuringStandby and
             // NonLocalBudgetGroup. 1419b3e52..7a, 1419b5c6c..77.
             let bytes = segments::aperture_bytes(coherent_bytes);
-            (0x0010_0091u32, bytes, bytes, 0)
+            (0x0010_0091u32, bytes, bytes, 0, None)
         }
         segments::LOCAL => {
-            let visible = bar1_phys != 0 && bar1_size >= 1 << 20;
-            // LocalBudgetGroup (0x0008_0000) | Use64KBPages (0x0000_0800)
-            let flags = 0x0008_0800 | if visible { 4 } else { 0 };
+            // 621.47 1419c13f3..1419c1415: the record takes
+            // LocalBudgetGroup (0x0008_0000) and Use64KBPages
+            // (0x0000_0800). CpuVisible needs configuration bit 14, which
+            // 1419c26a5 takes from an initialisation byte that 141945d70
+            // never sets; bit 15, the CPU host aperture, is its
+            // complement. 1419c3110 then stores the aperture and
+            // SupportsCpuHostAperture (0x0000_2000) once 1419a2a30 has
+            // reserved its range in the BAR1 address space.
+            let flags = 0x0008_0800 | if host.is_some() { 0x2000 } else { 0 };
             (
                 flags,
                 segments::local_bytes(bar1_size),
                 0,
-                if visible { bar1_phys } else { 0 },
+                host.map_or(0, |h| h.physical),
+                host.map(|h| h.pages),
             )
         }
         _ => return Err(NvStatus::INVALID_ARGUMENT),
@@ -3344,6 +3368,7 @@ fn segment_description(
         size,
         limit,
         cpu,
+        aperture_pages,
     })
 }
 
@@ -3351,7 +3376,6 @@ fn segment_description(
 /// pointer is caller-owned even when the bank count becomes zero.
 pub fn fill_legacy_segment(
     seg_index: u32,
-    bar1_phys: u64,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
     version3: bool,
@@ -3365,7 +3389,8 @@ pub fn fill_legacy_segment(
     if out.len() < stride {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let d = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+    // The CPU host aperture exists only on the WDDM 2.x descriptor.
+    let d = segment_description(seg_index, None, bar1_size, coherent_bytes)?;
     out[base..base + 8].fill(0);
     out[base + 8..base + 16].copy_from_slice(&d.cpu.to_le_bytes());
     out[base + 16..base + 24].copy_from_slice(&d.size.to_le_bytes());
@@ -3385,7 +3410,7 @@ pub fn fill_legacy_segment(
 /// fields belonging to inactive capabilities and stride padding intact.
 pub fn fill_segment_descriptor4(
     seg_index: u32,
-    bar1_phys: u64,
+    host: Option<crate::segments::HostAperture>,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
     out: &mut [u8],
@@ -3398,7 +3423,8 @@ pub fn fill_segment_descriptor4(
         size,
         limit,
         cpu,
-    } = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+        aperture_pages,
+    } = segment_description(seg_index, host, bar1_size, coherent_bytes)?;
     // 1419b5c1a..5d52 owns bits 0..13, 16..20 on this interface.
     let saved = u32::from_le_bytes(out[0..4].try_into().unwrap());
     out[..4].copy_from_slice(&((saved & !0x001f_3fff) | flags).to_le_bytes());
@@ -3407,6 +3433,11 @@ pub fn fill_segment_descriptor4(
     out[0x18..0x20].copy_from_slice(&limit.to_le_bytes());
     out[0x20..0x28].fill(0);
     out[0x28..0x30].copy_from_slice(&cpu.to_le_bytes());
+    // 621.47 1419c2d66..1419c2d78: the aperture length is exported only
+    // with the record's host-aperture bit.
+    if let Some(pages) = aperture_pages {
+        out[0x30..0x34].copy_from_slice(&pages.to_le_bytes());
+    }
     // Absent an RM 2080133c result, both ranges have zero exclusions.
     out[0x38..0x3c].fill(0);
     Ok(())
@@ -3635,6 +3666,24 @@ pub fn dispatch_native_escape(
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn trial_timeslice_follows_role_and_switch() {
+        let graphics = role_ordinal(0x17).unwrap();
+        let compute = role_ordinal(0x18).unwrap();
+        let base = role_ordinal(1).unwrap();
+        let copy = role_ordinal(0xb).unwrap();
+        for node in 0..NODE_COUNT as u32 {
+            assert_eq!(trial_timeslice(node, 0), None);
+        }
+        assert_eq!(trial_timeslice(compute, 1), Some(4000));
+        assert_eq!(trial_timeslice(graphics, 1), None);
+        assert_eq!(trial_timeslice(graphics, 2), Some(125));
+        assert_eq!(trial_timeslice(base, 2), Some(125));
+        assert_eq!(trial_timeslice(compute, 2), None);
+        assert_eq!(trial_timeslice(copy, 3), None);
+        assert_eq!(trial_timeslice(NODE_COUNT as u32, 3), None);
+    }
     use crate::gpu::chip_arch::{ArchFamily, BootId};
     use crate::gpu::gsp_boot::GspAbiVersion;
     use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_VERSION_1_2};
@@ -4839,7 +4888,7 @@ mod tests {
         fill_gpu_mmu_caps(Some(gb202), &mut mmu_raw).unwrap();
         let mmu_gb = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
         assert_eq!(mmu_gb.page_table_update_mode, 0);
-        assert_eq!(mmu_gb.flags, 0xfd);
+        assert_eq!(mmu_gb.flags, 0xdd);
         assert_eq!(mmu_gb.leaf_page_table_size_64k, 0x1000);
         assert_eq!(
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
@@ -4879,11 +4928,31 @@ mod tests {
             0
         );
         let mut seg0 = [0u8; 0x60];
-        fill_segment_descriptor4(1, 0x3828_0000_0000, 32u64 << 30, None, &mut seg0).unwrap();
+        let host = crate::segments::HostAperture {
+            physical: 0x3828_0000_0000,
+            pages: 0x7_fe00,
+        };
+        fill_segment_descriptor4(1, Some(host), 32u64 << 30, None, &mut seg0).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(seg0[0..4].try_into().unwrap()),
+            0x0008_2800
+        );
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
         );
+        assert_eq!(
+            u32::from_le_bytes(seg0[0x30..0x34].try_into().unwrap()),
+            0x7_fe00
+        );
+        let mut plain = [0xa5u8; 0x60];
+        fill_segment_descriptor4(1, None, 32u64 << 30, None, &mut plain).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(plain[0..4].try_into().unwrap()) & 0x001f_3fff,
+            0x0008_0800
+        );
+        assert_eq!(&plain[0x28..0x30], &[0; 8]);
+        assert_eq!(&plain[0x30..0x34], &[0xa5; 4]);
 
         let mut node_raw = [0u8; 0x4a];
         fill_node_metadata(0, &mut node_raw).unwrap();
@@ -4907,7 +4976,8 @@ mod tests {
                 let id = u32_at(0x10);
                 assert!((1..=u32_at(0)).contains(&id));
                 let mut desc = [0u8; 0x68];
-                fill_segment_descriptor4(id - 1, 0, 0, None, &mut desc[..stride as usize]).unwrap();
+                fill_segment_descriptor4(id - 1, None, 0, None, &mut desc[..stride as usize])
+                    .unwrap();
                 assert_eq!(
                     u32::from_le_bytes(desc[..4].try_into().unwrap()) & 0x100011,
                     0x100011
@@ -4944,7 +5014,7 @@ mod tests {
             let size = coherent_aperture_bytes(identity, raw);
             assert_eq!(size, Some(expected));
             let mut descriptor = [0xcc; 0x68];
-            fill_segment_descriptor4(0, 0, 0, size, &mut descriptor).unwrap();
+            fill_segment_descriptor4(0, None, 0, size, &mut descriptor).unwrap();
             for i in [0x10, 0x18] {
                 assert_eq!(descriptor[i..i + 8], expected.to_le_bytes());
             }

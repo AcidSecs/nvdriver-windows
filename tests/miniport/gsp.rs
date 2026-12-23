@@ -1413,7 +1413,13 @@ fn fail_copy_channel(
         unpack_message_620, FreePayload, RmAllocHeader, FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES,
     };
     use nv_win_core::rmapi::engines::EngineInventory;
-    let mut f = Fixture::new();
+    // The BAR0 window (`70_0000h`) must lie inside the mapping when the
+    // driver reaches video memory through BAR1.
+    let mut f = if MAIN_IN_VIDEO.get() {
+        Fixture::with_bar(0x80_0000)
+    } else {
+        Fixture::new()
+    };
     let manager = unsafe { HwExecManager::alloc_uninit() };
     assert!(!manager.is_null());
     let hw = unsafe { &mut *manager };
@@ -2521,7 +2527,125 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     hw.gr_global.patch_size = 4096;
     let video = MAIN_IN_VIDEO.get();
     if video {
-        hw.fb_cpu = (0x60_0000_0000, 0x8_0000_0000);
+        // Video memory behind a BAR0 window, with the instance block
+        // and root GSP-RM leaves bound.
+        #[derive(Default)]
+        struct Card {
+            window: u32,
+            block: (u32, u32),
+            memory: std::collections::HashMap<u64, u32>,
+        }
+        impl Card {
+            fn at(&self, offset: u32) -> u64 {
+                nv_win_core::mmu::window::base_of(self.window) + u64::from(offset - 0x70_0000)
+            }
+            fn qword(&self, fb: u64) -> u64 {
+                let word = |at| u64::from(self.memory.get(&at).copied().unwrap_or(0xdead_beef));
+                word(fb) | (word(fb + 4) << 32)
+            }
+        }
+        impl nv_win_core::gpu::MmioAccess for Card {
+            fn read32(&self, offset: u32) -> u32 {
+                match offset {
+                    0x10_fd40 => self.window,
+                    0xb8_0f60 => self.block.0,
+                    0xb8_0f64 => self.block.1,
+                    0x70_0000..0x80_0000 => self
+                        .memory
+                        .get(&self.at(offset))
+                        .copied()
+                        .unwrap_or(0xdead_beef),
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                match offset {
+                    0x10_fd40 => self.window = value,
+                    0x70_0000..0x80_0000 => {
+                        let at = self.at(offset);
+                        self.memory.insert(at, value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (physical, bytes, tables) = (0x60_0000_0000u64, 0x4000_0000u64, 0x7_9c00_0000u64);
+        let mut card = Card {
+            window: 0x0007_f5e0,
+            block: (0xefd7_0200, 7),
+            ..Card::default()
+        };
+        for (at, word) in [
+            (0x7_efd7_0200u64, 0xefb6_2800u32),
+            (0x7_efd7_0204, 7),
+            (0x7_efd7_0208, 0),
+            (0x7_efd7_020c, 0xcafe_ca11),
+            (0x7_efb6_2000, 0xefb6_1012),
+            (0x7_efb6_2004, 7),
+        ] {
+            card.memory.insert(at, word);
+        }
+        let mut probe = crate::bar1::Bar1::new();
+        // A root other than the one the static info names is left alone.
+        assert!(!unsafe {
+            probe.start(
+                &mut card,
+                physical,
+                bytes,
+                tables,
+                0x7_efb6_3000,
+                0x7_8c00_0000,
+                false,
+            )
+        });
+        assert_eq!(card.qword(0x7_efb6_2000), 0x7_efb6_1012);
+        assert!(!card.memory.contains_key(&tables));
+        // Fresh pool behind every BAR1 mapping fails the translation
+        // probe: the tables are written, hooked, and the root entry is
+        // put back.
+        assert!(!unsafe {
+            probe.start(
+                &mut card,
+                physical,
+                bytes,
+                tables,
+                0x7_efb6_2000,
+                0x7_8c00_0000,
+                false,
+            )
+        });
+        assert!(!probe.usable() && !probe.bound() && probe.host_aperture().is_none());
+        assert_eq!(card.window, 0x0007_f5e0);
+        assert_eq!(card.qword(0x7_efb6_2000), 0x7_efb6_1012);
+        // PD3 -> PD2 -> PD1 -> two PD0 pages -> big tables at the next
+        // 64 KiB boundary; the probe's two entries are cleared again.
+        assert_eq!(card.qword(tables), 0x7_9c00_1012);
+        assert_eq!(card.qword(tables + 0x1000), 0x7_9c00_2012);
+        assert_eq!(card.qword(tables + 0x2000), 0x7_9c00_3012);
+        assert_eq!(card.qword(tables + 0x2008), 0x7_9c00_4012);
+        assert_eq!(card.qword(tables + 0x2010), 0);
+        assert_eq!(card.qword(tables + 0x3000), 0x7_9c01_0012);
+        assert_eq!(card.qword(tables + 0x3008), 0);
+        assert_eq!(card.qword(tables + 0x4ff0), 0x7_9c02_ff12);
+        // 1 GiB less the 32 MiB reserve: the driver window starts at
+        // entry 7936 of the second chunk.
+        assert_eq!(card.qword(tables + 0x2_0000 + 7936 * 8), 0);
+        assert_eq!(card.qword(0x7_8c00_0000), 0);
+        let bar1 = std::boxed::Box::leak(std::boxed::Box::new(crate::bar1::Bar1::proven(
+            physical, bytes, tables,
+        )));
+        let mutex =
+            std::boxed::Box::leak(std::boxed::Box::new(crate::sync::DispatchMutex::uninit()));
+        unsafe { mutex.init() };
+        assert!(bar1.usable() && bar1.host_aperture().is_none());
+        // A range whose page count times 64 KiB leaves 64 bits is refused
+        // before any entry is stored.
+        assert!(bar1.open_window(&mut card, 0, usize::MAX).is_none());
+        assert!(bar1
+            .open_window(&mut card, u64::MAX - 0xfff, 0x2000)
+            .is_none());
+        hw.bar1 = bar1;
+        hw.bar1_mutex = mutex;
         s.static_info.fb_length = 0x7_f000_0000;
     }
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) };
