@@ -5871,22 +5871,26 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     0
                 };
                 // GPFIFO lists: list 0 = [0x18] entries at [0x20]; [0x274] = list count; list i >= 1 = {count
-                // [0x27c + 8i], offset from [0x20] [0x280 + 8i]}. D3D12 compute queues (node 4) leave lists 0-1
-                // empty and put their work in list 2: run that as the main list (not on the sibling channel).
+                // [0x27c + 8i], offset from [0x20] [0x280 + 8i]}. Compute queues (node 4) leave list 0 empty and put
+                // their work in a list of their own, the first queue of a device in list 2, the next one in list 3
+                // and so on: run that as the main list (not on the sibling channel).
                 let mut list1_is_main = false;
                 let (h18, h20) = if h18 == 0 && h20 != 0 && pdata.len() >= 0x290 {
-                    let nl = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
-                    let rd = |o: usize| u32::from_le_bytes(pdata[o..o + 4].try_into().unwrap());
-                    let (c1, o1) = if rd(0x284) != 0 || pdata.len() < 0x294 {
-                        (rd(0x284), u64::from(rd(0x288)))
-                    } else {
-                        (rd(0x28c), u64::from(rd(0x290)))
+                    let rd = |o: usize| {
+                        pdata
+                            .get(o..o + 4)
+                            .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
                     };
-                    if nl >= 2 && c1 > 0 && c1 <= 256 && o1 < 0x10_0000 {
-                        list1_is_main = true;
-                        (c1, h20.wrapping_add(o1))
-                    } else {
-                        (0, h20)
+                    let lists = (rd(0x274) as usize).min(64);
+                    let own = (1..lists)
+                        .map(|i| (rd(0x27c + 8 * i), u64::from(rd(0x280 + 8 * i))))
+                        .find(|&(count, _)| count != 0);
+                    match own {
+                        Some((count, offset)) if count <= 256 && offset < 0x10_0000 => {
+                            list1_is_main = true;
+                            (count, h20.wrapping_add(offset))
+                        }
+                        _ => (0, h20),
                     }
                 } else {
                     (h18, h20)

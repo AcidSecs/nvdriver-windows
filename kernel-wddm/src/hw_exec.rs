@@ -1620,12 +1620,15 @@ impl HwExecManager {
         tsg_h: u32,
         main_va: u64,
         patch_va: u64,
-        compute_child: bool,
+        node_ordinal: u32,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
         let mut created = 0u8;
         let mut s = 0usize;
-        let wanted = match self.channels[ch_idx].node_ordinal {
+        // Node 3 runs a second list next to the main one, with macro code of its own: Vulkan loads other compute
+        // macros there. In the main channel's subcontext those overwrite the main channel's.
+        let compute_child = is_ampere() && node_ordinal == 3;
+        let wanted = match node_ordinal {
             _ if compute_child => 1,
             // A compute queue has one list per job.
             4 if is_ampere() => 0,
@@ -2469,9 +2472,7 @@ impl HwExecManager {
                     tsg_h,
                     main_ctx_va,
                     patch_ctx_va,
-                    // Node 3 runs a second list next to the main one, with macro code of its own: Vulkan loads other
-                    // compute macros there. In the main channel's subcontext those overwrite the main channel's.
-                    is_ampere() && node_ordinal == 3,
+                    node_ordinal,
                 )
             };
             if is_ampere() && node_ordinal == 3 {
