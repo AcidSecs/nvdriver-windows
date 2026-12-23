@@ -225,6 +225,21 @@ impl NodeFifo {
         failed
     }
 
+    /// This packet never reaches the GPU: no channel, or no room. It is reported as failed, so that its program notices.
+    pub fn fail_packet(&self, fence: u32, fault: Fault) {
+        self.for_each(|s| {
+            if s.fence.load(Ordering::Relaxed) == fence
+                && s.state.load(Ordering::Acquire) == SLOT_WAITING
+            {
+                let write = if fault.write { FAULT_WRITE } else { 0 };
+                s.fault_address.store(fault.address, Ordering::Relaxed);
+                s.fault_code
+                    .store((fault.code & !FAULT_WRITE) | write, Ordering::Relaxed);
+                s.state.store(SLOT_FAILED, Ordering::Release);
+            }
+        });
+    }
+
     /// The context is gone: none of its packets will run any more.
     pub fn mark_context_gone(&self, context: u32) {
         self.for_each(|s| {
@@ -348,6 +363,30 @@ pub fn preemption_done(preempt_fence: u32, in_flight: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Work without a channel is reported, as failed, and in its turn; a packet that is already on the GPU is left alone.
+    #[test]
+    fn lost_work_is_an_error_for_its_program() {
+        let q = NodeFifo::new();
+        for fence in 1..=3 {
+            assert!(q.push(fence, 7, 0, 0));
+        }
+        q.mark_on_gpu(1, 0);
+        q.fail_packet(1, Fault::default());
+        q.fail_packet(2, Fault::default());
+        q.mark_done(3);
+        assert_eq!(q.drain(0, 3, 0), None);
+        q.mark_done(1);
+        let fine = |fence| Finished {
+            fence,
+            engine: 0,
+            fault: None,
+        };
+        assert_eq!(q.drain(0, 3, 0), Some(fine(1)));
+        let failed = q.drain(1, 3, 0).unwrap();
+        assert_eq!((failed.fence, failed.fault), (2, Some(Fault::default())));
+        assert_eq!(q.drain(2, 3, 0), Some(fine(3)));
+    }
 
     /// The poller sleeps one tick instead of spinning, but only when the granted tick is fine.
     #[test]

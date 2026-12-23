@@ -8,6 +8,7 @@ EXPORTS
     IoBuildDeviceIoControlRequest
     IoCreateDevice
     IoCreateSymbolicLink
+    IoCreateSystemThread
     IoDeleteDevice
     IoDeleteSymbolicLink
     IoEnumerateDeviceObjectList
@@ -23,12 +24,14 @@ EXPORTS
     KeAcquireSpinLockRaiseToDpc
     KeBugCheckEx
     KeDelayExecutionThread
+    KeEnterCriticalRegion
     KeGetCurrentIrql
     KeFlushQueuedDpcs
     KeInitializeDpc
     KeInitializeEvent
     KeInsertQueueDpc
     KeInitializeSpinLock
+    KeLeaveCriticalRegion
     KeQueryActiveProcessorCountEx
     KeQueryPerformanceCounter
     KeQueryUnbiasedInterruptTime
@@ -49,6 +52,8 @@ EXPORTS
     PsCreateSystemThread
     PsGetCurrentProcessId
     PsGetCurrentThread
+    PsGetProcessExitProcessCalled
+    PsLookupProcessByProcessId
     PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread
     RtlInitUnicodeString

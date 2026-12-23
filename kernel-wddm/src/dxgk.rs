@@ -4,6 +4,9 @@
 //! `DxgkInitialize` IOCTL handshakes are verified via REA (`[A]`) against `621.47` `nvlddmkm.sys`
 //! (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `0x1461f3f70`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
+#[path = "dxgk/ended.rs"]
+mod ended;
+
 use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
     hook_major_functions, set_active_adapter_ctx,
@@ -26,10 +29,28 @@ static GSP_LOCK_ELEVATED_SEEN: AtomicU32 = AtomicU32::new(0);
 /// spinlock) is held. Waiters sleep with `KeDelayExecutionThread` instead of spinning; holding a
 /// CPU at `DISPATCH_LEVEL` while another thread runs GSP RPCs caused BUGCHECK 0x133
 /// (`DPC_WATCHDOG_VIOLATION`, `clinfo.exe` escapes) on live RTX 5090 hardware.
+///
+/// Its owner cannot be suspended: a debugger or a crash report that stops a program would stop the GPU for everybody.
 pub(crate) struct GspLockGuard<'a> {
     lock: &'a AtomicU32,
+    /// Taken below DISPATCH_LEVEL, where threads can be suspended.
+    region: bool,
 }
 impl<'a> GspLockGuard<'a> {
+    fn enter() -> bool {
+        let passive = !crate::sync::SpinLock::at_or_above_dpc();
+        if passive {
+            unsafe { crate::nt::KeEnterCriticalRegion() };
+        }
+        passive
+    }
+
+    fn leave(region: bool) {
+        if region {
+            unsafe { crate::nt::KeLeaveCriticalRegion() };
+        }
+    }
+
     #[inline]
     fn try_take(lock: &AtomicU32) -> bool {
         lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
@@ -71,8 +92,9 @@ impl<'a> GspLockGuard<'a> {
     /// Blocking acquire. Callers must run at `PASSIVE_LEVEL`/`APC_LEVEL`.
     #[inline(never)]
     pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
+        let region = Self::enter();
         if Self::try_take(lock) {
-            return Self { lock };
+            return Self { lock, region };
         }
         let elevated = crate::sync::SpinLock::at_or_above_dpc();
         if elevated {
@@ -81,7 +103,7 @@ impl<'a> GspLockGuard<'a> {
         loop {
             Self::wait_step(elevated);
             if Self::try_take(lock) {
-                return Self { lock };
+                return Self { lock, region };
             }
         }
     }
@@ -90,8 +112,9 @@ impl<'a> GspLockGuard<'a> {
     /// `DISPATCH_LEVEL` or above the wait is additionally capped at 1 ms.
     #[inline(never)]
     pub(crate) fn acquire_timeout(lock: &'a AtomicU32, timeout_us: u64) -> Option<Self> {
+        let region = Self::enter();
         if Self::try_take(lock) {
-            return Some(Self { lock });
+            return Some(Self { lock, region });
         }
         let elevated = crate::sync::SpinLock::at_or_above_dpc();
         if elevated {
@@ -106,23 +129,28 @@ impl<'a> GspLockGuard<'a> {
         loop {
             Self::wait_step(elevated);
             if Self::try_take(lock) {
-                return Some(Self { lock });
+                return Some(Self { lock, region });
             }
             if Self::now_us() >= deadline {
+                Self::leave(region);
                 return None;
             }
         }
     }
 
     pub(crate) fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
-        lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| Self { lock })
+        let region = Self::enter();
+        if Self::try_take(lock) {
+            return Some(Self { lock, region });
+        }
+        Self::leave(region);
+        None
     }
 }
 impl Drop for GspLockGuard<'_> {
     fn drop(&mut self) {
         self.lock.store(0, Ordering::Release);
+        Self::leave(self.region);
     }
 }
 use crate::gsp_session::{
@@ -418,6 +446,8 @@ struct WddmContextWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
     node_ordinal: u32,
+    /// The program that made it.
+    process: u64,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -2471,6 +2501,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
     unsafe { stop_hw_completion_poller(ctx) };
+    ended::finish();
     // Leave LAST_NOTIFIED_NODE_FENCE intact until StartDevice resets it.
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
@@ -4079,6 +4110,14 @@ fn defer_dma_completed(fence_id: u32, node_ordinal: u32) {
     }
 }
 
+/// This packet had work in it that never reaches the GPU. Its program loses the device instead of going on with results
+/// that nobody computed.
+fn fail_lost_work(fence_id: u32, node_ordinal: u32) {
+    if let Some(fifo) = NODE_FIFO.get(node_ordinal as usize) {
+        fifo.fail_packet(fence_id, Default::default());
+    }
+}
+
 /// Raises a per-node fence watermark to `fence_id` unless it is already at or after it.
 fn raise_node_watermark(mark: &AtomicU32, fence_id: u32) {
     let mut cur = mark.load(Ordering::Acquire);
@@ -4497,6 +4536,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         0
                     };
                     read_errors |= still_us >= READ_ERRORS_US;
+                    unsafe { ended::look_after(start_ctx.cast(), ch_idx, ch, still_us) };
                     let fault = if watch { ch.failure() } else { None };
                     if let Some(fault) =
                         fault.or_else(|| (still_us > GIVE_UP_US).then(Default::default))
@@ -4672,7 +4712,10 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         u64::from(item.gp_count),
                         0,
                     );
-                    true
+                    if item.gp_count != 0 {
+                        fail_lost_work(item.fence_id, item.node_ord);
+                    }
+                    item.gp_count == 0
                 };
                 if done_now {
                     STAT_N_D3D.fetch_add(1, Ordering::Relaxed);
@@ -4910,11 +4953,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
     let _dirty = MarkPtDirty;
-    let (ctx_h, node_ord) = if arg.h_context.is_null() {
-        (0u32, 0u32)
+    let (ctx_h, node_ord, process) = if arg.h_context.is_null() {
+        (0u32, 0u32, 0)
     } else {
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
-        (cw.handle, cw.node_ordinal)
+        (cw.handle, cw.node_ordinal, cw.process)
     };
     let ap = if is_vram_segment(arg.segment_id) {
         Aperture::Video
@@ -4961,6 +5004,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             let _ =
                 unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, va_idx) };
             if !hw.self_test_failed {
+                if let Some(i) = hw.find_channel(ctx_h) {
+                    hw.channels[i].process = process;
+                }
                 break;
             }
             // The channel never ran; work given to it would never finish. Build a new one.
@@ -5201,6 +5247,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         (*w).adapter = dev.adapter;
         (*w).handle = handle;
         (*w).node_ordinal = arg.node_ordinal;
+        (*w).process = crate::process_exit::current_process();
         arg.h_context = raw;
         if !arg.private_driver_data.is_null() && arg.private_driver_data_size >= 0x0db4 {
             let pdata = core::slice::from_raw_parts_mut(
@@ -6283,6 +6330,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 u64::from(fence_id),
                 0,
             );
+            if d3d_gp_count > 0 {
+                fail_lost_work(fence_id, node_ord);
+                completed_now = false;
+            }
         }
     } else if !ctx.hw_exec.is_null() {
         let hw = unsafe { &mut *ctx.hw_exec };
@@ -6316,8 +6367,12 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 u64::from(ch),
                 u64::from(node_ord),
                 u64::from(fence_id),
-                0,
+                gp_count as u64,
             );
+            if gp_count > 0 {
+                fail_lost_work(fence_id, node_ord);
+                completed_now = false;
+            }
         }
     }
 
