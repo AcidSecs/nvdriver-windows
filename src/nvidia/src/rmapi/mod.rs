@@ -166,6 +166,11 @@ impl RmServer {
         self.system_memory = system_memory;
     }
 
+    /// System memory in bytes that the card may use: twice the half of it in whole pages (621.47 0x1419b4642).
+    pub fn coherent_aperture(&self) -> u64 {
+        ((self.system_memory >> 1) & !0xfff) * 2
+    }
+
     /// Host words of the 621 adapter private data: processor caps and MHz at `+0x40`, system memory in MiB, rounded up
     /// to 8 MiB, at `+0x48`, the size of the coherent aperture at `+0x4c` and `+0x50`, and the processor at `+0x1573`.
     pub fn fill_host_words(&self, out: &mut [u8]) {
@@ -174,8 +179,7 @@ impl RmServer {
         }
         let [caps, mhz] = self.cpu.adapter_words();
         let mib = ((self.system_memory >> 20) as u32).wrapping_add(7) & !7;
-        let half = (self.system_memory >> 1) & !0xfff;
-        let aperture = ((half * 2) >> 20) as u32;
+        let aperture = (self.coherent_aperture() >> 20) as u32;
         for (i, v) in [caps, mhz, mib, aperture, aperture].into_iter().enumerate() {
             out[0x40 + i * 4..0x44 + i * 4].copy_from_slice(&v.to_le_bytes());
         }

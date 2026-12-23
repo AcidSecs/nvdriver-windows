@@ -26,6 +26,48 @@ pub fn adapter_number(number: u32, out: &mut [u8]) {
     }
 }
 
+/// The picture formats the display engine scans out, as the stock driver lists them on an RTX 4060, an RTX 3050 6GB and an RTX PRO
+/// 4000 Blackwell alike (also when no monitor hangs on the card). `nvwgf2umx.dll` (0x180223637) marks them as formats a window
+/// may be shown with.
+const DISPLAY_FORMATS: [u32; 10] = [
+    0x07,
+    0x09,
+    0x20,
+    0x36,
+    0x29,
+    0x2a,
+    u32::from_le_bytes(*b"NV12"),
+    u32::from_le_bytes(*b"P010"),
+    u32::from_le_bytes(*b"P016"),
+    u32::from_le_bytes(*b"YUY2"),
+];
+
+/// The display formats at `+0x721b`: their number, then the formats.
+pub fn display_formats(out: &mut [u8]) {
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+        let count = DISPLAY_FORMATS.len() as u32;
+        for (i, v) in core::iter::once(count).chain(DISPLAY_FORMATS).enumerate() {
+            out[0x721b + i * 4..0x721f + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// The memory segments at `+0x7803`: a number, then 0x64 bytes for each. `nvwgf2umx.dll` (0x18021b7c4) adds up the video memory and
+/// the system memory from the size at `+0x00` and the segment flags of Windows at `+0x14`. The first one is empty.
+pub fn memory_segments(system: u64, video: u64, out: &mut [u8]) {
+    // Aperture, CacheCoherent, PreservedDuringStandby, NonLocalBudgetGroup.
+    const SYSTEM: u32 = 0x0010_0091;
+    // DirectFlip, Use64KBPages, SupportsCpuHostAperture, VprSupported, LocalBudgetGroup.
+    const VIDEO: u32 = 0x0009_2c00;
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+        out[0x7803..0x7807].copy_from_slice(&3u32.to_le_bytes());
+        for (at, bytes, flags) in [(0x786b, system, SYSTEM), (0x78cf, video, VIDEO)] {
+            out[at..at + 8].copy_from_slice(&bytes.to_le_bytes());
+            out[at + 0x14..at + 0x18].copy_from_slice(&flags.to_le_bytes());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -49,5 +91,27 @@ mod tests {
         os_version(&version, &mut small);
         adapter_number(2, &mut small);
         assert_eq!(small, [0; 0x40d]);
+    }
+
+    #[test]
+    fn formats_and_segments_are_as_the_stock_driver_has_them() {
+        let mut out = std::vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        display_formats(&mut out);
+        memory_segments(0x1f_ec3c_8000, 0x1_f140_0000, &mut out);
+        let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            [word(0x721b), word(0x721f), word(0x7243)],
+            [10, 7, 0x3259_5559]
+        );
+        assert_eq!(&out[0x7237..0x7247], b"NV12P010P016YUY2");
+        assert_eq!([word(0x7803), word(0x7807), word(0x781b)], [3, 0, 0]);
+        assert_eq!(
+            [word(0x786b), word(0x786f), word(0x787f)],
+            [0xec3c_8000, 0x1f, 0x0010_0091]
+        );
+        assert_eq!(
+            [word(0x78cf), word(0x78d3), word(0x78e3)],
+            [0xf140_0000, 1, 0x0009_2c00]
+        );
     }
 }

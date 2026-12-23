@@ -3055,6 +3055,22 @@ fn reported_clocks() -> (
     )
 }
 
+/// Start and end of the memory segment for video memory. GA10x: it starts at GSP-RM's free heap, not in the VRAM it reserves
+/// below it, and ends below the part it keeps at the top.
+unsafe fn video_segment(ctx: &WddmAdapterContext) -> (u64, u64) {
+    let (base, limit) = unsafe { ctx.gsp_session.as_ref() }
+        .filter(|g| g.ga10x.is_up())
+        .map_or((0, 0), |g| {
+            (
+                g.ga10x.vram_segment_base(ctx.adapter.bar1.size),
+                g.ga10x.vram_heap_limit(),
+            )
+        });
+    let end =
+        nv_win_core::gpu::vram_layout::segment_end_below_heap_limit(ctx.vram_segment_size, limit);
+    (base, end)
+}
+
 /// Puts the version of Windows into the private data of an adapter ([`private_facts::os_version`]).
 #[inline(never)]
 unsafe fn fill_os_version(out: &mut [u8]) {
@@ -3116,12 +3132,22 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         ctx.rm_server.fill_host_words(out);
                         private_facts::adapter_number(before, out);
                         unsafe { fill_os_version(out) };
+                        private_facts::display_formats(out);
+                        let (base, end) = unsafe { video_segment(ctx) };
+                        private_facts::memory_segments(
+                            ctx.rm_server.coherent_aperture(),
+                            end.saturating_sub(base),
+                            out,
+                        );
                         // The whole video memory is visible to the CPU (resizable BAR): Vulkan then offers memory that is
-                        // both DEVICE_LOCAL and HOST_VISIBLE. Without this word it has none.
+                        // both DEVICE_LOCAL and HOST_VISIBLE. nvoglv64 takes the size from here: with less than the video
+                        // memory that memory is a heap of its own. The stock driver has the window of 8 GiB less 32 MiB here
+                        // on an RTX 4060 and an RTX 3050 6GB.
                         let all_visible = ctx.bar1_pa != 0
                             && ctx.bar1_size >= ctx.rm_server.vram_total_override().max(1 << 30);
                         if out.len() >= 0xcdd8 && all_visible {
-                            out[0xcdd4..0xcdd8].copy_from_slice(&1u32.to_le_bytes());
+                            let visible = ctx.bar1_size - (32 << 20);
+                            out[0xcdd0..0xcdd8].copy_from_slice(&visible.to_le_bytes());
                         }
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
@@ -3207,19 +3233,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         let stride =
                             u64::from_le_bytes(out[0x20..0x28].try_into().unwrap()) as usize;
                         if !desc_ptr.is_null() && stride >= 0x58 {
-                            // GA10x: segment 0 starts at GSP-RM's free heap, not in the VRAM it reserves below it.
-                            let vram_base = unsafe { ctx.gsp_session.as_ref() }
-                                .filter(|g| g.ga10x.is_up())
-                                .map_or(0, |g| g.ga10x.vram_segment_base(ctx.adapter.bar1.size));
+                            let (vram_base, segment_end) = unsafe { video_segment(ctx) };
                             VRAM_SEG_BASE.store(vram_base, Ordering::Relaxed);
-                            let heap_limit = unsafe { ctx.gsp_session.as_ref() }
-                                .filter(|g| g.ga10x.is_up())
-                                .map_or(0, |g| g.ga10x.vram_heap_limit());
-                            let segment_end =
-                                nv_win_core::gpu::vram_layout::segment_end_below_heap_limit(
-                                    ctx.vram_segment_size,
-                                    heap_limit,
-                                );
                             let s0 = unsafe { core::slice::from_raw_parts_mut(desc_ptr, stride) };
                             let _ = fill_segment_descriptor4_at(
                                 0,
