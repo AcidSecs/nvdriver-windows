@@ -31,15 +31,16 @@ pub struct PteKinds {
     pub pool: bool,
 }
 
-/// `NV_MMU_PTE_KIND_*` of tu102/dev_mmu.h by surface (generic, Z16, S8, S8Z24, ZF32_X24S8, Z24S8) and by compression (none,
-/// with post-L2 compression, without it). Depth has no kind with post-L2 compression.
+/// `NV_MMU_PTE_KIND_*` of tu102/dev_mmu.h by surface (generic, S8, Z16, S8Z24, Z24S8, ZF32_X24S8) and by compression (none,
+/// with post-L2 compression, without it): the table at RVA ec5b48 of 621.47. Depth has no kind with post-L2 compression, so
+/// it gets the one without.
 const TABLE: [[u8; 3]; 6] = [
     [0x6, 0x8, 0x9],
-    [0x1, 0xb, 0xb],
     [0x2, 0xa, 0xa],
+    [0x1, 0xb, 0xb],
     [0x3, 0xc, 0xc],
-    [0x4, 0xd, 0xd],
     [0x5, 0xe, 0xe],
+    [0x4, 0xd, 0xd],
 ];
 
 impl PteKinds {
@@ -50,7 +51,7 @@ impl PteKinds {
         pool: false,
     };
 
-    /// The kind of a mapping. `protection` is the `DriverProtection` that the library gave with it (621.47 1419a4cc0): bit
+    /// The kind of a mapping. `protection` is the `DriverProtection` that the library gave with it (621.47 1419b1fb0): bit
     /// 0 says that it names a kind, either as it is (bits 8 to 15) or, with a 1 in bits 28 to 31, as a surface (bits 8 to
     /// 11) and a compression (bits 2 and 3).
     pub fn of_mapping(&self, protection: u64, local: bool) -> u8 {
