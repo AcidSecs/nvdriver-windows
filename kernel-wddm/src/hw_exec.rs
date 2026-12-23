@@ -561,6 +561,60 @@ pub struct GrGlobalCtx {
     pub golden_done: bool,
 }
 
+/// Slots of 64 bytes in a channel's fence pushbuffer. The rest of the page (from 0xF80) holds its init methods.
+const FENCE_SLOTS: u32 = 62;
+
+/// Writes the methods that report a job done into the next slot of a fence pushbuffer: `fence` into the channel's
+/// semaphore, then the host's NON_STALL_INTERRUPT. Returns the offset of the slot.
+///
+/// The slots go round per channel. Fence ids count the jobs of all contexts of a node: a slot chosen by fence id could
+/// still belong to a waiting job, which then reported the fence of the later one.
+///
+/// A video engine writes the semaphore itself, with a method that runs after the EXECUTE before it. It gets its next job
+/// while one is still running, and between the two it looks idle to the host, so a host release that waits for idle came
+/// one job too early (RTX 4060: the encoder's status for a picture was read before the picture was finished).
+unsafe fn write_fence(
+    pushbuffer: &mut DmaAllocation,
+    slot: &mut u32,
+    sem_va: u64,
+    fence_id: u32,
+    video: bool,
+) -> usize {
+    let offset = (*slot % FENCE_SLOTS) as usize * 64;
+    *slot = (*slot + 1) % FENCE_SLOTS;
+    let (hi, lo) = ((sem_va >> 32) as u32, sem_va as u32);
+    let words = if video {
+        // Subchannel 4: SEMAPHORE_A..C (0x240), SEMAPHORE_D (0x304) = release of 32 bits.
+        [
+            0x2003_8090,
+            hi,
+            lo,
+            fence_id,
+            0x2001_80c1,
+            0,
+            0x2001_0008,
+            0,
+        ]
+    } else {
+        // SEM_ADDR_LO..SEM_EXECUTE = release of 64 bits (bit 24) once the engine is idle (bit 20).
+        [
+            0x2005_0017,
+            lo,
+            hi,
+            fence_id,
+            0,
+            0x0110_0001,
+            0x2001_0008,
+            0,
+        ]
+    };
+    let at = unsafe { pushbuffer.as_mut_ptr().add(offset).cast::<u32>() };
+    for (i, word) in words.into_iter().enumerate() {
+        unsafe { ptr::write_volatile(at.add(i), word) };
+    }
+    offset
+}
+
 /// Sibling hardware channel (`subctx 1..7`) inside a `GR0` TSG for concurrent multi-PB execution.
 pub struct SiblingChannel {
     pub ready: bool,
@@ -571,6 +625,8 @@ pub struct SiblingChannel {
     pub copy_handle: u32,
     pub work_submit_token: u32,
     pub gp_put: u32,
+    /// Slot of the next job in the fence pushbuffer, see [`write_fence`].
+    pub fence_slot: u32,
     pub gpfifo_va: u64,
     pub fence_pb_va: u64,
     pub sem_va: u64,
@@ -603,6 +659,8 @@ pub struct HwChannel {
     pub work_submit_token: u32,
     pub cid: u32,
     pub gp_put: u32,
+    /// Slot of the next job in the fence pushbuffer, see [`write_fence`].
+    pub fence_slot: u32,
     pub gpfifo_va: u64,
     pub fence_pb_va: u64,
     pub sem_va: u64,
@@ -1938,18 +1996,8 @@ impl HwExecManager {
                 put = (put + 1) & SIB_GPFIFO_MASK;
             }
         }
-        let slot_off = ((fence_id % 62) as usize) * 64;
-        let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
-        unsafe {
-            ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
-            ptr::write_volatile(pb_ptr.add(1), sib.sem_va as u32);
-            ptr::write_volatile(pb_ptr.add(2), (sib.sem_va >> 32) as u32);
-            ptr::write_volatile(pb_ptr.add(3), fence_id);
-            ptr::write_volatile(pb_ptr.add(4), 0);
-            ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
-            ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
-            ptr::write_volatile(pb_ptr.add(7), 0);
-        }
+        let slot_off =
+            unsafe { write_fence(fence_pb, &mut sib.fence_slot, sib.sem_va, fence_id, false) };
         let pb_va = sib.fence_pb_va + (slot_off as u64);
         if let Ok(gp_fence) =
             GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 32, false)
@@ -3130,25 +3178,8 @@ impl HwExecManager {
             }
         }
 
-        // Write 8-dword KMD fence pushbuffer in rolling 64-byte slot inside fence_pb_dma:
-        // [0] 0x2005_0017 = Increment(subch=0, method=0x5c SEM_ADDR_LO, count=5)
-        // [1] sem_va_lo, [2] sem_va_hi, [3] fence_id, [4] 0, [5] 0x0110_0001 (RELEASE | WFI | 64BIT)
-        // [6] 0x2001_0008 = Increment(subch=0, method=0x20 NON_STALL_INTERRUPT, count=1)
-        // [7] 0
-        // Use rolling 64-byte slots 0..61 (0x000..0xF80); +0xF80..0x1000 is reserved for init SET_OBJECT.
-        let slot_off = ((fence_id % 62) as usize) * 64;
-        let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
-        unsafe {
-            ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
-            ptr::write_volatile(pb_ptr.add(1), ch.sem_va as u32);
-            ptr::write_volatile(pb_ptr.add(2), (ch.sem_va >> 32) as u32);
-            ptr::write_volatile(pb_ptr.add(3), fence_id);
-            ptr::write_volatile(pb_ptr.add(4), 0);
-            // SEM_EXECUTE: RELEASE, RELEASE_WFI (bit 20), 64-bit payload.
-            ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
-            ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
-            ptr::write_volatile(pb_ptr.add(7), 0);
-        }
+        let slot_off =
+            unsafe { write_fence(fence_pb, &mut ch.fence_slot, ch.sem_va, fence_id, false) };
 
         let pb_va = ch.fence_pb_va + (slot_off as u64);
         if let Ok(gp_fence) =
@@ -3309,6 +3340,8 @@ impl HwExecManager {
         );
 
         // 1. Enqueue all slot-0 (primary) entries + WFI semaphore release and ring primary doorbell.
+        let node = self.channels[ch_idx].node_ordinal;
+        let video = nv_win_core::rmapi::video::engine(self.identity, node).is_some();
         {
             let ch = &mut self.channels[ch_idx];
             let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd)) = (
@@ -3336,18 +3369,8 @@ impl HwExecManager {
                     put = (put + 1) & GPFIFO_MASK;
                 }
             }
-            let slot_off = ((fence_id % 62) as usize) * 64;
-            let pb_ptr = unsafe { fence_pb.as_mut_ptr().add(slot_off).cast::<u32>() };
-            unsafe {
-                ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
-                ptr::write_volatile(pb_ptr.add(1), ch.sem_va as u32);
-                ptr::write_volatile(pb_ptr.add(2), (ch.sem_va >> 32) as u32);
-                ptr::write_volatile(pb_ptr.add(3), fence_id);
-                ptr::write_volatile(pb_ptr.add(4), 0);
-                ptr::write_volatile(pb_ptr.add(5), 0x0110_0001);
-                ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
-                ptr::write_volatile(pb_ptr.add(7), 0);
-            }
+            let slot_off =
+                unsafe { write_fence(fence_pb, &mut ch.fence_slot, ch.sem_va, fence_id, video) };
             let pb_va = ch.fence_pb_va + (slot_off as u64);
             if let Ok(gp_fence) =
                 GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 32, false)
