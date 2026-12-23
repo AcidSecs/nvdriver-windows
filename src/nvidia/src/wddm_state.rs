@@ -815,16 +815,22 @@ pub fn ordinary_members(data: &[u8]) -> u32 {
 /// after its channel exists and sends that child's work through its own submissions, so
 /// the slot has to be there from the start.
 pub fn context_members(data: &[u8], role: u32) -> u32 {
-    const NVGL: [u8; 4] = 0x4e56_474cu32.to_le_bytes();
-    let listed = ordinary_members(data);
-    let owner = role == 0x17
-        && data.get(0x0c..0x10) == Some(&NVGL[..])
-        && GpContext::decode(data).is_some_and(|c| c.mode == 0 && c.index == 0);
-    if listed == 0 && owner {
+    if owns_compute_child(data, role) {
         1 << 1
     } else {
-        listed
+        ordinary_members(data)
     }
+}
+
+/// Whether slot 1 of this context is that compute child. Its channel is a [`GrRole::Child`],
+/// which runs in the group's ASYNC subcontext: the child loads its own set of MME macros, and
+/// in the main channel's subcontext they would replace the ones the main channel calls.
+pub fn owns_compute_child(data: &[u8], role: u32) -> bool {
+    const NVGL: [u8; 4] = 0x4e56_474cu32.to_le_bytes();
+    role == 0x17
+        && ordinary_members(data) == 0
+        && data.get(0x0c..0x10) == Some(&NVGL[..])
+        && GpContext::decode(data).is_some_and(|c| c.mode == 0 && c.index == 0)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1311,6 +1317,8 @@ pub struct WddmContextEntry {
     gp_owner: u32,
     gp_valid: bool,
     standalone: u32,
+    /// The members in `standalone` are compute children, not listed auxiliaries.
+    children: bool,
     pub in_use: bool,
     pub handle: u32,
     pub device_handle: u32,
@@ -1342,6 +1350,7 @@ impl WddmContextEntry {
             gp_owner: 0,
             gp_valid: false,
             standalone: 0,
+            children: false,
             in_use: false,
             handle: 0,
             device_handle: 0,
@@ -1901,6 +1910,7 @@ impl WddmState {
             gp_owner: 0,
             gp_valid: false,
             standalone: 0,
+            children: false,
             in_use: true,
             handle,
             device_handle,
@@ -2103,6 +2113,25 @@ impl WddmState {
 
     pub fn set_standalone_members(&mut self, handle: u32, wire: &[u8]) {
         self.publish_standalone_members(handle, ordinary_members(wire));
+    }
+
+    /// Whether the channels in [`Self::gp_members`] are compute children of their group.
+    #[inline(never)]
+    pub fn gp_children(&self, handle: u32) -> bool {
+        self.contexts
+            .iter()
+            .any(|c| c.in_use && c.handle == handle && c.gp_valid && (c.children || c.gp.indexed()))
+    }
+
+    /// Marks the members published for a context as its compute children.
+    pub fn publish_children(&mut self, handle: u32) {
+        if let Some(c) = self
+            .contexts
+            .iter_mut()
+            .find(|c| c.in_use && c.handle == handle && c.standalone != 0)
+        {
+            c.children = true;
+        }
     }
 
     pub fn publish_standalone_members(&mut self, handle: u32, members: u32) {
@@ -4067,6 +4096,7 @@ mod tests {
             p[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
         }
         assert_eq!(context_members(&p, 0x17), 2);
+        assert!(owns_compute_child(&p, 0x17) && !owns_compute_child(&p, 1));
         // Other nodes, other clients and children keep what they list themselves.
         assert_eq!(context_members(&p, 1), 0);
         let mut child = p;
@@ -4077,6 +4107,7 @@ mod tests {
         assert_eq!(context_members(&other, 0x17), 0);
         p[0x30] = 1;
         assert_eq!(context_members(&p, 0x17), ordinary_members(&p));
+        assert!(!owns_compute_child(&p, 0x17));
     }
 
     #[test]

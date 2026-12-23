@@ -1640,10 +1640,10 @@ impl HwExecManager {
         main_va: u64,
         patch_va: u64,
         mut members: u32,
+        children: bool,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
         let mut created = 0u8;
-        let indexed = members & 1 != 0;
         // 0x141983625 allocates the producer before attached child
         // channels. Bits 1..31 retain sparse logical descriptor numbers.
         while members != 0 {
@@ -1689,7 +1689,7 @@ impl HwExecManager {
             // the role bits tested by 0x1419820bf.
             let role = if bit == 0 {
                 GrRole::Producer
-            } else if indexed {
+            } else if children {
                 GrRole::Child
             } else {
                 GrRole::Graphics
@@ -1699,7 +1699,7 @@ impl HwExecManager {
             write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
             write_mem_desc(&mut self.rpc_buf, 0xc8, inst.phys_addr(), 0x200);
             write_mem_desc(&mut self.rpc_buf, 0xe0, mthd.phys_addr(), 0x1_0000);
-            let (flags, internal) = user_channel_flags(if indexed { 0x1000_0010 } else { 0 });
+            let (flags, internal) = user_channel_flags(if children { 0x1000_0010 } else { 0 });
             self.rpc_buf[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
             self.rpc_buf[0xfc..0x100].copy_from_slice(&internal.to_le_bytes());
             let r_ch = gsp.forward_rm_alloc_live(
@@ -2261,6 +2261,7 @@ impl HwExecManager {
         node_ordinal: u32,
         va_idx: usize,
         members: u32,
+        children: bool,
     ) -> Option<usize> {
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
             return None;
@@ -2523,6 +2524,7 @@ impl HwExecManager {
                         main_ctx_va,
                         patch_ctx_va,
                         members,
+                        children,
                     )
                 };
             }

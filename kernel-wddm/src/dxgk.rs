@@ -4886,9 +4886,12 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         (cw.handle, cw.node_ordinal)
     };
     let ap = segments::gmmu_aperture(arg.segment_id);
-    let members = {
+    let (members, children) = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.gp_members(ctx_h)
+        (
+            ctx.wddm_state.gp_members(ctx_h),
+            ctx.wddm_state.gp_children(ctx_h),
+        )
     };
     klog::record(
         b"SetRootPT",
@@ -4936,7 +4939,15 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         // (start_service binds subchannel 5 with local handle 1, which hangs
         // Node 5 on real GB202 PBDMA: 2474/2475 WATCHDOG 0x141).
         let ch = unsafe {
-            hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, idx, members)
+            hw.ensure_channel_live(
+                gsp,
+                &mut ctx.bar0_map,
+                ctx_h,
+                node_ord,
+                idx,
+                members,
+                children,
+            )
         }?;
         let installed = hw.installed_directory(ch)?;
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -5319,7 +5330,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     let arg = unsafe { &mut *args };
     use nv_win_core::wddm_state::{
         context::{self, Creation, Factory, Ordinary},
-        context_members,
+        context_members, owns_compute_child,
     };
     let rejected = NtStatus::NO_MEMORY.raw();
     // 140e0ec03..ee3c checks dispatch before touching hContext. There
@@ -5385,7 +5396,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
                 return rejected;
             };
             let role = nv_win_core::rmapi::node_role(arg.node_ordinal).unwrap_or(0);
-            Some((gp, context_members(p, role)))
+            Some((gp, context_members(p, role), owns_compute_child(p, role)))
         }
         _ => None,
     };
@@ -5416,11 +5427,14 @@ unsafe extern "system" fn dxgk_ddi_create_context(
                         .peer
                         .is_none_or(|name| state.has_context_peer(handle, name))
                 {
-                    let bound = gp.is_none_or(|(info, members)| {
+                    let bound = gp.is_none_or(|(info, members, child)| {
                         if !state.bind_gp(handle, info) {
                             return false;
                         }
                         state.publish_standalone_members(handle, members);
+                        if child {
+                            state.publish_children(handle);
+                        }
                         true
                     });
                     if bound {
