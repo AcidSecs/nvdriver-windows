@@ -3,10 +3,10 @@
 
 use super::*;
 use core::sync::atomic::AtomicBool;
+pub(super) use nv_win_core::allocation::kinds::Memory;
 use nv_win_core::allocation::{
     self as model, describe::Description, kinds::PteKinds, Private, PRIVATE_BYTES,
 };
-pub(super) use nv_win_core::allocation::kinds::Memory;
 use nv_win_core::present::Shape;
 
 /// NonPagedPool record behind the `hAllocation` of `DxgkDdiCreateAllocation`.
@@ -210,14 +210,7 @@ fn publish(info: &mut DxgkAllocationInfo, w: &Wanted, cross_adapter: bool) {
     } else {
         // No view. Windows refuses to share video memory that is CpuVisible.
         let local = if rest { 0b101 } else { 0b001 };
-        let set = |selectors: u8| {
-            local
-                | if selectors & 0x6a != 0 {
-                    APERTURE
-                } else {
-                    0
-                }
-        };
+        let set = |selectors: u8| local | if selectors & 0x6a != 0 { APERTURE } else { 0 };
         let preferred = match (w.preferred & 1 != 0, rest) {
             (false, _) => 2,
             (true, true) => 3,
@@ -246,11 +239,7 @@ pub(super) unsafe fn create(
         let info = &mut infos[i];
         let w = unsafe { wanted(info, memory) };
         let raw = unsafe {
-            ExAllocatePool2(
-                POOL_FLAG_NON_PAGED,
-                size_of::<Allocation>(),
-                NVWIN_POOL_TAG,
-            )
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, size_of::<Allocation>(), NVWIN_POOL_TAG)
         };
         if raw.is_null() {
             for info in &mut infos[..i] {

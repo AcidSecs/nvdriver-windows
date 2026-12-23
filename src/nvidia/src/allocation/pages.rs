@@ -35,10 +35,8 @@ pub struct Input {
 impl Input {
     pub fn select(&self, desc: &Descriptor) -> Pages {
         let special = self.usage & (1 << 18 | 1 << 21) != 0;
-        let wide = self.tiled
-            || self.usage & (1 << 25) != 0
-            || self.compressed
-            || desc.size >= 4 * K64;
+        let wide =
+            self.tiled || self.usage & (1 << 25) != 0 || self.compressed || desc.size >= 4 * K64;
         let mut class = if !special && self.local && wide {
             Class::Big
         } else {

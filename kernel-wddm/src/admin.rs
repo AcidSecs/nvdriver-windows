@@ -580,9 +580,10 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
         } else {
-            ctx.rm_server.with_caller(process_exit::current_process(), |s| {
-                s.dispatch_admin_ioctl(identity, buf)
-            })
+            ctx.rm_server
+                .with_caller(process_exit::current_process(), |s| {
+                    s.dispatch_admin_ioctl(identity, buf)
+                })
         }
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);

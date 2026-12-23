@@ -167,12 +167,13 @@ use crate::gsp_session::{
 use crate::hw_exec::HwExecManager;
 use crate::klog;
 use crate::nt::{
-    copy_from_user, copy_to_user, CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
-    FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
-    IofCallDriver, KEvent, KeDelayExecutionThread, KeInitializeEvent, KeWaitForSingleObject,
-    MmGetPhysicalAddress, NtStatusRaw, ObReferenceObjectByHandle, ObfDereferenceObject,
-    PsCreateSystemThread, PsTerminateSystemThread, Pvoid, RtlInitUnicodeString, UnicodeString,
-    ZwClose, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
+    copy_from_user, copy_to_user, CmResourceList, DbgPrintEx, DeviceObject, DriverObject,
+    ExAllocatePool2, ExFreePoolWithTag, FileObject, Handle, IoBuildDeviceIoControlRequest,
+    IoGetDeviceObjectPointer, IoStatusBlock, IofCallDriver, KEvent, KeDelayExecutionThread,
+    KeInitializeEvent, KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw,
+    ObReferenceObjectByHandle, ObfDereferenceObject, PsCreateSystemThread, PsTerminateSystemThread,
+    Pvoid, RtlInitUnicodeString, UnicodeString, ZwClose, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
+    NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::pci::{
     extract_all_bars_from_cm_resource_list, read_pci_cfg_snapshot, try_function_level_reset,
@@ -5943,11 +5944,8 @@ unsafe fn boost_clocks(ptr: *mut WddmAdapterContext) {
     let Some(session) = (unsafe { ctx.gsp_session.as_mut() }).filter(|s| s.ready) else {
         return;
     };
-    let answer = session.request_perf_boost(
-        &mut ctx.bar0_map,
-        clock_boost::FLAGS,
-        clock_boost::SECONDS,
-    );
+    let answer =
+        session.request_perf_boost(&mut ctx.bar0_map, clock_boost::FLAGS, clock_boost::SECONDS);
     let done = crate::nt::qpc_us();
     ctx.boosted_us.store(done, Ordering::Relaxed);
     let status = answer.unwrap_or_else(|e| e).0;
@@ -6353,7 +6351,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         && arg.dma_buffer_size != 0
         && !arg.dma_buffer_private_data.is_null()
         && umd_priv_sz as usize >= size_of_val(&present::MARK)
-        && unsafe { arg.dma_buffer_private_data.cast::<[u32; 4]>().read_unaligned() } == present::MARK;
+        && unsafe {
+            arg.dma_buffer_private_data
+                .cast::<[u32; 4]>()
+                .read_unaligned()
+        } == present::MARK;
     if presents {
         match nv_win_core::channels::GpEntry::encode(
             nv_win_core::channels::HostFormat::Turing,
@@ -6668,8 +6670,7 @@ unsafe fn escape_with_peers(
     }
     let theirs = unsafe { escape_packet(miniport_device_context, escape) }
         .and_then(|(ctx, packet)| unsafe { crate::peers::before(ctx, packet) });
-    let status =
-        theirs.unwrap_or_else(|| unsafe { run_escape(miniport_device_context, escape) });
+    let status = theirs.unwrap_or_else(|| unsafe { run_escape(miniport_device_context, escape) });
     if status == NtStatus::SUCCESS.raw()
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
     {
@@ -6746,10 +6747,7 @@ pub(crate) unsafe fn run_escape(
     status
 }
 
-unsafe fn run_packet(
-    miniport_device_context: Pvoid,
-    escape: *const DxgkArgEscape,
-) -> NtStatusRaw {
+unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscape) -> NtStatusRaw {
     if miniport_device_context.is_null() || escape.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -7487,11 +7485,7 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
         gpu_time::of_card(&ctx.bar0_map),
         gpu_time::counter(),
     ];
-    unsafe {
-        clock_calibration
-            .cast::<[u64; 3]>()
-            .write_unaligned(times)
-    };
+    unsafe { clock_calibration.cast::<[u64; 3]>().write_unaligned(times) };
     NtStatus::SUCCESS.raw()
 }
 

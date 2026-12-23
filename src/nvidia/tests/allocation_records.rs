@@ -154,14 +154,29 @@ fn a_mapping_may_name_its_kind() {
         pool: true,
     };
     // As the Vulkan library maps the memory of an image: nothing named, generic, a kind as it is, S8Z24 with compression.
-    for (protection, kind) in [(0, 6), (0x1000_0019, 6), (0x0301, 3), (0x1000_0319, 3), (0x2000_0301, 6)] {
+    for (protection, kind) in [
+        (0, 6),
+        (0x1000_0019, 6),
+        (0x0301, 3),
+        (0x1000_0319, 3),
+        (0x2000_0301, 6),
+    ] {
         assert_eq!(pool.of_mapping(protection, true), kind, "{protection:x}");
     }
     // S8, Z16 (10000209h for VK_FORMAT_D16_UNORM on a card), S8Z24, Z24S8, ZF32_X24S8.
-    for (protection, kind) in [(0x1000_0109, 2), (0x1000_0209, 1), (0x1000_0309, 3), (0x1000_0409, 5), (0x1000_0509, 4)] {
+    for (protection, kind) in [
+        (0x1000_0109, 2),
+        (0x1000_0209, 1),
+        (0x1000_0309, 3),
+        (0x1000_0409, 5),
+        (0x1000_0509, 4),
+    ] {
         assert_eq!(pool.of_mapping(protection, true), kind, "{protection:x}");
     }
-    let image = PteKinds { pool: false, ..pool };
+    let image = PteKinds {
+        pool: false,
+        ..pool
+    };
     for (protection, local, kind) in [
         (0, true, 8),
         (0, false, 6),
@@ -175,7 +190,9 @@ fn a_mapping_may_name_its_kind() {
     ] {
         assert_eq!(image.of_mapping(protection, local), kind, "{protection:x}");
     }
-    assert!((0..=15).filter(|&k| PteKinds::is_compressible(k)).eq(8..=14));
+    assert!((0..=15)
+        .filter(|&k| PteKinds::is_compressible(k))
+        .eq(8..=14));
 }
 
 #[test]

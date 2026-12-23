@@ -23,9 +23,9 @@ use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
-    encode_dual_pde0_v2, encode_dual_pde0_v3, encode_pde_v2, encode_pde_v3, encode_pte,
-    encode_page_v2, encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture, Protection, Pte, K4,
-    M2, V2_PDE_INVALID, V3_PDE_INVALID,
+    encode_dual_pde0_v2, encode_dual_pde0_v3, encode_page_v2, encode_pde_v2, encode_pde_v3,
+    encode_pte, encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture,
+    Protection, Pte, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 
 pub const MAX_HW_VASPACES: usize = 64;
