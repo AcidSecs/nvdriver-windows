@@ -2992,6 +2992,13 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 ) {
                     Ok(()) => {
                         ctx.rm_server.fill_host_words(out);
+                        // The whole video memory is visible to the CPU (resizable BAR): Vulkan then offers memory that is
+                        // both DEVICE_LOCAL and HOST_VISIBLE. Without this word it has none.
+                        let all_visible = ctx.bar1_pa != 0
+                            && ctx.bar1_size >= ctx.rm_server.vram_total_override().max(1 << 30);
+                        if out.len() >= 0xcdd8 && all_visible {
+                            out[0xcdd4..0xcdd8].copy_from_slice(&1u32.to_le_bytes());
+                        }
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
                         }
@@ -4047,7 +4054,7 @@ fn track_submission(fence_id: u32, context: u32, node_ordinal: u32, engine_ordin
     let Some(fifo) = NODE_FIFO.get(node_ordinal as usize) else {
         return;
     };
-    if fence_id != 0 && !fifo.push(fence_id, context, engine_ordinal) {
+    if fence_id != 0 && !fifo.push(fence_id, context, engine_ordinal, crate::nt::qpc_us()) {
         // Untracked: the next reported fence covers it, finished or not.
         klog::record(
             b"FenFull",
@@ -4087,7 +4094,7 @@ unsafe fn report_finished_packets(ctx: &WddmAdapterContext) -> bool {
         }
         let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
         let limit = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
-        if let Some(f) = fifo.drain(prev, limit) {
+        if let Some(f) = fifo.drain(prev, limit, crate::nt::qpc_us()) {
             STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
             if let Some(fault) = f.fault {
                 // `DmaFault`: node << 32 | fence, GPU address, error number of GSP-RM.
@@ -4162,6 +4169,21 @@ fn stat_flush(elapsed_ms: u64) {
         u64::from(polls),
         elapsed_ms,
     );
+    // `StatN`: node << 32 | packets, then their times in us, longest << 32 | average: from the submit DDI to the channel, on
+    // the GPU, and from the end to the report.
+    for (node, fifo) in NODE_FIFO.iter().enumerate() {
+        let [n, wait, run, report] = fifo.take_times();
+        let longest = fifo.take_longest();
+        if n != 0 {
+            klog::record(
+                b"StatN",
+                (node as u64) << 32 | n,
+                longest[1] << 32 | wait / n,
+                longest[2] << 32 | run / n,
+                longest[3] << 32 | report / n,
+            );
+        }
+    }
     klog::record(
         b"StatB",
         u64::from(ddi_sum),
@@ -4310,6 +4332,8 @@ const GIVE_UP_US: u64 = 60_000_000;
 const READ_ERRORS_US: u64 = 20_000;
 /// Nothing has finished for this long: the job is a long one, and the poller sleeps between two looks.
 const LONG_JOB_US: u64 = 3_000;
+/// The poller stays awake this long after the last job.
+const BURST_US: u64 = 1_000;
 /// The watch looks at the channels at most this often; the poller itself spins on GA10x.
 const STUCK_WATCH_US: u64 = 1_000;
 
@@ -4524,7 +4548,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                             log_video_done(&mut ctx.bar0_map, hw.identity, ch, done, now_us);
                             // Reported by `report_finished_packets`, in the node's submission order.
                             if let Some(fifo) = NODE_FIFO.get(ch.node_ordinal as usize) {
-                                fifo.mark_context_done_to(ch.context_handle, done);
+                                fifo.mark_context_done_to(ch.context_handle, done, crate::nt::qpc_us());
                             }
                         }
                     } else {
@@ -4609,7 +4633,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 let hw = unsafe { &mut *ctx.hw_exec };
                 let done_now = if let Some(ch_idx) = hw.find_channel(item.ch) {
                     if let Some(fifo) = NODE_FIFO.get(item.node_ord as usize) {
-                        fifo.mark_on_gpu(item.fence_id);
+                        fifo.mark_on_gpu(item.fence_id, crate::nt::qpc_us());
                     }
                     unsafe {
                         hw.submit_d3d_async(
@@ -4689,16 +4713,13 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 let interval: i64 = -5_000;
                 unsafe { KeWaitForSingleObject(POLLER_WAKE.0.get().cast(), 0, 0, 0, &interval) };
             } else {
-                // Until new work comes in: it starts at once, not at the end of the 50 us.
-                let spin_dl = now_us.saturating_add(50);
-                while crate::nt::qpc_us() < spin_dl
-                    && ctx.poller_stop.load(Ordering::Acquire) == 0
-                    && ctx.d3d_q_head.load(Ordering::Acquire)
-                        == ctx.d3d_q_tail.load(Ordering::Acquire)
-                {
-                    core::hint::spin_loop();
-                }
+                // Look again at once: programs wait for the end of a short job, and often several jobs on
+                // different engines wait for each other.
+                core::hint::spin_loop();
             }
+        } else if crate::nt::qpc_us().saturating_sub(moved_us) < BURST_US {
+            // The next job of a burst comes soon, and waking this thread up takes longer than a small job.
+            core::hint::spin_loop();
         } else {
             let interval: i64 = -10_000; // 1 ms, or until work is submitted
             unsafe { KeWaitForSingleObject(POLLER_WAKE.0.get().cast(), 0, 0, 0, &interval) };
@@ -6157,7 +6178,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 > hw.channels[ch_idx].notified_fence.load(Ordering::Acquire);
             if gp_count > 0 || in_flight {
                 if let Some(fifo) = NODE_FIFO.get(node_ord as usize) {
-                    fifo.mark_on_gpu(fence_id);
+                    fifo.mark_on_gpu(fence_id, crate::nt::qpc_us());
                 }
                 completed_now = unsafe {
                     hw.submit_async(
@@ -6172,7 +6193,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 if completed_now {
                     // The channel is idle, so its earlier packets are done too.
                     if let Some(fifo) = NODE_FIFO.get(node_ord as usize) {
-                        fifo.mark_context_done_to(ch, fence_id);
+                        fifo.mark_context_done_to(ch, fence_id, crate::nt::qpc_us());
                     }
                 }
             }
