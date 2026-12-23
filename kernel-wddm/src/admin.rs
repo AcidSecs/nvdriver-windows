@@ -20,7 +20,7 @@ use crate::nt::{
 use crate::process_exit;
 use crate::sync::SpinLock;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nv_win_abi::wddm::{
     esc_id, NvAdminIoctlHeader, NvlEscapeHeader, IOCTL_NV_ADMIN_ENUM_ADAPTERS,
     IOCTL_NV_ADMIN_ESCAPE, NVL_ESC_HEADER_BYTES, NVL_ESC_STATUS_SUCCESS,
@@ -39,6 +39,148 @@ static ADMIN_DRIVER_OBJ: AtomicPtr<DriverObject> = AtomicPtr::new(core::ptr::nul
 static ADMIN_NAME: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
+
+/// Diagnostic of build 2526: read-only inspection of BAR0 registers and of
+/// video memory through the BAR0 window. Refused unless the experimenter
+/// created `Trial\Peek` = 1 before the device started.
+pub const IOCTL_NV_ADMIN_PEEK: u32 = 0x08DE_00E0;
+pub static PEEK_TRIAL: AtomicU32 = AtomicU32::new(0);
+/// Request: `{ u32 kind, u32 words, u64 address }`. Kind 0 reads 32-bit
+/// BAR0 registers at offset `address`, kind 1 reads video memory at
+/// `address`. The reply is `words` 32-bit values.
+const PEEK_REQUEST_BYTES: usize = 16;
+const PEEK_MAX_WORDS: usize = 1024;
+
+/// A counted use of the published adapter context by this control device.
+/// The count is taken before the pointer is read and both sides use
+/// `SeqCst`, so either the user sees the pointer already withdrawn or
+/// [`drain_adapter_users`] sees the count: StopDevice withdraws the
+/// pointer, waits for the count to reach zero and only then releases what
+/// the context owns.
+struct AdapterUse(*mut WddmAdapterContext);
+
+static ADAPTER_USERS: AtomicU32 = AtomicU32::new(0);
+
+impl AdapterUse {
+    fn enter() -> Option<Self> {
+        ADAPTER_USERS.fetch_add(1, Ordering::SeqCst);
+        let ctx = ACTIVE_ADAPTER_CTX.load(Ordering::SeqCst);
+        if ctx.is_null() {
+            ADAPTER_USERS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(ctx))
+    }
+}
+
+impl Drop for AdapterUse {
+    fn drop(&mut self) {
+        ADAPTER_USERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wait until no request of this control device uses an adapter context.
+/// Call after [`clear_active_adapter_ctx`], before unmapping BAR0 or
+/// freeing the context. The requests are bounded, so the wait ends.
+///
+/// # Safety
+/// PASSIVE_LEVEL, holding no lock a request of this device takes.
+pub unsafe fn drain_adapter_users() {
+    // Relative, 1 ms in 100 ns units.
+    let interval: i64 = -10_000;
+    while ADAPTER_USERS.load(Ordering::SeqCst) != 0 {
+        if crate::sync::SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
+            core::hint::spin_loop();
+            continue;
+        }
+        unsafe { crate::nt::KeDelayExecutionThread(0, 0, &interval) };
+    }
+}
+
+fn le32(b: &[u8; PEEK_REQUEST_BYTES], at: usize) -> u32 {
+    match b.get(at..).and_then(|s| s.first_chunk::<4>()) {
+        Some(w) => u32::from_le_bytes(*w),
+        None => 0,
+    }
+}
+
+/// # Safety
+/// PASSIVE_LEVEL, with `buf` the METHOD_BUFFERED system buffer.
+#[inline(never)]
+unsafe fn handle_peek(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
+    use nv_win_core::gpu::MmioAccess;
+    if PEEK_TRIAL.load(Ordering::Relaxed) != 1 {
+        return Err(NtStatus::INVALID_DEVICE_REQUEST);
+    }
+    if in_len < PEEK_REQUEST_BYTES {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let Some(request) = buf.first_chunk::<PEEK_REQUEST_BYTES>().copied() else {
+        return Err(NtStatus::INVALID_PARAMETER);
+    };
+    let kind = le32(&request, 0);
+    let words = le32(&request, 4) as usize;
+    let address = u64::from(le32(&request, 8)) | (u64::from(le32(&request, 12)) << 32);
+    if words == 0 || words > PEEK_MAX_WORDS || words * 4 > buf.len() || address & 3 != 0 {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    // The use is counted before the context is read, and StopDevice waits
+    // for it: BAR0 stays mapped and the context allocated until `adapter`
+    // is dropped.
+    let Some(adapter) = AdapterUse::enter() else {
+        return Err(NtStatus::NO_SUCH_DEVICE);
+    };
+    let ctx_ptr = adapter.0;
+    // No reference to the adapter's `bar0_map`: the DDIs borrow that field
+    // under locks this request does not hold.
+    // SAFETY: the mapping is not changed while the use is counted.
+    let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx_ptr).bar0_map) };
+    match kind {
+        0 => {
+            // Plain register reads, bounded by the mapped length of BAR0.
+            let end = address.checked_add(words as u64 * 4);
+            if end.is_none_or(|end| end > bar0.len() as u64) {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            for (i, out) in buf.chunks_exact_mut(4).take(words).enumerate() {
+                let value = bar0.read32(address as u32 + (i as u32) * 4);
+                out.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        1 => {
+            // The window register is shared with the BAR1 tables; every
+            // other user of it holds this mutex.
+            let Some(_window) = (unsafe {
+                crate::sync::DispatchMutex::acquire_resident(&raw const (*ctx_ptr).bar1_mutex)
+            }) else {
+                return Err(NtStatus::UNSUCCESSFUL);
+            };
+            let mut done = 0;
+            while done < words {
+                let mut chunk = [0u32; 32];
+                let n = (words - done).min(chunk.len());
+                if nv_win_core::mmu::window::read32s(
+                    &mut bar0,
+                    address + done as u64 * 4,
+                    &mut chunk[..n],
+                )
+                .is_err()
+                {
+                    return Err(NtStatus::INVALID_PARAMETER);
+                }
+                for (value, out) in chunk[..n]
+                    .iter()
+                    .zip(buf.chunks_exact_mut(4).skip(done).take(n))
+                {
+                    out.copy_from_slice(&value.to_le_bytes());
+                }
+                done += n;
+            }
+        }
+        _ => return Err(NtStatus::INVALID_PARAMETER),
+    }
+    Ok(words * 4)
+}
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
     [const { AtomicUsize::new(0) }; IRP_MJ_COUNT];
 
@@ -50,17 +192,18 @@ pub fn driver_object() -> *mut DriverObject {
 /// Publishes the active started `WddmAdapterContext` so `\\.\NvAdminDevice` reports live silicon identity.
 pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
     process_exit::add_adapter(ctx);
-    ACTIVE_ADAPTER_CTX.store(ctx, Ordering::Release);
+    ACTIVE_ADAPTER_CTX.store(ctx, Ordering::SeqCst);
 }
 
 /// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
+/// Requests already counted keep using it until [`drain_adapter_users`] returns.
 pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
     process_exit::remove_adapter(ctx);
     let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
         ctx,
         core::ptr::null_mut(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
     );
 }
 
@@ -490,7 +633,8 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     let supported_ioctl = ioctl == IOCTL_NV_ADMIN_ESCAPE
         || ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS
         || ioctl == IOCTL_NV_ADMIN_READ_KLOG
-        || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG;
+        || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG
+        || ioctl == IOCTL_NV_ADMIN_PEEK;
     if (ioctl & 0x3) != 0 || !supported_ioctl {
         klog::record(b"AdmUn", u64::from(ioctl), in_len as u64, out_len as u64, 0);
         return unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) };
@@ -508,6 +652,18 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
+    }
+    if ioctl == IOCTL_NV_ADMIN_PEEK {
+        if sys_buf.is_null() || out_len == 0 || in_len == 0 {
+            return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
+        }
+        // The system buffer holds max(in_len, out_len) bytes; the reply
+        // may use only out_len of them.
+        let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        return match unsafe { handle_peek(buf, in_len.min(out_len)) } {
+            Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
+            Err(status) => unsafe { complete_irp(irp, status, 0) },
+        };
     }
     // METHOD_BUFFERED, 14198aef0. Screen lengths before constructing a
     // slice. The output may be larger than the initialized input.
@@ -546,7 +702,12 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             return unsafe { complete_irp(irp, NtStatus::SUCCESS, out_len) };
         }
     }
-    let ctx_ptr = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
+    // Counted until this request completes; StopDevice waits for it
+    // before it releases anything the context owns.
+    let adapter_use = AdapterUse::enter();
+    let ctx_ptr = adapter_use
+        .as_ref()
+        .map_or(core::ptr::null_mut(), |adapter| adapter.0);
     let (esc_id, esc_sub) = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 0x3c {
         // NvAdminIoctlHeader is 12 bytes (0x00..0x0c); NvlEscapeHeader starts at +0x0c:
         // +0x0c: sig, +0x10: ver, +0x14: size, +0x18: client_sig, +0x1c: escape_id, +0x3c: payload

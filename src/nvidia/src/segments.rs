@@ -14,6 +14,16 @@ pub const LOCAL: u32 = 2;
 pub const APERTURE_MASK: u32 = 1 << (APERTURE - 1);
 pub const LOCAL_MASK: u32 = 1 << (LOCAL - 1);
 
+/// `DXGK_CPUHOSTAPERTURE` of the local segment. 621.47 1419a2e44..
+/// 1419a2e60: the CPU address is the BAR1 base plus the offset of the
+/// range reserved in the BAR1 address space, and the length is in
+/// 64 KiB units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostAperture {
+    pub physical: u64,
+    pub pages: u32,
+}
+
 /// Segment zero supplies host PFNs in the implicit system segment.
 pub const fn gmmu_aperture(segment_id: u32) -> Aperture {
     if segment_id == LOCAL {
@@ -36,8 +46,9 @@ pub const fn local_bytes(bar1_bytes: u64) -> u64 {
 }
 
 /// Local video memory that the driver keeps for itself: 64 MiB for the GR
-/// global buffers, 128 MiB for ZCull images, 256 MiB for `MAIN` images.
-pub const OWN_BYTES: u64 = 448 << 20;
+/// global buffers, 128 MiB for ZCull images, 256 MiB for `MAIN` images, 8 MiB
+/// for the tables of BAR1.
+pub const OWN_BYTES: u64 = 456 << 20;
 
 /// First framebuffer byte the driver keeps for itself (`OWN_BYTES` start
 /// here); everything below may back the local segment.
@@ -48,7 +59,7 @@ pub const OWN_BYTES: u64 = 448 << 20;
 /// `NV2080_CTRL_CMD_FB_GET_INFO_V2`: HEAP_SIZE 24369.4 MiB,
 /// VISTA_RESERVED_HEAP_SIZE 48 MiB, GSP-RM's own free region based at
 /// 24322 MiB. The firmware area therefore starts 145.6 MiB below fb_length;
-/// the driver's part (23808 to 24256 MiB) ends 65 MiB below it.
+/// the driver's part (23800 to 24256 MiB) ends 65 MiB below it.
 pub const fn client_top(fb_bytes: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
@@ -59,7 +70,7 @@ pub const fn client_top(fb_bytes: u64) -> u64 {
     }
 }
 const _: () = {
-    assert!(client_top(24467 << 20) == 23808 << 20);
+    assert!(client_top(24467 << 20) == 23800 << 20);
     assert!(client_top(0x7_f5f0_0000) == 30 << 30);
 };
 
