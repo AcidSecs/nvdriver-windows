@@ -2965,13 +2965,21 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 .filter(|g| g.ga10x.is_up())
                                 .map_or(0, |g| g.ga10x.vram_segment_base());
                             VRAM_SEG_BASE.store(vram_base, Ordering::Relaxed);
+                            let heap_limit = unsafe { ctx.gsp_session.as_ref() }
+                                .filter(|g| g.ga10x.is_up())
+                                .map_or(0, |g| g.ga10x.vram_heap_limit());
+                            let segment_end =
+                                nv_win_core::gpu::vram_layout::segment_end_below_heap_limit(
+                                    ctx.vram_segment_size,
+                                    heap_limit,
+                                );
                             let s0 = unsafe { core::slice::from_raw_parts_mut(desc_ptr, stride) };
                             let _ = fill_segment_descriptor4_at(
                                 0,
                                 ctx.adapter.bar1.physical_address,
                                 ctx.adapter.bar1.size,
                                 vram_base,
-                                ctx.vram_segment_size,
+                                segment_end,
                                 s0,
                             );
                             if crate::hw_exec::is_ampere() {

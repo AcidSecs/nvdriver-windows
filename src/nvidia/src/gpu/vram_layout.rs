@@ -44,9 +44,30 @@ pub fn vram_segment_size(bar1_size: u64, regions: &[FbRegion]) -> u64 {
     size.min(bar1_size)
 }
 
+/// End of the CPU-visible VRAM segment on a card whose GSP-RM reports a client heap: `segment_size` (BAR1 at most),
+/// but never past `heap_limit` (inclusive), rounded down to 2 MiB. With Resizable BAR the window can be larger than
+/// the frame buffer (RTX 3050 6 GB: 8 GiB of BAR1), and the top of the frame buffer belongs to GSP-RM on every card.
+/// `heap_limit` 0 means GSP-RM reported nothing: `segment_size` is used as it is.
+pub fn segment_end_below_heap_limit(segment_size: u64, heap_limit: u64) -> u64 {
+    if heap_limit < MIN_VRAM_SEGMENT {
+        return segment_size;
+    }
+    segment_size.min(heap_limit.saturating_add(1) & !(VRAM_SEGMENT_ALIGN - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segment_stops_at_the_client_heap() {
+        // 6 GiB card behind an 8 GiB BAR1; the heap ends below the frame buffer.
+        assert_eq!(segment_end_below_heap_limit(8 << 30, 0x1_7a2f_ffff), 0x1_7a20_0000);
+        assert_eq!(segment_end_below_heap_limit(8 << 30, 0x1_7a1f_ffff), 0x1_7a20_0000);
+        // 256 MiB of BAR1: the window is the limit.
+        assert_eq!(segment_end_below_heap_limit(256 << 20, 0x2_f000_0000), 256 << 20);
+        assert_eq!(segment_end_below_heap_limit(8 << 30, 0), 8 << 30);
+    }
 
     const GIB: u64 = 1 << 30;
 
