@@ -165,6 +165,8 @@ const FALCON_INFO_BYTES: usize = 4 + 0x40 * 0x14;
 const CTRL_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
 const CTRL_STATIC_KGR_GET_CTX_BUFS: u32 = 0x2080_0a32;
 const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
+/// `NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND` (0x70 B) as 621.47 passes it on to GSP-RM (`1403cfe80`).
+const CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND: u32 = 0x2080_0a09;
 const CTRL_GPU_EVICT_CTX: u32 = 0x2080_012c;
 const CTRL_CHAN_STOP_CHANNEL: u32 = 0xa06f_0112;
 /// `HwChannel::stopping`: nobody wants the channel to stop; GSP-RM has been asked, once; it is off its engine for good.
@@ -536,6 +538,16 @@ impl HwVaSpace {
     }
 }
 
+/// What a context wants of its channel.
+#[derive(Clone, Copy)]
+pub struct ChannelWish {
+    /// Other channels of its group, by bit, and whether they are compute children.
+    pub members: u32,
+    pub children: bool,
+    /// Its compute shaders may be stopped in the middle.
+    pub interruptible: bool,
+}
+
 /// GPU-wide global GR context buffer descriptors & DMA allocations (`GB202` `bClientRmAllocatedCtxBuffer`).
 pub struct GrGlobalCtx {
     pub queried: bool,
@@ -548,6 +560,9 @@ pub struct GrGlobalCtx {
     /// Per-context ZCull context-switch image. Size zero means the
     /// firmware reports none and no channel binds one.
     pub zcull: GrBufferSpec,
+    /// Bytes for the compute shaders of a context that are stopped in the middle (`COMPUTE_PREEMPT`). 0 on the RTX PRO 4000: `MAIN` has
+    /// room for them.
+    pub compute_preempt: usize,
     pub specs: [GrBufferSpec; GR_GLOBAL_COUNT],
     pub bufs: [Option<DmaAllocation>; GR_GLOBAL_COUNT],
     pub vram_pa: [u64; GR_GLOBAL_COUNT],
@@ -1332,6 +1347,7 @@ impl HwExecManager {
         };
         let main_raw = rd_sz(&self.rpc_buf, 0x00);
         let patch_raw = rd_sz(&self.rpc_buf, 0x10);
+        self.gr_global.compute_preempt = rd_sz(&self.rpc_buf, 0x0a);
         // 0x1403dfdca..0x1403dfe4f supplies one 0xd0-byte record
         // per engine. 0x1407738f2 reads both words of property 0x17.
         for (i, spec) in self.gr_global.specs.iter_mut().enumerate() {
@@ -1701,6 +1717,48 @@ impl HwExecManager {
             va,
             pa,
             u64::from(result.unwrap_or_else(|e| e).0),
+        );
+    }
+
+    /// Lets the engine stop the compute shaders of the group `tsg_h` at any instruction (compute instruction level preemption),
+    /// as 621.47 does for the streams of CUDA (140e74250). Without it a program that is ended in the middle of a long shader goes
+    /// only when GSP-RM has reset the engine. When GSP-RM refuses, the channel works as before.
+    #[inline(never)]
+    fn make_interruptible(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        tsg_h: u32,
+    ) {
+        const FLAGS_CILP_SET: u32 = 1;
+        const MODE_INSTRUCTION: u32 = 2;
+        let bytes = self.gr_global.compute_preempt;
+        let status = if bytes == 0 {
+            let client = gsp.static_info.internal_client;
+            let mut params = [0u8; 0x70];
+            params[0x00..0x04].copy_from_slice(&FLAGS_CILP_SET.to_le_bytes());
+            params[0x04..0x08].copy_from_slice(&client.to_le_bytes());
+            params[0x08..0x0c].copy_from_slice(&tsg_h.to_le_bytes());
+            params[0x5c..0x60].copy_from_slice(&MODE_INSTRUCTION.to_le_bytes());
+            let result = gsp.forward_rm_control_obj_live(
+                bar0,
+                client,
+                gsp.static_info.internal_subdevice,
+                CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND,
+                &mut params,
+            );
+            result.unwrap_or_else(|e| e).0
+        } else {
+            // This GPU keeps them in a buffer of its own, and nobody has made one.
+            u32::MAX
+        };
+        // `CtxCilp`: group, status of GSP-RM (all ones: not asked), bytes that a buffer would need.
+        klog::record(
+            b"CtxCilp",
+            u64::from(tsg_h),
+            u64::from(status),
+            bytes as u64,
+            0,
         );
     }
 
@@ -2591,8 +2649,11 @@ impl HwExecManager {
         context_handle: u32,
         node_ordinal: u32,
         va_idx: usize,
-        members: u32,
-        children: bool,
+        ChannelWish {
+            members,
+            children,
+            interruptible,
+        }: ChannelWish,
     ) -> Option<usize> {
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
             return None;
@@ -2844,6 +2905,9 @@ impl HwExecManager {
             built?;
             self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)?;
             unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
+            if interruptible {
+                self.make_interruptible(gsp, bar0, tsg_h);
+            }
             // 140e0f091..af: complete primary setup before v168.
             primary_token = Self::submit_token(gsp, bar0, engine_type, chan_h);
             if primary_token.is_some() && members != 0 {

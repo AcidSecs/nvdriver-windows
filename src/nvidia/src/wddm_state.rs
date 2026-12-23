@@ -1428,6 +1428,7 @@ impl WddmContextEntry {
                 grants: 0,
                 primary_flags: 0,
                 limit_ms: 0,
+                interruptible: false,
             },
             system: false,
             gp: GpContext {

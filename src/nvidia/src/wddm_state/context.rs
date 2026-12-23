@@ -308,6 +308,12 @@ impl Ordinary {
         ))
     }
 
+    /// 141910530 reads the same bit for compute instruction level preemption: the compute shaders of the context may be stopped
+    /// in the middle. nvcuda64.dll sets it for its streams.
+    pub fn interruptible(self) -> bool {
+        self.class == 5 && self.timeout_flags & (1 << 21) != 0
+    }
+
     pub fn role_request(self) -> u32 {
         self.role_request
     }
@@ -332,6 +338,8 @@ pub struct Policy {
     pub primary_flags: u16,
     pub grants: u8,
     pub limit_ms: u32,
+    /// [`Ordinary::interruptible`]
+    pub interruptible: bool,
 }
 
 #[cfg(test)]
@@ -444,6 +452,14 @@ mod tests {
         );
         p[0xd64] = 2;
         assert!(Ordinary::decode(0, 0x10040, Some(&p)).is_none());
+        // What nvcuda64.dll sends for its streams, and for its other contexts.
+        p[0xd64] = 0;
+        p[0x10] = 5;
+        for (flags, interruptible) in [(0x420_400cu32, true), (0x400_400c, false)] {
+            p[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
+            let request = Ordinary::decode(4, 0x10040, Some(&p)).unwrap();
+            assert_eq!(request.interruptible(), interruptible);
+        }
         assert_eq!(
             Ordinary::decode(5, 0x10040, None).unwrap().primary_flags(),
             4
