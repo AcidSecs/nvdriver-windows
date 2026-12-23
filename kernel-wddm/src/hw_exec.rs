@@ -315,6 +315,17 @@ pub fn mmu_pde_invalid() -> u64 {
     }
 }
 
+/// The entry for a `DXGK_PTE` that maps nothing: `invalid`, or on Ver2 the one that reads as zero if the flags ask for it
+/// (only Ver2 reports `ZeroInPteSupported`).
+#[inline]
+pub fn mmu_unmapped(flags: u64, invalid: u64) -> u64 {
+    if is_ampere() {
+        nv_win_core::mmu::wddm_unmapped_v2(flags)
+    } else {
+        invalid
+    }
+}
+
 /// Physical address in a PDE (aperture `ap`: 1 video, 2/3 system) in the adapter's format.
 fn entry_pa(e: u64, ap: u64) -> u64 {
     if is_ampere() {

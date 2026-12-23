@@ -487,6 +487,22 @@ pub fn encode_dual_pde0_v2(
     Ok([lo, hi])
 }
 
+/// Ver2 entry without memory behind it that is no fault (`VALID` 0, `VOL` 1, "sparse"): reads give zero, writes are
+/// dropped. The same value in a page, in a directory entry and in the 64 KiB half of a dual `PDE0`.
+pub const V2_SPARSE: u64 = 1 << 3;
+
+/// Ver2 entry for a `DXGK_PTE` that maps no memory. `Valid` (bit 0) with `Zero` (bit 1) asks for a range that reads as
+/// zero; without `Valid` the entry is invalid, whatever `Zero` says. As `nvlddmkm.sys` 621.47 does it `[D]`: `Valid` is
+/// tested first (0x1419a7ea7), an invalid page is 0, a zero page is what the encoder 0x1419aca70 makes of no arguments,
+/// which is `VOL` (0x1419a8775).
+pub const fn wddm_unmapped_v2(flags: u64) -> u64 {
+    if flags & 3 == 3 {
+        V2_SPARSE
+    } else {
+        V2_PDE_INVALID
+    }
+}
+
 /// Entries in one WDDM leaf page table: 512 x 4 KiB pages or 32 x 64 KiB pages, both covering the
 /// 2 MiB of one `PDE0`.
 pub const fn wddm_leaf_entries(use_64k_pages: bool) -> usize {
@@ -654,6 +670,18 @@ impl VaSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_entry_is_sparse_and_an_invalid_one_faults() {
+        assert_eq!(wddm_unmapped_v2(0b11), 0x8);
+        // The other bits (segment, page size, read only) do not count.
+        assert_eq!(wddm_unmapped_v2(0x2_0000 | 0x20 | 0x8 | 0b11), 0x8);
+        assert_eq!(wddm_unmapped_v2(0b00), 0);
+        assert_eq!(wddm_unmapped_v2(0b10), 0);
+        // A mapping that cannot be encoded must not turn into one that drops writes.
+        assert_eq!(wddm_unmapped_v2(0b01), 0);
+        assert_eq!(V2_SPARSE & 0b111, 0, "neither valid nor an aperture");
+    }
 
     #[test]
     fn ver2_dual_pde0_big_half() {
