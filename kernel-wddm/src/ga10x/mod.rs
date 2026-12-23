@@ -512,17 +512,19 @@ fn admit_marker_clear() {
     klog::record(b"G10unlk", st as u32 as u64, 0, 0, 0);
 }
 
-/// Crash guard of the card on PCI bus `bus`: creates its lock file and returns `true` only if it did not
-/// exist. A start that crashes the system leaves the file behind, so the next start refuses the adapter
+/// Crash guard of the card on PCI bus `bus`: creates its lock file and returns `false` if there is one
+/// already. A start that crashes the system leaves the file behind, so the next start refuses the adapter
 /// instead of crashing again. The file goes away after 60 s of running, on a clean stop, and after one
 /// refused start (the start after that tries again); in `ga10x-admit` test builds only by hand.
+/// Without a file there is no guard, but a full disk does not cost the card.
 pub fn admit_marker_claim(bus: u32) -> bool {
     use crate::nt::{
         Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwClose,
-        ZwCreateFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT,
-        GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
+        ZwCreateFile, ZwFlushBuffersFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE,
+        FILE_SYNCHRONOUS_IO_NONALERT, GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
     };
     const FILE_CREATE: u32 = 2;
+    const FILE_WRITE_THROUGH: u32 = 2;
     ADMIT_BUS.store(bus, core::sync::atomic::Ordering::Release);
     let path = admit_lock_path();
     let mut ustr = UnicodeString::empty();
@@ -547,17 +549,23 @@ pub fn admit_marker_claim(bus: u32) -> bool {
             FILE_ATTRIBUTE_NORMAL,
             0,
             FILE_CREATE,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH,
             core::ptr::null_mut(),
             0,
         )
     };
     klog::record(b"G10lock", st as u32 as u64, 0, 0, 0);
-    if st < 0 || handle.is_null() {
+    if st == nv_win_abi::NtStatus::OBJECT_NAME_COLLISION.raw() {
         admit_marker_clear();
         return false;
     }
-    unsafe { ZwClose(handle) };
+    if st >= 0 {
+        // On the disk before the card is touched: a crash comes without a warning.
+        unsafe {
+            ZwFlushBuffersFile(handle, &mut iosb);
+            ZwClose(handle);
+        }
+    }
     true
 }
 

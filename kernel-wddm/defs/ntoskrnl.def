@@ -65,6 +65,7 @@ EXPORTS
     ZwClose
     ZwCreateFile
     ZwDeleteFile
+    ZwFlushBuffersFile
     ZwQueryInformationFile
     ZwReadFile
     ZwWriteFile

@@ -543,6 +543,7 @@ unsafe extern "system" {
     pub fn RtlGetVersion(version: *mut OsVersionInfoEx) -> NtStatusRaw;
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
     pub fn ZwDeleteFile(object_attributes: *mut ObjectAttributes) -> NtStatusRaw;
+    pub fn ZwFlushBuffersFile(file: Handle, io_status_block: *mut IoStatusBlock) -> NtStatusRaw;
 
     pub fn PsCreateSystemThread(
         thread_handle: *mut Handle,
