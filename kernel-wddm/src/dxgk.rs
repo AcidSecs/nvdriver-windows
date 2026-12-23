@@ -4202,6 +4202,65 @@ unsafe fn notify_dma_completed_sync(
     }
 }
 
+/// How long a channel with pending work may stand still (no semaphore of its group moves) before its waiters are let
+/// go, see [`release_stuck_channel`].
+const STUCK_RELEASE_US: u64 = 4_000_000;
+/// The stuck-work watch looks at the channels at most this often; the poller itself spins on GA10x.
+const STUCK_WATCH_US: u64 = 1_000;
+
+/// Stuck-work watch of one channel slot: the sum of the semaphores of its group as last seen, and when that changed.
+struct StuckWatch {
+    seen: AtomicU64,
+    since_us: AtomicU64,
+}
+
+static STUCK_WATCH: [StuckWatch; crate::hw_exec::MAX_HW_CHANNELS] = [const {
+    StuckWatch {
+        seen: AtomicU64::new(0),
+        since_us: AtomicU64::new(0),
+    }
+};
+    crate::hw_exec::MAX_HW_CHANNELS];
+
+/// Whether the channel in `slot` has had pending work for [`STUCK_RELEASE_US`] without any progress. A long queue
+/// that keeps moving is never stuck, however long it takes to drain.
+fn channel_is_stuck(slot: usize, ch: &crate::hw_exec::HwChannel, sem_va: u64, now_us: u64) -> bool {
+    let Some(w) = STUCK_WATCH.get(slot) else {
+        return false;
+    };
+    let read = |va: u64| u64::from(unsafe { core::ptr::read_volatile(va as *const u64) } as u32);
+    let mut sum = read(sem_va);
+    for sib in &ch.siblings {
+        let sv = sib.sem_cpu_va.load(Ordering::Acquire);
+        if sv != 0 {
+            sum = sum.wrapping_add(read(sv));
+        }
+    }
+    let since = w.since_us.load(Ordering::Relaxed);
+    if since == 0 || w.seen.swap(sum, Ordering::Relaxed) != sum {
+        w.seen.store(sum, Ordering::Relaxed);
+        w.since_us.store(now_us, Ordering::Relaxed);
+        return false;
+    }
+    now_us.saturating_sub(since) > STUCK_RELEASE_US
+}
+
+/// Publishes the fences of a stuck channel from the CPU, so that its waiters are released and its process can end.
+/// Without this, and with the Windows GPU watchdog (TDR) off, one job that never finishes freezes the desktop. The
+/// work was NOT executed: whatever that process computed is invalid.
+fn release_stuck_channel(ch: &crate::hw_exec::HwChannel, sem_va: u64, sub: u32) {
+    for sib in &ch.siblings {
+        let (sv, target) = (
+            sib.sem_cpu_va.load(Ordering::Acquire),
+            sib.submitted_fence.load(Ordering::Acquire),
+        );
+        if sv != 0 && target != 0 {
+            unsafe { core::ptr::write_volatile(sv as *mut u64, u64::from(target)) };
+        }
+    }
+    unsafe { core::ptr::write_volatile(sem_va as *mut u64, u64::from(sub)) };
+}
+
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
@@ -4227,6 +4286,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let fine_tick = !crate::hw_exec::is_ampere() && submit_fence::poller_can_sleep(timer_res);
     let mut stat_t0_us = crate::nt::qpc_us();
     let mut boost_done = false;
+    let mut next_watch_us = 0u64;
     let mut clk = ClkLogState::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
@@ -4234,15 +4294,39 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             let hw = unsafe { &*ctx.hw_exec };
             hw.poller_epoch.fetch_add(1, Ordering::AcqRel);
             let now_us = crate::nt::qpc_us();
+            let watch = now_us >= next_watch_us;
+            if watch {
+                next_watch_us = now_us + STUCK_WATCH_US;
+            }
             for (ch_idx, ch) in hw.channels.iter().enumerate() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                 if sem_va == 0 {
+                    STUCK_WATCH[ch_idx].since_us.store(0, Ordering::Relaxed);
                     continue;
                 }
                 let sub = ch.submitted_fence.load(Ordering::Acquire);
                 let not = ch.notified_fence.load(Ordering::Acquire);
-                if sub != not && sub.wrapping_sub(not) < 0x8000_0000 {
+                if sub == not || sub.wrapping_sub(not) >= 0x8000_0000 {
+                    STUCK_WATCH[ch_idx].since_us.store(0, Ordering::Relaxed);
+                } else {
                     any_pending = true;
+                    if watch && channel_is_stuck(ch_idx, ch, sem_va, now_us) {
+                        if !ctx.gsp_session.is_null() {
+                            if let Some(_g) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
+                                unsafe { &mut *ctx.gsp_session }
+                                    .drain_events_to_klog(&mut ctx.bar0_map);
+                            }
+                        }
+                        release_stuck_channel(ch, sem_va, sub);
+                        STUCK_WATCH[ch_idx].since_us.store(0, Ordering::Relaxed);
+                        klog::record(
+                            b"HwRel",
+                            u64::from(ch.node_ordinal),
+                            u64::from(sub),
+                            u64::from(not),
+                            u64::from(ch.context_handle),
+                        );
+                    }
                     let cur = unsafe { core::ptr::read_volatile(sem_va as *const u64) } as u32;
                     let mut all_sibs_done = true;
                     let mut s = 0usize;
