@@ -62,10 +62,19 @@ mod tests {
     #[test]
     fn segment_stops_at_the_client_heap() {
         // 6 GiB card behind an 8 GiB BAR1; the heap ends below the frame buffer.
-        assert_eq!(segment_end_below_heap_limit(8 << 30, 0x1_7a2f_ffff), 0x1_7a20_0000);
-        assert_eq!(segment_end_below_heap_limit(8 << 30, 0x1_7a1f_ffff), 0x1_7a20_0000);
+        assert_eq!(
+            segment_end_below_heap_limit(8 << 30, 0x1_7a2f_ffff),
+            0x1_7a20_0000
+        );
+        assert_eq!(
+            segment_end_below_heap_limit(8 << 30, 0x1_7a1f_ffff),
+            0x1_7a20_0000
+        );
         // 256 MiB of BAR1: the window is the limit.
-        assert_eq!(segment_end_below_heap_limit(256 << 20, 0x2_f000_0000), 256 << 20);
+        assert_eq!(
+            segment_end_below_heap_limit(256 << 20, 0x2_f000_0000),
+            256 << 20
+        );
         assert_eq!(segment_end_below_heap_limit(8 << 30, 0), 8 << 30);
     }
 

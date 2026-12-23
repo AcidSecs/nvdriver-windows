@@ -3,6 +3,7 @@
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
 pub mod controls;
+mod escape_table;
 mod stock_tables;
 pub use controls::fill_gr_info_entries;
 
@@ -851,21 +852,27 @@ impl RmServer {
             // 0x0100_000f: KMD_GET_NODE_LIST (0x31c B total, 0x2ec B payload, used by `nvcuvid.dll` +0x6a6f).
             // Layout: payload[i*24..] = { engine_type: u32, reserved: u32, flags: u32, ... }, payload[0x2e8..0x2ec] = node_count.
             0x0100_000f => {
+                // The video libraries' copy of the node table (24 B a row): engine type, +4 present, +12 the flag of
+                // the 3D and plain copy nodes, +20 page table levels; the node count is at +0x2e8.
                 if payload.len() >= 0x2ec {
-                    // 1=3D/GR0, 11=CE/Copy, 19..21=NVENC0..2, 26/31=NVDEC0..1, 22=OFA0
-                    const NODE_TYPES: [u32; 8] = [1, 11, 19, 20, 21, 26, 31, 22];
+                    const NODES: [(u32, bool); 5] = [
+                        (1, true),
+                        (0x0b, true),
+                        (0x0c, true),
+                        (0x17, false),
+                        (0x18, false),
+                    ];
                     payload[..0x2ec].fill(0);
-                    for (i, &etype) in NODE_TYPES.iter().enumerate() {
-                        let off = i * 24;
-                        payload[off..off + 4].copy_from_slice(&etype.to_le_bytes());
-                        payload[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
+                    for (i, &(etype, flag)) in NODES.iter().enumerate() {
+                        let row = &mut payload[i * 24..][..24];
+                        row[..4].copy_from_slice(&etype.to_le_bytes());
+                        row[4] = 1;
+                        row[12] = u8::from(flag);
+                        row[20] = 4;
                     }
-                    payload[0x2e8..0x2ec].copy_from_slice(&(NODE_TYPES.len() as u32).to_le_bytes());
+                    payload[0x2e8..0x2ec].copy_from_slice(&(NODES.len() as u32).to_le_bytes());
                 }
-                Ok(())
             }
-            // 0x0100_0128: KMD_NVENC_QUERY_UNLIMITED_SESSIONS (0x31 B, 1-byte bool at +0x30).
-            // Always return 1 (unlocked: bypasses GeForce consumer concurrent NVENC session cap).
             0x0100_0128 => {
                 if !payload.is_empty() {
                     payload[0] = 1;
@@ -951,6 +958,8 @@ impl RmServer {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
                 payload[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+                // Same word as `+0xD7C` of the context private data: always 1 on stock.
+                payload[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
                 payload[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
                 // Command/DMA buffer size in bytes at +0x6c (payload[0x3c..0x40]), checked >= 0x100 by nvwgf2umx.
                 if payload.len() >= 0x40 {
@@ -1046,10 +1055,12 @@ impl RmServer {
                     payload[0..4].copy_from_slice(&1u32.to_le_bytes());
                 }
             }
-            0x0100_013f | 0x0100_0089 => {}
-            0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
+            0x0100_013f | 0x0100_00ba => answer_video_session(hdr.escape_id, payload),
+            0x0100_0089 => {}
+            0x0100_0021 => {
                 payload.fill(0);
             }
+            0x0100_007c | 0x0100_0088 => answer_gl_channel_query(hdr.escape_id, payload),
             esc_id::KMD_QUERY_REGISTRY
             | esc_id::KMD_GET_DRIVER_VERSION
             | esc_id::KMD_GET_PCI_LOCATION
@@ -1175,13 +1186,23 @@ impl RmServer {
             esc_id::RM_ALLOC_INLINE => self.handle_alloc_inline(payload)?,
             esc_id::RM_CONTROL_INLINE => self.handle_control_inline(identity, payload)?,
             esc_id::RM_SHARE => self.handle_share(payload)?,
-            _ => {
-                return match hdr.category() {
-                    EscapeCategory::Kmd | EscapeCategory::Common | EscapeCategory::Rm => {
-                        Err(NvStatus::NOT_SUPPORTED)
+            id => {
+                // An escape the stock driver registers and this one does not model: keep the caller's buffer and
+                // report success, as `gb203-video-nodes-untested` does.
+                match escape_table::lookup_stock_escape(id) {
+                    Some(desc) if total_size < desc.min_size as usize => {
+                        return Err(NvStatus::INVALID_ARGUMENT);
                     }
-                    EscapeCategory::Unknown(_) => Err(NvStatus::INVALID_ARGUMENT),
-                };
+                    Some(_) => {}
+                    None => {
+                        return match hdr.category() {
+                            EscapeCategory::Kmd | EscapeCategory::Common | EscapeCategory::Rm => {
+                                Err(NvStatus::NOT_SUPPORTED)
+                            }
+                            EscapeCategory::Unknown(_) => Err(NvStatus::INVALID_ARGUMENT),
+                        };
+                    }
+                }
             }
         }
         // Mark `NvlEscapeHeader+0x2c` = 1 (`NVL_ESC_STATUS_SUCCESS`) checked by `nvcuda64.dll`.
@@ -1239,6 +1260,28 @@ impl RmServer {
 impl Default for RmServer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Session notes of the video libraries. Stock 621.47 clears the encoder record
+/// (0x0100013f) and the result word of the decoder record (0x010000ba, sent with the
+/// process ID in it) and leaves the rest of the latter alone.
+fn answer_video_session(escape: u32, payload: &mut [u8]) {
+    if escape == 0x0100_013f {
+        payload.fill(0);
+    } else if let Some(word) = payload.get_mut(0x14..0x18) {
+        word.fill(0);
+    }
+}
+
+/// Stock 621.47 (GB203, AD107 and GA107 agree): 0x0100007c answers one, and 0x01000088
+/// returns its input word.
+fn answer_gl_channel_query(escape: u32, payload: &mut [u8]) {
+    if escape == 0x0100_007c {
+        payload.fill(0);
+        if let Some(word) = payload.get_mut(..4) {
+            word.copy_from_slice(&1u32.to_le_bytes());
+        }
     }
 }
 
