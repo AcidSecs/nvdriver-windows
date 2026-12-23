@@ -8,7 +8,7 @@ use nv_win_core::rmapi::{AdapterPerfData, NodePerfData};
 /// All zeros is the start: nothing is known. The owner of `gsp_lock` writes it.
 #[derive(Clone, Copy)]
 pub(super) struct Board {
-    bios: [u8; 5],
+    pub(super) bios: [u8; 5],
     /// Graphics, memory and video.
     max_khz: [u32; 3],
     limit_mw: u32,

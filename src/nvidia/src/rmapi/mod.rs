@@ -15,6 +15,7 @@ pub mod gpu_list;
 pub mod groups;
 pub mod guard;
 mod identity;
+pub mod lists;
 pub mod memory;
 pub mod private_facts;
 pub use identity::ControlStorage;

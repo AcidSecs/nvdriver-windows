@@ -139,7 +139,7 @@ use nv_win_core::mmu::{update::Entry as DxgkPte, Aperture};
 use nv_win_core::paging;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
+    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, lists,
     private_facts, stock_answers, Caller, RmServer,
 };
 use nv_win_core::scheduler::{self, Observation, Preemption};
@@ -8327,6 +8327,35 @@ unsafe fn answer_caps_table(packet: &mut [u8]) -> bool {
     true
 }
 
+/// The controls of [`lists`], which bring the address of a list. False: something else is asked.
+unsafe fn answer_list(ctx: &WddmAdapterContext, packet: &mut [u8]) -> bool {
+    const PARAMS: usize = 0x44;
+    let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+    if packet.len() <= PARAMS || word(0x10) != 0x0500_002b {
+        return false;
+    }
+    let cmd = word(0x38);
+    let card = lists::Card {
+        device: ctx.adapter.pci_device_id,
+        bios: (ctx.board.bios != [0; 5]).then_some(ctx.board.bios),
+    };
+    let Some(list) = lists::find(cmd, &packet[PARAMS..], &card) else {
+        return false;
+    };
+    let mut entries = [0u8; lists::MOST];
+    let entries = &mut entries[..list.bytes];
+    let mut status = pointer_status(unsafe { copy_from_user(list.address, entries) });
+    if status == NvStatus::OK {
+        status = lists::answer(cmd, &mut packet[PARAMS..], entries, &card);
+    }
+    if status == NvStatus::OK {
+        status = pointer_status(unsafe { copy_to_user(list.address, entries) });
+    }
+    packet[0x40..0x44].copy_from_slice(&status.0.to_le_bytes());
+    packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+    true
+}
+
 /// Answers an escape for our own adapter.
 pub(crate) unsafe fn run_escape(
     miniport_device_context: Pvoid,
@@ -8393,7 +8422,9 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
     // GB203 bring-up (build 2543): stock answers KMD_QUERY_REGISTRY (0x0100_0003) from the
     // adapter's driver key. Fill it in here at PASSIVE_LEVEL; dispatch leaves the value alone.
     unsafe { registry_query_fill(ctx.physical_device_object, buf) };
-    if unsafe { answer_who_uses_the_card(ctx, buf) || answer_caps_table(buf) } {
+    if unsafe {
+        answer_who_uses_the_card(ctx, buf) || answer_caps_table(buf) || answer_list(ctx, buf)
+    } {
         return NtStatus::SUCCESS.raw();
     }
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
