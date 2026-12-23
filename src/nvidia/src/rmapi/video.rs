@@ -1,6 +1,7 @@
 //! Video engines of the GA10x path. Measured on stock 621.47 for the RTX 3050 6GB (GA107) and the RTX 4060 (AD107):
 //! the firmware of both lists NVDEC0, NVENC0 and OFA0, and the stock node table gives them the roles 0x1a, 0x13 and
-//! 0x21. Other GA10x and AD10x chips keep the five nodes they had.
+//! 0x21. The RTX 2060 SUPER (TU106) has the first two with the same roles, and no OFA. Other Turing, GA10x and AD10x
+//! chips have none.
 use super::{cuda, stock_tables};
 use crate::gpu::{chip_arch::ArchFamily, ProbedIdentity};
 
@@ -35,12 +36,12 @@ pub struct VideoEngine {
 /// The video engine behind a node ordinal.
 pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEngine> {
     let id = identity?;
-    stock_tables::engines(super::controls::chip_specs(identity).pci_device_id)?;
+    let present = stock_tables::engines(super::controls::chip_specs(identity).pci_device_id)?;
     // The three classes differ from one generation to the next only in their upper byte.
-    let generation: u32 = if id.arch_family == ArchFamily::Ada {
-        0xc900
-    } else {
-        0xc700
+    let generation: u32 = match id.arch_family {
+        ArchFamily::Turing => 0xc400,
+        ArchFamily::Ada => 0xc900,
+        _ => 0xc700,
     };
     let row = |role, rm, class: u32, falcon: u32, kind, name| VideoEngine {
         role,
@@ -50,19 +51,20 @@ pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEng
         kind,
         name,
     };
-    match ordinal.checked_sub(BASE_NODES)? {
+    let found = match ordinal.checked_sub(BASE_NODES)? {
         0 => Some(row(0x1a, 0x13, 0xb0, 0x8f_99e1, 2, b"")),
         1 => Some(row(0x13, 0x1b, 0xb7, 0xe9_7b6c, 3, b"")),
         2 => Some(row(0x21, 0x33, 0xfa, 0xdd_7bab, 0, b"OFA_0")),
         _ => None,
-    }
+    };
+    found.filter(|e| present.contains(&e.id))
 }
 
-/// How many nodes the driver reports for this board. GA10x and AD10x boards without tables of stock have no video engine behind
-/// the three nodes for them, and the tables for user mode say so.
+/// How many nodes the driver reports for this board. Boards without tables of stock have no video engine behind the
+/// three nodes for them, and the tables for user mode say so.
 pub fn node_count(identity: Option<ProbedIdentity>) -> u32 {
     match identity.map(|id| id.arch_family) {
-        Some(ArchFamily::Ampere | ArchFamily::Ada) => MAX_NODES,
+        Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada) => MAX_NODES,
         _ => BASE_NODES,
     }
 }
@@ -152,10 +154,23 @@ mod tests {
         assert_eq!((0..16).filter(|&n| is_graphics(n)).count(), 3 + cuda::COUNT);
         assert_eq!((0..16).filter(|&n| has_lists(n)).count(), 1 + cuda::COUNT);
         assert!(!has_lists(3) && !has_lists(4) && !is_graphics(MAX_NODES));
-        // Another GA10x board: no video engine, but the nodes for CUDA.
-        let ga106 = board(0x176, ArchFamily::Ampere);
-        assert_eq!(node_count(ga106), 12);
-        assert!((0..12).all(|n| engine(ga106, n).is_none()));
+        // No OFA on Turing.
+        let tu106 = board(0x166, ArchFamily::Turing);
+        assert_eq!(node_count(tu106), 12);
+        let e = [5, 6].map(|n| engine(tu106, n).unwrap());
+        assert_eq!(
+            e.map(|e| (e.class, e.id, e.role)),
+            [(0xc4b0, 0x13, 0x1a), (0xc4b7, 0x1b, 0x13)]
+        );
+        assert!(engine(tu106, 7).is_none());
+        // Boards without tables of stock: no video engine, but the nodes for CUDA.
+        for id in [
+            board(0x176, ArchFamily::Ampere),
+            board(0x164, ArchFamily::Turing),
+        ] {
+            assert_eq!(node_count(id), 12);
+            assert!((0..12).all(|n| engine(id, n).is_none()));
+        }
         assert_eq!(node_count(None), 5);
     }
 

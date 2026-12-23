@@ -363,8 +363,12 @@ impl RmServer {
                 Some(NvStatus::OK)
             }
             // Bit 0: a copy engine that shares GR's runlist (the first two).
+            // The fifth one, on Turing, has not been measured: it gets the caps of the third and fourth.
             CE_GET_CAPS_V2 if params.len() == 8 => match word(params, 0) {
-                e @ 9..=0x0c => {
+                e if (9..=0x0c).contains(&e)
+                    || e == 0x0d
+                        && stock_tables::engines(device).is_some_and(|l| l.contains(&e)) =>
+                {
                     params[4..8].copy_from_slice(&[0xe2 | u8::from(e <= 0x0a), 0x03, 0, 0]);
                     Some(NvStatus::OK)
                 }
@@ -1793,14 +1797,8 @@ pub fn fill_umdriver_private_with_vram(
         Some(id) => {
             let dev = match id.arch_family {
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
-                crate::gpu::chip_arch::ArchFamily::Turing => {
-                    if id.boot_id.implementation == 4 {
-                        0x1e81u32
-                    } else {
-                        0x1e04u32
-                    }
-                }
-                crate::gpu::chip_arch::ArchFamily::Ampere
+                crate::gpu::chip_arch::ArchFamily::Turing
+                | crate::gpu::chip_arch::ArchFamily::Ampere
                 | crate::gpu::chip_arch::ArchFamily::Ada => {
                     u32::from(controls::chip_specs(identity).pci_device_id)
                 }
@@ -1922,7 +1920,12 @@ pub fn fill_umdriver_private_with_vram(
                 (1_530_000u32, 877_000u32, 1_350_000u32)
             }
             Some(crate::gpu::chip_arch::ArchFamily::Turing) => {
-                (1_815_000u32, 7_750_000u32, 1_650_000u32)
+                if specs.pci_device_id == 0x1f06 {
+                    // The rated clocks of the stock reply (`+0xcc`, `+0xd0`), and its highest video clock.
+                    (1_665_000u32, 7_001_000u32, 1_950_000u32)
+                } else {
+                    (1_815_000u32, 7_750_000u32, 1_650_000u32)
+                }
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
                 if specs.pci_device_id == 0x2584 {
@@ -2218,15 +2221,16 @@ pub fn fill_umdriver_private_with_vram(
         out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
         out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
         out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
-        // GR info 0x1c (PES per GPC) and 0x20 (SMs per TPC): boards with a stock table have both from there.
+        // GR info 0x1c (PES per GPC), 0x1d (lanes) and 0x20 (SMs per TPC): boards with a stock table have both from there.
         let measured = stock_tables::gr_info(specs.pci_device_id).is_some();
         if !measured {
             out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
-        }
-        // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5).
-        let total_lanes = sm_count.saturating_mul(128);
-        out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
-        if !measured {
+            // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5). A Turing SM has 64
+            // lanes (0x880 for the 34 SMs of the RTX 2060 SUPER on stock), a later one 128.
+            let turing = identity
+                .is_some_and(|id| id.arch_family == crate::gpu::chip_arch::ArchFamily::Turing);
+            let total_lanes = sm_count.saturating_mul(if turing { 64 } else { 128 });
+            out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
             out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
         }
         // Cached `NV2080_CTRL_BUS_INFO` table (`0x34` = 52 entries of `(index: u32, data: u32)`)
@@ -4666,14 +4670,16 @@ mod tests {
     }
 
     #[test]
-    fn ga107_ad107_ad102_umdriver_private_match_stock() {
-        // Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of stock 621.47 on 10de:2584, 10de:2882 and
-        // 10de:2684.
+    fn measured_boards_umdriver_private_match_stock() {
+        // Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of stock 621.47 on 10de:1f06, 10de:2584, 10de:2882
+        // and 10de:2684.
         struct Want {
             chip: u32,
             family: ArchFamily,
             device: u32,
             compute: u32,
+            channel: u32,
+            copy: u32,
             sms: u32,
             sm_arch: u32,
             isa: u32,
@@ -4685,10 +4691,28 @@ mod tests {
         }
         let cases = [
             Want {
+                chip: 0x166,
+                family: ArchFamily::Turing,
+                device: 0x1f06,
+                compute: 0xc5c0,
+                channel: 0xc46f,
+                copy: 0xc5b5,
+                sms: 34,
+                sm_arch: 0x0705,
+                isa: 0x6001,
+                lanes: 0x880,
+                gpcs: 3,
+                tpcs: 17,
+                zcull_total: 272,
+                name: b"NVIDIA GeForce RTX 2060 SUPER\0",
+            },
+            Want {
                 chip: 0x177,
                 family: ArchFamily::Ampere,
                 device: 0x2584,
                 compute: 0xc7c0,
+                channel: 0xc56f,
+                copy: 0xc7b5,
                 sms: 18,
                 sm_arch: 0x0806,
                 isa: 0x7002,
@@ -4703,6 +4727,8 @@ mod tests {
                 family: ArchFamily::Ada,
                 device: 0x2882,
                 compute: 0xc9c0,
+                channel: 0xc56f,
+                copy: 0xc7b5,
                 sms: 24,
                 sm_arch: 0x0809,
                 isa: 0x7005,
@@ -4717,6 +4743,8 @@ mod tests {
                 family: ArchFamily::Ada,
                 device: 0x2684,
                 compute: 0xc9c0,
+                channel: 0xc56f,
+                copy: 0xc7b5,
                 sms: 128,
                 sm_arch: 0x0809,
                 isa: 0x7005,
@@ -4750,7 +4778,7 @@ mod tests {
             assert_eq!(rd(0x01ef + 0x09 * 8), w.tpcs);
             assert_eq!(rd(0x6fcb), w.zcull_total);
             let n = rd(0xb998) as usize;
-            for c in [w.compute, 0xc56f, 0xc7b5, 0x902d, 0xa140] {
+            for c in [w.compute, w.channel, w.copy, 0x902d, 0xa140] {
                 assert!(
                     (0..n).any(|i| rd(0xb99c + i * 4) == c),
                     "{:04x} lacks class {c:04x}",
