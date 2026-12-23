@@ -46,7 +46,7 @@ use nv_win_core::gpu::gsp_rpc::{
     RPC_HEADER_BYTES,
 };
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
-use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
+use nv_win_core::rmapi::{dispatch_escape_with_gsp, load, RmServer};
 
 /// Values captured from this PDO before the GSP session starts.
 pub(crate) struct BootBoard {
@@ -2163,6 +2163,24 @@ impl GspRuntimeSession {
         }
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         res
+    }
+
+    /// How busy the card is, `None` without GSP-RM.
+    #[inline(never)]
+    pub fn read_load(&mut self, bar0: &mut MappedBar0) -> Option<load::Load> {
+        // Too long for the stack. `ExAllocatePool2` fills it with zeros.
+        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, load::BYTES, NVWIN_POOL_TAG) };
+        if raw.is_null() {
+            return None;
+        }
+        let params = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), load::BYTES) };
+        load::question(params);
+        let answer = self.forward_rm_control_live(bar0, load::SAMPLES, params);
+        let load = (answer == Ok(NvStatus::OK))
+            .then(|| load::newest(params))
+            .flatten();
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        load
     }
 
     /// The graphics, memory and video clocks of this moment in kHz, 0 for one that stands still: an idle card
