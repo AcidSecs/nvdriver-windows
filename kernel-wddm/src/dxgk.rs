@@ -2549,6 +2549,10 @@ unsafe fn finish_start(
         (*ptr).access.bind();
     }
     set_active_adapter_ctx(ptr);
+    // TEST BUILD ONLY: the card sleeps and wakes once before Windows uses it.
+    let slept = unsafe { power::set(ptr, u32::MAX, 4) };
+    let awake = unsafe { power::set(ptr, u32::MAX, 1) };
+    klog::record(b"SleepTst", u64::from(slept), u64::from(awake), 0, 0);
     // The first words of the board's ROM: can its version be read here, for `nvidia-smi`?
     let rom = |at: u32| u64::from(unsafe { &(*ptr).bar0_map }.read32(0x30_0000 + at));
     klog::record(b"Prom", rom(0), rom(4), rom(0x10), rom(0x14));
