@@ -1451,7 +1451,7 @@ impl HwExecManager {
         let dma = unsafe { DmaAllocation::alloc_coherent(pages, DEFAULT_DMA_MAX_PHYS)? };
         let va = KMD_CH_GR_VA_BASE + ch_idx as u64 * KMD_CH_GR_STRIDE;
         let phys = dma.phys_addr();
-        unsafe { self.vaspaces[va_idx].map_private(&[Span::dma(va, &dma)?])? };
+        unsafe { self.vaspaces[va_idx].map_private(&[Span::falcon_context(va, &dma)?])? };
         let ch = &mut self.channels[ch_idx];
         ch.main_ctx_dma = Some(dma);
         ch.main_ctx_va = va;

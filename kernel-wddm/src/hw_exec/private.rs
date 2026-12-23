@@ -82,6 +82,18 @@ impl Span {
         Self::new(start, dma.phys_addr(), dma.size())
     }
 
+    /// Context buffer of a video (Falcon) engine. Unlike a GR context it is mapped without
+    /// the GPU privilege bit: `_kflcnAllocAndMapCtxBuffer` (open-gpu-kernel-modules
+    /// 620.85.02) sets no `MEMDESC_FLAGS_GPU_PRIVILEGED`. With the bit set, NVENC and NVDEC
+    /// on GB203 stop at their first context access with a privilege fault (Xid 31, type 5).
+    pub(super) fn falcon_context(start: u64, dma: &DmaAllocation) -> Option<Self> {
+        // Privilege is bit 1 of the Ver3 PCF field (bits 7:3).
+        const PTE_PRIVILEGE: u64 = 1 << 4;
+        let mut span = Self::dma(start, dma)?;
+        span.first &= !PTE_PRIVILEGE;
+        Some(span)
+    }
+
     pub(super) fn vram(start: u64, phys: u64, bytes: usize) -> Option<Self> {
         let len = bytes as u64;
         let end = start.checked_add(len)?;
