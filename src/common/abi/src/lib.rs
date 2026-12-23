@@ -113,10 +113,13 @@ impl NtStatus {
 /// Windows target driver version string (aligned with 621.47 R620 primary baseline).
 pub const DRIVER_VERSION: &[u8] = b"621.47";
 
-/// `FILEVERSION` of the kernel driver: `32.0.16.2147` for `621.47`, as on the stock file.
+/// `FILEVERSION` of the kernel driver: `20.0.16.2147` for `621.47`, where the stock file has `32.0.16.2147`.
 ///
 /// dxgkrnl returns it for `KMTQAITYPE_KMD_DRIVER_VERSION`, and NVML shows its last five digits as
 /// the driver version.
+///
+/// The first number stays below 21: from 21 (WDDM 2.1) on, in the file or in the INF, dxgkrnl compares all four numbers
+/// with `DriverVer` of the INF, which counts our builds, and AddDevice fails with `0xC0000182` (code 31) when they differ.
 pub const KMD_FILE_VERSION: [u16; 4] = kmd_file_version(DRIVER_VERSION);
 
 const fn kmd_file_version(version: &[u8]) -> [u16; 4] {
@@ -133,7 +136,7 @@ const fn kmd_file_version(version: &[u8]) -> [u16; 4] {
     let [_, tens, ones, _, tenths, hundredths] = digits;
     // 621.47 -> 6|2147: the first digit follows the 1 of the third field.
     [
-        32,
+        20,
         0,
         10 + digits[0],
         tens * 1000 + ones * 100 + tenths * 10 + hundredths,
@@ -312,9 +315,9 @@ mod tests {
     use core::mem::{align_of, offset_of, size_of};
 
     #[test]
-    fn kmd_file_version_is_the_stock_one() {
-        assert_eq!(kmd_file_version(b"621.47"), [32, 0, 16, 2147]);
-        assert_eq!(kmd_file_version(b"560.94"), [32, 0, 15, 6094]);
+    fn kmd_file_version_ends_like_the_stock_one() {
+        assert_eq!(kmd_file_version(b"621.47"), [20, 0, 16, 2147]);
+        assert_eq!(kmd_file_version(b"560.94"), [20, 0, 15, 6094]);
         assert_eq!(kmd_file_version(DRIVER_VERSION), KMD_FILE_VERSION);
     }
 
