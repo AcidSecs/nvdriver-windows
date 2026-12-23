@@ -17,6 +17,7 @@ pub mod guard;
 mod identity;
 pub mod lists;
 pub mod load;
+pub mod mainboard;
 pub mod memory;
 pub mod private_facts;
 pub use identity::ControlStorage;
@@ -192,6 +193,7 @@ pub struct RmServer {
     resident_bytes: u64,
     /// From the config space, for the question that is being answered.
     pcie_link: Option<bus_info::Link>,
+    mainboard: mainboard::Mainboard,
     registration: identity::Registration,
     control_storage: Option<ControlStorage>,
     clocks: Option<ClockTelemetry>,
@@ -231,6 +233,7 @@ impl RmServer {
             vram_used: 0,
             resident_bytes: 0,
             pcie_link: None,
+            mainboard: mainboard::Mainboard::UNKNOWN,
             registration: identity::Registration::active(0x0100),
             control_storage: Some(Self::standalone_storage),
             clocks: None,
@@ -258,6 +261,7 @@ impl RmServer {
         self.vram_used = 0;
         self.resident_bytes = 0;
         self.pcie_link = None;
+        self.mainboard = mainboard::Mainboard::UNKNOWN;
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
@@ -308,6 +312,16 @@ impl RmServer {
         if self.registration.attached() {
             self.registration.virtualization = Some(device);
         }
+    }
+
+    /// The PC around the card, read once at StartDevice.
+    pub fn set_mainboard(&mut self, mainboard: mainboard::Mainboard) {
+        self.mainboard = mainboard;
+    }
+
+    /// The link of the card with what the port above it says.
+    pub fn complete_link(&self, link: Option<bus_info::Link>) -> Option<bus_info::Link> {
+        self.mainboard.complete(link)
     }
 
     /// The link of the card right now, set before the question for it is answered.
@@ -386,6 +400,7 @@ impl RmServer {
             out,
         )?;
         self.host_bridge.write_private(out);
+        self.mainboard.write(out);
         policy.publish(out);
         // 621.01 VFIO. 275h and 2080014ah raw bytes occur exactly once
         // at this offset in the full 621.01 private reply.

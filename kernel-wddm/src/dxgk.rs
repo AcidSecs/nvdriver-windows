@@ -482,7 +482,7 @@ pub struct WddmAdapterContext {
 impl WddmAdapterContext {
     /// The PCI Express link of the card right now, `None` when Windows gave no access to its config space.
     pub(crate) fn pcie_link(&self) -> Option<nv_win_core::rmapi::bus_info::Link> {
-        self.pci_bus.as_ref()?.link()
+        self.rm_server.complete_link(self.pci_bus.as_ref()?.link())
     }
 }
 
@@ -2740,6 +2740,8 @@ unsafe fn start_runtime(
     };
     ctx.rm_server.attach_instance(instance);
     ctx.rm_server.set_virtualization(device);
+    ctx.rm_server
+        .set_mainboard(crate::pci::mainboard(ctx.pci_snapshot.bus, platform.guest));
     klog::record(
         b"ProbeOK",
         u64::from(identity.boot0),

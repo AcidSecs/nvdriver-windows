@@ -179,3 +179,30 @@ impl MmioAccess for MappedBar0 {
         unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u32>(), value) }
     }
 }
+
+/// The chipset of the PC and the port above the card on this bus. PASSIVE_LEVEL.
+#[inline(never)]
+pub fn mainboard(bus: u32, guest: bool) -> nv_win_core::rmapi::mainboard::Mainboard {
+    use nv_win_core::rmapi::mainboard::Mainboard;
+    const PCI_CONFIGURATION: u32 = 4;
+    // The number of the domain is above the one of the bus; cards there have no port that this finds.
+    if bus > 0xff || guest {
+        return Mainboard::UNKNOWN;
+    }
+    Mainboard::read(bus as u8, |bus, device, function, offset| {
+        let mut word = u32::MAX;
+        // PCI_SLOT_NUMBER: the device in the low five bits, then the function.
+        let slot = u32::from(device) | u32::from(function) << 5;
+        let read = unsafe {
+            crate::nt::HalGetBusDataByOffset(
+                PCI_CONFIGURATION,
+                u32::from(bus),
+                slot,
+                (&raw mut word).cast(),
+                offset,
+                4,
+            )
+        };
+        (read == 4 && word != u32::MAX).then_some(word)
+    })
+}
