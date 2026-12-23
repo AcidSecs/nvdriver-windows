@@ -70,6 +70,7 @@ EXPORTS
     PsGetCurrentProcessId
     PsGetCurrentThread
     PsGetProcessExitProcessCalled
+    PsGetProcessExitStatus
     PsLookupProcessByProcessId
     PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread

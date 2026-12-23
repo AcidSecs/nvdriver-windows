@@ -5,11 +5,14 @@
 
 use super::*;
 use crate::nt::{
-    IoCreateSystemThread, PsGetProcessExitProcessCalled, PsLookupProcessByProcessId, ZwClose,
+    IoCreateSystemThread, PsGetProcessExitProcessCalled, PsGetProcessExitStatus,
+    PsLookupProcessByProcessId, ZwClose,
 };
 
 /// Shorter jobs end by themselves before anybody notices.
 const LONG_US: u64 = 50_000;
+/// `STATUS_PENDING`, the exit status of a process that runs.
+const RUNNING: NtStatusRaw = 0x103;
 
 struct Order {
     adapter: *mut WddmAdapterContext,
@@ -26,7 +29,11 @@ fn has_ended(pid: u64) -> bool {
     if unsafe { PsLookupProcessByProcessId(pid as usize as Handle, &mut process) } < 0 {
         return true;
     }
-    let ended = unsafe { PsGetProcessExitProcessCalled(process) } != 0;
+    // The last thread of a program sets the exit status and then waits for Windows to take the graphics down, which waits for
+    // the job. Only after that comes the other sign.
+    let ended = unsafe {
+        PsGetProcessExitStatus(process) != RUNNING || PsGetProcessExitProcessCalled(process) != 0
+    };
     unsafe { ObfDereferenceObject(process) };
     ended
 }

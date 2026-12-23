@@ -17,8 +17,8 @@ param(
     [switch]$StageHostUmdData,
     # Adds what WSL 2 needs for CUDA and nvidia-smi: the Linux libraries of the installed stock package (650 MB), and a file
     # name for the driver that their loader accepts. It looks for libcuda.so.1.1 in the folder of the driver file, and only
-    # when the path of that file has nvlddmkm.sys in it. The loaders of Windows then look there as well, so the Windows files
-    # of CUDA and NVML go in, too (400 MB).
+    # when the path of that file has nvlddmkm.sys in it. Two loaders of Windows then look there as well, so nvcuda64.dll,
+    # nvcuda32.dll and nvml.dll go in, too (60 MB).
     [switch]$StageWslFiles,
     [string]$CertSubject = "CN=nvdriver-windows Test Signing",
     # Certificate store used by -Sign. LocalMachine (default) needs Administrator the first time,
@@ -101,10 +101,11 @@ function Find-LocalUmdPackage {
     throw 'Could not match signed local UMD companions to the installed NVAPI loaders.'
 }
 
-# nvml.dll and nvcuda.dll of System32 are loaders. They look for the real files in the folder of the first driver file with
-# nvlddmkm.sys in its path, so with the name for WSL 2 these have to be in the package, too.
-$wslFiles = '^(lib.+\.so(\.\d+)*|nvidia-smi|nvidia-ngx-updater|nvldumdx?\.dll|nvml\.dll|nvrtum64\.dll|nvcudadebugger\.dll|' +
-    'nvcudart_hybrid64\.dll|nvobjectloader64\.dll|(nvcuda|nvgpucomp|nvptxJitCompiler|nvdxgdmal|nvdiagclt)(32|64)\.dll)$'
+# nvml.dll and nvcuda.dll of System32 are loaders. They take the real files from the folder of the first driver file with
+# nvlddmkm.sys in its path, so with the name for WSL 2 these have to be in the package, too. The other files of NVIDIA must
+# not be: whoever needs one of them looks here first, and then next to UserModeDriverName. With copies here nvoglv64.dll and
+# nvrtum64.dll had an nvgpucomp64.dll each, and Vulkan programs with ray tracing crashed (Blender with OptiX and with EEVEE).
+$wslFiles = '^(lib.+\.so(\.\d+)*|nvidia-smi|nvidia-ngx-updater|nvml\.dll|nvcuda(32|64)\.dll)$'
 $driverFile = 'nvdriver_wddm.sys'
 if ($StageWslFiles) {
     if (!$StageHostUmdData) { throw '-StageWslFiles needs -StageHostUmdData' }

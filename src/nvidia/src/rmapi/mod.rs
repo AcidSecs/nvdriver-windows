@@ -2639,8 +2639,11 @@ fn write_node_table(table: &mut [u8], engines: &engines::EngineInventory) {
     {
         row[..4].copy_from_slice(&node.id.to_le_bytes());
         row[4] = u8::from(node_present(index as u32, engines));
-        // 0x1419443b7..c0, bit 7 in the source node flags.
-        row[0x0c] = u8::from(node.flags & 0x80 != 0);
+        // 0x1419443b7..c0, bit 7 in the source node flags: the entries for the host go into memory of their own. The reply to
+        // CreateContext has it for every node with bit 16 (`+0xd80`, `dxgk_ddi_create_context`), so this word has, too.
+        // Stock keeps it to the graphics nodes in both places. The video part of nvwgf2umx.dll makes that memory by this word
+        // and uses it by the reply: Direct3D 11 crashed in the first video decoder.
+        row[0x0c] = u8::from(node.flags & 0x1_0080 != 0);
         // The software branch uses four levels on this adapter.
         row[0x14] = NODE_LEVELS;
         // 0x1419443cd..f5, per-node bit 14 under adapter bit 45.
@@ -5467,22 +5470,22 @@ mod tests {
         write_node_table(&mut private, &inv);
         assert_eq!(&private[0x4d8..], &14u32.to_le_bytes());
         assert!(private[14 * 40..0x4d8].iter().all(|&b| b == 0));
-        // Rows and names as captured from stock 621.47 on that card.
+        // Rows and names as captured from stock 621.47 on that card, but for the fourth word, see `write_node_table`.
         let rows: [([u32; 10], u32, &str); 14] = [
             ([1, 1, 0, 1, 0, 4, 1, 0, 0, 0], 1, ""),
-            ([11, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
-            ([12, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([11, 1, 0, 1, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([12, 1, 0, 1, 0, 4, 1, 0, 0, 0], 6, ""),
             ([23, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Graphics_1"),
             ([24, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Compute_1"),
-            ([29, 1, 0, 0, 0, 4, 0, 0, 0, 0], 6, ""),
-            ([14, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
-            ([15, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
-            ([16, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
-            ([0x1a, 1, 0, 0, 0, 4, 0, 0, 0, 0], 2, ""),
-            ([0x20, 1, 0, 0, 0, 4, 0, 0, 0, 0], 2, ""),
-            ([0x14, 1, 0, 0, 0, 4, 0, 0, 0, 0], 3, ""),
-            ([0x15, 1, 0, 0, 0, 4, 0, 0, 0, 0], 3, ""),
-            ([0x21, 1, 0, 0, 0, 4, 0, 0, 0, 0], 0, "OFA_0"),
+            ([29, 1, 0, 1, 0, 4, 0, 0, 0, 0], 6, ""),
+            ([14, 1, 0, 1, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([15, 1, 0, 1, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([16, 1, 0, 1, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([0x1a, 1, 0, 1, 0, 4, 0, 0, 0, 0], 2, ""),
+            ([0x20, 1, 0, 1, 0, 4, 0, 0, 0, 0], 2, ""),
+            ([0x14, 1, 0, 1, 0, 4, 0, 0, 0, 0], 3, ""),
+            ([0x15, 1, 0, 1, 0, 4, 0, 0, 0, 0], 3, ""),
+            ([0x21, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "OFA_0"),
         ];
         for (i, (row, kind, name)) in rows.into_iter().enumerate() {
             let start = 40 * i;

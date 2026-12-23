@@ -268,7 +268,7 @@ unsafe extern "system" fn MmCopyVirtualMemory(
     0
 }
 
-/// The process with this ID is exiting; every other one lives.
+/// The process with this ID is exiting, and Windows waits for its jobs; every other one lives.
 pub static EXITING: AtomicUsize = AtomicUsize::new(0);
 /// Process IDs that `PsLookupProcessByProcessId` finds. The object of a process is its ID.
 pub const PROCESSES: core::ops::Range<usize> = 0x2_0000_0000..0x3_0000_0000;
@@ -283,8 +283,17 @@ unsafe extern "system" fn PsLookupProcessByProcessId(
     0
 }
 #[unsafe(no_mangle)]
-extern "system" fn PsGetProcessExitProcessCalled(process: crate::nt::Pvoid) -> u8 {
-    u8::from(process as usize == EXITING.load(Ordering::Acquire))
+extern "system" fn PsGetProcessExitProcessCalled(_: crate::nt::Pvoid) -> u8 {
+    // Windows says so only after the jobs.
+    0
+}
+#[unsafe(no_mangle)]
+extern "system" fn PsGetProcessExitStatus(process: crate::nt::Pvoid) -> crate::nt::NtStatusRaw {
+    if process as usize == EXITING.load(Ordering::Acquire) {
+        1
+    } else {
+        0x103
+    }
 }
 /// Runs the thread to its end before it returns.
 #[unsafe(no_mangle)]
