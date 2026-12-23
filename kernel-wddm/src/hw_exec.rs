@@ -702,7 +702,7 @@ pub struct HwChannel {
     /// Its place in the private address windows of that address space.
     slot: usize,
     pub tsg_handle: u32,
-    rm_client: u32,
+    pub(crate) rm_client: u32,
     pub chan_handle: u32,
     pub compute_handle: u32,
     pub gr3d_handle: u32,
@@ -957,7 +957,6 @@ fn sleep_100us() {
 }
 
 impl HwChannel {
-    /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
     /// Takes the whole group off its engine, whether its job has ended or not. When the job does not let go, GSP-RM resets
     /// the engine, which takes seconds. True: nothing of it runs any more.
     ///
@@ -975,6 +974,7 @@ impl HwChannel {
             })
     }
 
+    /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
     pub fn failure(&self, errors: &ChannelErrors) -> Option<Fault> {
         errors
             .find(self.engine_type, self.work_submit_token)
