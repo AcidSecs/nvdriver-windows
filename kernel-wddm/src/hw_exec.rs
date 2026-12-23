@@ -20,7 +20,7 @@ use core::ptr;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 use nv_win_core::channels::{
-    GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse, JOB_LISTS,
+    ChannelWish, GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse, JOB_LISTS,
 };
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::submit_fence::{fence_after, needs_new_start};
@@ -129,6 +129,11 @@ const GR_GLOBAL_INIT_ONCE: [bool; GR_GLOBAL_COUNT] =
     [false, false, false, false, false, true, true, true, true];
 /// Index of `PRIV_ACCESS_MAP` (id 10): initialized but never mapped for a privileged channel (`bNonmapped`).
 const GR_GLOBAL_NONMAPPED: usize = 8;
+/// The slot of the buffer for compute shaders that are stopped in the middle (`COMPUTE_PREEMPT`): 256 KiB per SM on GA10x and AD10x.
+const COMPUTE_PREEMPT_SLOT: usize = 0x0a;
+/// End of their addresses. The first one is right below it, and the global context buffers come from the other side
+/// (`HwVaSpace::next_gr_va`).
+const PREEMPT_VA_END: u64 = KMD_CH_GR_VA_BASE;
 /// `NV_LITTER_NUM_SUBCTX` on Blackwell `GB202`: 64 x 4 KiB per-VEID subcontext headers appended to `MAIN`.
 const GB202_SUBCTX_HEADER_BYTES: usize = 64 * 0x1000;
 
@@ -159,6 +164,8 @@ const CTRL_STATIC_KGR_GET_SUBCTX_HDR: u32 = 0x2080_0a48;
 const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
 const CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
 const CTRL_GR_CTXSW_ZCULL_BIND: u32 = 0x2080_1207;
+/// `NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND` (0x70 B).
+const CTRL_GR_CTXSW_PREEMPTION_BIND: u32 = 0x2080_1211;
 const CTRL_GPU_EVICT_CTX: u32 = 0x2080_012c;
 const CTRL_TSG_GPFIFO_SCHEDULE: u32 = 0xa06c_0101;
 /// `NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS` (0x58 B).
@@ -651,6 +658,8 @@ pub struct GrGlobalCtx {
     /// Bytes of the per-subcontext headers at the end of `main_size`.
     pub header_bytes: usize,
     pub patch_size: usize,
+    /// Bytes for the compute shaders of a context that are stopped in the middle, 0 when `MAIN` has room for them.
+    pub compute_preempt: usize,
     pub sizes: [usize; GR_GLOBAL_COUNT],
     pub bufs: [Option<ContextBuffer>; GR_GLOBAL_COUNT],
     /// Status of the last `PROMOTE_CTX`.
@@ -838,8 +847,10 @@ pub struct HwChannel {
     pub sem_dma: Option<DmaAllocation>,
     pub main_ctx_dma: Option<ContextBuffer>,
     pub patch_ctx_dma: Option<ContextBuffer>,
-    /// Channels that the context wants next to its own.
-    pub others: u8,
+    /// Where stopped compute shaders are kept, and its address for the card.
+    pub preempt_dma: Option<ContextBuffer>,
+    pub preempt_va: u64,
+    pub wish: ChannelWish,
     pub num_siblings: u8,
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
 }
@@ -1517,6 +1528,9 @@ impl HwExecManager {
         };
         let main_raw = rd_sz(&self.rpc_buf, 0x00);
         let patch_raw = rd_sz(&self.rpc_buf, 0x10);
+        self.gr_global.compute_preempt = Some(rd_sz(&self.rpc_buf, COMPUTE_PREEMPT_SLOT))
+            .filter(|&n| n < 1 << 28)
+            .unwrap_or(0);
         let mut gsz = [0usize; GR_GLOBAL_COUNT];
         let mut i = 0usize;
         while i < GR_GLOBAL_COUNT {
@@ -2625,6 +2639,86 @@ impl HwExecManager {
         Some(idx)
     }
 
+    /// Lets the engine stop the compute shaders of the group `tsg_h` at any instruction (compute instruction level preemption),
+    /// as 621.47 does for the streams of CUDA. Without it, a shader that runs for a second keeps the jobs of all other programs
+    /// off the engine for that second, and an ended program goes only when its shader is over or the engine is reset.
+    ///
+    /// The buffer for the stopped shaders goes to `channels[ch_idx]` and stays as long as the group. When there is no memory for
+    /// it, or GSP-RM refuses, the channel works as before.
+    #[inline(never)]
+    unsafe fn make_interruptible(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        va_idx: usize,
+        ch_idx: usize,
+        tsg_h: u32,
+    ) {
+        const MODE_INSTRUCTION: u32 = 2;
+        let bytes = self.gr_global.compute_preempt;
+        let mut va = 0;
+        if bytes != 0 {
+            let Some(place) = (unsafe { self.map_preempt_buffer(va_idx, ch_idx, bytes) }) else {
+                klog::record(b"CtxCilp", u64::from(tsg_h), !0, bytes as u64, 0);
+                return;
+            };
+            flush_tlb_gb202(bar0);
+            va = place;
+        }
+        let (client, subdevice) = (
+            gsp.static_info.internal_client,
+            gsp.static_info.internal_subdevice,
+        );
+        let params = &mut self.rpc_buf[..0x70];
+        zero_slice(params);
+        params[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // FLAGS_CILP_SET
+        params[0x04..0x08].copy_from_slice(&client.to_le_bytes());
+        params[0x08..0x0c].copy_from_slice(&tsg_h.to_le_bytes());
+        params[0x10..0x18].copy_from_slice(&va.to_le_bytes()); // vMemPtrs[MAIN]
+        params[0x5c..0x60].copy_from_slice(&MODE_INSTRUCTION.to_le_bytes());
+        let cmd = CTRL_GR_CTXSW_PREEMPTION_BIND;
+        let status = gsp.forward_rm_control_obj_live(bar0, client, subdevice, cmd, params);
+        // `CtxCilp`: group, status of GSP-RM (all ones: no memory), bytes of the buffer, its address.
+        klog::record(
+            b"CtxCilp",
+            u64::from(tsg_h),
+            u64::from(status.map_or_else(|e| e.0, |s| s.0)),
+            bytes as u64,
+            va,
+        );
+    }
+
+    /// Gives `channels[ch_idx]` memory for its stopped compute shaders, at the first free address of this address space. The caller
+    /// flushes the TLB.
+    #[inline(never)]
+    unsafe fn map_preempt_buffer(
+        &mut self,
+        va_idx: usize,
+        ch_idx: usize,
+        bytes: usize,
+    ) -> Option<u64> {
+        let place = (bytes as u64).next_multiple_of(M2);
+        let low = self.vaspaces[va_idx].next_gr_va;
+        let va = (1..)
+            .map(|n| PREEMPT_VA_END - n * place)
+            .take_while(|&va| va >= low)
+            .find(|&va| {
+                let mut taken = self.channels.iter();
+                !taken.any(|c| c.in_use && c.vaspace_idx == va_idx && c.preempt_va == va)
+            })?;
+        let buffer = unsafe { ContextBuffer::alloc(bytes) }?;
+        let (address, size) = (buffer.address(), buffer.size());
+        let mapped = if buffer.is_video() {
+            unsafe { self.map_large(va_idx, va, address, size) }
+        } else {
+            unsafe { self.map_gr_va_at(va_idx, va, address, size) }
+        };
+        let ch = &mut self.channels[ch_idx];
+        ch.preempt_dma = Some(buffer);
+        ch.preempt_va = mapped?;
+        mapped
+    }
+
     /// Ensures WDDM context `context_handle` (`node_ordinal`) has a live scheduled Blackwell hardware channel.
     #[inline(never)]
     pub unsafe fn ensure_channel_live(
@@ -2634,7 +2728,7 @@ impl HwExecManager {
         context_handle: u32,
         node_ordinal: u32,
         va_idx: usize,
-        others: u8,
+        wish: ChannelWish,
     ) -> Option<usize> {
         self.self_test_failed = false;
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
@@ -2697,6 +2791,8 @@ impl HwExecManager {
             return None;
         };
         self.channels[ch_idx].win = win;
+        self.channels[ch_idx].preempt_dma = None;
+        self.channels[ch_idx].preempt_va = 0;
         let va_h = self.vaspaces[va_idx].gsp_vaspace_handle;
         if va_h == 0 {
             return None;
@@ -2972,9 +3068,12 @@ impl HwExecManager {
                     main_ctx_va,
                     patch_ctx_va,
                     node_ordinal,
-                    others,
+                    wish.others,
                 )
             };
+            if wish.interruptible {
+                unsafe { self.make_interruptible(gsp, bar0, va_idx, ch_idx, tsg_h) };
+            }
             if is_ampere() && node_ordinal == 3 {
                 if let Some(ContextBuffer::System(main)) = main_ctx_dma.as_ref() {
                     self.log_context_headers(main);
@@ -3134,7 +3233,7 @@ impl HwExecManager {
         ch.main_ctx_va = main_ctx_va;
         ch.patch_ctx_va = patch_ctx_va;
         ch.pb0_ring_base = 0;
-        ch.others = others;
+        ch.wish = wish;
         ch.num_siblings = num_siblings;
         ch.pending_sib_mask.store(0, Ordering::Release);
         ch.instance_dma = Some(instance_dma);
@@ -3583,9 +3682,9 @@ impl HwExecManager {
         let va = &self.vaspaces[va_idx];
         let (root, ap, host) = (va.root_pd2_pa, va.root_ap, va.root_host_pa);
         let old = |c: &&HwChannel| c.in_use && c.context_handle == context_handle;
-        let mut others = 0;
+        let mut wish = ChannelWish::default();
         if let Some(ch) = self.channels.iter().find(old) {
-            others = ch.others;
+            wish = ch.wish;
             // As for the job of an ended program: the job goes off its engine first, whether it wants to or not. The stop in
             // `destroy_channel` waits for its end.
             let began = now_us();
@@ -3605,7 +3704,7 @@ impl HwExecManager {
             return false;
         };
         let made = unsafe {
-            self.ensure_channel_live(gsp, bar0, context_handle, node_ordinal, va_idx, others)
+            self.ensure_channel_live(gsp, bar0, context_handle, node_ordinal, va_idx, wish)
         };
         made.is_some() && !self.self_test_failed
     }
@@ -4199,6 +4298,8 @@ impl HwExecManager {
                 self.channels[i].sem_dma.take();
                 self.channels[i].main_ctx_dma.take();
                 self.channels[i].patch_ctx_dma.take();
+                self.channels[i].preempt_dma.take();
+                self.channels[i].preempt_va = 0;
                 self.channels[i].num_siblings = 0;
                 for sib in &mut self.channels[i].siblings {
                     sib.ready = false;

@@ -161,6 +161,30 @@ pub fn other_channels(data: &[u8]) -> u8 {
         .count() as u8
 }
 
+/// What a context wants of its channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelWish {
+    /// Channels next to its own, see [`other_channels`].
+    pub others: u8,
+    /// Its compute shaders may be stopped at any instruction and go on later, so that other programs get their turn meanwhile.
+    pub interruptible: bool,
+}
+
+impl ChannelWish {
+    /// From the private data of `DxgkDdiCreateContext`. Bit 21 of 14h in a context of kind 5 asks 621.47 for compute instruction
+    /// level preemption (`141910530`). nvcuda64.dll sets it for its streams.
+    pub fn read(data: &[u8]) -> Self {
+        let word = |at: usize| match data.get(at..at + 4) {
+            Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            None => 0,
+        };
+        Self {
+            others: other_channels(data),
+            interruptible: word(0x10) == 5 && word(0x14) & 1 << 21 != 0,
+        }
+    }
+}
+
 /// The entries of a job that brings them in its private data (CUDA), by channel.
 ///
 /// nvcuda64.dll 621.47, entries from 354h on: `[18h]` of them are for the channel of the context. `[178h]` is the number of other
@@ -297,7 +321,11 @@ mod tests {
         for &(at, value) in words {
             data[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
-        other_channels(&data)
+        let wish = ChannelWish::read(&data);
+        assert_eq!(wish.others, other_channels(&data));
+        // Only the context with the streams of CUDA wants that.
+        assert_eq!(wish.interruptible, wish.others == 7);
+        wish.others
     }
 
     #[test]
