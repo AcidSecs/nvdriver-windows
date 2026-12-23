@@ -1928,6 +1928,20 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     }
 
+    // The processor for `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO`, sampled once at PASSIVE_LEVEL.
+    let processors = unsafe { crate::nt::KeQueryActiveProcessorCountEx(u16::MAX) };
+    let cr4: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags))
+    };
+    let cpu = crate::cpu_sample::capture(processors, cr4 & 0x200 != 0, || {
+        let mut frequency = 0i64;
+        let ticks = unsafe { crate::nt::KeQueryPerformanceCounter(&mut frequency) };
+        (ticks as u64, frequency as u64)
+    });
+    ctx.rm_server
+        .set_host_info(cpu, dev_info.system_memory_size);
+
     let (bar0, bar1, bar2) =
         unsafe { extract_all_bars_from_cm_resource_list(dev_info.translated_resource_list) };
     klog::record_u64x2(b"StartBAR0", bar0.physical_address, bar0.size);
@@ -2881,6 +2895,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     out,
                 ) {
                     Ok(()) => {
+                        ctx.rm_server.fill_host_words(out);
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
                         }

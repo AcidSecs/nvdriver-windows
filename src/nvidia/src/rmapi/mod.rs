@@ -3,6 +3,7 @@
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
 pub mod controls;
+pub mod cpu;
 mod escape_table;
 mod stock_tables;
 pub use controls::fill_gr_info_entries;
@@ -102,6 +103,8 @@ pub struct RmServer {
     clients: [u32; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
+    cpu: cpu::CpuInfo,
+    system_memory: u64,
 }
 
 impl RmServer {
@@ -116,6 +119,8 @@ impl RmServer {
             clients: [0; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
+            cpu: cpu::CpuInfo::EMPTY,
+            system_memory: 0,
         }
     }
 
@@ -127,6 +132,111 @@ impl RmServer {
         self.vram_probed = false;
         self.vram_used = 0;
         self.gpu_id = 0x0100;
+        self.cpu = cpu::CpuInfo::EMPTY;
+        self.system_memory = 0;
+    }
+
+    /// The processor as `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` reports it and the `SystemMemorySize` of
+    /// `DXGK_DEVICE_INFO`, both read once at StartDevice.
+    pub fn set_host_info(&mut self, cpu: cpu::CpuInfo, system_memory: u64) {
+        self.cpu = cpu;
+        self.system_memory = system_memory;
+    }
+
+    /// Host words of the 621 adapter private data: processor caps and MHz at `+0x40`, system memory in MiB, rounded up
+    /// to 8 MiB, at `+0x48`, and the size of the coherent aperture at `+0x4c` and `+0x50`.
+    pub fn fill_host_words(&self, out: &mut [u8]) {
+        if out.len() != UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        let [caps, mhz] = self.cpu.adapter_words();
+        let mib = ((self.system_memory >> 20) as u32).wrapping_add(7) & !7;
+        let half = (self.system_memory >> 1) & !0xfff;
+        let aperture = ((half * 2) >> 20) as u32;
+        for (i, v) in [caps, mhz, mib, aperture, aperture].into_iter().enumerate() {
+            out[0x40 + i * 4..0x44 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// Whether this server answers `cmd` itself although GSP-RM would take it: GSP-RM refuses the copy engine caps, and
+    /// its class and engine lists differ from the ones stock host RM hands to user mode.
+    pub fn answers_before_gsp(identity: Option<ProbedIdentity>, cmd: u32) -> bool {
+        let Some(id) = identity else { return false };
+        let device = controls::chip_specs(identity).pci_device_id;
+        match cmd {
+            CE_GET_CAPS_V2 => {
+                crate::gpu::ga10x_admit::uses_ga10x_boot(id.arch_family, id.boot_id.implementation)
+            }
+            controls::cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => {
+                stock_tables::classes(device).is_some()
+            }
+            controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => {
+                stock_tables::engines(device).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Controls answered here on the GA10x path; `None` for all others.
+    fn ga10x_control(
+        &self,
+        identity: Option<ProbedIdentity>,
+        h_client: u32,
+        h_object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Option<NvStatus> {
+        let id = identity?;
+        if !crate::gpu::ga10x_admit::uses_ga10x_boot(id.arch_family, id.boot_id.implementation) {
+            return None;
+        }
+        let device = controls::chip_specs(identity).pci_device_id;
+        let word = |p: &[u8], o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
+        match cmd {
+            controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO => {
+                Some(self.cpu.write_control(params))
+            }
+            // nvoglv64.dll asks for the classes of the three fixed children of the kernel-owned channel 0xff040000 and
+            // binds them with SET_OBJECT at the start of the first job of a graphics or compute context. Refused, it
+            // leaves the binding out, and the first macro stops the channel (Xid 13, MISSING_MACRO_DATA).
+            GET_CLASS_ENGINE_ID
+                if h_client == 0 && h_object == KERNEL_CHANNEL && params.len() == 16 =>
+            {
+                let class: u32 = match word(params, 0) {
+                    0xff1f_e026 if id.arch_family == crate::gpu::chip_arch::ArchFamily::Ada => {
+                        0xc997
+                    }
+                    0xff1f_e026 => 0xc797,
+                    0xff1f_e02c => 0x902d,
+                    0xff1f_e01a => 0xa140,
+                    _ => return Some(NvStatus::OBJECT_NOT_FOUND),
+                };
+                params[4..8].copy_from_slice(&class.to_le_bytes());
+                params[8..12].copy_from_slice(&class.to_le_bytes());
+                params[12..16].copy_from_slice(&1u32.to_le_bytes());
+                Some(NvStatus::OK)
+            }
+            // Bit 0: a copy engine that shares GR's runlist (the first two).
+            CE_GET_CAPS_V2 if params.len() == 8 => match word(params, 0) {
+                e @ 9..=0x0c => {
+                    params[4..8].copy_from_slice(&[0xe2 | u8::from(e <= 0x0a), 0x03, 0, 0]);
+                    Some(NvStatus::OK)
+                }
+                _ => Some(NvStatus::INVALID_ARGUMENT),
+            },
+            controls::cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => {
+                let list = stock_tables::classes(device)?;
+                Some(write_counted_list(
+                    params,
+                    list.iter().map(|&c| u32::from(c)),
+                ))
+            }
+            controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => {
+                let list = stock_tables::engines(device)?;
+                Some(write_counted_list(params, list.iter().copied()))
+            }
+            _ => None,
+        }
     }
 
     /// Updates the reported adapter/GPU ID (e.g. `(pci_bus << 8)` = `0x0600` on Bus 6).
@@ -609,6 +719,9 @@ impl RmServer {
         }
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
+        }
+        if let Some(st) = self.ga10x_control(identity, h_client, h_object, cmd, params) {
+            return st;
         }
         controls::dispatch_rm_control_with_gpu_id_and_vram(
             identity,
@@ -1248,13 +1361,34 @@ fn write_node_list(payload: &mut [u8]) {
         return;
     };
     list.fill(0);
-    for (row, &(etype, flag)) in list.chunks_exact_mut(24).zip(NODES.iter()) {
+    for (row, &(etype, flag)) in list.as_chunks_mut::<24>().0.iter_mut().zip(NODES.iter()) {
         row[..4].copy_from_slice(&etype.to_le_bytes());
         row[4] = 1;
         row[12] = u8::from(flag);
         row[20] = 4;
     }
     list[0x2e8..].copy_from_slice(&(NODES.len() as u32).to_le_bytes());
+}
+
+/// `NV2080_CTRL_CMD_CE_GET_CAPS_V2`: engine, then its caps bytes.
+const CE_GET_CAPS_V2: u32 = 0x2080_2a03;
+/// `NV906F_CTRL_GET_CLASS_ENGINEID`: object handle, then class, class and engine.
+const GET_CLASS_ENGINE_ID: u32 = 0x906f_0101;
+/// Handle under which user mode addresses the kernel's own channel.
+const KERNEL_CHANNEL: u32 = 0xff04_0000;
+
+/// A count followed by that many words; the rest of the caller's buffer is cleared.
+fn write_counted_list(params: &mut [u8], list: impl ExactSizeIterator<Item = u32>) -> NvStatus {
+    let n = list.len();
+    if params.len() < 4 + n * 4 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    params.fill(0);
+    params[..4].copy_from_slice(&(n as u32).to_le_bytes());
+    for (slot, v) in params[4..].as_chunks_mut::<4>().0.iter_mut().zip(list) {
+        slot.copy_from_slice(&v.to_le_bytes());
+    }
+    NvStatus::OK
 }
 
 /// Session notes of the video libraries. Stock 621.47 clears the encoder record
@@ -3771,6 +3905,104 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    /// Answers recorded from host RM of stock 621.47 on 10de:2584 and 10de:2882.
+    #[test]
+    fn ga107_ad107_controls_match_stock_host_rm() {
+        let id = |chip: u32, family| ProbedIdentity {
+            boot0: 0,
+            boot42: (chip << 20) | 0xa1000,
+            boot_id: BootId::decode(0, (chip << 20) | 0xa1000),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let mut srv = RmServer::new();
+        let cpu = cpu::CpuInfo::detect(
+            |leaf, _| match leaf {
+                0 => [16, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
+                1 => [0x00b4_0f40, 16 << 16, 0x1818_0001, 0x1788_8010],
+                _ => [0; 4],
+            },
+            16,
+            true,
+            7,
+            3700,
+        );
+        srv.set_host_info(cpu, 0x1f_ec30_0000);
+        let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.fill_host_words(&mut umd);
+        assert_eq!(
+            [0x11, 0x12, 0x13, 0x14].map(|i| word(&umd, i)),
+            [3700, 0x1fec8, 0x1fec3, 0x1fec3]
+        );
+        for (chip, family, threed, classes, compute) in [
+            (0x177, ArchFamily::Ampere, 0xc797, 125, 0xc7c0),
+            (0x197, ArchFamily::Ada, 0xc997, 127, 0xc9c0),
+        ] {
+            let id = Some(id(chip, family));
+            for (child, class) in [
+                (0xff1f_e026u32, threed),
+                (0xff1f_e02c, 0x902d),
+                (0xff1f_e01a, 0xa140),
+            ] {
+                let mut p = [0u8; 16];
+                p[..4].copy_from_slice(&child.to_le_bytes());
+                let st = srv.dispatch_control_params(id, 0, 0xff04_0000, 0x906f_0101, &mut p);
+                assert_eq!(st, NvStatus::OK);
+                assert_eq!([0, 1, 2, 3].map(|i| word(&p, i)), [child, class, class, 1]);
+            }
+            let mut p = [0u8; 16];
+            assert_eq!(
+                srv.dispatch_control_params(id, 0, 0xff04_0000, 0x906f_0101, &mut p),
+                NvStatus::OBJECT_NOT_FOUND
+            );
+
+            for (engine, caps) in [(9u32, 0x3e3), (0xa, 0x3e3), (0xb, 0x3e2), (0xc, 0x3e2)] {
+                let mut p = [0u8; 8];
+                p[..4].copy_from_slice(&engine.to_le_bytes());
+                let st = srv.dispatch_control_params(id, 0, 0, 0x2080_2a03, &mut p);
+                assert_eq!((st, word(&p, 1)), (NvStatus::OK, caps));
+            }
+
+            let mut p = [0u8; 4 + 200 * 4];
+            assert_eq!(
+                srv.dispatch_control_params(id, 0, 0, 0x0080_0292, &mut p),
+                NvStatus::OK
+            );
+            assert_eq!(word(&p, 0), classes);
+            let has = |c| (1..=classes as usize).any(|i| word(&p, i) == c);
+            assert!([compute, threed, 0x902d, 0xa140, 0xc56f]
+                .into_iter()
+                .all(has));
+            assert_eq!(word(&p, classes as usize + 1), 0);
+
+            let mut p = [0xffu8; 4 + 84 * 4];
+            assert_eq!(
+                srv.dispatch_control_params(id, 0, 0, 0x2080_0170, &mut p),
+                NvStatus::OK
+            );
+            assert_eq!(
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|i| word(&p, i)),
+                [10, 1, 9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26, 0x33, 0]
+            );
+
+            let mut p = [0u8; 0x6c];
+            assert_eq!(
+                srv.dispatch_control_params(id, 0, 0, 0x0000_0102, &mut p),
+                NvStatus::OK
+            );
+            assert_ne!(word(&p, 0), 0);
+            assert!(
+                RmServer::answers_before_gsp(id, 0x0080_0292)
+                    && RmServer::answers_before_gsp(id, 0x2080_0170)
+                    && RmServer::answers_before_gsp(id, 0x2080_2a03)
+                    && !RmServer::answers_before_gsp(id, 0x2080_0110)
+            );
+        }
+        assert!(!RmServer::answers_before_gsp(None, 0x0080_0292));
     }
 
     #[test]

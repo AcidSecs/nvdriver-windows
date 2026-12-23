@@ -595,6 +595,7 @@ pub unsafe fn copy_to_user(user_va: u64, src: &[u8]) -> bool {
 unsafe extern "system" {
     pub fn KeStallExecutionProcessor(microseconds: u32);
     pub fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64;
+    pub fn KeQueryActiveProcessorCountEx(group_number: u16) -> u32;
 }
 
 /// Microseconds from the performance counter. `KeQueryUnbiasedInterruptTime` only advances once per

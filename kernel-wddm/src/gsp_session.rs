@@ -2507,6 +2507,7 @@ impl GspRuntimeSession {
                             .checked_add(ch.params_size as usize)
                             .unwrap_or(usize::MAX);
                         if !is_cpu_local
+                            && !RmServer::answers_before_gsp(identity, ch.cmd)
                             && need <= payload.len()
                             && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
                         {
