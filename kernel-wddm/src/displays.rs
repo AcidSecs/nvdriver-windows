@@ -166,7 +166,7 @@ fn property_starts_with(
 ///
 /// # Safety
 /// `driver` is a loaded driver.
-unsafe fn is_this_driver(driver: *const DriverObject) -> bool {
+pub unsafe fn is_this_driver(driver: *const DriverObject) -> bool {
     if driver.is_null() {
         return false;
     }

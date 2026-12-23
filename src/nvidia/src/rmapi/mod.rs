@@ -333,6 +333,28 @@ impl RmServer {
         }
     }
 
+    /// Clients and objects made here, or adopted from another image of the driver.
+    pub fn knows_client(&self, h_client: u32) -> bool {
+        self.has_client(h_client)
+    }
+
+    pub fn knows_object(&self, h_client: u32, h_object: u32) -> bool {
+        self.has_object(h_client, h_object)
+    }
+
+    /// User mode uses a client it made on one adapter on all of them. With more than one image of the driver, the others
+    /// take it over like this.
+    pub fn adopt_client(&mut self, h_client: u32) {
+        if h_client != 0 && !self.has_client(h_client) {
+            let _ = self.alloc_root(h_client);
+        }
+    }
+
+    /// Each image hands out client handles of its own range, so that one can be adopted by the others.
+    pub fn set_client_range(&mut self, image: u32) {
+        self.next_client_handle = 0xC1D0_0001 + (image & 3) * 0x4000;
+    }
+
     fn has_client(&self, h_client: u32) -> bool {
         h_client != 0 && self.clients.contains(&h_client)
     }
@@ -1348,6 +1370,7 @@ impl RmServer {
     /// `0x88` B) observed live `[O]` on RTX 5090 stock `621.01`:
     /// - `mode == 1` (WDDM): returns `adapter_count = 1`, `adapter_ids[0] = 0x0100`
     /// - `mode == 2` (TCC): returns `adapter_count = 0`
+    /// - `mode == 0`: all of them, as nvml.dll asks (stock `621.47` with three cards: count 3)
     #[inline(never)]
     pub fn dispatch_admin_enum_adapters(&self, buf: &mut [u8]) -> Result<usize, NvStatus> {
         if buf.len() < NvAdminEnumAdapters::SIZE {
@@ -1356,7 +1379,7 @@ impl RmServer {
         let mut req = NvAdminEnumAdapters::decode(&buf[..NvAdminEnumAdapters::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         req.adapter_ids = [0; 32];
-        if req.mode == 1 {
+        if req.mode < 2 {
             req.adapter_count = 1;
             req.adapter_ids[0] = self.gpu_id;
         } else {

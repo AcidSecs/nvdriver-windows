@@ -41,6 +41,7 @@ pub const FILE_STANDARD_INFORMATION_CLASS: u32 = 5;
 pub const IRP_MJ_CREATE: u8 = 0x00;
 pub const IRP_MJ_CLOSE: u8 = 0x02;
 pub const IRP_MJ_DEVICE_CONTROL: u8 = 0x0E;
+pub const IRP_MJ_INTERNAL_DEVICE_CONTROL: u8 = 0x0F;
 pub const IRP_MJ_PNP: u8 = 0x1B;
 pub const IRP_MJ_COUNT: usize = 28;
 
