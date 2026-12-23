@@ -3203,7 +3203,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 match fill_page_table_level_desc_ex(
                     level_index,
-                    LEAF_PAGE_TABLES_IN_VRAM,
+                    // Not on GA10x: the driver itself looks up the lists of each submission in these tables, and
+                    // from VRAM that took 18 us more per job. No program ran faster for it.
+                    LEAF_PAGE_TABLES_IN_VRAM && !crate::hw_exec::is_ampere(),
                     out,
                 ) {
                     Ok(()) => {
