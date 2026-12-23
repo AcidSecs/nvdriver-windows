@@ -176,6 +176,95 @@ pub(super) fn write_private(out: &mut [u8]) {
     out[0xa4..0xa8].copy_from_slice(&gr_flags.to_le_bytes());
 }
 
+/// Chip facts of the RTX PRO 4000 Blackwell (GB203, 10de:2c34) in the full 621.47 private
+/// reply, as (offset, dword). Read from the stock driver on that card; everything else in
+/// the reply keeps the GB202 profile. Only geometry, memory layout, clocks and the chip
+/// name are listed. Fields whose meaning is open stay out.
+const GB203_PRIVATE: &[(usize, u32)] = &[
+    // Memory bus width.
+    (0x0024, 0xc0),
+    // Clocks in kHz: graphics, memory and video now, then their limits.
+    (0x00a8, 1_785_000),
+    (0x00ac, 13_365_000),
+    (0x00b0, 1_680_000),
+    (0x00b4, 3_090_000),
+    (0x00b8, 14_001_000),
+    (0x00bc, 3_090_000),
+    (0x00c0, 3_090_000),
+    (0x00c4, 13_365_000),
+    (0x00c8, 3_090_000),
+    (0x00cc, 2_055_000),
+    (0x00d0, 14_001_000),
+    (0x00d4, 600_000),
+    // Present GPCs, TPCs of each physical GPC, logical to physical GPC.
+    (0x18bb, 0x7e),
+    (0x18df, 0x3e),
+    (0x18e3, 0x3f),
+    (0x18e7, 0x3f),
+    (0x18eb, 0x3f),
+    (0x18ef, 0x3f),
+    (0x18f3, 0x3f),
+    (0x1adb, 1),
+    (0x1adf, 2),
+    (0x1ae3, 3),
+    (0x1ae7, 4),
+    (0x1aeb, 5),
+    (0x1aef, 6),
+    // GR_GET_ZCULL_INFO: header, width alignment, squares per aliquot, region bytes,
+    // subregion width alignment.
+    (0x6fc3, 0x000f_0c00),
+    (0x6fc7, 0x1000),
+    (0x6fcb, 0x230),
+    (0x6fd3, 0x1755),
+    (0x6fdb, 0xc0),
+    (0x6feb, 0x230),
+    // "GB203-A"
+    (0xcd78, u32::from_le_bytes(*b"GB20")),
+    (0xcd7c, u32::from_le_bytes(*b"3-A\0")),
+];
+/// `NV2080_CTRL_GR_INFO` entries that differ: (index, value).
+const GB203_GR: &[(usize, u32)] = &[(0x00, 8), (0x07, 6), (0x33, 2), (0x35, 2), (0x36, 6)];
+/// `NV2080_CTRL_FB_INFO` entries that differ: three partitions with six slices groups on a
+/// 192-bit bus, 48 MiB of L2, one partition slot fused off (masks 0xb and 0xcf).
+const GB203_FB: &[(usize, u32)] = &[
+    (0x02, 0xc000),
+    (0x04, 3),
+    (0x09, 0x017a_0440),
+    (0x0a, 0x017a_0440),
+    (0x0b, 0xc0),
+    (0x0c, 5),
+    (0x12, 0x017a_0440),
+    (0x14, 0xb),
+    (0x16, 0x017a_0440),
+    (0x19, 3),
+    (0x1a, 0xb),
+    (0x1b, 48 << 20),
+    (0x1c, 6),
+    (0x22, 6),
+    (0x23, 0x18),
+    (0x29, 0x1000_0000),
+    (0x2b, 0xcf),
+];
+
+/// Replaces the GB202 chip facts of a finished 621 reply.
+#[inline(never)]
+pub(super) fn refine_gb203(out: &mut [u8]) {
+    let mut put = |at: usize, value: u32| {
+        if let Some(word) = out.get_mut(at..at + 4) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+    };
+    for &(at, value) in GB203_PRIVATE {
+        put(at, value);
+    }
+    for &(index, value) in GB203_GR {
+        put(0x01eb + index * 8 + 4, value);
+    }
+    for &(index, value) in GB203_FB {
+        put(0x11ab + index * 8 + 4, value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::controls::dispatch_rm_control;

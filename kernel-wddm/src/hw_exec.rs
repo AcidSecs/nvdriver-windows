@@ -3523,6 +3523,14 @@ impl HwExecManager {
         Readiness::Ready
     }
 
+    /// Every auxiliary stream the table uses has a live channel behind it.
+    pub fn members_present(&self, id: usize, counts: &[u32]) -> bool {
+        let siblings = &self.channels[id].siblings;
+        counts.iter().enumerate().skip(1).all(|(slot, &n)| {
+            n == 0 || siblings.get(slot - 1).is_some_and(|s| s.ready && s.chan_handle != 0)
+        })
+    }
+
     pub unsafe fn group_ready(
         &self,
         id: usize,
@@ -3632,6 +3640,13 @@ impl HwExecManager {
             return None;
         }
         let (prefix, setup) = split_gp_prefix(pre_gp, indexed);
+        // Resident list of an owner with children: the loose entries wait for the
+        // children and come after the owner's own list.
+        let (setup, tail) = if gp_va != 0 && !indexed && sub_n > 0 && gp_count != 0 {
+            (&[][..], setup)
+        } else {
+            (setup, &[][..])
+        };
         // GB203 bring-up (build 2526): standalone inline auxiliaries. No resident
         // list (gp_va == 0), not indexed, and a split table: sub_counts[0] main
         // entries first, then sub_counts[s] entries for auxiliary channel s - 1.
@@ -3774,6 +3789,11 @@ impl HwExecManager {
             }
             total_n += n as usize;
             put = (put + n) & GPFIFO_MASK;
+            for &entry in tail {
+                unsafe { ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), entry) };
+                put = (put + 1) & GPFIFO_MASK;
+                total_n += 1;
+            }
             {
                 let ch = &mut self.channels[ch_idx];
                 ch.last_gp_count.store(total_n as u32, Ordering::Release);

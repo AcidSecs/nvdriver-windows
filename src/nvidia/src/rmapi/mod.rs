@@ -995,7 +995,11 @@ impl RmServer {
                 let class: u32 = match u32::from_le_bytes(params[0..4].try_into().unwrap()) {
                     0xff1f_e026 => 0xce97,
                     0xff1f_e02c => 0x902d,
-                    0xff1f_e01a => 0xa140,
+                    // The chip's own inline-to-memory class (AD107 answers a140 here).
+                    // nvoglv64.dll binds this value to subchannel 2 in the first
+                    // graphics job of a context: a class the chip does not have stops
+                    // the channel there.
+                    0xff1f_e01a => 0xcd40,
                     _ => return NvStatus::OBJECT_NOT_FOUND,
                 };
                 params[4..8].copy_from_slice(&class.to_le_bytes());
@@ -1015,7 +1019,9 @@ impl RmServer {
         // answers NOT_SUPPORTED (CPU-RM owns it), and nvoglv64.dll then picks
         // no copy engine for its upload context, so vkCreateDevice crashes on
         // a null GPFIFO. Stock 621.47 (RTX 4060) answers [engine, caps] with
-        // caps e3 03 for the GR-partner copy engines and e2 03 for the others.
+        // caps e3 03 for the GR-partner copy engines and e2 03 for the others. On the
+        // RTX PRO 4000 Blackwell engine 13 is the system-memory reader (e4 03) and
+        // engine 14 the writer (ea 03).
         if cmd == 0x2080_2a03 && capabilities::gb202(identity) && params.len() == 8 {
             let engine = u32::from_le_bytes(params[0..4].try_into().unwrap());
             let copy = matches!(engine, 9..=18 | 52..=61);
@@ -1026,7 +1032,13 @@ impl RmServer {
                 .engines
                 .gr_partners()
                 .is_some_and(|g| g.primary == engine || g.secondary == engine);
-            params[4..8].copy_from_slice(&[0xe2 | u8::from(grce), 0x03, 0, 0]);
+            let gb203 = identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3);
+            let caps = match engine {
+                13 if gb203 => 0xe4,
+                14 if gb203 => 0xea,
+                _ => 0xe2 | u8::from(grce),
+            };
+            params[4..8].copy_from_slice(&[caps, 0x03, 0, 0]);
             return NvStatus::OK;
         }
         controls::dispatch_registered(
@@ -1289,8 +1301,12 @@ impl RmServer {
             }
             0x0100_013f | 0x0100_0089 => Ok(()),
             // 0x0100_0021: KMD_QUERY_RESET_COUNT (0x38 B, 8-byte payload {is_lost=0, reset_count=0}).
-            0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
+            0x0100_0021 => {
                 payload.fill(0);
+                Ok(())
+            }
+            0x0100_007c | 0x0100_0088 => {
+                answer_gl_channel_query(escape_id, payload);
                 Ok(())
             }
             esc_id::KMD_QUERY_CAPS_69
@@ -1456,9 +1472,10 @@ impl RmServer {
                 }
             }
             0x0100_013f | 0x0100_0089 => {}
-            0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
+            0x0100_0021 => {
                 payload.fill(0);
             }
+            0x0100_007c | 0x0100_0088 => answer_gl_channel_query(hdr.escape_id, payload),
             esc_id::KMD_QUERY_REGISTRY
             | esc_id::KMD_GET_DRIVER_VERSION
             | esc_id::KMD_QUERY_FEATURE_MASK
@@ -2122,6 +2139,9 @@ pub fn fill_umdriver_private_with_inventory(
         // ASCII chip name at `+0xcd78` (verified against stock 621.01 qai_ump_stock.bin).
         const CHIP_STR: &[u8] = b"GB202-A\0";
         out[0xcd78..0xcd78 + CHIP_STR.len()].copy_from_slice(CHIP_STR);
+        if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) {
+            capabilities::refine_gb203(out);
+        }
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
@@ -2323,6 +2343,11 @@ const VIDEO_NODES: [EngineNode; VIDEO_ENGINES.len()] = [
     EngineNode::base(0x15, 3, b"", 0x1000a, 0),
     EngineNode::base(0x21, 0, b"OFA_0", 0x1000a, 0),
 ];
+
+/// Logical role of a node ordinal.
+pub fn node_role(ordinal: u32) -> Option<u32> {
+    NODES.get(ordinal as usize).map(|n| n.id)
+}
 
 /// Video engine behind a node ordinal, whether or not this board has it.
 pub fn video_node(ordinal: u32) -> Option<VideoEngine> {
@@ -2547,6 +2572,17 @@ pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvSta
     }
     data[0x48] = 1;
     Ok(())
+}
+
+/// Stock 621.47 (GB203, AD107 and GA107 agree): 0x0100007c answers one, and 0x01000088
+/// returns its input word.
+fn answer_gl_channel_query(escape: u32, payload: &mut [u8]) {
+    if escape == 0x0100_007c {
+        payload.fill(0);
+        if let Some(word) = payload.get_mut(..4) {
+            word.copy_from_slice(&1u32.to_le_bytes());
+        }
+    }
 }
 
 /// Follow the native single-device +108, +10, +380 route through
@@ -5339,6 +5375,82 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(guard, [0x55; 0x4a]);
+    }
+
+    fn gb203() -> ProbedIdentity {
+        let boot42 = (0x1b3 << 20) | (0xa << 16) | (0x1 << 12);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        }
+    }
+
+    #[test]
+    fn gb203_private_reply_describes_its_own_chip() {
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let build = |identity| {
+            let mut out = std::vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(identity, 2, 0x200, &mut out).unwrap();
+            out
+        };
+        let (ours, base) = (build(Some(gb203())), build(None));
+        assert_eq!(&ours[0xcd78..0xcd80], b"GB203-A\0");
+        assert_eq!(&base[0xcd78..0xcd80], b"GB202-A\0");
+        let gr = |b: &[u8], i: usize| (word(b, 0x1eb + i * 8), word(b, 0x1ef + i * 8));
+        let fb = |b: &[u8], i: usize| (word(b, 0x11ab + i * 8), word(b, 0x11af + i * 8));
+        // Six GPCs with 35 TPCs: the masks, the shader pipe count and the SM count agree.
+        assert_eq!((gr(&ours, 7), gr(&base, 7)), ((7, 6), (7, 11)));
+        let gpcs = word(&ours, 0x18bb);
+        assert_eq!(gpcs.count_ones(), gr(&ours, 7).1);
+        let tpcs: u32 = (0..32).map(|g| word(&ours, 0x18db + g * 4).count_ones()).sum();
+        assert_eq!((tpcs, tpcs * 2), (35, gr(&ours, 0x22).1));
+        for logical in 0..6 {
+            let physical = word(&ours, 0x1adb + logical * 4);
+            assert_ne!(gpcs & (1 << physical), 0);
+        }
+        // Bus width agrees between the summary and the cached table.
+        assert_eq!((word(&ours, 0x24), fb(&ours, 0x0b)), (192, (0x0b, 192)));
+        assert_eq!(fb(&ours, 0x1b), (0x1b, 48 << 20));
+        assert_eq!(fb(&ours, 0x07), (0x07, 0x017e_4c00));
+        assert_eq!(fb(&base, 0x0b), (0x0b, 512));
+        assert_eq!(word(&ours, 0x30), 0x2c34);
+    }
+
+    #[test]
+    fn fixed_graphics_children_use_classes_the_chip_has() {
+        let mut srv = RmServer::new();
+        for (handle, class) in [
+            (0xff1f_e026u32, 0xce97u32),
+            (0xff1f_e02c, 0x902d),
+            (0xff1f_e01a, 0xcd40),
+        ] {
+            let mut p = [0u8; 16];
+            p[..4].copy_from_slice(&handle.to_le_bytes());
+            let st = srv.dispatch_control_params(
+                Some(gb203()),
+                0,
+                0xff04_0000,
+                channel::GET_CLASS_ENGINE_ID,
+                &mut p,
+            );
+            assert_eq!(st, NvStatus::OK);
+            assert_eq!(p[4..8], class.to_le_bytes());
+            assert_eq!(p[8..12], class.to_le_bytes());
+            assert!(classes::GB202.contains(&class));
+        }
+    }
+
+    #[test]
+    fn gl_channel_queries_match_stock() {
+        let mut p = [5u8, 0, 0, 0, 0, 0, 0, 0];
+        answer_gl_channel_query(0x0100_0088, &mut p);
+        assert_eq!(p, [5, 0, 0, 0, 0, 0, 0, 0]);
+        answer_gl_channel_query(0x0100_007c, &mut p);
+        assert_eq!(p, [1, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

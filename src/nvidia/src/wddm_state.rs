@@ -805,6 +805,19 @@ pub fn ordinary_members(data: &[u8]) -> u32 {
     members
 }
 
+/// Members to create with a context's own channel. A list at 0x30 names them. The main
+/// graphics context of nvoglv64.dll has none: it gets a compute child (mode 3, index 1)
+/// after its channel exists and sends that child's work through its own submissions, so
+/// the slot has to be there from the start.
+pub fn context_members(data: &[u8], role: u32) -> u32 {
+    const NVGL: [u8; 4] = 0x4e56_474cu32.to_le_bytes();
+    let listed = ordinary_members(data);
+    let owner = role == 0x17
+        && data.get(0x0c..0x10) == Some(&NVGL[..])
+        && GpContext::decode(data).is_some_and(|c| c.mode == 0 && c.index == 0);
+    if listed == 0 && owner { 1 << 1 } else { listed }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpRoute {
     Main,
@@ -4027,6 +4040,34 @@ mod tests {
         assert_eq!(shut_lower, Some((0x16, 6, 1, false))); // saw pre-commit state 1
         assert_eq!(m.current_state, 6);
         assert_eq!(m.previous_state, 1);
+    }
+
+    #[test]
+    fn graphics_owner_context_gets_its_child_slot() {
+        // Creation data of the main nvoglv64.dll graphics context on stock 621.47.
+        let mut p = [0u8; 0xdf5];
+        for (at, v) in [
+            (0x00, 0x4e56_4441u32),
+            (0x04, 0x0001_0004),
+            (0x08, 0xdf5),
+            (0x0c, 0x4e56_474c),
+            (0x10, 3),
+            (0x14, 0x2_400c),
+            (0x20, 5),
+        ] {
+            p[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+        }
+        assert_eq!(context_members(&p, 0x17), 2);
+        // Other nodes, other clients and children keep what they list themselves.
+        assert_eq!(context_members(&p, 1), 0);
+        let mut child = p;
+        child[0x14..0x18].copy_from_slice(&0x42_416cu32.to_le_bytes());
+        assert_eq!(context_members(&child, 0x17), 0);
+        let mut other = p;
+        other[0x0c] ^= 1;
+        assert_eq!(context_members(&other, 0x17), 0);
+        p[0x30] = 1;
+        assert_eq!(context_members(&p, 0x17), ordinary_members(&p));
     }
 
     #[test]

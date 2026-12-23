@@ -174,6 +174,9 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
                 | crate::rmapi::engines::STUBBED_CE_CMD
                 // CE_GET_CAPS_V2: host RM answers; GSP-RM returns NOT_SUPPORTED.
                 | 0x2080_2a03
+                // The device class list belongs to host RM. The firmware list lacks 18 of
+                // the 140 classes stock reports and disagrees with the private reply.
+                | crate::rmapi::controls::cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2
         )
     {
         return false;

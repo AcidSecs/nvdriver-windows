@@ -5313,7 +5313,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     let arg = unsafe { &mut *args };
     use nv_win_core::wddm_state::{
         context::{self, Creation, Factory, Ordinary},
-        ordinary_members,
+        context_members,
     };
     let rejected = NtStatus::NO_MEMORY.raw();
     // 140e0ec03..ee3c checks dispatch before touching hContext. There
@@ -5378,7 +5378,8 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             let Some(gp) = GpContext::decode(p) else {
                 return rejected;
             };
-            Some((gp, ordinary_members(p)))
+            let role = nv_win_core::rmapi::node_role(arg.node_ordinal).unwrap_or(0);
+            Some((gp, context_members(p, role)))
         }
         _ => None,
     };
@@ -6411,7 +6412,16 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     let prefix = gp_entries
                         .first_chunk_mut::<{ nv_win_core::wddm_state::GP_PREFIX_CAPACITY }>()
                         .unwrap();
-                    match nv_win_core::wddm_state::decode_gp_prefix(pdata, group, prefix) {
+                    // An owner that is not indexed itself can carry work for its children
+                    // in the same table (Vulkan, one compute child). The entries at 0x170
+                    // then wait for that work and follow the owner's own list.
+                    let owner = !group
+                        && !route.indexed()
+                        && off == 0x354
+                        && pdata.len() >= 0x284
+                        && (pdata[0x28] & 0x20) == 0
+                        && pdata[0x274..0x278] != [0; 4];
+                    match nv_win_core::wddm_state::decode_gp_prefix(pdata, group || owner, prefix) {
                         Some(n) => {
                             indexed = group && n != 0;
                             d3d_pre_n = n as u8;
@@ -6420,7 +6430,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         None => return NtStatus::INVALID_PARAMETER.raw(),
                     }
                     // Multi-subchannel TSG table at pdata[0x274..] for ALL nodes (0x140e5920b..0x140e59597).
-                    if group && pdata.len() >= 0x284 {
+                    if (group || owner) && pdata.len() >= 0x284 {
                         let sub_n = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
                         if sub_n != 0 && route.mode == 1 && !indexed {
                             return NtStatus::INVALID_PARAMETER.raw();
@@ -7048,6 +7058,23 @@ unsafe fn service_deferred_submissions_ex(
                                 }
                             }
                         } else {
+                            // An owner without the member its table names runs its own list
+                            // only. Rejecting it would leave the node waiting for a reset.
+                            let (inline, counts) = if !item.indexed
+                                && item.gp_va != 0
+                                && !hw.members_present(ch_idx, counts)
+                            {
+                                klog::record(
+                                    b"GpNoSib",
+                                    u64::from(item.ch),
+                                    u64::from(item.fence_id),
+                                    counts.len() as u64,
+                                    inline.len() as u64,
+                                );
+                                (&inline[..0], &counts[..0])
+                            } else {
+                                (inline, counts)
+                            };
                             // group_readiness distinguishes transient ring/channel
                             // backpressure (Busy) from permanent per-submission
                             // defects (Rejected) before any PUT.
