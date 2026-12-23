@@ -2667,12 +2667,9 @@ unsafe fn start_runtime(
             // segment without CPU access.
             let scratch = crate::hw_exec::BAR1_PROBE_FB;
             let tables = crate::hw_exec::KMD_BAR1_FB_BASE;
-            // While the BAR1 tables are under trial they are installed
-            // only on request: the volatile `Trial` key does not outlive
-            // a boot, so a start that takes the device down cannot repeat
-            // on the next one. Without it BAR1 stays as the firmware left
-            // it.
-            let bind = unsafe { driver_settings::trial_dword("Bar1") } == Some(1);
+            // The tables are installed on every start. `Trial\Bar1` = 0
+            // leaves BAR1 as the firmware left it, for diagnosis.
+            let bind = unsafe { driver_settings::trial_dword("Bar1") } != Some(0);
             let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
             let fits = crate::bar1::Bar1::table_bytes(tables, size).is_some_and(|bytes| {
                 tables + bytes <= crate::hw_exec::KMD_BAR1_FB_END.min(gsp.static_info.fb_length)
@@ -2682,9 +2679,9 @@ unsafe fn start_runtime(
                 && fits
                 && scratch + 0x2_0000 <= gsp.static_info.fb_length
             {
-                // The host aperture is published only on a second
-                // request.
-                let publish = unsafe { driver_settings::trial_dword("HostAperture") } == Some(1);
+                // `Trial\HostAperture` = 0 keeps the tables but does not
+                // publish the host aperture.
+                let publish = unsafe { driver_settings::trial_dword("HostAperture") } != Some(0);
                 let root = gsp.static_info.bar1_pde_base;
                 let _guard = unsafe {
                     crate::sync::DispatchMutex::acquire_resident(&raw const ctx.bar1_mutex)
@@ -7980,10 +7977,14 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
     if ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started {
         ctx.rm_server.recovery.begin_adapter_reset();
     }
+    // klog `RstTmoWhy`: which refusal ended the reset (1 dispatch mutex,
+    // 2 GSP owner busy, 3 hung channels not recovered, 4 live records).
     let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+        klog::record(b"RstTmoWhy", 1, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+        klog::record(b"RstTmoWhy", 2, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     };
     // 140e41a30 intervenes before software retirement. A device that
@@ -8004,6 +8005,7 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
             )
         }
     {
+        klog::record(b"RstTmoWhy", 3, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -8017,6 +8019,7 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         .iter()
         .any(|t| t.unresolved_live_dma(|context| context_channel_allocated(hw, context)))
     {
+        klog::record(b"RstTmoWhy", 4, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     }
     // 14009fab0 consumes the entire deferred FIFO. No completion

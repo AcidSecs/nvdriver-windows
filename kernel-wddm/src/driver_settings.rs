@@ -169,9 +169,9 @@ unsafe fn query_value(key: Handle, name: &str) -> Option<Value> {
     })
 }
 
-/// A switch for an experiment on a trial build. The key is created by the
-/// experimenter as a volatile key, so no switch outlives a boot; nothing
-/// in an installed package creates it.
+/// A switch for an experiment or a diagnosis. The key is created by the
+/// experimenter, normally as a volatile key so that no switch outlives a
+/// boot; nothing in an installed package creates it.
 ///
 /// # Safety
 /// PASSIVE_LEVEL.

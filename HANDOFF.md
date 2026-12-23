@@ -23,6 +23,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Host aperture measured on the full suite: Wukong 111 FPS, Steel Nomad 12,849, Solar Bay Extreme 44,943; made the default (build 20.0.16.2530, pre-flight)
+
+- VM run, `20.0.16.2529` (`0ed4b9f`), one guarded cold boot with `Trial\Bar1` = 1 and `Trial\HostAperture` = 1: Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, `Bar1TestOk`, host aperture maps and unmaps in the log, marker removed after five minutes. `gap\ap_seq.sh` with the corrected probe ends normally; no `HwHung`, reset or `TlbOverlap` record in the log before or after the suite.
+- Probes with the aperture (`C:\Temp\agentwork\gap\nv2529_ap_*.json`): UPLOAD buffers now read at the rate of DEFAULT buffers in `tlbprobe.py` (1 GiB: 1484 against 1478 GB/s; without the aperture 27 against 1500). `upgpu.py`: `cb_upload` 1.058 ms equals `cb_default` 1.057 (stock 0.483, open); `read_upload` 27.6 ms against `read_default` 0.76 (stock 0.776) is still not explained: that case writes all 256 MiB from the CPU first, in a guest whose BAR1 is 256 MiB.
+- Suite, same VM, same 621.47 user-mode driver, MTT 1920x1080 only (`C:\Temp\bench\gap-2529-ap-a`, `gap-2529-ap-b`; warm-up, then the measured runs):
+
+  | Workload | stock 32.0.16.2147 | 2524 logic (no aperture) | 2529 + host aperture | ratio to stock |
+  |---|---:|---:|---:|---:|
+  | Black Myth: Wukong | 121 FPS (5th 108, min 75-77) | 104 / 103 / 101 | 111 / 111 (5th 99 / 98, min 67 / 68) | 0.92x |
+  | 3DMark Steel Nomad | 14,147 | 12,615 | 12,949 / 12,816 / 12,881 | 0.91x |
+  | 3DMark Solar Bay Extreme DX12 | 51,483 | 43,446 | 45,113 / 44,918 / 44,968 | 0.87x |
+  | Cyberpunk 2077 | 67.56 FPS | 70.02 | 70.34 / 70.72 / 70.16 | 1.04x |
+
+  Wukong ran once after its warm-up in this script; both runs are listed.
+- Build `2530`: the BAR1 tables and the host aperture are installed on every start of a GB202. `Trial\Bar1` = 0 or `Trial\HostAperture` = 0 turns either off for a diagnosis. `DxgkDdiResetFromTimeout` records which of its four refusals ended a reset (`RstTmoWhy`); the `C0000001h` of the three timeouts could not be attributed from the log. No other change.
+- `[V]` `validate_all.ps1` 6/6 (`C:\Temp\agentwork\gap\validate_2530.log`).
+- Plan: delete the persistent `Trial` values, guarded trial of `2530` (marker 0, last good `C:\Temp\pkg_2520`), cold boot, five-minute check, suite once more on the installed default, then `2530` becomes the last good package.
+
 ## 2026-12-23 · 736 · The three timeouts were the probe writing out of bounds, not the host aperture; suite run with the aperture on (20.0.16.2529, pre-flight)
 
 - VM run, `20.0.16.2529` (`0ed4b9f`), hot install under the guard, switches OFF: `tlbprobe.py` hangs again at its 1 GiB DEFAULT case, live dump `0x141` and bugcheck `0x116` at 04:40. The aperture was not in use, so it is not the cause of this timeout, nor, by the same position in the same probe, of the two before it (04:20 on `2527`, 04:30 on `2528`).
