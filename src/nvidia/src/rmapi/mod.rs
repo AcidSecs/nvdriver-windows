@@ -8,6 +8,7 @@ pub mod cpu;
 mod escape_table;
 pub mod gpu_list;
 pub mod info_tables;
+pub mod lists;
 pub mod private_facts;
 pub mod programs;
 pub mod stock_answers;
