@@ -112,7 +112,10 @@ pub fn directory_entry(child_pa: u64, aperture: Aperture) -> Result<u64, Error> 
 
 /// Entry for one 64 KiB page of video memory at framebuffer offset `fb`.
 /// 14066a3f0 with flags `10003h`: valid, video memory, read-write, not
-/// privileged, default cache attribute.
+/// privileged, default cache attribute. 14066c098..14066c0db builds the
+/// software protection 100h from those flags and 140a50270 turns it into
+/// the field value 10h: atomic access allowed, cached, access counting
+/// off. With kind 6 the entry is `fb | 681h`.
 pub fn video_entry(fb: u64, kind: u8) -> Result<u64, Error> {
     if fb & (BIG_PAGE - 1) != 0 {
         return Err(Error::Alignment);
@@ -122,9 +125,9 @@ pub fn video_entry(fb: u64, kind: u8) -> Result<u64, Error> {
         Pte {
             address: fb,
             aperture: Aperture::Video,
-            protection: Protection::ReadWrite,
+            protection: Protection::ReadWriteAtomic,
             cached: true,
-            access_counters_disabled: false,
+            access_counters_disabled: true,
         },
         kind,
     )
@@ -186,20 +189,9 @@ mod tests {
 
     #[test]
     fn video_entry_is_a_valid_video_memory_leaf() {
-        let e = video_entry(0x7_8c00_0000, 6).unwrap();
-        let plain = encode_pte_v3_with_kind(
-            Pte {
-                address: 0x7_8c00_0000,
-                aperture: Aperture::Video,
-                protection: Protection::ReadWrite,
-                cached: true,
-                access_counters_disabled: false,
-            },
-            6,
-        )
-        .unwrap();
-        assert_eq!(e, plain);
-        assert_eq!(e & 1, 1);
+        // 621.47: valid, aperture 0, field 10h at bits 7:3, kind at 11:8.
+        assert_eq!(video_entry(0x7_8c00_0000, 6), Ok(0x7_8c00_0681));
+        assert_eq!(video_entry(0x1_0000, 6), Ok(0x1_0681));
         assert!(video_entry(0x1000, 6).is_err());
     }
 }

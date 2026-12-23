@@ -2533,7 +2533,19 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             }
             fn write32(&mut self, _: u32, _: u32) {}
         }
-        assert!(unsafe { bar1.start(&mut Idle, 0x60_0000_0000, 0x8_0000_0000) });
+        // Fresh pool behind every mapping fails the translation probe.
+        assert!(!unsafe {
+            bar1.start(
+                &mut Idle,
+                0x60_0000_0000,
+                0x8_0000_0000,
+                0x7_8c00_0000,
+                false,
+            )
+        });
+        assert!(!bar1.usable() && bar1.host_aperture().is_none());
+        bar1.trust();
+        assert!(bar1.usable() && bar1.host_aperture().is_none());
         hw.bar1 = bar1;
         hw.bar1_mutex = mutex;
         s.static_info.fb_length = 0x7_f000_0000;

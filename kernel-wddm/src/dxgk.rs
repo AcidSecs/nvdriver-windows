@@ -2660,9 +2660,17 @@ unsafe fn start_runtime(
             // The BAR1 bind registers are derived for GB202 only
             // (621.47 140a384e0). A failed bind leaves the local
             // segment without CPU access.
-            if identity.boot_id.chip_id == 0x1b2 {
+            let scratch = crate::hw_exec::BAR1_PROBE_FB;
+            if identity.boot_id.chip_id == 0x1b2 && scratch + 0x2_0000 <= gsp.static_info.fb_length
+            {
                 let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
-                let _ = unsafe { ctx.bar1.start(&mut ctx.bar0_map, pa, size) };
+                // The host aperture is published only on request while
+                // it is under trial.
+                let publish = unsafe { driver_settings::trial_dword("HostAperture") } == Some(1);
+                let _ = unsafe {
+                    ctx.bar1
+                        .start(&mut ctx.bar0_map, pa, size, scratch, publish)
+                };
             }
         }
     }

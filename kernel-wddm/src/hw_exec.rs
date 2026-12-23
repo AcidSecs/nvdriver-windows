@@ -96,6 +96,10 @@ const _: () = assert!(
 /// used only while it lies below the framebuffer length the firmware
 /// reports and inside BAR1.
 const KMD_MAIN_FB_BASE: u64 = 0x0000_0007_8c00_0000;
+/// Two 64 KiB pages the BAR1 self-test may overwrite at start, before
+/// any channel exists: the first `MAIN` slot, which is zeroed again when
+/// a channel takes it.
+pub const BAR1_PROBE_FB: u64 = KMD_MAIN_FB_BASE;
 const KMD_MAIN_FB_END: u64 = KMD_MAIN_FB_BASE + MAX_HW_CHANNELS as u64 * KMD_CH_GR_STRIDE;
 const _: () = assert!(
     KMD_MAIN_FB_BASE >= KMD_ZCULL_FB_END
