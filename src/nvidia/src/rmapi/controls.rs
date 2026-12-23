@@ -446,6 +446,29 @@ pub(crate) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 ram_type: 16, // GDDR6
             }
         }
+        ArchFamily::Turing if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
+            // TU106 (GeForce RTX 2060 SUPER 10de:1f06: cc 7.5, 3 GPCs, 17 TPCs, 34 SMs, 256-bit GDDR6), stock 621.47
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 2060 SUPER\0",
+                short_name: b"TU106\0",
+                pci_device_id: 0x1f06,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 256,
+                sm_count: 34,
+                max_threads_per_sm: 1024,
+                cc_major: 7,
+                cc_minor: 5,
+                pcie_gen: 3,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gpc_count: 3,
+                tpc_per_gpc: 6,
+                sm_per_tpc: 2,
+                fbp_count: 4,
+                l2_cache_mb: 4,
+                ram_type: 16, // GDDR6
+            }
+        }
         ArchFamily::Turing => ChipSpecs {
             name: b"NVIDIA GeForce RTX 2080 Ti\0",
             short_name: b"TU102\0",

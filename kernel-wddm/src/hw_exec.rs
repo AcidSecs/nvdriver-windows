@@ -263,6 +263,10 @@ pub static AMPERE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// differ. Set together with [`AMPERE`].
 pub static ADA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// The same for a TU10x / TU11x: channel, copy, 3D and compute classes of its own.
+pub static TURING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The adapter took the GA10x start path: GMMU Ver2 and the rules of [`AMPERE`]. True on Turing and AD10x as well.
 #[inline]
 pub fn is_ampere() -> bool {
     AMPERE.load(Ordering::Relaxed)
@@ -271,6 +275,11 @@ pub fn is_ampere() -> bool {
 #[inline]
 pub fn is_ada() -> bool {
     ADA.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_turing() -> bool {
+    TURING.load(Ordering::Relaxed)
 }
 
 /// Lets the directory entry (PD0) at `entry` point to a table of 4 KiB pages in system memory.
@@ -382,7 +391,8 @@ fn vram_read64(bar0: &mut MappedBar0, pa: u64) -> u64 {
 /// interrupt or is busy (`HgPbd`: id, INTR_0 0x40108, INTR_1 0x40148, CHID 0x40120 << 32 | STATUS 0x4015c).
 #[inline(never)]
 pub fn log_fifo_state(bar0: &mut MappedBar0) {
-    if !is_ampere() {
+    // Turing has another device info table.
+    if !is_ampere() || is_turing() {
         return;
     }
     let rows = (bar0.read32(0x0002_24fc) >> 20).min(256);
@@ -525,16 +535,25 @@ const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
 /// AD10x: own 3D and compute classes, Ampere's channel and copy classes (stock 621.47 class list of an AD107).
 const CLASS_ADA_COMPUTE_A: u32 = 0xc9c0;
 const CLASS_ADA_A: u32 = 0xc997;
+/// TU10x and TU11x (upstream nvdriver `chip_arch.rs` `PrimaryClasses`).
+const CLASS_TURING_CHANNEL_GPFIFO_A: u32 = 0xc46f;
+const CLASS_TURING_COMPUTE_A: u32 = 0xc5c0;
+const CLASS_TURING_A: u32 = 0xc597;
+const CLASS_TURING_DMA_COPY_A: u32 = 0xc5b5;
 
 fn class_channel() -> u32 {
-    if is_ampere() {
+    if is_turing() {
+        CLASS_TURING_CHANNEL_GPFIFO_A
+    } else if is_ampere() {
         CLASS_AMPERE_CHANNEL_GPFIFO_A
     } else {
         CLASS_BLACKWELL_CHANNEL_GPFIFO_B
     }
 }
 fn class_compute() -> u32 {
-    if is_ada() {
+    if is_turing() {
+        CLASS_TURING_COMPUTE_A
+    } else if is_ada() {
         CLASS_ADA_COMPUTE_A
     } else if is_ampere() {
         CLASS_AMPERE_COMPUTE_B
@@ -543,7 +562,9 @@ fn class_compute() -> u32 {
     }
 }
 fn class_3d() -> u32 {
-    if is_ada() {
+    if is_turing() {
+        CLASS_TURING_A
+    } else if is_ada() {
         CLASS_ADA_A
     } else if is_ampere() {
         CLASS_AMPERE_B
@@ -552,7 +573,9 @@ fn class_3d() -> u32 {
     }
 }
 fn class_copy() -> u32 {
-    if is_ampere() {
+    if is_turing() {
+        CLASS_TURING_DMA_COPY_A
+    } else if is_ampere() {
         CLASS_AMPERE_DMA_COPY_B
     } else {
         CLASS_BLACKWELL_DMA_COPY_B

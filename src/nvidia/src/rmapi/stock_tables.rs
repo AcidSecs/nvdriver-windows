@@ -149,6 +149,49 @@ const GR_INFO_2684: [(u32, u32); 45] = [
     (0x37, 0x5),
 ];
 
+/// GeForce RTX 2060 SUPER (TU106, `10de:1f06`).
+const GR_INFO_1F06: [(u32, u32); 39] = [
+    (0x00, 0x1),
+    (0x03, 0x200),
+    (0x05, 0x10),
+    (0x07, 0x3),
+    (0x08, 0x22),
+    (0x09, 0x11),
+    (0x0c, 0x705),
+    (0x0d, 0x20),
+    (0x0e, 0x20),
+    (0x0f, 0xa0),
+    (0x10, 0xa0),
+    (0x11, 0x20),
+    (0x12, 0x20),
+    (0x14, 0x6),
+    (0x15, 0x8),
+    (0x16, 0x4),
+    (0x17, 0x6),
+    (0x18, 0x1),
+    (0x19, 0x8),
+    (0x1a, 0x1),
+    (0x1b, 0x10),
+    (0x1c, 0x3),
+    (0x1d, 0x880),
+    (0x1e, 0x2),
+    (0x1f, 0x4),
+    (0x20, 0x2),
+    (0x21, 0x2),
+    (0x22, 0x22),
+    (0x23, 0x110),
+    (0x25, 0x10),
+    (0x26, 0x8),
+    (0x28, 0x2),
+    (0x2a, 0x8),
+    (0x2b, 0x1),
+    (0x2c, 0x40),
+    (0x2d, 0x2),
+    (0x2e, 0x40),
+    (0x34, 0xf),
+    (0x35, 0x1),
+];
+
 /// GeForce RTX 3060 Ti (GA104, `10de:2489`), read by @onepercentlows on his card (PR #87).
 const GR_INFO_2489: [(u32, u32); 45] = [
     (0x00, 0x1),
@@ -201,6 +244,7 @@ const GR_INFO_2489: [(u32, u32); 45] = [
 /// `NV2080_CTRL_GR_INFO` `(index, data)` pairs of the board, `None` for boards nobody has read.
 pub(super) fn gr_info(pci_device_id: u16) -> Option<&'static [(u32, u32)]> {
     match pci_device_id {
+        0x1f06 => Some(&GR_INFO_1F06),
         0x2489 => Some(&GR_INFO_2489),
         0x2584 => Some(&GR_INFO_2584),
         0x2684 => Some(&GR_INFO_2684),
@@ -212,6 +256,7 @@ pub(super) fn gr_info(pci_device_id: u16) -> Option<&'static [(u32, u32)]> {
 /// The ten `NV2080_CTRL_GR_GET_ZCULL_INFO` fields in blob order.
 pub(super) fn zcull_info(pci_device_id: u16) -> Option<[u32; 10]> {
     match pci_device_id {
+        0x1f06 => Some([272, 32, 2901, 5120, 96, 192, 1152, 16, 272, 64]),
         0x2489 => Some([304, 32, 4864, 5120, 160, 224, 1344, 16, 304, 64]),
         0x2584 => Some([144, 32, 1843, 5120, 64, 224, 1344, 16, 144, 64]),
         0x2684 => Some([1024, 32, 10922, 5120, 352, 384, 2304, 16, 1024, 64]),
@@ -250,25 +295,46 @@ const CLASSES_2882: [u16; 127] = [
     0x00de, 0xc46f, 0xc461, 0xc58b, 0xc36f, 0xc310, 0xc361,
 ];
 
+/// Device class list of the GeForce RTX 2060 SUPER, stock order.
+const CLASSES_1F06: [u16; 110] = [
+    0x000f, 0x906f, 0x90cc, 0x0093, 0x83de, 0x0090, 0x0100, 0x0101, 0xb1cc, 0xb2cc, 0x900e, 0x0020,
+    0x0092, 0x0002, 0x0080, 0x0005, 0x0078, 0x007e, 0x0079, 0x90ce, 0x0076, 0x00b1, 0x0082, 0x0083,
+    0x0081, 0x00c2, 0x003f, 0x003e, 0x0071, 0x0000, 0x0041, 0x0001, 0x0004, 0x2081, 0x2082, 0x2080,
+    0x208f, 0x30f1, 0x00db, 0x402c, 0x9010, 0xa0bc, 0xa0bd, 0x0050, 0x90cd, 0x00c1, 0x00e0, 0x00fe,
+    0x90d0, 0x90e8, 0x00da, 0xb297, 0x0091, 0xb0ce, 0xb0cd, 0x83df, 0xc574, 0xc365, 0x9067, 0x902d,
+    0x90f1, 0x844c, 0x9072, 0x90ec, 0x90e7, 0x90e6, 0x9074, 0x9096, 0xc076, 0x85b6, 0xa06c, 0xa080,
+    0xa140, 0x008f, 0xb6b9, 0xc369, 0x0060, 0x0040, 0x0070, 0x0073, 0x007d, 0x5080, 0x50a0, 0x503b,
+    0x503c, 0x95a1, 0xa081, 0xa082, 0xa084, 0xc371, 0xc372, 0xc4b0, 0xc4b7, 0xc570, 0xc573, 0xc57a,
+    0xc57b, 0xc57d, 0xc57e, 0xc572, 0x00de, 0xc597, 0xc46f, 0xc5c0, 0xc5b5, 0xc461, 0xc58b, 0xc36f,
+    0xc310, 0xc361,
+];
+
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` as host RM answers it. GSP-RM's own list has 114 of the 127 on the RTX 4060.
 pub fn classes(device: u16) -> Option<&'static [u16]> {
     match device {
+        0x1f06 => Some(&CLASSES_1F06),
         0x2489 | 0x2584 => Some(&CLASSES_2584),
         0x2882 => Some(&CLASSES_2882),
         _ => None,
     }
 }
 
-/// `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` of the three boards on stock: GR0, COPY0..3, then the video and software engines.
+/// `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` of both boards on stock: GR0, COPY0..3, then the video and software engines.
 /// GSP-RM's list has a fifth copy engine (0x0d) that stock does not hand out.
 const ENGINES_107: [u32; 10] = [1, 9, 0x0a, 0x0b, 0x0c, 0x13, 0x1b, 0x22, 0x26, 0x33];
 
+/// The same of the RTX 2060 SUPER: five copy engines, no OFA.
+const ENGINES_1F06: [u32; 10] = [1, 9, 0x0a, 0x0b, 0x0c, 0x0d, 0x13, 0x1b, 0x22, 0x26];
+
 pub fn engines(device: u16) -> Option<&'static [u32]> {
-    matches!(device, 0x2489 | 0x2584 | 0x2882).then_some(&ENGINES_107[..])
+    match device {
+        0x1f06 => Some(&ENGINES_1F06),
+        0x2489 | 0x2584 | 0x2882 => Some(&ENGINES_107),
+        _ => None,
+    }
 }
 
-/// `NV2080_CTRL_FB_INFO` (`+0x11ab` of the same private data) entries the RTX 3050 6GB and the RTX 4060 share; most of them are
-/// the same on the RTX 3060 Ti.
+/// `NV2080_CTRL_FB_INFO` (`+0x11ab` of the same private data) entries the RTX 3050 6GB and the RTX 4060 share.
 const FB_INFO_107: [(u32, u32); 22] = [
     (0x01, 0xffff0000),
     (0x02, 0x8000),
@@ -325,6 +391,7 @@ const FB_INFO_2882: [(u32, u32); 13] = [
     (0x22, 0x4),
     (0x2b, 0xf),
 ];
+
 /// The same of the RTX 3060 Ti, with its partitions and L2 slices.
 const FB_INFO_2489: [(u32, u32); 18] = [
     (0x04, 0x4),
@@ -346,8 +413,46 @@ const FB_INFO_2489: [(u32, u32); 18] = [
     (0x23, 0x18),
     (0x2b, 0xff),
 ];
+/// All of the RTX 2060 SUPER's entries: too few are the same as on the two boards above.
+const FB_INFO_1F06: [(u32, u32); 35] = [
+    (0x02, 0x8000),
+    (0x04, 0x4),
+    (0x05, 0x40000),
+    (0x06, 0x10000),
+    (0x07, 0x800000),
+    (0x08, 0x800000),
+    (0x09, 0x7dca40),
+    (0x0a, 0x7dca40),
+    (0x0b, 0x100),
+    (0x0c, 0x1),
+    (0x0d, 0x11),
+    (0x0e, 0x1),
+    (0x12, 0x7dca40),
+    (0x14, 0xf),
+    (0x15, 0x400),
+    (0x16, 0x7dca40),
+    (0x19, 0x4),
+    (0x1a, 0xf),
+    (0x1b, 0x400000),
+    (0x1c, 0xf),
+    (0x1d, 0x3f800),
+    (0x1f, 0x3f7c0),
+    (0x20, 0x7ffec0),
+    (0x22, 0x8),
+    (0x23, 0x20),
+    (0x29, 0x10000000),
+    (0x2a, 0x1),
+    (0x2b, 0xff),
+    (0x2f, 0x1),
+    (0x30, 0x80000),
+    (0x31, 0x10000),
+    (0x32, 0x40000),
+    (0x35, 0x2),
+    (0x39, 0x1),
+    (0x3b, 0xffffffff),
+];
 
-/// `NV2080_CTRL_BUS_INFO` (`+0x13d3`) entries the same two boards share. The bus number (0x0f) comes from the slot.
+/// `NV2080_CTRL_BUS_INFO` (`+0x13d3`) entries both boards share. The bus number (0x0f) comes from the slot.
 const BUS_INFO_107: [(u32, u32); 14] = [
     (0x00, 0x3),
     (0x0b, 0x5),
@@ -407,6 +512,33 @@ const BUS_INFO_2489: [(u32, u32); 14] = [
     (0x2f, 0x322000),
     (0x30, 0x322000),
 ];
+/// All of the RTX 2060 SUPER's, x16 at Gen3 in the slot it was read in.
+const BUS_INFO_1F06: [(u32, u32); 24] = [
+    (0x00, 0x3),
+    (0x03, 0x454d03),
+    (0x04, 0x733903),
+    (0x05, 0x454d03),
+    (0x06, 0x733903),
+    (0x07, 0x11030140),
+    (0x08, 0xf1030040),
+    (0x09, 0x11030140),
+    (0x0a, 0xf1030040),
+    (0x0b, 0x5),
+    (0x0c, 0x5),
+    (0x0d, 0x20000000),
+    (0x0e, 0x2),
+    (0x13, 0x3),
+    (0x14, 0x222000),
+    (0x16, 0x454d03),
+    (0x17, 0x11030140),
+    (0x18, 0x9),
+    (0x1b, 0x1),
+    (0x2d, 0x222000),
+    (0x2e, 0x3),
+    (0x2f, 0x222000),
+    (0x30, 0x222000),
+    (0x31, 0x1),
+];
 
 /// An index table that the boards share for the most part. A board can have another value for a shared entry.
 #[derive(Clone, Copy)]
@@ -428,38 +560,46 @@ impl InfoTable {
 
 /// Stock's `NV2080_CTRL_FB_INFO` of the board.
 pub(super) fn fb_info(device: u16) -> Option<InfoTable> {
-    let own: &[_] = match device {
-        0x2489 => &FB_INFO_2489,
-        0x2584 => &FB_INFO_2584,
-        0x2882 => &FB_INFO_2882,
+    let (shared, own): (&[_], &[_]) = match device {
+        0x1f06 => (&[], &FB_INFO_1F06),
+        0x2489 => (&FB_INFO_107, &FB_INFO_2489),
+        0x2584 => (&FB_INFO_107, &FB_INFO_2584),
+        0x2882 => (&FB_INFO_107, &FB_INFO_2882),
         _ => return None,
     };
-    Some(InfoTable {
-        shared: &FB_INFO_107,
-        own,
-    })
+    Some(InfoTable { shared, own })
 }
 
 /// Stock's `NV2080_CTRL_BUS_INFO` of the board, without the bus number.
 pub(super) fn bus_info(device: u16) -> Option<InfoTable> {
-    let own: &[_] = match device {
-        0x2489 => &BUS_INFO_2489,
-        0x2584 => &BUS_INFO_2584,
-        0x2882 => &BUS_INFO_2882,
+    let (shared, own): (&[_], &[_]) = match device {
+        0x1f06 => (&[], &BUS_INFO_1F06),
+        0x2489 => (&BUS_INFO_107, &BUS_INFO_2489),
+        0x2584 => (&BUS_INFO_107, &BUS_INFO_2584),
+        0x2882 => (&BUS_INFO_107, &BUS_INFO_2882),
         _ => return None,
     };
-    Some(InfoTable {
-        shared: &BUS_INFO_107,
-        own,
-    })
+    Some(InfoTable { shared, own })
 }
 
-/// `NV0080_CTRL_CMD_BSP_GET_CAPS_V2`: eight caps bytes.
+/// `NV0080_CTRL_CMD_BSP_GET_CAPS_V2`: eight caps bytes, the same on the RTX 2060 SUPER.
 pub(super) const BSP_CAPS_107: [u8; 8] = [1, 0, 0, 0, 0x16, 0, 0, 0];
 /// `NV0080_CTRL_CMD_GR_GET_CAPS_V2`. Byte 21 was 0xc0 on the RTX 3060 Ti with 621.24; all cards read with 621.47 have 0x40.
 const GR_CAPS_107: [u8; 23] = [
     0xb0, 0x62, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x10, 1, 8, 0, 0x10, 0x10, 0, 0, 0, 4, 0x40, 5,
 ];
+/// The same of the RTX 2060 SUPER; only the last two bytes differ.
+const GR_CAPS_1F06: [u8; 23] = [
+    0xb0, 0x62, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x10, 1, 8, 0, 0x10, 0x10, 0, 0, 0, 4, 0xa0, 0x0f,
+];
+
+fn gr_caps(device: u16) -> &'static [u8; 23] {
+    if device == 0x1f06 {
+        &GR_CAPS_1F06
+    } else {
+        &GR_CAPS_107
+    }
+}
 
 /// The rest of the private reply that depends on the board and not on the PC, as (offset, dword).
 const WORDS_107: [(usize, u32); 21] = [
@@ -487,6 +627,25 @@ const WORDS_107: [(usize, u32); 21] = [
     (0xcce8, 1),
     // Attached nodes 0 to 4, one bit each; their records follow in `write_attachments`.
     (0x1cdb, 0x1f),
+];
+/// Written after [`WORDS_107`], whose other values the RTX 2060 SUPER has too. Its node mask (`+0x1cdb`) is that of
+/// stock's 14 nodes; the one above goes with the nodes of this driver.
+const WORDS_1F06: [(usize, u32); 15] = [
+    (0x0024, 0x100),
+    (0x00c0, 2_115_000),
+    (0x00c4, 6_801_000),
+    (0x00c8, 1_950_000),
+    (0x00cc, 1_665_000),
+    (0x00d0, 7_001_000),
+    (0x00d4, 555_000),
+    (0x00fc, 0x1000),
+    (0x189f, 0x0440_0600),
+    (0x18bb, 7),
+    (0x18db, 0x3f),
+    (0x18df, 0x3b),
+    (0x18e3, 0x3f),
+    (0x1ae3, 2),
+    (0x6fc3, 0x0007_8600),
 ];
 const WORDS_2584: [(usize, u32); 13] = [
     (0x0024, 0x60), // memory bus width
@@ -546,6 +705,11 @@ const WORDS_2489: [(usize, u32); 21] = [
     (0x6fc3, 0x000c_8a00),
 ];
 /// `+0x58`: the features stock derives from the class list.
+const FEATURES_1F06: [u8; 36] = [
+    0x20, 0x02, 0x00, 0x08, 0x80, 0x00, 0x04, 0x20, 0x00, 0x00, 0xc0, 0x20, 0x00, 0x80, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x02, 0x00,
+];
 const FEATURES_2584: [u8; 36] = [
     0x20, 0x01, 0x00, 0x10, 0x00, 0x00, 0x10, 0x20, 0x00, 0x03, 0x80, 0x20, 0x01, 0x00, 0x04, 0x00,
     0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x80, 0x00, 0x00,
@@ -602,6 +766,7 @@ fn write_classes(out: &mut [u8], at: usize, list: &[u16]) {
 #[inline(never)]
 pub(super) fn complete_private(device: u16, out: &mut [u8]) {
     let (words, features, caps, chip): (&[_], _, u8, &[u8]) = match device {
+        0x1f06 => (&WORDS_1F06, &FEATURES_1F06, 0x10, b"TU106-A\0\0\0"),
         0x2489 => (&WORDS_2489, &FEATURES_2584, 0x18, b"GA104-A\0\0\0"),
         0x2584 => (&WORDS_2584, &FEATURES_2584, 0x18, b"GA107-A\0\0\0"),
         0x2882 => (&WORDS_2882, &FEATURES_2882, 0x10, b"AD107-A\0\0\0"),
@@ -613,11 +778,11 @@ pub(super) fn complete_private(device: u16, out: &mut [u8]) {
     }
     // HOST, FB and FIFO caps, then GR, NVENC and BSP.
     put(out, 0x124, &[0, 0, 0, 0x0b, 0x81, caps, 0x06, 0x20]);
-    put(out, 0x12c, &GR_CAPS_107);
+    put(out, 0x12c, gr_caps(device));
     put(out, 0x143, &[0x14]);
     put(out, 0x144, &BSP_CAPS_107);
     if let Some(mask) = engine_mask(device) {
-        put(out, 0x1d2, &[0x24]);
+        put(out, 0x1d2, &[if device == 0x1f06 { 0x34 } else { 0x24 }]);
         put(out, 0x1d3, &mask.to_le_bytes());
     }
     write_attachments(out);
@@ -640,7 +805,7 @@ pub(super) fn complete_compact(device: u16, out: &mut [u8]) {
     };
     put(out, 0x18, &video_khz.to_le_bytes());
     put(out, 0x1c, &mask.to_le_bytes());
-    put(out, 0x40, &GR_CAPS_107);
+    put(out, 0x40, gr_caps(device));
     put(out, 0x57, &BSP_CAPS_107);
     write_classes(out, 0xe9, list);
 }
@@ -673,6 +838,51 @@ mod tests {
         assert_eq!(fb_info(0x2882).unwrap().get(0), 0);
         assert!(fb_info(0x2684).is_none() && bus_info(0x2684).is_none());
         assert_eq!(bus_info(0x2882).unwrap().get(0), 3);
+    }
+
+    #[test]
+    fn rtx_2060_super_reply_matches_stock() {
+        let mut out = [0u8; 0xcdf8];
+        complete_private(0x1f06, &mut out);
+        // `+0x1d2`: flags byte, then the engine mask with COPY0..4, NVDEC0 and NVENC0 and without OFA0.
+        assert_eq!(
+            out[0x1d2..0x1db],
+            [0x34, 0x02, 0x3e, 0x08, 0x08, 0x44, 0, 0, 0]
+        );
+        assert_eq!(out[0x124..0x12c], [0, 0, 0, 0x0b, 0x81, 0x10, 6, 0x20]);
+        assert_eq!(
+            out[0x140..0x14c],
+            [4, 0xa0, 0x0f, 0x14, 1, 0, 0, 0, 0x16, 0, 0, 0]
+        );
+        assert_eq!(word(&out, 0x189f), 0x0440_0600);
+        assert_eq!(&out[0xcd78..0xcd80], b"TU106-A\0");
+        // 17 TPCs in three GPCs, and the 34 SMs GR info has.
+        let tpcs = [0x18db, 0x18df, 0x18e3].map(|at| word(&out, at).count_ones());
+        assert_eq!(tpcs, [6, 5, 6]);
+        assert_eq!(gr_info(0x1f06).unwrap()[4], (8, 34));
+        assert_eq!(word(&out, 0xb998), 110);
+        let listed = |c: u16| classes(0x1f06).unwrap().contains(&c);
+        assert!([0xc46f, 0xc5b5, 0xc597, 0xc5c0, 0xc4b0, 0xc4b7].map(listed) == [true; 6]);
+        assert!([0xc56f, 0xc7b5, 0xc7c0, 0xc7fa].map(listed) == [false; 4]);
+
+        let fb = fb_info(0x1f06).unwrap();
+        assert_eq!(
+            [7, 0x0b, 0x01, 0x1b].map(|i| fb.get(i)),
+            [8 << 20, 256, 0, 4 << 20]
+        );
+        let bus = bus_info(0x1f06).unwrap();
+        // The bus number is not part of the table.
+        assert_eq!(
+            [0, 0x03, 0x0f, 0x14].map(|i| bus.get(i)),
+            [3, 0x0045_4d03, 0, 0x22_2000]
+        );
+
+        let mut short = [0u8; 0x40d];
+        complete_compact(0x1f06, &mut short);
+        assert_eq!(short[0x1c..0x24], out[0x1d3..0x1db]);
+        assert_eq!(word(&short, 0x18), 1_950_000);
+        assert_eq!(short[0x40..0x57], out[0x12c..0x143]);
+        assert_eq!(word(&short, 0xe9), 110);
     }
 
     #[test]
