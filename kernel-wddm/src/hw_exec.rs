@@ -69,21 +69,16 @@ const KMD_UMD_PROVIDER_BYTES: usize = 0x1_0000;
 /// like `MAIN` and `PATCH`, so `Span` gives them the context encoding.
 const KMD_ZCULL_VA_BASE: u64 = 0x0000_00ff_f920_0000;
 const KMD_ZCULL_VA_END: u64 = KMD_VA_BASE;
-/// GR global buffers in local video memory (IDs 3..7).
-const KMD_GR_FB_BASE: u64 = 0x0000_0007_8000_0000;
-const KMD_GR_FB_END: u64 = 0x0000_0007_8400_0000;
+/// GR global buffers in local video memory (IDs 3..7), at the start of the
+/// driver's own part (`own_fb`), which is outside the VidMm local segment.
+const KMD_GR_FB_BYTES: u64 = 64 << 20;
 /// Local video memory behind the ZCull images, directly above the GR
-/// global reserve and outside the 30 GiB VidMm local segment. 621.47
-/// builds the image's allocation record with segment selectors 1/1/1
-/// (141923f39 record `+24h`, copied to private `+72h/+76h/+7Ah` at
-/// 419249b5), which is the local segment. The window is used only while
-/// it lies below the framebuffer length the firmware reports.
-const KMD_ZCULL_FB_BASE: u64 = 0x0000_0007_8400_0000;
-const KMD_ZCULL_FB_END: u64 = 0x0000_0007_8c00_0000;
-const _: () = assert!(
-    KMD_ZCULL_FB_BASE >= KMD_GR_FB_END
-        && KMD_ZCULL_FB_BASE >= nv_win_core::segments::local_bytes(u64::MAX)
-);
+/// global reserve. 621.47 builds the image's allocation record with segment
+/// selectors 1/1/1 (141923f39 record `+24h`, copied to private
+/// `+72h/+76h/+7Ah` at 419249b5), which is the local segment. The window is
+/// used only while it lies below the framebuffer length the firmware reports.
+const KMD_ZCULL_FB_OFFSET: u64 = KMD_GR_FB_BYTES;
+const KMD_ZCULL_FB_BYTES: u64 = 128 << 20;
 const _: () = assert!(
     KMD_ZCULL_VA_BASE >= KMD_UMD_PROVIDER_VA_BASE + KMD_UMD_PROVIDER_BYTES as u64
         && KMD_ZCULL_VA_BASE & 0x1f_ffff == 0
@@ -96,13 +91,21 @@ const _: () = assert!(
 /// stock keeps this image in the local video-memory segment. The window is
 /// used only while it lies below the framebuffer length the firmware
 /// reports and inside BAR1.
-const KMD_MAIN_FB_BASE: u64 = 0x0000_0007_8c00_0000;
-const KMD_MAIN_FB_END: u64 = KMD_MAIN_FB_BASE + MAX_HW_CHANNELS as u64 * KMD_CH_GR_STRIDE;
+const KMD_MAIN_FB_OFFSET: u64 = KMD_ZCULL_FB_OFFSET + KMD_ZCULL_FB_BYTES;
+const KMD_MAIN_FB_BYTES: u64 = MAX_HW_CHANNELS as u64 * KMD_CH_GR_STRIDE;
 const _: () = assert!(
-    KMD_MAIN_FB_BASE >= KMD_ZCULL_FB_END
-        && KMD_MAIN_FB_BASE & (KMD_CH_GR_STRIDE - 1) == 0
-        && KMD_MAIN_FB_END == 0x0000_0007_9c00_0000
+    KMD_MAIN_FB_OFFSET & (KMD_CH_GR_STRIDE - 1) == 0
+        && KMD_MAIN_FB_OFFSET + KMD_MAIN_FB_BYTES == nv_win_core::segments::OWN_BYTES
 );
+
+/// Start of the local video memory that the driver keeps for itself.
+fn own_fb(gsp: &GspRuntimeSession) -> u64 {
+    match gsp.static_info.fb_length {
+        fb if fb >= 2 << 30 => nv_win_core::segments::client_top(fb),
+        // Not known: the place on a 32 GiB board.
+        _ => 30 << 30,
+    }
+}
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
 fn primary_gp_base(slot: usize) -> u64 {
@@ -1345,18 +1348,11 @@ impl HwExecManager {
         );
         // Place hot GPU-only global GR rendering buffers (indices 0..5 = IDs 3..7:
         // BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL) in dedicated local
-        // GDDR7 VRAM above the 30 GiB VidMm ceiling (0x7_8000_0000..0x7_8400_0000).
-        // Boards with less memory (GB203, 24 GiB) use the same window just
-        // above their own local segment limit instead of the fixed 30 GiB.
-        let fb = gsp.static_info.fb_length;
-        let vram_base: u64 = if fb >= 2 << 30 {
-            nv_win_core::segments::client_top(fb)
-        } else {
-            KMD_GR_FB_BASE
-        };
-        klog::record_u64x2(b"GrVram", vram_base, fb);
+        // GDDR7 VRAM above the VidMm ceiling.
+        let vram_base = own_fb(gsp);
+        klog::record_u64x2(b"GrVram", vram_base, gsp.static_info.fb_length);
         let mut vram_cursor: u64 = vram_base;
-        let vram_end: u64 = vram_base + (KMD_GR_FB_END - KMD_GR_FB_BASE);
+        let vram_end: u64 = vram_base + KMD_GR_FB_BYTES;
         let specs = self.gr_global.specs;
         for (i, spec) in specs.iter().enumerate() {
             if spec.size == 0 {
@@ -1516,9 +1512,10 @@ impl HwExecManager {
         {
             return None;
         }
-        let pa = KMD_MAIN_FB_BASE + ch_idx as u64 * KMD_CH_GR_STRIDE;
+        let window = own_fb(gsp) + KMD_MAIN_FB_OFFSET;
+        let pa = window + ch_idx as u64 * KMD_CH_GR_STRIDE;
         let end = pa.checked_add(len as u64)?;
-        if end > KMD_MAIN_FB_END.min(gsp.static_info.fb_length) {
+        if end > (window + KMD_MAIN_FB_BYTES).min(gsp.static_info.fb_length) {
             return None;
         }
         unsafe { self.zero_fb(pa, len) }.then_some(pa)
@@ -1596,7 +1593,7 @@ impl HwExecManager {
     ///
     /// The image is zeroed local video memory at a fixed per-channel
     /// address, as the stock record's segment selectors ask
-    /// (`KMD_ZCULL_FB_BASE`). A system-memory image measured 8% slower in
+    /// (`KMD_ZCULL_FB_OFFSET`). A system-memory image measured 8% slower in
     /// Steel Nomad than no bind at all. Every failure leaves the channel
     /// usable with ZCull unbound.
     #[inline(never)]
@@ -1623,10 +1620,11 @@ impl HwExecManager {
         };
         let (va, pa) = {
             use nv_win_core::wddm_state::zcull_slot;
-            let fb_end = KMD_ZCULL_FB_END.min(gsp.static_info.fb_length);
+            let window = own_fb(gsp) + KMD_ZCULL_FB_OFFSET;
+            let fb_end = (window + KMD_ZCULL_FB_BYTES).min(gsp.static_info.fb_length);
             match (
                 zcull_slot(KMD_ZCULL_VA_BASE, KMD_ZCULL_VA_END, spec, ch_idx),
-                zcull_slot(KMD_ZCULL_FB_BASE, fb_end, spec, ch_idx),
+                zcull_slot(window, fb_end, spec, ch_idx),
             ) {
                 (Some(va), Some(pa)) => (va, pa),
                 _ => return fail(1),
@@ -2310,10 +2308,13 @@ impl HwExecManager {
             ptr::write_volatile(pb_ptr.add(4), 0);
             // 32-bit RELEASE | WFI so sibling work completes before fence signals
             ptr::write_volatile(pb_ptr.add(5), 0x0010_0001);
+            // NON_STALL_INTERRUPT: the sibling may be the last one of its job to finish.
+            ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
+            ptr::write_volatile(pb_ptr.add(7), 0);
         }
         let pb_va = sib.fence_pb_va + (slot_off as u64);
         if let Ok(gp_fence) =
-            GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 48, false)
+            GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 56, false)
         {
             unsafe {
                 ptr::write_volatile(

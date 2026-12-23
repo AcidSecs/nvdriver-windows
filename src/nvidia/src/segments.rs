@@ -35,25 +35,33 @@ pub const fn local_bytes(bar1_bytes: u64) -> u64 {
     }
 }
 
-/// First framebuffer byte the driver keeps for itself (the 64 MiB GR buffer
-/// window starts here); everything below may back the local segment.
+/// Local video memory that the driver keeps for itself: 64 MiB for the GR
+/// global buffers, 128 MiB for ZCull images, 256 MiB for `MAIN` images.
+pub const OWN_BYTES: u64 = 448 << 20;
+
+/// First framebuffer byte the driver keeps for itself (`OWN_BYTES` start
+/// here); everything below may back the local segment.
 ///
-/// GB202 (32 GiB) keeps its 30 GiB profile. Smaller boards use
-/// `align_down(fb_length - 256 MiB, 64 MiB)`. Measured on GB203 (RTX PRO 4000
-/// Blackwell, fb_length 24467 MiB) with `NV2080_CTRL_CMD_FB_GET_INFO_V2`:
-/// HEAP_SIZE 24369.4 MiB, VISTA_RESERVED_HEAP_SIZE 48 MiB, GSP-RM's own free
-/// region based at 24322 MiB. The firmware area therefore starts 145.6 MiB
-/// below fb_length; this limit (24192 MiB) plus the 64 MiB GR window ends at
-/// 24256 MiB, 65 MiB below it.
+/// GB202 (32 GiB) keeps its 30 GiB profile. On smaller boards the driver's
+/// part ends at `align_down(fb_length - 192 MiB, 64 MiB)`. Measured on GB203
+/// (RTX PRO 4000 Blackwell, fb_length 24467 MiB) with
+/// `NV2080_CTRL_CMD_FB_GET_INFO_V2`: HEAP_SIZE 24369.4 MiB,
+/// VISTA_RESERVED_HEAP_SIZE 48 MiB, GSP-RM's own free region based at
+/// 24322 MiB. The firmware area therefore starts 145.6 MiB below fb_length;
+/// the driver's part (23808 to 24256 MiB) ends 65 MiB below it.
 pub const fn client_top(fb_bytes: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
     if fb_bytes >= 31 * GIB {
         (fb_bytes & !(GIB - 1)) - GIB
     } else {
-        (fb_bytes - 256 * MIB) & !(64 * MIB - 1)
+        ((fb_bytes - 192 * MIB) & !(64 * MIB - 1)) - OWN_BYTES
     }
 }
+const _: () = {
+    assert!(client_top(24467 << 20) == 23808 << 20);
+    assert!(client_top(0x7_f5f0_0000) == 30 << 30);
+};
 
 /// BAR1 extent that may back the local segment when the framebuffer is
 /// smaller than BAR1 (GB203: 24 GiB behind a 32 GiB BAR1).
