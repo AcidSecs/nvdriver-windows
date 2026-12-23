@@ -18,7 +18,7 @@ use crate::nt::{
 use core::ptr::{from_mut, null, null_mut, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::NtStatus;
-use nv_win_core::rmapi::gpu_list;
+use nv_win_core::rmapi::{gpu_list, Caller};
 
 /// A question from one image to another. Sent as `IRP_MJ_INTERNAL_DEVICE_CONTROL`, which user mode cannot do.
 pub const IOCTL_PEER: u32 = 0x08de_00f8;
@@ -192,13 +192,19 @@ unsafe fn all_gpus(ctx: &WddmAdapterContext, list: &mut [(u32, u32); MAX_GPUS]) 
 }
 
 /// Makes a client of another image known here. It belongs to the process that asks, and goes when that one ends.
-fn adopt(ctx: &mut WddmAdapterContext, client: u32) {
+fn adopt(ctx: &mut WddmAdapterContext, client: u32, caller: Caller) {
     let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
-    // One of a virtual machine comes in a thread of Windows (process 4): it belongs to nobody here and goes when its place
-    // is needed.
-    let owner = Some(crate::process_exit::current_process()).filter(|&pid| pid != 4);
     ctx.rm_server
-        .with_caller(owner.unwrap_or(0), |s| s.adopt_client(client));
+        .with_caller(caller, |s| s.adopt_client(client));
+}
+
+/// The process behind the question of another image. A virtual machine asks in a thread of Windows (process 4): its client
+/// belongs to nobody here and goes when its place is needed.
+fn asker() -> Caller {
+    match crate::process_exit::current_process() {
+        4 => Caller::NOBODY,
+        pid => Caller::process(pid),
+    }
 }
 
 /// Answers another image. `buf` is the system buffer of its request.
@@ -234,7 +240,7 @@ pub unsafe fn serve(ctx: *mut WddmAdapterContext, buf: &mut [u8]) -> NtStatus {
             true
         }
         RUN_GPU if a == ctx.rm_server.gpu_id() => {
-            adopt(ctx, word(packet, 0x30));
+            adopt(ctx, word(packet, 0x30), asker());
             status = unsafe { run(ctx, packet) };
             unsafe { after(ctx, packet) };
             true
@@ -280,7 +286,11 @@ const WAIT_ATTACH_ID: u32 = 0x290;
 ///
 /// # Safety
 /// PASSIVE_LEVEL with none of our locks held.
-pub unsafe fn before(ctx: &mut WddmAdapterContext, buf: &mut [u8]) -> Option<NtStatusRaw> {
+pub unsafe fn before(
+    ctx: &mut WddmAdapterContext,
+    buf: &mut [u8],
+    caller: Caller,
+) -> Option<NtStatusRaw> {
     let escape = word(buf, 0x10);
     let client = word(buf, 0x30);
     if word(buf, 0) != u32::from_le_bytes(*b"ADVN")
@@ -310,7 +320,7 @@ pub unsafe fn before(ctx: &mut WddmAdapterContext, buf: &mut [u8]) -> Option<NtS
         if !peers().any(|p| p.ask(CLIENT, client, 0, &mut []).is_some()) {
             return None;
         }
-        adopt(ctx, client);
+        adopt(ctx, client, caller);
     }
     if object != client && !object_known {
         return peers().find_map(|p| p.ask(RUN_OBJECT, client, object, buf).map(|a| a.status));
