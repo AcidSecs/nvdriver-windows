@@ -2576,6 +2576,14 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
     unsafe { start_hw_completion_poller(ctx) };
+    // TEST BUILD ONLY: the card sleeps and wakes once before Windows uses it.
+    let slept = unsafe { power::set(ctx, u32::MAX, 4) };
+    let awake = unsafe { power::set(ctx, u32::MAX, 1) };
+    klog::record(b"SleepTst", u64::from(slept), u64::from(awake), 0, 0);
+    if !awake {
+        unsafe { klog::flush_to_file() };
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
 
     if !number_of_video_present_sources.is_null() {
         unsafe { *number_of_video_present_sources = 1 };
