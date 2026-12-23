@@ -5727,13 +5727,19 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
     if !gsp.ready {
         return false;
     }
-    let (sent, status) = match gsp.request_perf_boost(
-        &mut ctx.bar0_map,
-        PERF_BOOST_CMD_BOOST_TO_MAX | PERF_BOOST_CUDA,
-        PERF_BOOST_DURATION_INFINITE,
-    ) {
-        Ok(s) => (1u64, s.0),
-        Err(e) => (0u64, e.0),
+    // GA10x and AD10x: GSP-RM raises the clocks under load and lowers them at idle by itself, as
+    // with the stock driver. A boost without an end keeps an idle card in P0 (RTX 3050: 16 W, not 4 W).
+    let (sent, status) = if crate::hw_exec::is_ampere() {
+        (0u64, 0)
+    } else {
+        match gsp.request_perf_boost(
+            &mut ctx.bar0_map,
+            PERF_BOOST_CMD_BOOST_TO_MAX | PERF_BOOST_CUDA,
+            PERF_BOOST_DURATION_INFINITE,
+        ) {
+            Ok(s) => (1u64, s.0),
+            Err(e) => (0u64, e.0),
+        }
     };
     BOOST_STATUS.store(status, Ordering::Release);
     BOOST_REQUESTED.store(1, Ordering::Release);
