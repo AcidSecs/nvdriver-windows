@@ -198,9 +198,9 @@ fn publish(info: &mut DxgkAllocationInfo, w: &Wanted, cross_adapter: bool) {
         (2, APERTURE, APERTURE, 0x0100_0005) // CrossAdapter (bit 24) | Cached | CpuVisible
     } else if w.read & 1 == 0 {
         // Segment 2 = coherent system memory aperture (VidMm makes it the implicit system memory segment 0 under
-        // GpuMmuSupported). Cached | ExistingSysMem for memory that the program brings (`pSystemMem`), or
-        // Cached | CpuVisible.
-        let flags = if w.existing { 0x14 } else { 0x05 };
+        // GpuMmuSupported). Cached | CpuVisible, and ExistingSysMem for memory that the program brings (`pSystemMem`).
+        // Without CpuVisible Windows refuses `D3DKMTLock2` for it, which NVENC calls when it works for Direct3D.
+        let flags = if w.existing { 0x15 } else { 0x05 };
         (2, APERTURE, APERTURE, flags)
     } else if w.host && !w.cached {
         // The program may ask for a view: the BAR1 window. Segment 2 as well: dxgkrnl fails D3DKMTLock2
