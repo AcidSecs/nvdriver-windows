@@ -14,9 +14,6 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Grace period (us) after the submit DDI returned before its own fence may be reported.
 pub const RETURNED_GRACE_US: u64 = 50;
-/// A preemption waiting for in-flight work is reported anyway after this long (us), rather than
-/// letting the TDR timer fire.
-pub const PREEMPT_MAX_WAIT_US: u64 = 500_000;
 
 /// Largest granted clock tick (100 ns units, 1 ms) at which the completion poller sleeps one tick
 /// instead of spinning while work is in flight.
@@ -323,33 +320,15 @@ impl NodeFifo {
     }
 }
 
-/// What to do with a preemption request that `DxgkDdiPreemptCommand` left pending.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PendingPreemption {
-    /// No preemption pending.
-    Nothing,
-    /// The node still has work in flight: poll again.
-    Wait,
-    /// Report `DMA_PREEMPTED` now; `timed_out` when the work did not drain within
-    /// `PREEMPT_MAX_WAIT_US`.
-    Report { timed_out: bool },
-}
-
-/// Decides on a pending preemption (`preempt_fence` 0 = none, requested at `requested_us`).
-pub fn pending_preemption(
-    preempt_fence: u32,
-    requested_us: u64,
-    in_flight: bool,
-    now_us: u64,
-) -> PendingPreemption {
-    if preempt_fence == 0 {
-        return PendingPreemption::Nothing;
-    }
-    let timed_out = now_us.saturating_sub(requested_us) >= PREEMPT_MAX_WAIT_US;
-    if in_flight && !timed_out {
-        return PendingPreemption::Wait;
-    }
-    PendingPreemption::Report { timed_out }
+/// Whether a preemption request that `DxgkDdiPreemptCommand` left pending may be reported now (`preempt_fence` 0 = no
+/// request): only once the node has no work in flight, however long that takes.
+///
+/// `DMA_PREEMPTED` makes `dxgkrnl` take back every packet after the last completed one and submit it again, but a job on
+/// the GPU does not stop for that. When the request was answered after 500 ms with a job still running, that job ran
+/// twice, and the next preemption named a last completed fence `dxgkrnl` had taken back: `BUGCHECK 0x119`, Arg1 = 1 (two
+/// CUDA programs on an RTX 4060, one with a kernel of 1.3 s). A job that never ends is a matter for the GPU watchdog.
+pub fn preemption_done(preempt_fence: u32, in_flight: bool) -> bool {
+    preempt_fence != 0 && !in_flight
 }
 
 #[cfg(test)]
@@ -427,29 +406,9 @@ mod tests {
     /// caused BUGCHECK 0x119 Arg1 = 1 (Arg2 = reported fence, Arg3 = dxgkrnl's queue head).
     #[test]
     fn preemption_waits_for_in_flight_work() {
-        let t = 2_000_000;
-        assert_eq!(
-            pending_preemption(0, t, true, t),
-            PendingPreemption::Nothing
-        );
-        assert_eq!(pending_preemption(7, t, true, t), PendingPreemption::Wait);
-        assert_eq!(
-            pending_preemption(7, t, true, t + PREEMPT_MAX_WAIT_US - 1),
-            PendingPreemption::Wait
-        );
-        assert_eq!(
-            pending_preemption(7, t, false, t + 10),
-            PendingPreemption::Report { timed_out: false }
-        );
-    }
-
-    #[test]
-    fn preemption_is_reported_anyway_after_the_maximum_wait() {
-        let t = 2_000_000;
-        assert_eq!(
-            pending_preemption(7, t, true, t + PREEMPT_MAX_WAIT_US),
-            PendingPreemption::Report { timed_out: true }
-        );
+        assert!(!preemption_done(0, false));
+        assert!(!preemption_done(7, true));
+        assert!(preemption_done(7, false));
     }
 
     fn done(fence: u32, engine: u32) -> Option<Finished> {

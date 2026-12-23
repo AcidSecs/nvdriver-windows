@@ -9,9 +9,7 @@ use crate::admin::{
     hook_major_functions, set_active_adapter_ctx,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use nv_win_core::gpu::submit_fence::{
-    self, fence_after, raise_watermark, NodeFifo, PendingPreemption,
-};
+use nv_win_core::gpu::submit_fence::{self, fence_after, raise_watermark, NodeFifo};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -3939,14 +3937,9 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         // +0x10 engine_ordinal      = NodeOrdinal
         let node = s.data.engine_ordinal as usize;
         if node < 8 {
-            let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-            s.data.node_ordinal = prev;
-            // dxgkrnl takes back everything after `prev` and submits it again under new fences: never report
-            // the old ones (upstream 35cf12b; only differs from `prev` when the preemption wait timed out).
-            let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
-            if sub_max != 0 {
-                LAST_NOTIFIED_NODE_FENCE[node].fetch_max(sub_max, Ordering::AcqRel);
-            }
+            // Only real completions raise this: naming a fence `dxgkrnl` took back at an earlier preemption is
+            // BUGCHECK 0x119. The node is idle here (`preemption_done`), so it takes nothing back now.
+            s.data.node_ordinal = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
         }
     }
     let iface = unsafe { &*s.dxgk_interface };
@@ -4196,36 +4189,28 @@ unsafe fn flush_pending_preemptions(ctx: &WddmAdapterContext, now_us: u64) -> bo
     let mut pending = false;
     for node in 0..PREEMPT_PENDING_FENCE.len() {
         let fence = PREEMPT_PENDING_FENCE[node].load(Ordering::Acquire);
-        let since = PREEMPT_PENDING_US[node].load(Ordering::Acquire);
-        let timed_out = match submit_fence::pending_preemption(
-            fence,
-            since,
-            fence != 0 && node_has_work_in_flight(node),
-            now_us,
-        ) {
-            PendingPreemption::Nothing => continue,
-            PendingPreemption::Wait => {
-                pending = true;
-                continue;
-            }
-            PendingPreemption::Report { timed_out } => timed_out,
-        };
-        if PREEMPT_PENDING_FENCE[node]
-            .compare_exchange(fence, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        if fence == 0 {
+            continue;
+        }
+        if !submit_fence::preemption_done(fence, node_has_work_in_flight(node))
+            || PREEMPT_PENDING_FENCE[node]
+                .compare_exchange(fence, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
         {
             pending = true;
             continue;
         }
         let eng = PREEMPT_PENDING_ENG[node].load(Ordering::Acquire);
         let last_done = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-        if timed_out {
+        let waited = now_us.saturating_sub(PREEMPT_PENDING_US[node].load(Ordering::Acquire));
+        if waited > 100_000 {
+            // `PreWait`: preemption fence, node, last fence completed, time it waited for the running jobs in us.
             klog::record(
-                b"PreTmo",
+                b"PreWait",
                 u64::from(fence),
                 node as u64,
                 u64::from(last_done),
-                u64::from(LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire)),
+                waited,
             );
         }
         unsafe { notify_dma_preempted_sync(ctx, fence, node as u32, eng, last_done) };
