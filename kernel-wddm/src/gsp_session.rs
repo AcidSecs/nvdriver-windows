@@ -2570,7 +2570,7 @@ impl GspRuntimeSession {
                                         nv_win_core::rmapi::controls::finish_bus_info(
                                             params,
                                             rm_server.gpu_id(),
-                                            crate::pci::link(bar0),
+                                            rm_server.complete_link(crate::pci::link(bar0)),
                                         );
                                     }
                                     ch.status = st.0;

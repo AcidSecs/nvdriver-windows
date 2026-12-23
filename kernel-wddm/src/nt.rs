@@ -682,6 +682,15 @@ pub unsafe fn copy_to_user(user_va: u64, src: &[u8]) -> bool {
 
 #[link(name = "hal")]
 unsafe extern "system" {
+    /// The config space of any PCI device (`bus_data_type` 4). The number of bytes read; 0 or 2 where nothing is.
+    pub fn HalGetBusDataByOffset(
+        bus_data_type: u32,
+        bus: u32,
+        slot: u32,
+        buffer: Pvoid,
+        offset: u32,
+        length: u32,
+    ) -> u32;
     pub fn KeStallExecutionProcessor(microseconds: u32);
     pub fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64;
     pub fn KeQueryActiveProcessorCountEx(group_number: u16) -> u32;

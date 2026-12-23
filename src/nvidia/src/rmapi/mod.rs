@@ -11,6 +11,7 @@ pub mod gpu_list;
 pub mod info_tables;
 pub mod lists;
 pub mod load;
+pub mod mainboard;
 pub mod private_facts;
 pub mod programs;
 pub mod stock_answers;
@@ -177,6 +178,7 @@ pub struct RmServer {
     /// UUID of the board as GSP-RM names it, all zero while unknown.
     board_uuid: [u8; 16],
     info: info_tables::Tables,
+    mainboard: mainboard::Mainboard,
 }
 
 impl RmServer {
@@ -199,6 +201,7 @@ impl RmServer {
             system_memory: 0,
             board_uuid: [0; 16],
             info: info_tables::Tables::EMPTY,
+            mainboard: mainboard::Mainboard::UNKNOWN,
         }
     }
 
@@ -215,6 +218,7 @@ impl RmServer {
         self.system_memory = 0;
         self.board_uuid = [0; 16];
         self.info = info_tables::Tables::EMPTY;
+        self.mainboard = mainboard::Mainboard::UNKNOWN;
     }
 
     /// The processor as `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` reports it and the `SystemMemorySize` of
@@ -222,6 +226,16 @@ impl RmServer {
     pub fn set_host_info(&mut self, cpu: cpu::CpuInfo, system_memory: u64) {
         self.cpu = cpu;
         self.system_memory = system_memory;
+    }
+
+    /// The PC around the card, read once at StartDevice.
+    pub fn set_mainboard(&mut self, mainboard: mainboard::Mainboard) {
+        self.mainboard = mainboard;
+    }
+
+    /// The link of the card with what the port above it says.
+    pub fn complete_link(&self, link: Option<bus_info::Link>) -> Option<bus_info::Link> {
+        self.mainboard.complete(link)
     }
 
     /// The memory of the PC in bytes.
@@ -240,7 +254,8 @@ impl RmServer {
     }
 
     /// Host words of the 621 adapter private data: processor caps and MHz at `+0x40`, system memory in MiB, rounded up
-    /// to 8 MiB, at `+0x48`, the size of the coherent aperture at `+0x4c` and `+0x50`, and the processor at `+0x1573`.
+    /// to 8 MiB, at `+0x48`, the size of the coherent aperture at `+0x4c` and `+0x50`, the chipset at `+0xe4` and the processor at
+    /// `+0x1573`.
     pub fn fill_host_words(&self, out: &mut [u8]) {
         if out.len() != UMDRIVERPRIVATE_SIZE_621 {
             return;
@@ -252,6 +267,7 @@ impl RmServer {
             out[0x40 + i * 4..0x44 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
         self.cpu.write_adapter_block(out);
+        self.mainboard.write(out);
         if self.board_uuid != [0; 16] {
             out[PRIVATE_UUID..PRIVATE_UUID + 16].copy_from_slice(&self.board_uuid);
         }
@@ -4689,20 +4705,6 @@ mod tests {
                 name: b"NVIDIA GeForce RTX 3050\0",
             },
             Want {
-                chip: 0x197,
-                family: ArchFamily::Ada,
-                device: 0x2882,
-                compute: 0xc9c0,
-                sms: 24,
-                sm_arch: 0x0809,
-                isa: 0x7005,
-                lanes: 0xc00,
-                gpcs: 3,
-                tpcs: 12,
-                zcull_total: 192,
-                name: b"NVIDIA GeForce RTX 4060\0",
-            },
-            Want {
                 chip: 0x174,
                 family: ArchFamily::Ampere,
                 device: 0x2489,
@@ -4715,6 +4717,20 @@ mod tests {
                 tpcs: 19,
                 zcull_total: 304,
                 name: b"NVIDIA GeForce RTX 3060 Ti\0",
+            },
+            Want {
+                chip: 0x197,
+                family: ArchFamily::Ada,
+                device: 0x2882,
+                compute: 0xc9c0,
+                sms: 24,
+                sm_arch: 0x0809,
+                isa: 0x7005,
+                lanes: 0xc00,
+                gpcs: 3,
+                tpcs: 12,
+                zcull_total: 192,
+                name: b"NVIDIA GeForce RTX 4060\0",
             },
             Want {
                 chip: 0x192,

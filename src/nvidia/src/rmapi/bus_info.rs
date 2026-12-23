@@ -8,6 +8,8 @@ pub struct Link {
     pub capabilities: u32,
     /// Control in the low half, status in the high one: the speed and the width right now.
     pub status: u32,
+    /// The same two of the port above the card, from [`Self::below`].
+    pub(super) port: Option<(u32, u32)>,
 }
 
 impl Link {
@@ -26,6 +28,7 @@ impl Link {
                 return Some(Self {
                     capabilities: word(at + 0x0c)?,
                     status: word(at + 0x10)?,
+                    port: None,
                 });
             }
             at = head >> 8 & 0xfc;
@@ -33,18 +36,33 @@ impl Link {
         None
     }
 
-    /// The card itself, the port above it and the board: all the same without a PCI Express switch on the board. The root
-    /// port (4, 6, 8 and 0ah) has a config space of its own; both ends of a link have the same speed and width.
+    /// With the port above, when it is known.
+    pub fn below(self, port: Option<Self>) -> Self {
+        Self {
+            port: port.map(|p| (p.capabilities, p.status)),
+            ..self
+        }
+    }
+
+    /// The card itself (3, 7), the port above it (6, 0ah), the root port (4, 8) and the board: without a PCI Express switch the card
+    /// and the board are the same, and so are both ports.
     fn entry(self, index: u32, value: u32) -> u32 {
-        match index {
-            0x03 | 0x05 | 0x16 => self.capabilities,
-            0x07 | 0x09 | 0x17 => self.status,
+        /// Speed and width: always the same at both ends of a link.
+        const NOW: u32 = 0x03ff_0000;
+        match (index, self.port) {
+            (0x03 | 0x05 | 0x16, _) => self.capabilities,
+            (0x07 | 0x09 | 0x17, _) => self.status,
+            (0x04 | 0x06, Some((capabilities, _))) => capabilities,
+            (0x08 | 0x0a, Some((_, status))) => status & !NOW | self.status & NOW,
             // NVAPI reads the width between the card and the PC here. The port also says that the link is there (bit 29).
-            0x0a if value == 0 => self.status & 0x13ff_0040 | 1 << 29,
-            // Generations as numbers from 0: of the system (bits 12 to 15), right now (16 to 19) and of the card (20 to 23).
-            0x14 | 0x2d | 0x2f | 0x30 => {
+            (0x0a, None) if value == 0 => self.status & (0x1000_0040 | NOW) | 1 << 29,
+            // Generations as numbers from 0: what the PC allows (bits 12 to 15), right now (16 to 19) and of the card (20 to 23).
+            (0x14 | 0x2d | 0x2f | 0x30, port) => {
                 let now = (self.status >> 16 & 0xf).saturating_sub(1);
-                value & !0x000f_0000 | now << 16
+                let value = value & !0x000f_0000 | now << 16;
+                let Some((above, _)) = port else { return value };
+                let best = (above & 0xf).min(self.capabilities & 0xf);
+                value & !0x0000_f000 | best.saturating_sub(1) << 12
             }
             _ => value,
         }
@@ -137,5 +155,29 @@ mod tests {
         let link = Link::read(config).unwrap();
         assert_eq!(link.entry(0x0a, 0), 0x3084_0040);
         assert_eq!(link.entry(0x0a, 7), 7);
+    }
+
+    #[test]
+    fn with_the_port_above() {
+        let card = Link::read(config).unwrap();
+        let port = |capabilities, status| {
+            let port = Link {
+                capabilities,
+                status,
+                port: None,
+            };
+            card.below(Some(port))
+        };
+        // An RTX 4060 below a port of generation 5, as with the stock driver; the port was read before the link sped up.
+        let link = port(0x0272_6085, 0xf081_0040);
+        assert_eq!([4, 6].map(|i| link.entry(i, 0)), [0x0272_6085; 2]);
+        assert_eq!([8, 0x0a].map(|i| link.entry(i, 7)), [0xf084_0040; 2]);
+        assert_eq!(link.entry(0x2d, 0x30_0000), 0x33_3000);
+        // The PC allows generation 3 only.
+        assert_eq!(
+            port(0x0261_ad03, 0xd103_0040).entry(0x14, 0x33_3000),
+            0x33_2000
+        );
+        assert_eq!(card.below(None), card);
     }
 }

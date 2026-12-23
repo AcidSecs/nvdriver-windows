@@ -1,4 +1,5 @@
 LIBRARY HAL.dll
 EXPORTS
+    HalGetBusDataByOffset
     KeQueryPerformanceCounter
     KeStallExecutionProcessor
