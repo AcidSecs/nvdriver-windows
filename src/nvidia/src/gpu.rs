@@ -30,6 +30,7 @@ pub mod rc_watchdog;
 pub mod rtd3_pm;
 pub mod submit_fence;
 pub mod sync_timeline;
+pub mod turing_gmc;
 pub mod video_falcon;
 pub mod vram_layout;
 

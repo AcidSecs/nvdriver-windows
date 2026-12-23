@@ -349,6 +349,9 @@ impl RmServer {
                     0xff1f_e026 if id.arch_family == crate::gpu::chip_arch::ArchFamily::Ada => {
                         0xc997
                     }
+                    0xff1f_e026 if id.arch_family == crate::gpu::chip_arch::ArchFamily::Turing => {
+                        0xc597
+                    }
                     0xff1f_e026 => 0xc797,
                     0xff1f_e02c => 0x902d,
                     0xff1f_e01a => 0xa140,
@@ -4533,6 +4536,13 @@ mod tests {
         srv.set_board_uuid(uuid);
         srv.fill_host_words(&mut umd);
         assert_eq!(umd[PRIVATE_UUID..PRIVATE_UUID + 16], uuid);
+        for (child, class) in [(0xff1f_e026u32, 0xc597), (0xff1f_e02c, 0x902d)] {
+            let mut p = [0u8; 16];
+            p[..4].copy_from_slice(&child.to_le_bytes());
+            let turing = Some(id(0x166, ArchFamily::Turing));
+            let st = srv.dispatch_control_params(turing, 0, 0xff04_0000, 0x906f_0101, &mut p);
+            assert_eq!((st, word(&p, 1)), (NvStatus::OK, class));
+        }
         for (chip, family, threed, classes, compute) in [
             (0x177, ArchFamily::Ampere, 0xc797, 125, 0xc7c0),
             (0x197, ArchFamily::Ada, 0xc997, 127, 0xc9c0),
