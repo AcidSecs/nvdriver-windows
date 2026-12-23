@@ -1,4 +1,4 @@
-//! Which chips the GA10x start path (FWSEC-FRTS, Booter Load, GSP-RM) brings up.
+//! Which chips the GA10x start path (FWSEC-FRTS, Booter Load, GSP-RM) brings up. Turing takes it too.
 
 use crate::gpu::chip_arch::ArchFamily;
 
@@ -6,14 +6,15 @@ use crate::gpu::chip_arch::ArchFamily;
 pub const fn uses_ga10x_boot(family: ArchFamily, implementation: u32) -> bool {
     match family {
         ArchFamily::Ampere => implementation != 0,
-        ArchFamily::Ada => true,
+        ArchFamily::Turing | ArchFamily::Ada => true,
         _ => false,
     }
 }
 
 /// Whether the adapter goes on to WDDM after GSP-RM is up. GA106 ran on a card with this driver; AD102 ran with an
 /// equivalent local change (issue #105). GA107 and AD107 have not run yet: same firmware and Booters as those two,
-/// board values from the stock driver.
+/// board values from the stock driver. Turing has not run on Windows: GSP-RM is started and unloaded again, and the
+/// outcome is in the klog.
 pub const fn admitted(family: ArchFamily, implementation: u32) -> bool {
     match family {
         ArchFamily::Ampere => matches!(implementation, 6 | 7),
@@ -45,7 +46,8 @@ mod tests {
             assert_eq!(admitted(ArchFamily::Ada, imp), imp == 2 || imp == 7);
             assert!(!admitted(ArchFamily::Blackwell2, imp));
             assert!(!uses_ga10x_boot(ArchFamily::Blackwell2, imp));
-            assert!(!uses_ga10x_boot(ArchFamily::Turing, imp));
+            assert!(uses_ga10x_boot(ArchFamily::Turing, imp));
+            assert!(!admitted(ArchFamily::Turing, imp));
         }
         assert!(!uses_ga10x_boot(ArchFamily::Ampere, 0));
     }
