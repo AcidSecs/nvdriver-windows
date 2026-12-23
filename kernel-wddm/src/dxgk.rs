@@ -4742,7 +4742,6 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                             u64::from(bar.read32(0x0010_0e28)),
                             u64::from(bar.read32(0x0010_0e2c)),
                         );
-                        diag_sub_dump();
                         crate::hw_exec::diag_fifo_stall(bar, ch.work_submit_token);
                         unsafe {
                             hw.diag_dump_pb(
@@ -5587,69 +5586,6 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
 // for transfer/fill/signal and submission with a nonempty range.
 // 24..27 classify fills, 28..31 count lost DMA ranges and rejected ops.
 static PG_OBS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
-static DIAG_SUB: [[AtomicU64; 8]; 8] = [const { [const { AtomicU64::new(0) }; 8] }; 8];
-static DIAG_SUB_N: AtomicU32 = AtomicU32::new(0);
-
-static DIAG_PD: [AtomicU32; 0xe5] = [const { AtomicU32::new(0) }; 0xe5];
-static DIAG_PD_SET: AtomicU32 = AtomicU32::new(0);
-
-fn diag_sub_dump() {
-    let n = DIAG_SUB_N.load(Ordering::Relaxed);
-    klog::record(
-        b"SubRingN",
-        u64::from(n),
-        u64::from(DIAG_PD_SET.load(Ordering::Relaxed)),
-        0,
-        0,
-    );
-    let mut r = 0usize;
-    while r + 4 <= DIAG_PD.len() {
-        let w = [
-            DIAG_PD[r].load(Ordering::Relaxed),
-            DIAG_PD[r + 1].load(Ordering::Relaxed),
-            DIAG_PD[r + 2].load(Ordering::Relaxed),
-            DIAG_PD[r + 3].load(Ordering::Relaxed),
-        ];
-        if w != [0, 0, 0, 0] {
-            let o = r * 4;
-            let hex = b"0123456789abcdef";
-            let tag = [
-                b'P',
-                b'd',
-                b'_',
-                hex[(o >> 8) & 15],
-                hex[(o >> 4) & 15],
-                hex[o & 15],
-            ];
-            klog::record(
-                &tag,
-                u64::from(w[0]),
-                u64::from(w[1]),
-                u64::from(w[2]),
-                u64::from(w[3]),
-            );
-        }
-        r += 4;
-    }
-    if true {
-        return;
-    }
-    let mut i = 0u32;
-    while i < 8 && i < n {
-        // Oldest first.
-        let e = &DIAG_SUB[(n.wrapping_sub(n.min(8)).wrapping_add(i) & 7) as usize];
-        let mut k = 0usize;
-        while k < 8 {
-            klog::record_u64x2(
-                b"SubR",
-                e[k].load(Ordering::Relaxed),
-                e[k + 1].load(Ordering::Relaxed),
-            );
-            k += 2;
-        }
-        i += 1;
-    }
-}
 static PG_FIRST: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 fn pg_hit(i: usize) -> u32 {
@@ -6202,6 +6138,67 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     NtStatus::SUCCESS.raw()
 }
 
+/// Carries a standalone context's auxiliary inline GPFIFO entries behind the main ones.
+///
+/// Layout observed on the RTX PRO 4000 Blackwell: `pdata[0x178]` holds the count (7) and
+/// `pdata[0x17c + 8 * i]` a (u32 entry count, u32 byte offset into the inline list) pair,
+/// (1, 8), (1, 0x10) .. (1, 0x38), with a private data size of 0x394. Slot 0 of `counts`
+/// describes the main entries. Returns the new entry total and the slot count.
+#[inline(never)]
+fn split_inline_aux(
+    ch: u32,
+    pdata: &[u8],
+    off: usize,
+    main_n: usize,
+    entries: &mut [u64],
+    counts: &mut [u32; GP_CHANNELS],
+) -> Option<(usize, u8)> {
+    let rd = |o: usize| u32::from_le_bytes(pdata[o..o + 4].try_into().unwrap()) as usize;
+    let aux_n = rd(0x178);
+    if !(1..GP_CHANNELS).contains(&aux_n) || 0x17c + 8 * aux_n > off {
+        return None;
+    }
+    let mut total = main_n;
+    let mut ok = true;
+    for i in 0..aux_n {
+        let (cnt, boff) = (rd(0x17c + 8 * i), rd(0x180 + 8 * i));
+        let from = off + boff;
+        if boff & 7 != 0
+            || cnt > entries.len()
+            || from + 8 * cnt > pdata.len()
+            || total + cnt > entries.len()
+        {
+            ok = false;
+            break;
+        }
+        for k in 0..cnt {
+            let o = from + 8 * k;
+            entries[total + k] = u64::from_le_bytes(pdata[o..o + 8].try_into().unwrap());
+        }
+        total += cnt;
+    }
+    static AUX_LOGS: AtomicU32 = AtomicU32::new(0);
+    if AUX_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+        klog::record(
+            b"InlAux",
+            u64::from(ch),
+            (aux_n as u64) | (u64::from(ok) << 8),
+            main_n as u64,
+            total as u64,
+        );
+    }
+    if !ok || total == main_n {
+        return None;
+    }
+    // Written only once every pair passed, so a rejected list leaves no partial split.
+    *counts = [0; GP_CHANNELS];
+    counts[0] = main_n as u32;
+    for i in 0..aux_n {
+        counts[i + 1] = rd(0x17c + 8 * i) as u32;
+    }
+    Some((total, (aux_n + 1) as u8))
+}
+
 unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSubmitCommandVirtual,
@@ -6313,64 +6310,25 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     &mut gp_entries,
                 );
                 // GB203 bring-up (build 2526): a standalone context lists its auxiliary
-                // channels at pdata[0x178] (count) + pdata[0x17c + 8*i] (u32 count,
-                // u32 byte offset into the inline list at 0x354). Observed on the
-                // RTX PRO 4000 Blackwell: count 7, pairs (1, 8), (1, 0x10) .. (1, 0x38),
-                // private data size 0x394. Carry those entries behind the main ones
-                // and describe the split in sub_counts (slot 0 = main).
+                // channels beside the inline entries; see `split_inline_aux`.
                 if off == 0x354 && pdata.len() >= 0x17c && (pdata[0x28] & 0x20) == 0 {
-                    let aux_n = u32::from_le_bytes(pdata[0x178..0x17c].try_into().unwrap()) as usize;
                     let standalone = {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         ctx.wddm_state
                             .effective_gp(ch, None)
                             .is_some_and(|(_, role)| !role.indexed())
                     };
-                    if standalone && (1..GP_CHANNELS).contains(&aux_n) && 0x17c + 8 * aux_n <= 0x354 {
-                        let main_n = gp_count;
-                        let mut total = main_n;
-                        let mut counts = [0u32; GP_CHANNELS];
-                        counts[0] = main_n as u32;
-                        let mut ok = true;
-                        let mut i = 0usize;
-                        while i < aux_n && ok {
-                            let t = 0x17c + 8 * i;
-                            let cnt = u32::from_le_bytes(pdata[t..t + 4].try_into().unwrap()) as usize;
-                            let boff = u32::from_le_bytes(pdata[t + 4..t + 8].try_into().unwrap()) as usize;
-                            let from = off + boff;
-                            if (boff & 7) != 0
-                                || cnt > gp_entries.len()
-                                || from + 8 * cnt > pdata.len()
-                                || total + cnt > gp_entries.len()
-                            {
-                                ok = false;
-                                break;
-                            }
-                            let mut k = 0usize;
-                            while k < cnt {
-                                let o = from + 8 * k;
-                                gp_entries[total + k] =
-                                    u64::from_le_bytes(pdata[o..o + 8].try_into().unwrap());
-                                k += 1;
-                            }
-                            counts[i + 1] = cnt as u32;
-                            total += cnt;
-                            i += 1;
-                        }
-                        if ok && total > main_n {
+                    if standalone {
+                        if let Some((total, sub_n)) = split_inline_aux(
+                            ch,
+                            pdata,
+                            off,
+                            gp_count,
+                            &mut gp_entries,
+                            &mut d3d_sub_counts,
+                        ) {
                             gp_count = total;
-                            d3d_sub_counts = counts;
-                            d3d_sub_n = (aux_n + 1) as u8;
-                        }
-                        static AUX_LOGS: AtomicU32 = AtomicU32::new(0);
-                        if AUX_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
-                            klog::record(
-                                b"InlAux",
-                                u64::from(ch),
-                                (aux_n as u64) | (u64::from(ok) << 8),
-                                main_n as u64,
-                                total as u64,
-                            );
+                            d3d_sub_n = sub_n;
                         }
                     }
                 }
@@ -6525,44 +6483,6 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             gp_entries[0] = gp.0;
             gp_count = 1;
         }
-    }
-    if !paging_dma {
-        // Diagnostic (build 2524): remember the last 8 non-paging submissions.
-        let rd = |o: usize| -> u64 {
-            if o + 4 <= umd_priv_sz as usize {
-                let p = arg.dma_buffer_private_data.cast::<u8>();
-                u64::from(unsafe { core::ptr::read_unaligned(p.add(o).cast::<u32>()) })
-            } else {
-                0xdead_0000
-            }
-        };
-        if umd_priv_sz >= 0x394 {
-            // Diagnostic (build 2525): keep the whole private data of the latest 8-entry submission.
-            let mut k = 0usize;
-            while k < DIAG_PD.len() {
-                DIAG_PD[k].store(rd(k * 4) as u32, Ordering::Relaxed);
-                k += 1;
-            }
-            DIAG_PD_SET.store(umd_priv_sz, Ordering::Relaxed);
-        }
-        let e = &DIAG_SUB[(DIAG_SUB_N.fetch_add(1, Ordering::Relaxed) & 7) as usize];
-        e[0].store(u64::from(ch) | (rd(0x0c) << 32), Ordering::Relaxed);
-        e[1].store(
-            u64::from(umd_priv_sz)
-                | ((gp_count as u64 & 0xff) << 32)
-                | ((u64::from(d3d_gp_count) & 0xffff) << 40)
-                | (u64::from(d3d_sub_n) << 56),
-            Ordering::Relaxed,
-        );
-        e[2].store(rd(0x18) | (rd(0x28) << 32), Ordering::Relaxed);
-        e[3].store(rd(0x20) | (rd(0x24) << 32), Ordering::Relaxed);
-        e[4].store(rd(0x164) | (rd(0x270) << 32), Ordering::Relaxed);
-        e[5].store(rd(0x274) | (rd(0x27c) << 32), Ordering::Relaxed);
-        e[6].store(arg.dma_buffer_virtual_address, Ordering::Relaxed);
-        e[7].store(
-            u64::from(arg.dma_buffer_size) | (u64::from(fence_id) << 32),
-            Ordering::Relaxed,
-        );
     }
     let Some(queue_index) = gp_lane(node_ord, eng_ord) else {
         return NtStatus::INVALID_PARAMETER.raw();
@@ -7440,91 +7360,103 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt(
 /// KMD_QUERY_REGISTRY (0x0100_0003, 0x240 B). Layout measured against stock 621.47 on an
 /// RTX 4060: +0x34 kind, +0x38 UTF-16 value name, +0x138 reply byte length, +0x13c reply
 /// UTF-16 text. Kind 1 returns the driver key path, kind 2 a REG_SZ value of that key.
-unsafe fn registry_query_answer(pdo: *mut DeviceObject, buf: &[u8]) -> Option<(u32, [u8; 0x104])> {
-    if buf.len() < 0x240 || pdo.is_null() {
-        return None;
+///
+/// Outlined, and answered straight into the captured escape buffer, so the scratch space
+/// does not count against the escape handler's frame. A failed query leaves the reply zero.
+#[inline(never)]
+unsafe fn registry_query_fill(pdo: *mut DeviceObject, buf: &mut [u8]) {
+    const TEXT: usize = 0x13c;
+    const TEXT_MAX: usize = 0x104;
+    if buf.len() < TEXT + TEXT_MAX || pdo.is_null() {
+        return;
     }
     if u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap()) != 0x0100_0003 {
-        return None;
+        return;
     }
     if unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
+        return;
+    }
+    let len = match u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap()) {
+        1 => unsafe { registry_key_path(pdo, &mut buf[TEXT..TEXT + TEXT_MAX]) },
+        2 => {
+            let (head, reply) = buf.split_at_mut(TEXT);
+            unsafe { registry_text_value(pdo, &head[0x38..0x138], &mut reply[..TEXT_MAX]) }
+        }
+        _ => return,
+    };
+    match len {
+        Some(len) => buf[0x138..TEXT].copy_from_slice(&len.to_le_bytes()),
+        None => buf[0x138..TEXT + TEXT_MAX].fill(0),
+    }
+}
+
+/// Kind 1: the UTF-16 path of the adapter's driver key.
+unsafe fn registry_key_path(pdo: *mut DeviceObject, out: &mut [u8]) -> Option<u32> {
+    const PREFIX: &[u8] = br"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\Class\";
+    let mut n = 0;
+    for &c in PREFIX {
+        out[n] = c;
+        out[n + 1] = 0;
+        n += 2;
+    }
+    let mut used = 0u32;
+    let room = out.len() - n;
+    // DevicePropertyDriverKeyName = 7.
+    let st = unsafe {
+        crate::nt::IoGetDeviceProperty(pdo, 7, room as u32, out[n..].as_mut_ptr().cast(), &mut used)
+    };
+    if st != 0 || used < 2 || used as usize > room {
         return None;
     }
-    let mut out = [0u8; 0x104];
-    match u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap()) {
-        1 => {
-            const PREFIX: &[u8] = b"@REGISTRY@MACHINE@SYSTEM@CurrentControlSet@Control@Class@";
-            let mut n = 0;
-            for &c in PREFIX {
-                out[n] = if c == b'@' { 0x5c } else { c };
-                n += 2;
-            }
-            let mut used = 0u32;
-            // DevicePropertyDriverKeyName = 7.
-            let st = unsafe {
-                crate::nt::IoGetDeviceProperty(
-                    pdo,
-                    7,
-                    (out.len() - n) as u32,
-                    out[n..].as_mut_ptr().cast(),
-                    &mut used,
-                )
-            };
-            if st != 0 || used < 2 || used as usize > out.len() - n {
-                return None;
-            }
-            Some((n as u32 + used, out))
+    Some(n as u32 + used)
+}
+
+/// Kind 2: a REG_SZ value of the adapter's driver key.
+unsafe fn registry_text_value(pdo: *mut DeviceObject, name: &[u8], out: &mut [u8]) -> Option<u32> {
+    let mut wide = [0u16; 0x80];
+    let mut count = 0;
+    for c in name.chunks_exact(2).take(0x7f) {
+        wide[count] = u16::from_le_bytes([c[0], c[1]]);
+        if wide[count] == 0 {
+            break;
         }
-        2 => {
-            let mut name = [0u16; 0x80];
-            let mut count = 0;
-            while count < 0x7f {
-                let at = 0x38 + count * 2;
-                let c = u16::from_le_bytes([buf[at], buf[at + 1]]);
-                if c == 0 {
-                    break;
-                }
-                name[count] = c;
-                count += 1;
-            }
-            if count == 0 {
-                return None;
-            }
-            let us = UnicodeString {
-                length: (count * 2) as u16,
-                maximum_length: (count * 2) as u16,
-                buffer: name.as_mut_ptr(),
-            };
-            let mut key: Handle = core::ptr::null_mut();
-            // PLUGPLAY_REGKEY_DRIVER = 2, KEY_READ = 0x20019.
-            let st = unsafe { crate::nt::IoOpenDeviceRegistryKey(pdo, 2, 0x0002_0019, &mut key) };
-            if st < 0 || key.is_null() {
-                return None;
-            }
-            // KEY_VALUE_PARTIAL_INFORMATION: title index, type, data length, data.
-            let mut info = [0u32; 3 + 0x41];
-            let mut used = 0u32;
-            let st = unsafe {
-                crate::nt::ZwQueryValueKey(
-                    key,
-                    &us,
-                    2,
-                    info.as_mut_ptr().cast(),
-                    core::mem::size_of_val(&info) as u32,
-                    &mut used,
-                )
-            };
-            unsafe { crate::nt::ZwClose(key) };
-            let len = info[2] as usize;
-            if st != 0 || info[1] != 1 || len == 0 || len > out.len() {
-                return None;
-            }
-            let bytes = unsafe { core::slice::from_raw_parts(info[3..].as_ptr().cast::<u8>(), len) };
-            out[..len].copy_from_slice(bytes);
-            Some((len as u32, out))
-        }
-        _ => None,
+        count += 1;
     }
+    if count == 0 {
+        return None;
+    }
+    let us = UnicodeString {
+        length: (count * 2) as u16,
+        maximum_length: (count * 2) as u16,
+        buffer: wide.as_mut_ptr(),
+    };
+    let mut key: Handle = core::ptr::null_mut();
+    // PLUGPLAY_REGKEY_DRIVER = 2, KEY_READ = 0x20019.
+    let st = unsafe { crate::nt::IoOpenDeviceRegistryKey(pdo, 2, 0x0002_0019, &mut key) };
+    if st < 0 || key.is_null() {
+        return None;
+    }
+    // KEY_VALUE_PARTIAL_INFORMATION: title index, type, data length, data.
+    let mut info = [0u32; 3 + 0x41];
+    let mut used = 0u32;
+    let st = unsafe {
+        crate::nt::ZwQueryValueKey(
+            key,
+            &us,
+            2,
+            info.as_mut_ptr().cast(),
+            core::mem::size_of_val(&info) as u32,
+            &mut used,
+        )
+    };
+    unsafe { crate::nt::ZwClose(key) };
+    let len = info[2] as usize;
+    if st != 0 || info[1] != 1 || len == 0 || len > out.len() {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(info[3..].as_ptr().cast::<u8>(), len) };
+    out[..len].copy_from_slice(bytes);
+    Some(len as u32)
 }
 
 unsafe extern "system" fn dxgk_ddi_escape(
@@ -7570,8 +7502,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
         Ok(true) => {}
     }
     // GB203 bring-up (build 2543): stock answers KMD_QUERY_REGISTRY (0x0100_0003) from the
-    // adapter's driver key. Read it here at PASSIVE_LEVEL; patch the reply after dispatch.
-    let reg_answer = unsafe { registry_query_answer(ctx.physical_device_object, buf) };
+    // adapter's driver key. Fill it in here at PASSIVE_LEVEL; dispatch leaves the value alone.
+    unsafe { registry_query_fill(ctx.physical_device_object, buf) };
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
     // before raising to DISPATCH_LEVEL (for both RM_CONTROL 0x0500_0024 and RM_CONTROL_INLINE 0x0500_002b).
     if buf.len() >= 0x50 {
@@ -7887,11 +7819,6 @@ unsafe extern "system" fn dxgk_ddi_escape(
             dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, buf)
         }
     };
-    if let (Ok(_), Some((len, data))) = (&res, &reg_answer) {
-        let len = *len as usize;
-        buf[0x138..0x13c].copy_from_slice(&(len as u32).to_le_bytes());
-        buf[0x13c..0x13c + len].copy_from_slice(&data[..len]);
-    }
     if let Err(nv_err) = res {
         klog::record(
             b"DgkEsErr",

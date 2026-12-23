@@ -214,49 +214,6 @@ pub fn diag_fifo_table(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
     DIAG_FIFO_BUF_BUSY.store(false, Ordering::Release);
 }
 
-static DIAG_FB_CALLS: AtomicU32 = AtomicU32::new(0);
-
-/// Bring-up diagnostic: asks GSP-RM for every FB info index (0..0x40) through
-/// `NV2080_CTRL_CMD_FB_GET_INFO_V2` and logs the non-zero answers, so the
-/// firmware's own framebuffer use can be measured. Runs once.
-#[inline(never)]
-pub fn diag_fb_info(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
-    let n = DIAG_FB_CALLS.fetch_add(1, Ordering::AcqRel);
-    if n != 0 {
-        return;
-    }
-    klog::record_u64x2(
-        b"FbPde",
-        gsp.static_info.bar1_pde_base,
-        gsp.static_info.bar2_pde_base,
-    );
-    let mut p = [0u8; 0x404];
-    let mut row = [0u64; 4];
-    let mut fill = 0usize;
-    let mut idx = 0u32;
-    while idx < 0x40 {
-        p.fill(0);
-        p[0..4].copy_from_slice(&1u32.to_le_bytes());
-        p[4..8].copy_from_slice(&idx.to_le_bytes());
-        let st = gsp.forward_rm_control_live(bar0, 0x2080_1303, &mut p);
-        let val = u32::from_le_bytes(p[8..12].try_into().unwrap());
-        let ok = matches!(st, Ok(NvStatus::OK));
-        if ok && val != 0 {
-            row[fill] = u64::from(idx) | (u64::from(n) << 32);
-            row[fill + 1] = u64::from(val);
-            fill += 2;
-            if fill == 4 {
-                klog::record(b"FbInf", row[0], row[1], row[2], row[3]);
-                fill = 0;
-            }
-        }
-        idx += 1;
-    }
-    if fill != 0 {
-        klog::record(b"FbInf", row[0], row[1], 0xffff, 0);
-    }
-}
-
 /// Bring-up diagnostic: one CHRAM read for the channel named by `token`.
 pub fn diag_chram_point(bar0: &mut impl MmioAccess, token: u32, stage: u32, extra: u32) {
     let runlist = (token >> 16) & 0x7f;
@@ -2615,7 +2572,6 @@ impl HwExecManager {
                 }
             }
             gsp.drain_events_to_klog(bar0);
-            diag_fb_info(gsp, bar0);
             if num_siblings > 0 && !unsafe { self.init_gr0_siblings(bar0, ch_idx, num_siblings) } {
                 // Keep channel backing pinned until the context teardown.
                 self.channels[ch_idx].ready = false;

@@ -35,6 +35,13 @@ static mut INVENTORY: Inventory = Inventory::EMPTY;
 /// # Safety
 /// PASSIVE_LEVEL only.
 pub(crate) unsafe fn started_nvidia_displays() -> u32 {
+    // Hardware id lists run to several hundred bytes: keep them off the kernel stack.
+    struct Text(NonNull<[u16; 512]>);
+    impl Drop for Text {
+        fn drop(&mut self) {
+            unsafe { ExFreePoolWithTag(self.0.as_ptr().cast(), TAG) };
+        }
+    }
     fn starts(buf: &[u16], used: u32, want: &[u8]) -> bool {
         used as usize >= want.len() * 2
             && buf
@@ -42,6 +49,11 @@ pub(crate) unsafe fn started_nvidia_displays() -> u32 {
                 .zip(want)
                 .all(|(c, w)| *c < 0x80 && (*c as u8).eq_ignore_ascii_case(w))
     }
+    let pool = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size_of::<[u16; 512]>(), TAG) };
+    let Some(mut text) = NonNull::new(pool.cast()).map(Text) else {
+        return 0;
+    };
+    let buf: &mut [u16; 512] = unsafe { text.0.as_mut() };
     let Some(mut list) = List::enumerate() else {
         return 0;
     };
@@ -50,16 +62,16 @@ pub(crate) unsafe fn started_nvidia_displays() -> u32 {
         if let Some(d) = list.at(i) {
             let pdo = d.as_ptr();
             if unsafe { (*pdo).flags } & ENUMERATED != 0 {
-                let mut buf = [0u16; 512];
+                buf.fill(0);
                 let mut used = 0u32;
                 // DevicePropertyHardwareID = 1, DevicePropertyClassName = 5.
                 let id = unsafe { IoGetDeviceProperty(pdo, 1, 1024, buf.as_mut_ptr().cast(), &mut used) };
-                let nvidia = id >= 0 && starts(&buf, used, br"PCI\VEN_10DE");
+                let nvidia = id >= 0 && starts(buf, used, br"PCI\VEN_10DE");
                 if nvidia {
-                    buf = [0u16; 512];
+                    buf.fill(0);
                     used = 0;
                     let class = unsafe { IoGetDeviceProperty(pdo, 5, 1024, buf.as_mut_ptr().cast(), &mut used) };
-                    if class >= 0 && starts(&buf, used, b"Display") {
+                    if class >= 0 && starts(buf, used, b"Display") {
                         let top = unsafe { IoGetAttachedDeviceReference(pdo) };
                         if !top.is_null() {
                             // A started display stack ends in the miniport FDO
