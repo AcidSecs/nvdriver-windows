@@ -15,6 +15,10 @@ param(
     [string]$OutDir = "",
     [switch]$Sign,
     [switch]$StageHostUmdData,
+    # Adds what WSL 2 needs for CUDA and nvidia-smi: the Linux libraries of the installed stock package (650 MB), and a file
+    # name for the driver that their loader accepts. It looks for libcuda.so.1.1 in the folder of the driver file, and only
+    # when the path of that file has nvlddmkm.sys in it.
+    [switch]$StageWslFiles,
     [string]$CertSubject = "CN=nvdriver-windows Test Signing",
     # Certificate store used by -Sign. LocalMachine (default) needs Administrator the first time,
     # to create the certificate. CurrentUser works without Administrator; use it from a normal,
@@ -96,16 +100,34 @@ function Find-LocalUmdPackage {
     throw 'Could not match signed local UMD companions to the installed NVAPI loaders.'
 }
 
+$wslFiles = '^(lib.+\.so(\.\d+)*|nvidia-smi|nvidia-ngx-updater)$'
+$driverFile = 'nvdriver_wddm.sys'
+if ($StageWslFiles) {
+    if (!$StageHostUmdData) { throw '-StageWslFiles needs -StageHostUmdData' }
+    $driverFile = 'nvlddmkm.sys_nvdriver_wddm.sys'
+}
+
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
+$OutDir =(Resolve-Path -LiteralPath $OutDir).ProviderPath
 $stagedInf = Join-Path $OutDir 'nvdriver_wddm.inf'
 $companions = @('nvcubins.bin', 'nvapi64_impl.dll', 'nvapi_impl.dll')
+$companions += @(Get-ChildItem -LiteralPath $OutDir -File | Where-Object Name -match $wslFiles | ForEach-Object Name)
 $localUmd = $null
 if ($StageHostUmdData) {
     if (($OutDir.TrimEnd('\') + '\').StartsWith(($RepoRoot + '\'), [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Use a private -OutDir outside the repository for local host files.'
     }
     $localUmd = Find-LocalUmdPackage
+    if ($StageWslFiles) {
+        $linux = @(Get-ChildItem -LiteralPath $localUmd.Directory -File | Where-Object Name -match $wslFiles)
+        if ($linux.Name -notcontains 'libcuda.so.1.1') { throw "No Linux libraries in $($localUmd.Directory)" }
+        foreach ($file in $linux) {
+            if ((Get-AuthenticodeSignature -LiteralPath $file.FullName).Status -ne 'Valid') {
+                throw "$($file.FullName) is not signed"
+            }
+        }
+        $localUmd.Files += $linux.Name
+    }
 }
 
 # Remove only files listed by the previous local staging run. Never carry
@@ -120,7 +142,7 @@ foreach ($name in $companions) {
         Remove-Item -LiteralPath $path -Force
     }
 }
-Copy-Item -Force $SysPath (Join-Path $OutDir 'nvdriver_wddm.sys')
+Copy-Item -Force $SysPath (Join-Path $OutDir $driverFile)
 Copy-Item -Force $InfPath $stagedInf
 if ($localUmd) {
     $hostUmdDir = $localUmd.Directory
@@ -146,6 +168,7 @@ if ($localUmd) {
     $anchor = [regex]'(?m)^(HKR,,\s*FeatureTestControl\s*,.*?)\r?$'
     if (!$anchor.IsMatch($txt)) { throw 'INF anchor FeatureTestControl not found' }
     $txt = $anchor.Replace($txt, { param($m) $m.Groups[1].Value + "`r`n" + $addReg }, 1)
+    $txt = $txt.Replace('nvdriver_wddm.sys', $driverFile)
     [IO.File]::WriteAllText($stagedInf, $txt)
     foreach ($name in $localUmd.Files) {
         $from = Join-Path $hostUmdDir $name
@@ -157,7 +180,7 @@ if ($localUmd) {
 } else {
     Write-Host "Staged clean-room package in $OutDir"
 }
-Get-FileHash (Join-Path $OutDir "nvdriver_wddm.sys") -Algorithm SHA256 | Format-List
+Get-FileHash (Join-Path $OutDir $driverFile) -Algorithm SHA256 | Format-List
 
 $Inf2Cat = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "inf2cat.exe" -ErrorAction SilentlyContinue |
     Select-Object -First 1 -ExpandProperty FullName
@@ -187,7 +210,7 @@ if ($Sign) {
     }
     $CerPath = Join-Path $OutDir "nvdriver_wddm_test.cer"
     Export-Certificate -Cert $Cert -FilePath $CerPath -Force | Out-Null
-    $Targets = @((Join-Path $OutDir "nvdriver_wddm.sys"))
+    $Targets = @((Join-Path $OutDir $driverFile))
     $CatPath = Join-Path $OutDir "nvdriver_wddm.cat"
     if (Test-Path $CatPath) { $Targets += $CatPath }
     foreach ($t in $Targets) {

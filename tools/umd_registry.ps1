@@ -62,6 +62,9 @@ function Get-NvUmdRegistryValues {
     [void](& $file 'UserModeDListDriverName' 'MultiString' 'nvdlistx.dll')
     [void](& $file 'UserModeDListDriverNameWow' 'MultiString' 'nvdlist.dll')
 
+    # Direct3D 12 in WSL 2, which sees all of the DriverStore as /usr/lib/wsl/drivers.
+    [void](& $file 'UserModeDriverNameWsl' 'MultiString' 'libnvwgf2umx.so')
+
     # Vulkan (the loader reads the ICD manifest path, and the same manifest as implicit layer).
     [void](& $file 'VulkanDriverName' 'String' 'nv-vk64.json')
     [void](& $file 'VulkanImplicitLayers' 'String' 'nv-vk64.json')
