@@ -11,10 +11,15 @@ pub const fn uses_ga10x_boot(family: ArchFamily, implementation: u32) -> bool {
     }
 }
 
+/// Whether this build starts GSP-RM on the chip. Turing has not run on a card with this driver: only `ga10x-admit` test
+/// builds touch it, the others refuse the board as before.
+pub const fn starts_gsp(family: ArchFamily, implementation: u32, test_build: bool) -> bool {
+    uses_ga10x_boot(family, implementation) && (test_build || !matches!(family, ArchFamily::Turing))
+}
+
 /// Whether the adapter goes on to WDDM after GSP-RM is up. GA106 ran on a card with this driver; AD102 ran with an
 /// equivalent local change (issue #105). GA107 and AD107 have not run yet: same firmware and Booters as those two,
-/// board values from the stock driver. Turing has not run on Windows: GSP-RM is started and unloaded again, and the
-/// outcome is in the klog.
+/// board values from the stock driver.
 pub const fn admitted(family: ArchFamily, implementation: u32) -> bool {
     match family {
         ArchFamily::Ampere => matches!(implementation, 6 | 7),
@@ -48,6 +53,10 @@ mod tests {
             assert!(!uses_ga10x_boot(ArchFamily::Blackwell2, imp));
             assert!(uses_ga10x_boot(ArchFamily::Turing, imp));
             assert!(!admitted(ArchFamily::Turing, imp));
+            assert!(starts_gsp(ArchFamily::Turing, imp, true));
+            assert!(!starts_gsp(ArchFamily::Turing, imp, false));
+            assert!(starts_gsp(ArchFamily::Ada, imp, false));
+            assert!(!starts_gsp(ArchFamily::Blackwell2, imp, true));
         }
         assert!(!uses_ga10x_boot(ArchFamily::Ampere, 0));
     }

@@ -2448,10 +2448,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             {
                 // GA10x and AD10x (issue #2): boot GSP-RM through FWSEC-FRTS + Booter Load. The chips in
                 // `ga10x_admit` go on to WDDM; on the others only the outcome is recorded and GSP-RM unloaded again.
-                if nv_win_core::gpu::ga10x_admit::uses_ga10x_boot(
-                    identity.arch_family,
-                    identity.boot_id.implementation,
-                ) {
+                if crate::ga10x::starts_gsp(identity.arch_family, identity.boot_id.implementation) {
                     let space = |p: Pvoid| -> Option<crate::ga10x::os::DeviceSpaceFn> {
                         if p.is_null() {
                             None

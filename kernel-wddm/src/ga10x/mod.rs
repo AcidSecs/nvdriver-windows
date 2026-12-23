@@ -447,6 +447,12 @@ fn save_libos_log(tag: u8, index: u8, bytes: &[u8]) {
     }
 }
 
+/// True when this build starts GSP-RM on the chip ([`nv_win_core::gpu::ga10x_admit::starts_gsp`]).
+pub fn starts_gsp(family: nv_win_core::gpu::chip_arch::ArchFamily, implementation: u32) -> bool {
+    let test_build = cfg!(feature = "ga10x-admit");
+    nv_win_core::gpu::ga10x_admit::starts_gsp(family, implementation, test_build)
+}
+
 /// True when this build may bring the adapter up for WDDM (`nv_win_core::gpu::ga10x_admit`), or any chip of the
 /// two families in `ga10x-admit` test builds.
 pub fn admit_chip(family: nv_win_core::gpu::chip_arch::ArchFamily, implementation: u32) -> bool {
