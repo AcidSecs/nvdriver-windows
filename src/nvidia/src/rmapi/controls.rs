@@ -333,6 +333,30 @@ pub(crate) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 ram_type: 14, // HBM2E
             }
         }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
+            // GA104 (GeForce RTX 3060 Ti 10de:2489: cc 8.6, 5 GPCs, 19 TPCs, 38 SMs, 256-bit GDDR6), stock 621.24.
+            // The RTX 3070 (10de:2484) has the same chip and other values; it is not in the INF.
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3060 Ti\0",
+                short_name: b"GA104\0",
+                pci_device_id: 0x2489,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 256,
+                sm_count: 38,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                cc_minor: 6,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gpc_count: 5,
+                tpc_per_gpc: 4,
+                sm_per_tpc: 2,
+                fbp_count: 4,
+                l2_cache_mb: 3,
+                ram_type: 16, // GDDR6
+            }
+        }
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
             // GA106 (GeForce RTX 3060 10de:2504: cc 8.6, 3 GPCs, 14 TPCs, 28 SMs, 192-bit GDDR6)
             ChipSpecs {

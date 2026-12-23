@@ -11,9 +11,9 @@ pub const fn uses_ga10x_boot(family: ArchFamily, implementation: u32) -> bool {
     }
 }
 
-/// Whether the adapter goes on to WDDM after GSP-RM is up. GA106 ran on a card with this driver; AD102 ran with an
-/// equivalent local change (issue #105). GA107 and AD107 have not run yet: same firmware and Booters as those two,
-/// board values from the stock driver.
+/// Whether the adapter goes on to WDDM after GSP-RM is up. GA106, GA107 and AD107 ran on cards with this driver; AD102 ran
+/// with an equivalent local change (issue #105). The values of GA104 are known from an RTX 3060 Ti, but no card with that chip has
+/// run yet: only `ga10x-admit` test builds start it.
 pub const fn admitted(family: ArchFamily, implementation: u32) -> bool {
     match family {
         ArchFamily::Ampere => matches!(implementation, 6 | 7),

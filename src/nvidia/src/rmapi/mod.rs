@@ -1761,9 +1761,10 @@ pub fn fill_umdriver_private(
 }
 
 /// The temperature the board may reach and the one it is held at, in tenths of a degree, for `DXGK_ADAPTER_PERFDATACAPS`.
-/// 621.47 on an RTX 3050 6GB and an RTX 4060; the values of nvidia-smi on an RTX 3060 for the others.
+/// 621.47 on an RTX 3050 6GB and an RTX 4060, 621.24 on an RTX 3060 Ti; the values of nvidia-smi on an RTX 3060 for the others.
 pub fn board_temperatures(identity: Option<ProbedIdentity>) -> (u32, u32) {
     match controls::chip_specs(identity).pci_device_id {
+        0x2489 => (930, 830),
         0x2584 => (920, 830),
         0x2882 => (900, 830),
         _ => (950, 930),
@@ -1922,13 +1923,11 @@ pub fn fill_umdriver_private_with_vram(
             Some(crate::gpu::chip_arch::ArchFamily::Turing) => {
                 (1_815_000u32, 7_750_000u32, 1_650_000u32)
             }
-            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
-                if specs.pci_device_id == 0x2584 {
-                    (1_470_000u32, 7_001_000u32, 1_320_000u32)
-                } else {
-                    (1_700_000u32, 9_750_000u32, 1_650_000u32)
-                }
-            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => match specs.pci_device_id {
+                0x2489 => (1_755_000u32, 7_001_000u32, 1_650_000u32),
+                0x2584 => (1_470_000u32, 7_001_000u32, 1_320_000u32),
+                _ => (1_700_000u32, 9_750_000u32, 1_650_000u32),
+            },
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
                 (1_980_000u32, 2_619_000u32, 1_650_000u32)
             }
@@ -4659,7 +4658,7 @@ mod tests {
     #[test]
     fn ga107_ad107_ad102_umdriver_private_match_stock() {
         // Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of stock 621.47 on 10de:2584, 10de:2882 and
-        // 10de:2684.
+        // 10de:2684, and of 621.24 on 10de:2489.
         struct Want {
             chip: u32,
             family: ArchFamily,
@@ -4702,6 +4701,20 @@ mod tests {
                 tpcs: 12,
                 zcull_total: 192,
                 name: b"NVIDIA GeForce RTX 4060\0",
+            },
+            Want {
+                chip: 0x174,
+                family: ArchFamily::Ampere,
+                device: 0x2489,
+                compute: 0xc7c0,
+                sms: 38,
+                sm_arch: 0x0806,
+                isa: 0x7002,
+                lanes: 0x1300,
+                gpcs: 5,
+                tpcs: 19,
+                zcull_total: 304,
+                name: b"NVIDIA GeForce RTX 3060 Ti\0",
             },
             Want {
                 chip: 0x192,

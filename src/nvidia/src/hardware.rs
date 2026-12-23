@@ -384,6 +384,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2489,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
         0x2504,
         "NVIDIA GeForce RTX 3060",
         ArchFamily::Ampere,
