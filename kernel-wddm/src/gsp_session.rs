@@ -41,7 +41,7 @@ use nv_win_core::gpu::gsp_rpc::{
 };
 use nv_win_core::gpu::gsp_sequencer::{self, SequencerHost, REG_SAVE_AREA_LEN};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
-use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
+use nv_win_core::rmapi::{dispatch_escape_with_gsp, load, RmServer};
 
 /// `NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX` (flags bits 1:0).
 pub const PERF_BOOST_CMD_BOOST_TO_MAX: u8 = 0x02;
@@ -2317,6 +2317,18 @@ impl GspRuntimeSession {
         };
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         out
+    }
+
+    /// How busy the card is, `None` without GSP-RM.
+    #[inline(never)]
+    pub fn read_load(&mut self, bar0: &mut MappedBar0) -> Option<load::Load> {
+        self.pool_control(
+            bar0,
+            load::SAMPLES,
+            load::BYTES,
+            load::question,
+            load::newest,
+        )
     }
 
     /// The lists about the memory and the bus, see [`nv_win_core::rmapi::info_tables`].

@@ -1,7 +1,8 @@
-//! RM controls whose entries are in the memory of the program: `nvapi64.dll` 621.47 asks them for the version of the BIOS and for
-//! the clocks of a card. Pure logic; the kernel driver copies the entries. The answers are those of 621.47 on an RTX 4060, an
-//! RTX 3050 6GB and an RTX PRO 4000 Blackwell.
+//! RM controls whose entries are in the memory of the program: `nvapi64.dll` 621.47 asks them for the version of the BIOS, for
+//! the clocks of a card and for its load. Pure logic; the kernel driver copies the entries. The answers are those of 621.47 on
+//! an RTX 4060, an RTX 3050 6GB and an RTX PRO 4000 Blackwell.
 
+use super::load::{Load, PERIOD_US};
 use nv_win_abi::NvStatus;
 
 /// `NV2080_CTRL_CMD_BIOS_GET_INFO`: pairs of index and value.
@@ -12,6 +13,8 @@ const PUBLIC_CLOCKS: u32 = 0x2080_900a;
 const RATED_CLOCKS: u32 = 0x2080_a016;
 const BOOST: u32 = 0x400;
 const BASE: u32 = 0x800;
+/// How busy the card is in percent, by the clock behind it.
+pub const LOADS: u32 = 0x2080_a040;
 
 /// Longest list, in bytes.
 pub const MOST: usize = 256;
@@ -29,6 +32,8 @@ pub struct Card {
     pub device: u16,
     /// Five bytes, the most significant first.
     pub bios: Option<[u8; 5]>,
+    /// Only for [`LOADS`].
+    pub load: Option<Load>,
 }
 
 /// Base and boost clock of the graphics engine and the memory clock, in kHz.
@@ -57,6 +62,7 @@ pub fn find(cmd: u32, params: &[u8], card: &Card) -> Option<List> {
     let (size, count_at, address_at, entry) = match cmd {
         BIOS_INFO if card.bios.is_some() => (0x10, 0x00, 0x08, 8),
         PUBLIC_CLOCKS => (0x10, 0x04, 0x08, 16),
+        LOADS if card.load.is_some() => (0x28, 0x00, 0x08, 16),
         RATED_CLOCKS if rated(card.device).is_some() && matches!(word(params, 0), BASE | BOOST) => {
             (0x20, 0x10, 0x18, 16)
         }
@@ -119,6 +125,24 @@ pub fn answer(cmd: u32, params: &mut [u8], entries: &mut [u8], card: &Card) -> N
             put(params, 0x08, word(params, 0x08) | 4);
             put(params, 0x0c, 1);
         }
+        LOADS => {
+            let Some(load) = card.load else {
+                return NvStatus::NOT_SUPPORTED;
+            };
+            for entry in entries.as_chunks_mut::<16>().0 {
+                let percent = match word(entry, 0) {
+                    0x1000 => load.graphics,
+                    0x10 => load.memory,
+                    0x10_0000 => load.video,
+                    // The bus. The samples do not have it.
+                    0x20 => 0,
+                    _ => return NvStatus::INVALID_ARGUMENT,
+                };
+                put(entry, 4, percent);
+            }
+            put(params, 0x20, PERIOD_US);
+            put(params, 0x24, 0);
+        }
         _ => return NvStatus::NOT_SUPPORTED,
     }
     NvStatus::OK
@@ -133,6 +157,7 @@ mod tests {
     const RTX_4060: Card = Card {
         device: 0x2882,
         bios: Some([0x95, 0x07, 0x36, 0x00, 0xd9]),
+        load: None,
     };
 
     fn bytes(words: &[u32]) -> Vec<u8> {
@@ -189,6 +214,30 @@ mod tests {
         }
         let other_kind = [0x200, 0, 0x1000_0000, 0, 2, 0, 0x0c7e_c298, 0x4b];
         assert_eq!(find(RATED_CLOCKS, &bytes(&other_kind), &RTX_4060), None);
+    }
+
+    #[test]
+    fn the_load() {
+        let mut params = [4, 0, 0x0c7e_c298, 0x4b, 0, 0, 0, 0, 0, 7];
+        let entries = [
+            0x1000, 0, 0, 0, 0x10, 0, 0, 0, 0x10_0000, 0, 0, 0, 0x20, 0, 0, 0,
+        ];
+        assert_eq!(ask(LOADS, &params, &entries, &RTX_4060), None);
+        let busy = Card {
+            load: Some(Load {
+                graphics: 81,
+                memory: 46,
+                video: 3,
+            }),
+            ..RTX_4060
+        };
+        let (p, e) = ask(LOADS, &params, &entries, &busy).unwrap();
+        params[8..].copy_from_slice(&[200_000, 0]);
+        assert_eq!(p, bytes(&params));
+        let used = [
+            0x1000, 81, 0, 0, 0x10, 46, 0, 0, 0x10_0000, 3, 0, 0, 0x20, 0, 0, 0,
+        ];
+        assert_eq!(e, bytes(&used));
     }
 
     #[test]

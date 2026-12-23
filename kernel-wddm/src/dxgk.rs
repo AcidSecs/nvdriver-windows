@@ -206,7 +206,7 @@ use nv_win_core::mmu::{wddm_leaf_entries, Aperture, Protection, Pte, Reservation
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4_at,
-    fill_umdriver_private_with_vram, lists, private_facts, stock_answers, Caller, RmServer,
+    fill_umdriver_private_with_vram, lists, load, private_facts, stock_answers, Caller, RmServer,
 };
 use nv_win_core::wddm_state::{publish_cuda_allocation, WddmState};
 
@@ -6812,8 +6812,15 @@ unsafe fn answer_caps_table(packet: &mut [u8]) -> bool {
     true
 }
 
+/// How busy the card is, asked from GSP-RM.
+unsafe fn read_load(ctx: &mut WddmAdapterContext) -> Option<load::Load> {
+    let _owner = GspLockGuard::acquire(&ctx.gsp_lock);
+    let session = unsafe { ctx.gsp_session.as_mut() }.filter(|session| session.ready)?;
+    session.read_load(&mut ctx.bar0_map)
+}
+
 /// The controls of [`lists`], which bring the address of a list. False: something else is asked.
-unsafe fn answer_list(ctx: &WddmAdapterContext, packet: &mut [u8]) -> bool {
+unsafe fn answer_list(ctx: &mut WddmAdapterContext, packet: &mut [u8]) -> bool {
     const PARAMS: usize = 0x44;
     let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
     if packet.len() <= PARAMS || word(0x10) != 0x0500_002b {
@@ -6823,6 +6830,9 @@ unsafe fn answer_list(ctx: &WddmAdapterContext, packet: &mut [u8]) -> bool {
     let card = lists::Card {
         device: ctx.adapter.pci_device_id,
         bios: board_info::published_vbios(),
+        load: (cmd == lists::LOADS)
+            .then(|| unsafe { read_load(ctx) })
+            .flatten(),
     };
     let Some(list) = lists::find(cmd, &packet[PARAMS..], &card) else {
         return false;
