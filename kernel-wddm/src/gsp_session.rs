@@ -2252,7 +2252,7 @@ impl GspRuntimeSession {
     ///
     /// Params `NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X` (8 B): `flags` at +0x0
     /// ([`PERF_BOOST_CMD_BOOST_TO_MAX`], [`PERF_BOOST_CUDA`]), `duration` in seconds at +0x4
-    /// ([`PERF_BOOST_DURATION_INFINITE`] = until cleared).
+    /// ([`PERF_BOOST_DURATION_INFINITE`] = until cleared). For a short boost see [`nv_win_core::gpu::clock_boost`].
     #[inline(never)]
     pub fn request_perf_boost(
         &mut self,

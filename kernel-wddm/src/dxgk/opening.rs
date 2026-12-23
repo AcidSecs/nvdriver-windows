@@ -109,6 +109,8 @@ unsafe extern "system" fn open(order: Pvoid) {
             ctx.roots.root_to_open(context)
         };
         if let Some(root) = root {
+            // A program begins to work: the clocks are up by the time the channel is there.
+            unsafe { boost_clocks(adapter) };
             let began = crate::nt::qpc_us();
             let open = unsafe { open_context(ctx, &root) };
             // `Opened`: context, node, whether there is a channel, time in us.

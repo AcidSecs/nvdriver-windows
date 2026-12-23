@@ -190,6 +190,7 @@ use nv_win_abi::{NtStatus, NvStatus};
 use nv_win_core::gpu::board_info;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::chip_arch::NV_PMC_BOOT_0;
+use nv_win_core::gpu::clock_boost;
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::pci_cfg;
 use nv_win_core::gpu::GpuAdapter;
@@ -469,6 +470,9 @@ pub struct WddmAdapterContext {
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
     pub gsp_lock: AtomicU32,
+    /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
+    boosted_us: AtomicU64,
+    boosts: AtomicU32,
     pub last_completed_fence: [AtomicU32; 8],
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
@@ -4381,6 +4385,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut read_errors = false;
     let mut urgent = false;
     let mut clk = ClkLogState::default();
+    let mut load = clock_boost::Load::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
         let mut marks = 0u64;
@@ -4583,6 +4588,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         if !boost_done {
             boost_done = unsafe { boost_clocks_once(ctx) };
         }
+        unsafe { boost_under_load(ctx, any_pending, &mut load) };
         unsafe { clk_tick(ctx, any_pending, &mut clk) };
         // With interrupts the poller only spins for a moment, as a job that small ends before a sleeping thread is
         // awake again. It runs before ordinary threads then: they would hold up every program that waits for the GPU.
@@ -5818,8 +5824,8 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
     if !gsp.ready {
         return false;
     }
-    // GA10x and AD10x: GSP-RM raises the clocks under load and lowers them at idle by itself, as
-    // with the stock driver. A boost without an end keeps an idle card in P0 (RTX 3050: 16 W, not 4 W).
+    // GA10x and AD10x: GSP-RM lowers the clocks at idle by itself, as with the stock driver, and `boost_under_load`
+    // raises them. A boost without an end keeps an idle card in P0 (RTX 3050: 16 W, not 4 W).
     let (sent, status) = if crate::hw_exec::is_ampere() {
         (0u64, 0)
     } else {
@@ -5865,6 +5871,63 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
         }
     }
     true
+}
+
+/// Asks GSP-RM for its highest clocks when work goes on after a pause (`clock_boost`). `working`: there is work on the card
+/// now.
+///
+/// # Safety
+/// PASSIVE_LEVEL, from the poller only.
+unsafe fn boost_under_load(
+    ctx: &mut WddmAdapterContext,
+    working: bool,
+    load: &mut clock_boost::Load,
+) {
+    let now = crate::nt::qpc_us();
+    if !load.note(now, working) || !clock_boost::due(now, ctx.boosted_us.load(Ordering::Relaxed)) {
+        return;
+    }
+    // While somebody else has the session, the load is looked at again soon.
+    let ptr: *mut WddmAdapterContext = ctx;
+    if let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) {
+        unsafe { boost_clocks(ptr) };
+    }
+}
+
+/// GA10x and AD10x: asks GSP-RM for its highest clocks for a moment, unless it has just been asked.
+///
+/// # Safety
+/// PASSIVE_LEVEL. The caller owns `gsp_lock`.
+unsafe fn boost_clocks(ptr: *mut WddmAdapterContext) {
+    let ctx = unsafe { &mut *ptr };
+    let began = crate::nt::qpc_us();
+    if !crate::hw_exec::is_ampere()
+        || !clock_boost::due(began, ctx.boosted_us.load(Ordering::Relaxed))
+    {
+        return;
+    }
+    let Some(session) = (unsafe { ctx.gsp_session.as_mut() }).filter(|s| s.ready) else {
+        return;
+    };
+    let answer = session.request_perf_boost(
+        &mut ctx.bar0_map,
+        clock_boost::FLAGS,
+        clock_boost::SECONDS,
+    );
+    let done = crate::nt::qpc_us();
+    ctx.boosted_us.store(done, Ordering::Relaxed);
+    let status = answer.unwrap_or_else(|e| e).0;
+    let times = ctx.boosts.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() || status != 0 {
+        // `Boost`: NV status, how long the answer took in us, how often so far.
+        klog::record(
+            b"Boost",
+            u64::from(status),
+            done - began,
+            u64::from(times),
+            0,
+        );
+    }
 }
 
 /// DISPATCH_LEVEL, after the interrupt of a finished job.
