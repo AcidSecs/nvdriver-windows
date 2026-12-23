@@ -9,6 +9,7 @@ pub mod gpu_list;
 pub mod programs;
 pub mod stock_answers;
 mod stock_tables;
+pub mod time_pairs;
 pub mod video;
 pub use controls::fill_gr_info_entries;
 
@@ -870,8 +871,16 @@ impl RmServer {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let inline_params = &mut payload[RmControlInlineHeader::SIZE..need];
-        hdr.status = self
-            .dispatch_control_params(identity, hdr.h_client, hdr.h_object, hdr.cmd, inline_params)
+        hdr.status = stock_answers::control(identity, hdr.cmd, inline_params)
+            .unwrap_or_else(|| {
+                self.dispatch_control_params(
+                    identity,
+                    hdr.h_client,
+                    hdr.h_object,
+                    hdr.cmd,
+                    inline_params,
+                )
+            })
             .0;
         hdr.encode(&mut payload[..RmControlInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;

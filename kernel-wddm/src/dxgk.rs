@@ -8,6 +8,8 @@
 mod allocation;
 #[path = "dxgk/ended.rs"]
 mod ended;
+#[path = "dxgk/gpu_time.rs"]
+mod gpu_time;
 #[path = "dxgk/opening.rs"]
 mod opening;
 #[path = "dxgk/present.rs"]
@@ -2603,6 +2605,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
 
 unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid) -> NtStatusRaw {
     klog::record(b"RemoveDevice", 0, 0, 0, 0);
+    crate::admin::log_open();
     unsafe { klog::flush_to_file() };
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
@@ -6682,6 +6685,19 @@ pub(crate) unsafe fn run_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
 ) -> NtStatusRaw {
+    let status = unsafe { run_packet(miniport_device_context, escape) };
+    if status == NtStatus::SUCCESS.raw()
+        && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
+    {
+        gpu_time::fill_pairs(&ctx.bar0_map, packet);
+    }
+    status
+}
+
+unsafe fn run_packet(
+    miniport_device_context: Pvoid,
+    escape: *const DxgkArgEscape,
+) -> NtStatusRaw {
     if miniport_device_context.is_null() || escape.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
@@ -7412,17 +7428,18 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
     if adapter.is_null() || clock_calibration.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    use nv_win_core::gpu::MmioAccess;
     let ctx = unsafe { &*adapter.cast::<WddmAdapterContext>() };
-    // Read real 64-bit GPU PTIMER nanosecond counter (NV_PTIMER_TIME_1 0x9410 / TIME_0 0x9400).
-    let hi = u64::from(ctx.bar0_map.read32(0x9410));
-    let lo = u64::from(ctx.bar0_map.read32(0x9400));
-    let gpu_ns = (hi << 32) | lo;
-    let out = unsafe { core::slice::from_raw_parts_mut(clock_calibration.cast::<u8>(), 24) };
-    // DXGKARG_CALIBRATEGPUCLOCK: +0x00 GpuClockCounter, +0x08 CpuClockCounter, +0x10 Flags
-    out[0..8].copy_from_slice(&gpu_ns.to_le_bytes());
-    out[8..16].copy_from_slice(&gpu_ns.to_le_bytes());
-    out[16..24].copy_from_slice(&0u64.to_le_bytes());
+    // DXGK_GPUCLOCKDATA: frequency, time of the card, time of the PC. The timer of the card counts ns.
+    let times = [
+        1_000_000_000,
+        gpu_time::of_card(&ctx.bar0_map),
+        gpu_time::counter(),
+    ];
+    unsafe {
+        clock_calibration
+            .cast::<[u64; 3]>()
+            .write_unaligned(times)
+    };
     NtStatus::SUCCESS.raw()
 }
 

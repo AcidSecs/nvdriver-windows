@@ -602,32 +602,30 @@ fn handle_gpu_id_info(default_gpu_id: u32, params: &mut [u8], v2: bool) -> NvSta
     }
     let gpu_id = rd32(params, 0);
     let eff_id = if gpu_id == 0 { default_gpu_id } else { gpu_id };
+    // As 621.47 reports an RTX 4060 and an RTX 3050: in use, and no SLI with this card (0x40). The caller sets the instances.
+    const IN_USE: u32 = 1;
+    const NO_SLI: u32 = 0x40;
     if v2 {
-        // Live-verified [O] 32-byte NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS (621.01):
-        // +0x00 gpuId, +0x04 gpuFlags=1, +0x08 devInst=0, +0x0c subDevInst=0,
-        // +0x10 sliStatus=1, +0x14 boardId, +0x18 gpuInst=0, +0x1c numaId=-1
         params.fill(0);
         wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 1);
-        wr32(params, 0x10, 1);
+        wr32(params, 0x04, IN_USE);
+        wr32(params, 0x10, NO_SLI);
         wr32(params, 0x14, eff_id);
-        wr32(params, 0x1c, u32::MAX);
+        wr32(params, 0x1c, u32::MAX); // no NUMA node
     } else if params.len() >= 40 {
-        // 40-byte NV0000_CTRL_GPU_GET_ID_INFO_PARAMS: preserve caller's `szName` pointer at +0x10..+0x18.
+        // +10h is the caller's pointer for a name.
         wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
+        wr32(params, 0x04, IN_USE);
         wr32(params, 0x08, 0); // deviceInstance
         wr32(params, 0x0c, 0); // subDeviceInstance
-        wr32(params, 0x18, 1); // sliStatus
+        wr32(params, 0x18, NO_SLI);
         wr32(params, 0x1c, eff_id); // boardId
         wr32(params, 0x20, 0); // gpuInstance
-        wr32(params, 0x24, u32::MAX); // numaId = -1
+        wr32(params, 0x24, u32::MAX); // numaId
     } else {
         params.fill(0);
         wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
-        wr32(params, 0x08, 0); // deviceInstance
-        wr32(params, 0x0c, 0); // subDeviceInstance
+        wr32(params, 0x04, IN_USE);
         wr32(params, 0x10, eff_id); // boardId
     }
     NvStatus::OK
