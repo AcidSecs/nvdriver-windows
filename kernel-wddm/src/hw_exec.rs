@@ -3514,7 +3514,22 @@ impl HwExecManager {
         let va = &self.vaspaces[va_idx];
         let (root, ap, host) = (va.root_pd2_pa, va.root_ap, va.root_host_pa);
         let old = |c: &&HwChannel| c.in_use && c.context_handle == context_handle;
-        let others = self.channels.iter().find(old).map_or(0, |c| c.others);
+        let mut others = 0;
+        if let Some(ch) = self.channels.iter().find(old) {
+            others = ch.others;
+            // As for the job of an ended program: the job goes off its engine first, whether it wants to or not. The stop in
+            // `destroy_channel` waits for its end.
+            let began = now_us();
+            let stopped = ch.stop_now(gsp, bar0);
+            // `TdrStop`: context, whether GSP-RM has stopped it, time in us.
+            klog::record(
+                b"TdrStop",
+                u64::from(context_handle),
+                u64::from(stopped),
+                now_us().saturating_sub(began),
+                0,
+            );
+        }
         unsafe { self.destroy_channel(Some(&mut *gsp), bar0, context_handle) };
         // Destroying an address space's last channel frees the address space too: bind it again.
         let Some(va_idx) = (unsafe { self.bind_vaspace_live(gsp, bar0, root, ap, host) }) else {
@@ -4027,6 +4042,8 @@ impl HwExecManager {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
                 let began = now_us();
                 let mut in_one_step = false;
+                // The poller gives it no job any more. After a reset the context lives on, and one may still wait for it.
+                self.channels[i].ready = false;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
                 self.channels[i]

@@ -2967,6 +2967,11 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     let mut n_hung = 0;
     if !miniport_device_context.is_null() {
         let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+        // Windows asked for a preemption just before, and answers it itself after the reset. A report of ours would then come for
+        // a request that nobody knows.
+        if let Some(pending) = PREEMPT_PENDING_FENCE.get(node as usize) {
+            pending.store(0, Ordering::Release);
+        }
         // Before the loop below overwrites their semaphores.
         let mut hung = [(0u32, 0u8, 0u8); 64];
         if !ctx.hw_exec.is_null() {
@@ -7225,6 +7230,17 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
                 let eng = ch.engine_ordinal.load(Ordering::Acquire);
                 unsafe { notify_dma_completed_sync(ctx, sub, ch.node_ordinal, eng) };
             }
+        }
+    }
+    // Windows takes back everything that is still open. Jobs that wait for their channel must not run any more, and their fences
+    // must not be reported: they would come after newer ones, which is bug check 0x119.
+    for (notified, submitted) in LAST_NOTIFIED_NODE_FENCE
+        .iter()
+        .zip(&LAST_SUBMITTED_NODE_FENCE)
+    {
+        let last = submitted.load(Ordering::Acquire);
+        if last != 0 {
+            raise_node_watermark(notified, last);
         }
     }
     unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], None) };
