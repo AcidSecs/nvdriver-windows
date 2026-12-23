@@ -1,6 +1,6 @@
 //! Video engines of the GA10x path. Measured on stock 621.47 for the RTX 3050 6GB (GA107) and the RTX 4060 (AD107):
 //! the firmware of both lists NVDEC0, NVENC0 and OFA0, and the stock node table gives them the roles 0x1a, 0x13 and
-//! 0x21. Other GA10x and AD10x chips keep the five nodes they had.
+//! 0x21. The RTX 2060 SUPER (TU106) has the first two with the same roles, and no OFA. Other GA10x and AD10x chips keep the five nodes they had.
 use super::stock_tables;
 use crate::gpu::{chip_arch::ArchFamily, ProbedIdentity};
 
@@ -25,12 +25,12 @@ pub struct VideoEngine {
 /// The video engine behind a node ordinal.
 pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEngine> {
     let id = identity?;
-    stock_tables::engines(super::controls::chip_specs(identity).pci_device_id)?;
+    let present = stock_tables::engines(super::controls::chip_specs(identity).pci_device_id)?;
     // The three classes differ from one generation to the next only in their upper byte.
-    let generation: u32 = if id.arch_family == ArchFamily::Ada {
-        0xc900
-    } else {
-        0xc700
+    let generation: u32 = match id.arch_family {
+        ArchFamily::Turing => 0xc400,
+        ArchFamily::Ada => 0xc900,
+        _ => 0xc700,
     };
     let row = |role, rm, class: u32, falcon: u32, kind, name| VideoEngine {
         role,
@@ -40,21 +40,21 @@ pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEng
         kind,
         name,
     };
-    match ordinal.checked_sub(BASE_NODES)? {
+    let found = match ordinal.checked_sub(BASE_NODES)? {
         0 => Some(row(0x1a, 0x13, 0xb0, 0x8f_99e1, 2, b"VideoDecode")),
         1 => Some(row(0x13, 0x1b, 0xb7, 0xe9_7b6c, 3, b"VideoEncode")),
         2 => Some(row(0x21, 0x33, 0xfa, 0xdd_7bab, 0, b"OFA_0")),
         _ => None,
-    }
+    };
+    found.filter(|e| present.contains(&e.id))
 }
 
 /// How many nodes the driver reports for this board.
 pub fn node_count(identity: Option<ProbedIdentity>) -> u32 {
-    if engine(identity, BASE_NODES).is_some() {
-        MAX_NODES
-    } else {
-        BASE_NODES
-    }
+    (BASE_NODES..MAX_NODES)
+        .take_while(|&n| engine(identity, n).is_some())
+        .count() as u32
+        + BASE_NODES
 }
 
 /// Bytes of `NV2080_CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO`: a count and 64 rows of five words.
@@ -139,6 +139,15 @@ mod tests {
             assert_eq!(e.map(|e| e.role), [0x1a, 0x13, 0x21]);
             assert!(engine(id, 4).is_none() && engine(id, 8).is_none());
         }
+        let tu106 = board(0x166, ArchFamily::Turing);
+        assert_eq!(node_count(tu106), 7);
+        let e = [5, 6].map(|n| engine(tu106, n).unwrap());
+        assert_eq!(
+            e.map(|e| (e.class, e.id, e.role)),
+            [(0xc4b0, 0x13, 0x1a), (0xc4b7, 0x1b, 0x13)]
+        );
+        assert!(engine(tu106, 7).is_none());
+        assert_eq!(node_count(board(0x164, ArchFamily::Turing)), 5);
         assert_eq!(node_count(board(0x176, ArchFamily::Ampere)), 5);
         assert_eq!(node_count(None), 5);
     }

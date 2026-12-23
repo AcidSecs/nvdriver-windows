@@ -2506,6 +2506,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                     identity.arch_family == ArchFamily::Ada,
                                     Ordering::Relaxed,
                                 );
+                                crate::hw_exec::TURING.store(
+                                    identity.arch_family == ArchFamily::Turing,
+                                    Ordering::Relaxed,
+                                );
                                 crate::hw_exec::AMPERE.store(true, Ordering::Relaxed);
                                 if !ctx.hw_exec.is_null() {
                                     unsafe { (*ctx.hw_exec).identity = Some(identity) };
