@@ -8776,8 +8776,9 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
 /// `DxgkDdiResetFromTimeout`. Returns true when no channel owns work
 /// afterwards. Never touches the paging channel: if it is stuck, or there
 /// is no GSP session, nothing is released and the caller refuses.
-/// klog: `TdrHung` (hung client contexts, paging stuck), `TdrRebld`
-/// (context, released), `TdrPost` (work still pending).
+/// klog: `TdrHung` (hung client contexts, paging stuck), `TdrStop`
+/// (context, stopped, time in us), `TdrRebld` (context, released),
+/// `TdrPost` (work still pending).
 ///
 /// # Safety
 /// PASSIVE_LEVEL, with the dispatch mutex and the GSP owner held.
@@ -8825,6 +8826,22 @@ unsafe fn recover_hung_channels(
     let mut all_released = true;
     for &h in &hung[..n] {
         let gsp = unsafe { &mut *gsp_session };
+        // As for the job of an ended program (`ended`): the job goes off its engine first, whether it wants to or not. The stop
+        // in `destroy_channel` waits for its end, and when it gives up, the channel stays and this reset fails.
+        let busy = unsafe { &(*hw_exec).channels }
+            .iter()
+            .find(|ch| ch.in_use && ch.context_handle == h);
+        if let Some(ch) = busy {
+            let began = crate::nt::qpc_us();
+            let stopped = ch.stop_now(gsp, bar0_map);
+            klog::record(
+                b"TdrStop",
+                u64::from(h),
+                u64::from(stopped),
+                crate::nt::qpc_us().saturating_sub(began),
+                0,
+            );
+        }
         unsafe { (*hw_exec).destroy_channel(Some(gsp), bar0_map, retained, h) };
         // destroy_channel clears the channel's fences before it asks GSP-RM
         // to free it, so only a released channel proves the work stopped.
