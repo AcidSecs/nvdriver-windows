@@ -197,6 +197,54 @@ fn client_pressure_never_reclaims_live_handles() {
 }
 
 #[test]
+fn exited_processes_do_not_exhaust_the_client_table() {
+    let mut s = RmServer::new();
+    let kept = s.with_caller(4, |s| client(s, 0));
+    // Issue 133: each nvidia-smi run leaves its client behind.
+    for pid in 1000..2000 {
+        let c = s.with_caller(pid, |s| client(s, 0));
+        assert!(s.has_object(c, DEVID));
+        assert!(s.release_process_client(pid));
+        assert!(!s.release_process_client(pid));
+        assert!(!s.has_client(c) && !s.has_object(c, DEVID));
+    }
+    assert!(s.has_client(kept) && s.has_object(kept, DEVID));
+}
+
+#[test]
+fn process_exit_releases_every_client_of_that_process_only() {
+    let mut s = RmServer::new();
+    let (a, b) = s.with_caller(100, |s| (client(s, 0), client(s, 0)));
+    let other = s.with_caller(200, |s| client(s, 0));
+    // The caller does not outlive its request.
+    let internal = client(&mut s, 0);
+    // A duplicate in another process keeps the space of the exited one.
+    let mut p = request(0, 0, 1u64 << 33, 1u64 << 32, 0);
+    assert_eq!(inline(&mut s, a, DEVID, VAID, 0x90f1, &mut p), NvStatus::OK);
+    let mut dup = RmDupObject {
+        h_client: other,
+        h_parent: DEVID,
+        h_object: VAID,
+        h_client_src: a,
+        h_object_src: VAID,
+        flags: 0,
+        status: 0,
+    };
+    assert_eq!(s.dup_object(&mut dup), NvStatus::OK);
+
+    // A client the process frees itself is not released again.
+    assert_eq!(s.free_object(b, b), NvStatus::OK);
+    assert!(s.release_process_client(100));
+    assert!(!s.release_process_client(100));
+    assert!(!s.has_client(a) && !s.has_client(b));
+    assert!(!s.release_process_client(0));
+    assert!(s.has_client(internal) && s.has_client(other));
+    let (st, buf) = query(&mut s, other, VAID, 0);
+    assert_eq!(st, NvStatus::OK);
+    assert_eq!(&buf[0xa8..0xb0], &(1u64 << 33).to_le_bytes());
+}
+
+#[test]
 fn object_pressure_never_evicts_another_client() {
     let mut s = RmServer::new();
     let a = client(&mut s, 0);
