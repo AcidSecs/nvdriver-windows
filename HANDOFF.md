@@ -23,6 +23,26 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · 20.0.16.2530 measured as installed: host aperture on by default holds the gain; Steel Nomad's remaining gap is inside the GPU, Wukong's is hardware scheduling
+
+- VM run, `20.0.16.2530` (`f9c8829`), guarded cold boot: Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, host aperture maps and unmaps in the log, marker removed after five minutes. This boot still had `Trial\Bar1` = 1 and `Trial\HostAperture` = 1 in the registry (the same values as the built-in default); they were deleted after the boot, so a start with the key absent has not been observed yet.
+- Suite, same VM, same 621.47 user-mode driver, MTT 1920x1080 only (`C:\Temp\bench\gap-2530-a`; warm-up, then two measured runs):
+
+  | Workload | stock 32.0.16.2147 | 2520 | 2530 | ratio to stock |
+  |---|---:|---:|---:|---:|
+  | Black Myth: Wukong | 121 FPS (5th 108, min 75-77) | 101 | 110 / 110 (5th 98 / 98, min 66 / 68) | 0.91x |
+  | 3DMark Steel Nomad | 14,147 | 12,585 | 12,863 / 12,876 / 12,831 | 0.91x |
+  | 3DMark Solar Bay Extreme DX12 | 51,483 | 43,854 | 44,605 / 44,451 / 44,670 | 0.87x |
+  | Cyberpunk 2077 | 67.56 FPS | 70.79 | 70.59 / 70.42 / 70.62 | 1.04x |
+
+  No fault, reset or `TlbOverlap` record in the log. `2530` is the last good package (`C:\Temp\last_good.txt` = `C:\Temp\pkg_2530`; `C:\Temp\pkg_2520` kept).
+- Wukong on stock with hardware scheduling switched off measured 110 FPS (entry of 2026-12-23, `gap-stock-nohws`); `2530` gives 110. What is left of the Wukong gap is hardware scheduling, which this driver does not advertise.
+- Steel Nomad, DxgKrnl trace of the measured run on `2530` (`C:\Temp\agentwork\prof\dxg_nv2530_sn.csv`, `qidle.py`): about 1,450 render submissions per second and the hardware queue empty for 3 ms in each second (0.3%). The GPU is never waiting for work, so the 9% is lost inside the GPU, which also fits its lower power draw at a higher clock than stock.
+- GPU memory counters of the 3DMark process during that run (`C:\Temp\agentwork\gap\mem_nv2530_sn.csv`): 4,911 MiB local, 105 MiB non-local. No stock figure yet.
+- New probes, `2530` only, no stock figures yet: `gap\cbprobe.py` (100,000 small draws 1.12 ms, the same with one constant-buffer address for all draws, so not address translation; stock measured 0.484 ms for the base case earlier), `gap\tlbwalk.py` (dependent random reads in a 2 GiB reserved buffer whose 64 KiB tiles are mapped in shuffled order: 118.9 ms, equal to a committed buffer; confined to 16 MiB: 44.4 ms against 18.4 ms committed).
+- `[D]` 621.47, notes outside the repository (`C:\Temp\agentwork\gap\rea_intr2.md`, `rea_hwsch.md`): the interrupt tree enables (one-time `LEAF_EN_CLEAR` of all sixteen leaves, one `LEAF_EN_SET` bit per vector of the `0x2080_0A5C` table, `TOP_EN_SET` with the non-stall subtree mask; the leaf bit is acknowledged before the engine is serviced; re-arm by `TOP_EN_CLEAR` then `TOP_EN_SET`); hardware scheduling is advertised per node in the node metadata flags, each hardware queue gets its own channel and channel group, submission runs on the calling thread. Not derived: the firmware-scheduler variant (class `0xCBCB`), the service entry registration behind the non-stall dispatch, copy-engine indices.
+- Plan: one stock boot for `cbprobe.py`, `tlbwalk.py`, `tlbprobe.py`, `upgpu.py` and the memory counters under Steel Nomad, then back to `2530`. The candidate these decide: the page tables of every process live in system memory on this driver (CPU-written tables, segment 0) and in video memory on stock (`[D]` 621.47 `14195f810`: update mode 2, three levels), so each TLB miss here is a walk across PCIe.
+
 ## 2026-12-23 · 736 · Host aperture measured on the full suite: Wukong 111 FPS, Steel Nomad 12,849, Solar Bay Extreme 44,943; made the default (build 20.0.16.2530, pre-flight)
 
 - VM run, `20.0.16.2529` (`0ed4b9f`), one guarded cold boot with `Trial\Bar1` = 1 and `Trial\HostAperture` = 1: Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, `Bar1TestOk`, host aperture maps and unmaps in the log, marker removed after five minutes. `gap\ap_seq.sh` with the corrected probe ends normally; no `HwHung`, reset or `TlbOverlap` record in the log before or after the suite.
