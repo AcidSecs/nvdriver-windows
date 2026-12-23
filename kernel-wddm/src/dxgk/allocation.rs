@@ -3,8 +3,11 @@
 
 use super::*;
 use core::sync::atomic::AtomicBool;
-use nv_win_core::allocation::{self as model, kinds::PteKinds, Private, PRIVATE_BYTES};
+use nv_win_core::allocation::{
+    self as model, describe::Description, kinds::PteKinds, Private, PRIVATE_BYTES,
+};
 pub(super) use nv_win_core::allocation::kinds::Memory;
+use nv_win_core::present::Shape;
 
 /// NonPagedPool record behind the `hAllocation` of `DxgkDdiCreateAllocation`.
 #[repr(C)]
@@ -14,9 +17,82 @@ struct Allocation {
     /// It counts as video memory in use.
     resident: AtomicBool,
     size: u64,
+    /// The surface, if NVIDIA's libraries or Windows itself have said what it is.
+    surface: Option<(Description, Shape)>,
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"NvAl");
+
+/// `DXGKARGCB_GETHANDLEDATA`: a `D3DKMT_HANDLE`, its type and flags.
+#[repr(C)]
+struct Ask {
+    handle: u32,
+    kind: u32,
+    flags: u32,
+}
+
+/// `DXGKARGCB_RELEASE_HANDLE_DATA`.
+#[repr(C)]
+struct Release {
+    cookie: Pvoid,
+    kind: u32,
+}
+
+/// `DXGK_HANDLE_ALLOCATION`.
+const ALLOCATION: u32 = 1;
+
+/// `DxgkCbAcquireHandleData` and `DxgkCbReleaseHandleData`, at the end of `DXGKRNL_INTERFACE` since WDDM 2.1: they tell which
+/// allocation a `D3DKMT_HANDLE` stands for.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(super) struct Handles {
+    acquire: Option<unsafe extern "system" fn(*const Ask, *mut Pvoid) -> Pvoid>,
+    release: Option<unsafe extern "system" fn(Release)>,
+}
+
+impl Handles {
+    const AT: usize = 0x120;
+
+    /// # Safety
+    /// `interface` as `DxgkDdiStartDevice` gets it.
+    pub(super) unsafe fn load(interface: *const DxgkInterface) -> Self {
+        let (size, version) = unsafe { ((*interface).size, (*interface).version) };
+        if version < 0x5010 || (size as usize) < Self::AT + size_of::<Self>() {
+            return Self::default();
+        }
+        unsafe {
+            interface
+                .cast::<u8>()
+                .add(Self::AT)
+                .cast::<Self>()
+                .read_unaligned()
+        }
+    }
+
+    /// The `hAllocation` of `DxgkDdiCreateAllocation`, or null.
+    unsafe fn allocation(&self, handle: u32) -> Pvoid {
+        let (Some(acquire), Some(release)) = (self.acquire, self.release) else {
+            return null();
+        };
+        let ask = Ask {
+            handle,
+            kind: ALLOCATION,
+            flags: 0,
+        };
+        let mut cookie = null();
+        let found = unsafe { acquire(&ask, &mut cookie) };
+        if !found.is_null() {
+            // Windows keeps the allocation as long as somebody has it open.
+            unsafe {
+                release(Release {
+                    cookie,
+                    kind: ALLOCATION,
+                })
+            };
+        }
+        found
+    }
+}
 
 /// Bytes of the allocations that are in video memory now. One image of this driver serves one card.
 static RESIDENT: AtomicU64 = AtomicU64::new(0);
@@ -35,6 +111,7 @@ struct Wanted {
     write: u8,
     preferred: u8,
     priority: u32,
+    surface: Option<(Description, Shape)>,
 }
 
 /// The private data of NVIDIA's libraries. Anything else is not for `model`.
@@ -56,6 +133,7 @@ unsafe fn wanted(info: &DxgkAllocationInfo, memory: &Memory) -> Wanted {
         write: 1,
         preferred: 1,
         priority: 0x7800_0000, // D3DDDI_ALLOCATIONPRIORITY_NORMAL
+        surface: None,
     };
     let Some(p) = data else {
         return wanted;
@@ -75,6 +153,7 @@ unsafe fn wanted(info: &DxgkAllocationInfo, memory: &Memory) -> Wanted {
                 write: a.selectors.write,
                 preferred: a.selectors.preferred,
                 priority: d.input.priority,
+                surface: Some((d.description, d.shape)),
             };
         }
         Err(e) => e,
@@ -186,6 +265,7 @@ pub(super) unsafe fn create(
                 kinds: w.kinds,
                 resident: AtomicBool::new(false),
                 size: info.size as u64,
+                surface: w.surface,
             });
         }
         info.h_allocation = raw;
@@ -265,7 +345,7 @@ unsafe fn get<'a>(h: Pvoid) -> Option<&'a Allocation> {
 ///
 /// # Safety
 /// `arg` as `dxgkrnl` gives it, at PASSIVE_LEVEL.
-pub(super) unsafe fn open(memory: &Memory, arg: &DxgkArgOpenAllocation) {
+pub(super) unsafe fn open(handles: &Handles, memory: &Memory, arg: &DxgkArgOpenAllocation) {
     if arg.num_allocations == 0 || arg.p_open_allocation.is_null() {
         return;
     }
@@ -273,8 +353,12 @@ pub(super) unsafe fn open(memory: &Memory, arg: &DxgkArgOpenAllocation) {
         core::slice::from_raw_parts_mut(arg.p_open_allocation, arg.num_allocations as usize)
     };
     for item in list {
-        item.h_device_specific_allocation =
-            (0x4F50_0000_0000usize | item.h_allocation as usize) as Pvoid;
+        let found = unsafe { handles.allocation(item.h_allocation) };
+        item.h_device_specific_allocation = if found.is_null() {
+            (0x4F50_0000_0000usize | item.h_allocation as usize) as Pvoid
+        } else {
+            found
+        };
         // Bit 0: the program that makes it. Whoever opens it later gets the answer that is there.
         if arg.flags & 1 == 0 {
             continue;
@@ -287,6 +371,64 @@ pub(super) unsafe fn open(memory: &Memory, arg: &DxgkArgOpenAllocation) {
             }
         }
     }
+}
+
+/// `DxgkDdiDescribeAllocation`. Windows asks before it takes a surface to another card or into a window.
+///
+/// # Safety
+/// As `kinds`.
+pub(super) unsafe fn describe(arg: &mut DxgkArgDescribeAllocation) {
+    let surface = unsafe { get(arg.h_allocation) }.and_then(|a| a.surface);
+    let Some((d, _)) = surface else {
+        (arg.width, arg.height, arg.format) = (1, 1, 21); // D3DDDIFMT_A8R8G8B8
+        return;
+    };
+    (arg.width, arg.height, arg.format) = (d.width, d.height, d.format);
+    (arg.multisample_method, arg.refresh_rate) = (d.multisample, d.refresh);
+}
+
+/// How the surface behind an `hDeviceSpecificAllocation` is in memory.
+///
+/// # Safety
+/// As `kinds`.
+pub(super) unsafe fn shape(h: Pvoid) -> Option<Shape> {
+    unsafe { get(h) }?.surface.map(|(_, shape)| shape)
+}
+
+/// `DxgkDdiGetStandardAllocationDriverData`: the private data of a surface that Windows itself makes.
+///
+/// # Safety
+/// `arg` as `dxgkrnl` gives it, at PASSIVE_LEVEL.
+pub(super) unsafe fn standard(arg: &mut DxgkArgGetStandardAllocationDriverData) -> NtStatus {
+    use nv_win_core::allocation::standard;
+    let Some(words) = standard::input_words(arg.kind) else {
+        return NtStatus::INVALID_PARAMETER;
+    };
+    // Without a buffer it is only the question how big it has to be. There are no private data of a resource.
+    arg.resource_size = 0;
+    if arg.allocation_data.is_null() {
+        arg.allocation_size = PRIVATE_BYTES as u32;
+        return NtStatus::SUCCESS;
+    }
+    if (arg.allocation_size as usize) < PRIVATE_BYTES {
+        arg.allocation_size = PRIVATE_BYTES as u32;
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    if arg.adapter != 0 || arg.request.is_null() {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let p = unsafe { &mut *arg.allocation_data.cast::<Private>() };
+    let request = unsafe { core::slice::from_raw_parts_mut(arg.request.cast::<u32>(), words) };
+    standard::initialize(p);
+    let status = standard::generate(p, arg.kind, request);
+    klog::record(
+        b"StdAlloc",
+        u64::from(arg.kind) << 32 | u64::from(status.0 as u32),
+        u64::from(request[0]) << 32 | u64::from(request[1]),
+        u64::from(request[2]) << 32 | u64::from(request.get(3).copied().unwrap_or(0)),
+        u64::from(request.get(5).copied().unwrap_or(0)),
+    );
+    status
 }
 
 /// The page kinds of the allocation that a paging call is about.

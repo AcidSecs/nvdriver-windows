@@ -10,6 +10,8 @@ mod allocation;
 mod ended;
 #[path = "dxgk/opening.rs"]
 mod opening;
+#[path = "dxgk/present.rs"]
+mod present;
 
 use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
@@ -450,6 +452,7 @@ pub struct WddmAdapterContext {
     pub display: DisplayEngine,
     /// What the memory system can do with surfaces, read once per start.
     surface_memory: allocation::Memory,
+    handles: allocation::Handles,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -1965,6 +1968,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.dxgk_interface = unsafe { *dxgk_interface };
+    ctx.handles = unsafe { allocation::Handles::load(dxgk_interface) };
     if !dxgk_start_info.is_null() {
         let si = unsafe { &*dxgk_start_info };
         ctx.adapter_luid =
@@ -3650,14 +3654,7 @@ unsafe extern "system" fn dxgk_ddi_describe_allocation(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let arg = unsafe { &mut *args.cast::<DxgkArgDescribeAllocation>() };
-    if arg.width == 0 {
-        arg.width = 1;
-        arg.height = 1;
-    }
-    if arg.format == 0 {
-        arg.format = 21; // D3DDDIFMT_A8R8G8B8
-    }
+    unsafe { allocation::describe(&mut *args.cast::<DxgkArgDescribeAllocation>()) };
     NtStatus::SUCCESS.raw()
 }
 
@@ -3668,6 +3665,7 @@ unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid)
     let device = unsafe { &*h_device.cast::<WddmDeviceWrapper>() };
     unsafe {
         allocation::open(
+            &(*device.adapter).handles,
             &(*device.adapter).surface_memory,
             &*args.cast::<DxgkArgOpenAllocation>(),
         )
@@ -3683,10 +3681,10 @@ unsafe extern "system" fn dxgk_ddi_render(h_context: Pvoid, args: Pvoid) -> NtSt
 }
 
 unsafe extern "system" fn dxgk_ddi_present(h_context: Pvoid, args: Pvoid) -> NtStatusRaw {
-    if h_context.is_null() || args.is_null() {
+    if args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::SUCCESS.raw()
+    unsafe { present::present(h_context, args) }
 }
 
 unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
@@ -5024,14 +5022,35 @@ unsafe extern "system" fn dxgk_ddi_signal_monitored_fence(
     NtStatus::SUCCESS.raw()
 }
 
+/// `DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA`.
+#[repr(C)]
+pub struct DxgkArgGetStandardAllocationDriverData {
+    /// `D3DKMDT_STANDARDALLOCATION_TYPE`.
+    pub kind: u32,
+    /// Structure of the kind.
+    pub request: Pvoid,
+    pub allocation_data: Pvoid,
+    pub allocation_size: u32,
+    pub resource_data: Pvoid,
+    pub resource_size: u32,
+    pub adapter: u32,
+}
+
+const _: () = {
+    assert!(offset_of!(DxgkArgGetStandardAllocationDriverData, request) == 8);
+    assert!(offset_of!(DxgkArgGetStandardAllocationDriverData, allocation_size) == 0x18);
+    assert!(offset_of!(DxgkArgGetStandardAllocationDriverData, adapter) == 0x2c);
+    assert!(size_of::<DxgkArgGetStandardAllocationDriverData>() == 0x30);
+};
+
 unsafe extern "system" fn dxgk_ddi_get_standard_allocation_driver_data(
     miniport_device_context: Pvoid,
-    _args: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
-    if miniport_device_context.is_null() {
+    if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::SUCCESS.raw()
+    unsafe { allocation::standard(&mut *args.cast()) }.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_create_context(
@@ -5103,9 +5122,13 @@ unsafe extern "system" fn dxgk_ddi_create_context(
                 pdata[0x0db0..0x0db4].copy_from_slice(&0x4000u32.to_le_bytes());
             }
         }
+        // A program that presents by copy has the kernel write the copy (`DxgkDdiPresent`), and that needs a DMA buffer. Windows
+        // makes it with the first present. It has to be in a segment: VidMm maps the allocation behind it, and there is
+        // none for memory outside of the segments. Segment 2 is system memory.
+        let presents = is_user_va && arg.node_ordinal == 0;
         arg.context_info = DxgkContextInfo {
-            dma_buffer_size: if is_user_va { 0 } else { 0x10000 },
-            dma_buffer_segment_set: 0,
+            dma_buffer_size: if is_user_va && !presents { 0 } else { 0x10000 },
+            dma_buffer_segment_set: if presents { 0b10 } else { 0 },
             dma_buffer_private_data_size: 0x4000,
             allocation_list_size: if is_user_va { 0 } else { 0x200 },
             patch_location_list_size: 0,
@@ -6191,12 +6214,36 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             u64::from(gp_overflow),
         );
     }
+    // The DMA buffer of a present (`present.rs`) is the work itself. It goes behind the jobs of its context in the queue.
+    let presents = gp_count == 0
+        && d3d_gp_count == 0
+        && arg.dma_buffer_size != 0
+        && !arg.dma_buffer_private_data.is_null()
+        && umd_priv_sz as usize >= size_of_val(&present::MARK)
+        && unsafe { arg.dma_buffer_private_data.cast::<[u32; 4]>().read_unaligned() } == present::MARK;
+    if presents {
+        match nv_win_core::channels::GpEntry::encode(
+            nv_win_core::channels::HostFormat::Turing,
+            arg.dma_buffer_virtual_address,
+            arg.dma_buffer_size,
+            false,
+        ) {
+            Ok(entry) => (gp_entries[0], gp_count) = (entry.0, 1),
+            Err(_) => klog::record(
+                b"PresVa",
+                u64::from(ch),
+                u64::from(fence_id),
+                arg.dma_buffer_virtual_address,
+                u64::from(arg.dma_buffer_size),
+            ),
+        }
+    }
     // The context has no channel yet, or jobs that waited for it: this one goes to the poller, behind them.
     let waits = (gp_count > 0 || d3d_gp_count > 0) && {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.roots.has_to_wait(ch)
     };
-    if gp_count > 0 && !waits {
+    if gp_count > 0 && !waits && !presents {
         // TLB (and on GB202 L2) flush right before the doorbell, so freshly written PTEs/pushbuffers are visible.
         crate::hw_exec::flush_before_job(&mut ctx.bar0_map);
     }
@@ -6204,7 +6251,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let mut completed_now = true;
     let q_non_empty =
         ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire);
-    if !ctx.hw_exec.is_null() && (waits || d3d_gp_count > 0 || (gp_count == 0 && q_non_empty)) {
+    if !ctx.hw_exec.is_null()
+        && (waits || presents || d3d_gp_count > 0 || (gp_count == 0 && q_non_empty))
+    {
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         if tail.wrapping_sub(head) < 64 {
@@ -6233,7 +6282,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 u64::from(fence_id),
                 0,
             );
-            if waits || d3d_gp_count > 0 {
+            if waits || presents || d3d_gp_count > 0 {
                 fail_lost_work(fence_id, node_ord);
                 completed_now = false;
             }

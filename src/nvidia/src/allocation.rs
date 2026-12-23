@@ -6,13 +6,17 @@
 //! RTX 4060 and an RTX 3050: see `tests/allocation_records.rs`.
 
 pub mod access;
+pub mod describe;
 pub mod kinds;
 pub mod layout;
 pub mod pages;
 pub mod segments;
+pub mod standard;
 pub mod surface;
 
+use crate::present::Shape;
 use access::Access;
+use describe::Description;
 use kinds::{Memory, PteKinds};
 use nv_win_abi::NtStatus;
 use pages::{Class, Pages};
@@ -232,6 +236,8 @@ pub struct Decision {
     pub input: Input,
     pub pages: Pages,
     pub kinds: PteKinds,
+    pub description: Description,
+    pub shape: Shape,
 }
 
 /// Decides about the allocation that `p` asks for and writes the answer into it. A second call with an answered `p` gives the
@@ -252,9 +258,20 @@ pub fn answer(p: &mut Private, memory: &Memory) -> Result<Decision, NtStatus> {
     m.record[0x14..0x1c].copy_from_slice(&pages.size.to_le_bytes());
     m.record[0x1c..0x24].copy_from_slice(&(pages.size - 1).to_le_bytes());
     m.publish(&input, &pages, p);
+    let words = &m.surface.words;
     Ok(Decision {
         input,
         pages,
         kinds,
+        description: Description::new(&m.surface, &input),
+        shape: Shape {
+            format: words[2],
+            width: words[4],
+            height: words[5],
+            samples: words[14],
+            tiled: m.packing[0] & (1 << 17) != 0,
+            pitch: input.pitch,
+            block: [m.layout[1], m.layout[2]],
+        },
     })
 }
