@@ -112,6 +112,10 @@ impl Policy {
 
 pub trait Roles {
     fn ordinal(&mut self, role: u32) -> Option<u32>;
+    /// Whether this node has the role: more than one node has role 24h.
+    fn has(&mut self, ordinal: u32, role: u32) -> bool {
+        self.ordinal(role) == Some(ordinal)
+    }
     fn graphics_flags(&mut self) -> u32;
     fn downgrade(&mut self, level: u32, category: u32, reason: u32);
 }
@@ -152,7 +156,7 @@ impl Policy {
         if request & 16 != 0 {
             match p.ordinal(0x24) {
                 None if p.ordinal(1) == Some(ordinal) => p.downgrade(3, 0x385f67b4, 0x11c0000),
-                Some(own) if own == ordinal && class == 5 => *grants |= 2,
+                Some(_) if p.has(ordinal, 0x24) && class == 5 => *grants |= 2,
                 _ => return Err(Rejected::Role24),
             }
         }

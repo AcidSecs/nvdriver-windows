@@ -39,6 +39,7 @@ pub const WDDM_VERSION: u32 = 0x2600;
 
 pub mod controls;
 pub mod cpu;
+pub mod cuda;
 pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;
@@ -2397,6 +2398,7 @@ pub fn fill_umdriver_private_with_inventory(
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
             .copy_from_slice(&62147u32.to_le_bytes());
     }
+    cuda::name_node(0, out);
     Ok(())
 }
 
@@ -2594,11 +2596,9 @@ const VIDEO_NODES: [EngineNode; VIDEO_ENGINES.len()] = [
     EngineNode::base(0x21, 0, b"OFA_0", 0x1000a, 0),
 ];
 
-/// The node for the kernels of CUDA: the graphics engine once more. Windows gives a node the job of another program only when the
-/// running one is done or interrupted, so on the node of role 1 every Direct3D program waited for a long kernel. The engine itself
-/// shares its time between the channels of both nodes. `nvcuda64.dll` 621.47 looks for role 24h and falls back to role 1
-/// (0x1804c2841). Row, name and attachment as captured from stock on the RTX PRO 4000 Blackwell, the flags as for role 1.
-const CUDA_NODE: EngineNode = EngineNode::base(0x24, 0, b"Cuda", 0x1418a, 0x1b4);
+/// A node for the kernels of CUDA, see [`cuda`]. Row, name and attachment as captured from stock 621.47 on the RTX PRO 4000
+/// Blackwell, the flags as for role 1.
+const CUDA_NODE: EngineNode = EngineNode::base(cuda::ROLE, 0, b"Cuda", 0x1418a, 0x1b4);
 
 /// Whether the channels of this node belong to the graphics engine.
 pub fn is_graphics(ordinal: u32) -> bool {
@@ -2622,7 +2622,7 @@ pub fn video_node(ordinal: u32) -> Option<VideoEngine> {
 }
 
 pub(crate) const NODE_COUNT: usize =
-    BASE_NODES.len() + COPY_ALIASES.count() + VIDEO_NODES.len() + 1;
+    BASE_NODES.len() + COPY_ALIASES.count() + VIDEO_NODES.len() + cuda::COUNT;
 const NODES: [EngineNode; NODE_COUNT] = {
     let mut nodes = [BASE_NODES[0]; NODE_COUNT];
     let mut i = 0;
@@ -2646,7 +2646,10 @@ const NODES: [EngineNode; NODE_COUNT] = {
         i += 1;
         v += 1;
     }
-    nodes[i] = CUDA_NODE;
+    while i < NODE_COUNT {
+        nodes[i] = CUDA_NODE;
+        i += 1;
+    }
     nodes
 };
 
@@ -2850,10 +2853,15 @@ fn write_node_list(payload: &mut [u8], engines: &engines::EngineInventory) {
         .zip(list.as_chunks_mut::<24>().0.iter_mut())
         .enumerate()
     {
+        row[20] = NODE_LEVELS;
+        // The video libraries make no use of the nodes for CUDA: every program sees the first one here.
+        if index as u32 > cuda::FIRST {
+            row[..4].copy_from_slice(&cuda::ABSENT_ROLE.to_le_bytes());
+            continue;
+        }
         row[..4].copy_from_slice(&node.id.to_le_bytes());
         row[4] = u8::from(node_present(index as u32, engines));
         row[12] = u8::from(node_bit14(index as u32, node));
-        row[20] = NODE_LEVELS;
     }
     list[0x2e8..].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
 }
@@ -4351,7 +4359,7 @@ mod tests {
         let mut area = vec![0xa5; 0x2118];
         let inv = copy_inventory(&[1, 9, 13, 14], [9, 0]);
         write_engine_attachments(&mut area[..0x2117], &inv);
-        assert_eq!(&area[..4], &0x41ffu32.to_le_bytes());
+        assert_eq!(&area[..4], &0x3_c1ffu32.to_le_bytes());
         assert_eq!(&area[4..13], &[0; 9]);
         assert_eq!(&area[13..17], &[1, 2, 2, 2]);
         assert_eq!(&area[17..39], &[0; 22]);
@@ -4368,8 +4376,8 @@ mod tests {
         ];
         for (i, entry) in area[39..0x2117].as_chunks::<0x110>().0.iter().enumerate() {
             let mut reference = [0; 0x110];
-            // The node for CUDA behind the video nodes has the entry of the first one.
-            let source = if i == 14 { 0 } else { i };
+            // The nodes for CUDA behind the video nodes have the entry of the first one.
+            let source = if (14..18).contains(&i) { 0 } else { i };
             if let Some(&(flags, engine)) = expected.get(source) {
                 reference[..4].copy_from_slice(&flags.to_le_bytes());
                 reference[8] = 2;
@@ -5675,8 +5683,12 @@ mod tests {
         // The engine list of the RTX PRO 4000 Blackwell.
         let inv = engines::EngineInventory::from_compact_mask([0x0008_1044_3028_6202, 0]).unwrap();
         write_node_table(&mut private, &inv);
-        assert_eq!(&private[0x4d8..], &15u32.to_le_bytes());
-        assert!(private[15 * 40..0x4d8].iter().all(|&b| b == 0));
+        assert_eq!(&private[0x4d8..], &18u32.to_le_bytes());
+        assert!(private[18 * 40..0x4d8].iter().all(|&b| b == 0));
+        // Four for CUDA: `cuda::name_node` leaves one of them.
+        for n in 15..18 {
+            assert_eq!(private[n * 40..][..40], private[14 * 40..][..40]);
+        }
         // Rows and names as captured from stock 621.47 on that card, but for the fourth word, see `write_node_table`.
         let rows: [([u32; 10], u32, &str); 15] = [
             ([1, 1, 0, 1, 0, 4, 1, 0, 0, 0], 1, ""),
@@ -5695,9 +5707,9 @@ mod tests {
             ([0x21, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "OFA_0"),
             ([0x24, 1, 0, 1, 0, 4, 1, 0, 0, 0], 0, "Cuda"),
         ];
-        for ordinal in 0..15 {
-            assert_eq!(is_graphics(ordinal), matches!(ordinal, 0 | 3 | 4 | 14));
-            assert_eq!(has_lists(ordinal), matches!(ordinal, 0 | 14));
+        for ordinal in 0..20 {
+            assert_eq!(is_graphics(ordinal), matches!(ordinal, 0 | 3 | 4 | 14..=17));
+            assert_eq!(has_lists(ordinal), matches!(ordinal, 0 | 14..=17));
         }
         for (i, (row, kind, name)) in rows.into_iter().enumerate() {
             let start = 40 * i;
@@ -5718,7 +5730,7 @@ mod tests {
         }
         let mut guard = [0x55; 0x4a];
         assert_eq!(
-            fill_node_metadata(15, &mut guard),
+            fill_node_metadata(18, &mut guard),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
@@ -5814,7 +5826,7 @@ mod tests {
             [0, 1, 2, 3, 4, 5]
                 .map(|k| u32::from_le_bytes(list[n * 24 + k * 4..][..4].try_into().unwrap()))
         };
-        assert_eq!(list[0x2e8..], 15u32.to_le_bytes());
+        assert_eq!(list[0x2e8..], 18u32.to_le_bytes());
         // As stock lists the same roles on the RTX PRO 4000 Blackwell.
         for (n, want) in [
             (0, [1, 1, 0, 1, 0, 4]),
@@ -5828,10 +5840,12 @@ mod tests {
             (12, [0x15, 1, 0, 0, 0, 4]),
             (13, [0x21, 1, 0, 0, 0, 4]),
             (14, [0x24, 1, 0, 1, 0, 4]),
+            (15, [2, 0, 0, 0, 0, 4]),
+            (17, [2, 0, 0, 0, 0, 4]),
         ] {
             assert_eq!(row(n), want);
         }
-        assert!(list[15 * 24..0x2e8].iter().all(|&b| b == 0));
+        assert!(list[18 * 24..0x2e8].iter().all(|&b| b == 0));
         write_node_list(&mut [0; 0x2eb], &inv);
     }
 

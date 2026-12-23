@@ -9,6 +9,8 @@ mod allocation;
 mod board;
 #[path = "dxgk/clock.rs"]
 mod clock;
+#[path = "dxgk/cuda_nodes.rs"]
+mod cuda_nodes;
 #[path = "dxgk/ended.rs"]
 mod ended;
 #[path = "dxgk/gpu_time.rs"]
@@ -3709,6 +3711,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
                         }
                         private_facts::adapter_number(before, out);
+                        cuda_nodes::name(out);
                         // The same list as `NV2080_CTRL_CMD_BUS_GET_INFO_V2`: nvidia-smi has the link from it.
                         if let Some(list) = out.get_mut(0x13d3..0x1573) {
                             nv_win_core::rmapi::bus_info::finish_entries(
@@ -6143,6 +6146,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         })
     };
     arg.h_context = raw;
+    cuda_nodes::context_made(arg.node_ordinal);
     klog::record(
         b"CreateCtx",
         u64::from(handle),
@@ -6166,6 +6170,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         return NtStatus::SUCCESS.raw();
     }
     let w = unsafe { &*h_context.cast::<WddmContextWrapper>() };
+    cuda_nodes::context_gone(w.node_ordinal);
     paging_summary();
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };

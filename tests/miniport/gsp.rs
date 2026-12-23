@@ -1140,18 +1140,19 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     unsafe { hw.ensure_paging_surface(0, s, kind) }.unwrap();
     backing::expect("CMOA");
 
-    // Verify adapter-wide scheduler (14 nodes, selected ordinal 5) and padding aliases.
+    // Verify adapter-wide scheduler (selected ordinal 5) and padding aliases.
     let sched_ptr = hw.adapter_scheduler_dma().unwrap().as_ptr();
     let pad_ptr = hw.adapter_padding_dma().unwrap().as_ptr();
     assert_eq!(hw.adapter_scheduler_dma().unwrap().size(), 65536);
     assert_eq!(hw.adapter_padding_dma().unwrap().size(), 0x2000);
-    // 14-node table: d[0] completion at 5*32 = 0xa0, d[2] gate at 448+224+5*16 = 0x2f0.
+    // One table after the other, for n nodes: d[0] completion at 5*32 = 0xa0, d[2] gate at n*32+n*16+5*16.
+    let gates = nv_win_core::wddm_state::SCHEDULER_NODES as usize * 48;
     assert_eq!(
         unsafe { sched_ptr.add(0xa0).cast::<u32>().read_volatile() },
         0
     );
     assert_eq!(
-        unsafe { sched_ptr.add(0x2f0).cast::<u32>().read_volatile() },
+        unsafe { sched_ptr.add(gates + 5 * 16).cast::<u32>().read_volatile() },
         0xfeed
     );
     assert_eq!(
@@ -1166,19 +1167,19 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     assert!(ptes0[32..34].iter().all(|&p| p & 1 != 0));
     assert!(ptes0[34..].iter().all(|&p| p == 0));
 
-    // Modify another row's gate (node 0 gate at 448+224 = 0x2a0); idempotent call preserves it.
+    // Modify another row's gate (node 0); idempotent call preserves it.
     unsafe {
         hw.adapter_scheduler_dma()
             .unwrap()
             .as_ptr()
             .cast_mut()
-            .add(0x2a0)
+            .add(gates)
             .cast::<u32>()
             .write_volatile(0xf00d);
     }
     unsafe { hw.ensure_paging_surface(0, s, kind) }.unwrap();
     assert_eq!(
-        unsafe { sched_ptr.add(0x2a0).cast::<u32>().read_volatile() },
+        unsafe { sched_ptr.add(gates).cast::<u32>().read_volatile() },
         0xf00d
     );
     backing::expect("CMOA");
@@ -1282,7 +1283,7 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     assert_eq!(hw.adapter_scheduler_dma().unwrap().as_ptr(), sched_ptr);
     assert_eq!(hw.adapter_padding_dma().unwrap().as_ptr(), pad_ptr);
     assert_eq!(
-        unsafe { sched_ptr.add(0x2a0).cast::<u32>().read_volatile() },
+        unsafe { sched_ptr.add(gates).cast::<u32>().read_volatile() },
         0xf00d
     );
 
