@@ -23,7 +23,7 @@ Four built-in benchmarks on the same physical RTX 5090 (`GB202`), Windows 11 Pro
 
 ### Pure-Rust `nvdriver_wddm.sys` `20.0.16.2534` (`nvdriver_wddm.sys` SHA-256 `3821E2FA0B61B8A3FB493B77E1185E03658D8AEB6B6C7E1603BE040B7B385D09`)
 
-Boot `2026-12-23T16:10:42` (guest clock), power plan Balanced. `2534` is `2533` plus the review fixes of PR #147 (locking, adapter lifetime, overflow checks); no change to the rendering path.
+Boot `2026-12-23T16:10:42` (guest clock), power plan Balanced. `2534` is `2533` plus the review fixes of PR #147 (locking, adapter lifetime, overflow checks); no change to the rendering path. The measured binary was built before main's #137, #144 and #145 (process-exit client release, MSI upgrade fix, video memory in use for `nvidia-smi`) were merged into this tree; the merged tree passes `validate_all` 6/6 and is not separately benchmarked.
 
 | Workload | Averages (FPS) | Median average | Low | Spread | 3DMark score | Settings (identical on both drivers) |
 |---|---|---:|---|---:|---|---|
