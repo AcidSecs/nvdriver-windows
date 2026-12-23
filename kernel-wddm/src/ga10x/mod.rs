@@ -463,7 +463,21 @@ fn in_hypervisor_guest() -> bool {
     nv_win_core::gpu::ga10x_admit::is_guest(present, vendor, partition_flags)
 }
 
-static ADMIT_LOCK_PATH: [u16; 48] = utf16z(b"\\SystemRoot\\Temp\\nvwin_ga10x_admit.lock");
+/// PCI bus of the card whose lock file this image made last. Another image can be starting another card right now, so each
+/// card has a file of its own.
+static ADMIT_BUS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `\SystemRoot\Temp\nvwin_ga10x_admit_<bus>.lock`, the bus in two hex digits.
+fn admit_lock_path() -> [u16; 48] {
+    const PATH: [u16; 48] = utf16z(b"\\SystemRoot\\Temp\\nvwin_ga10x_admit_00.lock");
+    const DIGITS: usize = b"\\SystemRoot\\Temp\\nvwin_ga10x_admit_".len();
+    let bus = ADMIT_BUS.load(core::sync::atomic::Ordering::Acquire);
+    let mut path = PATH;
+    for (slot, shift) in path[DIGITS..DIGITS + 2].iter_mut().zip([4, 0]) {
+        *slot = u16::from(b"0123456789abcdef"[(bus >> shift & 15) as usize]);
+    }
+    path
+}
 
 /// Deletes the crash guard's lock file (PASSIVE_LEVEL). No-op in `ga10x-admit` test builds, where the test
 /// harness does that.
@@ -475,8 +489,9 @@ fn admit_marker_clear() {
     if cfg!(feature = "ga10x-admit") {
         return;
     }
+    let path = admit_lock_path();
     let mut ustr = UnicodeString::empty();
-    unsafe { RtlInitUnicodeString(&mut ustr, ADMIT_LOCK_PATH.as_ptr()) };
+    unsafe { RtlInitUnicodeString(&mut ustr, path.as_ptr()) };
     let mut oa = ObjectAttributes {
         length: core::mem::size_of::<ObjectAttributes>() as u32,
         root_directory: core::ptr::null_mut(),
@@ -489,19 +504,21 @@ fn admit_marker_clear() {
     klog::record(b"G10unlk", st as u32 as u64, 0, 0, 0);
 }
 
-/// Crash guard: creates `\SystemRoot\Temp\nvwin_ga10x_admit.lock` and returns `true` only if it did not
+/// Crash guard of the card on PCI bus `bus`: creates its lock file and returns `true` only if it did not
 /// exist. A start that crashes the system leaves the file behind, so the next start refuses the adapter
 /// instead of crashing again. The file goes away after 60 s of running, on a clean stop, and after one
 /// refused start (the start after that tries again); in `ga10x-admit` test builds only by hand.
-pub fn admit_marker_claim() -> bool {
+pub fn admit_marker_claim(bus: u32) -> bool {
     use crate::nt::{
         Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwClose,
         ZwCreateFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT,
         GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
     };
     const FILE_CREATE: u32 = 2;
+    ADMIT_BUS.store(bus, core::sync::atomic::Ordering::Release);
+    let path = admit_lock_path();
     let mut ustr = UnicodeString::empty();
-    unsafe { RtlInitUnicodeString(&mut ustr, ADMIT_LOCK_PATH.as_ptr()) };
+    unsafe { RtlInitUnicodeString(&mut ustr, path.as_ptr()) };
     let mut oa = ObjectAttributes {
         length: core::mem::size_of::<ObjectAttributes>() as u32,
         root_directory: core::ptr::null_mut(),

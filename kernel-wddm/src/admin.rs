@@ -34,8 +34,8 @@ pub const FILE_DEVICE_SECURE_OPEN: u32 = 0x0000_0100;
 static ADMIN_DEVICE_OBJ: AtomicPtr<DeviceObject> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_RM_SERVER: AtomicPtr<RmServer> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_DRIVER_OBJ: AtomicPtr<DriverObject> = AtomicPtr::new(core::ptr::null_mut());
-static ADMIN_USE_FALLBACK_NAME: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+/// Which of [`NAMES`] the control device has.
+static ADMIN_NAME: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
@@ -56,124 +56,37 @@ pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
     );
 }
 
-// UTF-16LE "\Device\NvAdminDevice"
-const DEV_NAME_UTF16: [u16; 22] = [
-    b'\\' as u16,
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'e' as u16,
-    b'\\' as u16,
-    b'N' as u16,
-    b'v' as u16,
-    b'A' as u16,
-    b'd' as u16,
-    b'm' as u16,
-    b'i' as u16,
-    b'n' as u16,
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'e' as u16,
-    0,
-];
+/// `text` as a UTF-16 string that ends with a NUL.
+const fn utf16z<const N: usize>(text: &[u8]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < text.len() {
+        out[i] = text[i] as u16;
+        i += 1;
+    }
+    assert!(i < N);
+    out
+}
 
-// UTF-16LE "\DosDevices\NvAdminDevice"
-const LINK_NAME_UTF16: [u16; 26] = [
-    b'\\' as u16,
-    b'D' as u16,
-    b'o' as u16,
-    b's' as u16,
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'e' as u16,
-    b's' as u16,
-    b'\\' as u16,
-    b'N' as u16,
-    b'v' as u16,
-    b'A' as u16,
-    b'd' as u16,
-    b'm' as u16,
-    b'i' as u16,
-    b'n' as u16,
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'e' as u16,
-    0,
-];
-
-// Fallback UTF-16LE "\Device\NvAdminDeviceDiag" when another loaded driver holds "\Device\NvAdminDevice"
-const FALLBACK_DEV_NAME_UTF16: [u16; 26] = [
-    b'\\' as u16,
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'e' as u16,
-    b'\\' as u16,
-    b'N' as u16,
-    b'v' as u16,
-    b'A' as u16,
-    b'd' as u16,
-    b'm' as u16,
-    b'i' as u16,
-    b'n' as u16,
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'e' as u16,
-    b'D' as u16,
-    b'i' as u16,
-    b'a' as u16,
-    b'g' as u16,
-    0,
-];
-
-// Fallback UTF-16LE "\DosDevices\NvAdminDeviceDiag"
-const FALLBACK_LINK_NAME_UTF16: [u16; 30] = [
-    b'\\' as u16,
-    b'D' as u16,
-    b'o' as u16,
-    b's' as u16,
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'e' as u16,
-    b's' as u16,
-    b'\\' as u16,
-    b'N' as u16,
-    b'v' as u16,
-    b'A' as u16,
-    b'd' as u16,
-    b'm' as u16,
-    b'i' as u16,
-    b'n' as u16,
-    b'D' as u16,
-    b'e' as u16,
-    b'v' as u16,
-    b'i' as u16,
-    b'c' as u16,
-    b'e' as u16,
-    b'D' as u16,
-    b'i' as u16,
-    b'a' as u16,
-    b'g' as u16,
-    0,
+/// Names of the control device and its link, in the order they are tried: another driver may hold the first ones, NVIDIA's
+/// own or a second image of this one.
+static NAMES: [([u16; 28], [u16; 32]); 4] = [
+    (
+        utf16z(br"\Device\NvAdminDevice"),
+        utf16z(br"\DosDevices\NvAdminDevice"),
+    ),
+    (
+        utf16z(br"\Device\NvAdminDeviceDiag"),
+        utf16z(br"\DosDevices\NvAdminDeviceDiag"),
+    ),
+    (
+        utf16z(br"\Device\NvAdminDeviceDiag2"),
+        utf16z(br"\DosDevices\NvAdminDeviceDiag2"),
+    ),
+    (
+        utf16z(br"\Device\NvAdminDeviceDiag3"),
+        utf16z(br"\DosDevices\NvAdminDeviceDiag3"),
+    ),
 ];
 
 unsafe fn complete_irp(irp: *mut Irp, status: NtStatus, info: usize) -> NtStatusRaw {
@@ -726,7 +639,7 @@ pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus
     NtStatus::SUCCESS
 }
 
-/// Ensures `\Device\NvAdminDevice` (or fallback `\Device\NvAdminDeviceDiag` on name collision)
+/// Ensures `\Device\NvAdminDevice` (or the next free one of [`NAMES`] on a name collision)
 /// and its NonPagedPool `RmServer` exist for active adapters.
 pub unsafe fn ensure_admin_device_created() -> NtStatus {
     if !ADMIN_DEVICE_OBJ.load(Ordering::Acquire).is_null() {
@@ -750,32 +663,14 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
 
     let mut dev_name = UnicodeString::empty();
     let mut link_name = UnicodeString::empty();
-    unsafe {
-        RtlInitUnicodeString(&mut dev_name, DEV_NAME_UTF16.as_ptr());
-        RtlInitUnicodeString(&mut link_name, LINK_NAME_UTF16.as_ptr());
-    }
-
     let mut dev_obj: *mut DeviceObject = core::ptr::null_mut();
-    let mut use_fallback = false;
-    let mut st = unsafe {
-        IoCreateDevice(
-            driver_object,
-            0,
-            &dev_name,
-            NV_ADMIN_DEVICE_TYPE,
-            FILE_DEVICE_SECURE_OPEN,
-            0,
-            &mut dev_obj,
-        )
-    };
-    if st < 0 || dev_obj.is_null() {
-        // Retry with diagnostic fallback name if another driver still holds \Device\NvAdminDevice.
-        unsafe {
-            RtlInitUnicodeString(&mut dev_name, FALLBACK_DEV_NAME_UTF16.as_ptr());
-            RtlInitUnicodeString(&mut link_name, FALLBACK_LINK_NAME_UTF16.as_ptr());
-        }
+    let mut st = NtStatus::UNSUCCESSFUL.raw();
+    let mut name = 0;
+    while name < NAMES.len() {
         dev_obj = core::ptr::null_mut();
         st = unsafe {
+            RtlInitUnicodeString(&mut dev_name, NAMES[name].0.as_ptr());
+            RtlInitUnicodeString(&mut link_name, NAMES[name].1.as_ptr());
             IoCreateDevice(
                 driver_object,
                 0,
@@ -786,11 +681,14 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
                 &mut dev_obj,
             )
         };
-        if st < 0 || dev_obj.is_null() {
-            unsafe { ExFreePoolWithTag(srv_raw, NVWIN_POOL_TAG) };
-            return NtStatus(st);
+        if st >= 0 && !dev_obj.is_null() {
+            break;
         }
-        use_fallback = true;
+        name += 1;
+    }
+    if name == NAMES.len() {
+        unsafe { ExFreePoolWithTag(srv_raw, NVWIN_POOL_TAG) };
+        return NtStatus(st);
     }
 
     let link_st = unsafe { IoCreateSymbolicLink(&link_name, &dev_name) };
@@ -802,7 +700,7 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
         return NtStatus(link_st);
     }
 
-    ADMIN_USE_FALLBACK_NAME.store(use_fallback, Ordering::Release);
+    ADMIN_NAME.store(name, Ordering::Release);
     ADMIN_RM_SERVER.store(srv_ptr, Ordering::Release);
     ADMIN_DEVICE_OBJ.store(dev_obj, Ordering::Release);
     // Devices created outside `DriverEntry` (inside `DxgkDdiAddDevice`) MUST clear
@@ -820,11 +718,9 @@ pub unsafe fn destroy_admin_device() {
     let dev_obj = ADMIN_DEVICE_OBJ.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !dev_obj.is_null() {
         let mut link_name = UnicodeString::empty();
-        let ptr = if ADMIN_USE_FALLBACK_NAME.load(Ordering::Acquire) {
-            FALLBACK_LINK_NAME_UTF16.as_ptr()
-        } else {
-            LINK_NAME_UTF16.as_ptr()
-        };
+        let ptr = NAMES[ADMIN_NAME.load(Ordering::Acquire) % NAMES.len()]
+            .1
+            .as_ptr();
         unsafe {
             RtlInitUnicodeString(&mut link_name, ptr);
             IoDeleteSymbolicLink(&link_name);

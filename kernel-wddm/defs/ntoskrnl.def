@@ -10,9 +10,13 @@ EXPORTS
     IoCreateSymbolicLink
     IoDeleteDevice
     IoDeleteSymbolicLink
+    IoEnumerateDeviceObjectList
     IoFreeIrp
+    IoGetAttachedDeviceReference
     IoGetCurrentProcess
+    IoGetDeviceAttachmentBaseRef
     IoGetDeviceObjectPointer
+    IoGetDeviceProperty
     IofCallDriver
     IofCompleteRequest
     KeAcquireSpinLockAtDpcLevel

@@ -5,6 +5,7 @@
 
 pub mod admin;
 mod cpu_sample;
+pub mod displays;
 pub mod dma;
 pub mod dxgk;
 pub mod firmware;

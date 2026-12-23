@@ -2364,7 +2364,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                             )
                         };
                         klog::record(b"G10probe", rc as u64, 0, 0, 0);
-                    } else if crate::ga10x::admit_marker_claim() {
+                    } else if crate::ga10x::admit_marker_claim(ctx.rm_server.gpu_id() >> 8) {
                         let live = unsafe {
                             crate::ga10x::boot_live(
                                 &ctx.bar0_map,
@@ -2976,9 +2976,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         unsafe { core::slice::from_raw_parts(q.input_data.cast::<u8>(), 0x10) };
                     out[..0x10].copy_from_slice(inp);
                 }
+                let before = if unsafe { crate::nt::KeGetCurrentIrql() } == 0 {
+                    unsafe { crate::displays::adapters_before(ctx.rm_server.gpu_id() >> 8) }
+                } else {
+                    0
+                };
                 match fill_umdriver_private_with_vram(
                     ctx.adapter.identity,
-                    1,
+                    1 + before,
                     ctx.rm_server.gpu_id(),
                     ctx.rm_server.vram_total_override(),
                     out,
