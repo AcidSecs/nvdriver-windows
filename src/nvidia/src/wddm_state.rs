@@ -748,9 +748,10 @@ impl Default for WddmState {
 
 /// Fills in what `nvcuda64.dll` reads back from the private data of an allocation it asked for (`NV**`): size, last
 /// byte, priority and the memory kind. Without the size it maps with a length of 0 and NVENC runs out of buffers.
-/// Offsets and values as stock 621.47 returns them on the RTX 4060. `size` is what the allocation really takes up.
-pub fn publish_cuda_allocation(p: &mut [u8], size: u64) {
-    let Some(p) = p.get_mut(..0x10e) else {
+/// Offsets and values as stock 621.47 returns them on the RTX 4060. `large_pages`: video memory of 64 KiB and more is
+/// handed out in units of 64 KiB.
+pub fn publish_cuda_allocation(p: &mut [u8], large_pages: bool) {
+    let Some(p) = p.get_mut(..0x11e) else {
         return;
     };
     let read = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
@@ -764,7 +765,15 @@ pub fn publish_cuda_allocation(p: &mut [u8], size: u64) {
         p[0x8a..0x8e].copy_from_slice(&0x7810_0000u32.to_le_bytes());
     }
     if quad(p, 0xce) == 0 {
-        p[0xce..0xd6].copy_from_slice(&size.to_le_bytes());
+        // Of a chunk, or bytes per page and pages times that.
+        let asked = match quad(p, 0x116) {
+            0 => u64::from(read(p, 0x30).max(read(p, 0x112))),
+            chunk => chunk,
+        };
+        let asked = asked.max(1).next_multiple_of(0x1000);
+        let local = read(p, 0x72) & 0x43 & !2 == 1;
+        let unit = crate::mmu::wddm_allocation_alignment(asked, local && large_pages);
+        p[0xce..0xd6].copy_from_slice(&asked.next_multiple_of(unit).to_le_bytes());
     }
     let last = quad(p, 0xce).wrapping_sub(1);
     p[0xd6..0xde].copy_from_slice(&last.to_le_bytes());
@@ -987,7 +996,7 @@ mod tests {
         }
         let word = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
         let before = p;
-        publish_cuda_allocation(&mut p, 0x2000);
+        publish_cuda_allocation(&mut p, true);
         assert_eq!([0x38, 0x3c, 0x40].map(|at| word(&p, at)), [1, 1, 1]);
         assert_eq!(p[0x8c..0x8e], [0x10, 0x78]);
         assert_eq!(
@@ -1003,9 +1012,19 @@ mod tests {
         p[0x72] = 1;
         p[0x76] = 1;
         p[0xce..0xd6].copy_from_slice(&0x20_0000u64.to_le_bytes());
-        publish_cuda_allocation(&mut p, 0x20_0000);
+        publish_cuda_allocation(&mut p, true);
         assert_eq!([0xce, 0xd6].map(|at| word(&p, at)), [0x20_0000, 0x1f_ffff]);
         assert_eq!(p[0xe1], 0);
-        publish_cuda_allocation(&mut [0; 0x100], 1);
+        publish_cuda_allocation(&mut [0; 0x100], true);
+        // An NVENC surface of 0x95 pages: 64 KiB units in video memory, 4 KiB in system memory.
+        for (preference, size) in [(1u8, 0xa_0000u32), (0x40, 0x9_5000)] {
+            let mut p = [0u8; 0x24a];
+            p[0x30..0x34].copy_from_slice(&0x1000u32.to_le_bytes());
+            p[0x112..0x116].copy_from_slice(&0x9_5000u32.to_le_bytes());
+            p[0x72] = preference;
+            p[0x76] = preference;
+            publish_cuda_allocation(&mut p, true);
+            assert_eq!([0xce, 0xd6].map(|at| word(&p, at)), [size, size - 1]);
+        }
     }
 }

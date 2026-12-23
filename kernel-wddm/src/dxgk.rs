@@ -3638,27 +3638,6 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
                 );
             }
         }
-        if is_cuda {
-            let p = unsafe {
-                core::slice::from_raw_parts_mut(
-                    info.p_private_driver_data.cast::<u8>(),
-                    info.private_driver_data_size as usize,
-                )
-            };
-            publish_cuda_allocation(p, info.size as u64);
-            // `AllocC` (first 96 per load): header flags << 32 | segment preference, size, private +0xce, placement.
-            static ALLOCC_LOGGED: AtomicU32 = AtomicU32::new(0);
-            if ALLOCC_LOGGED.fetch_add(1, Ordering::Relaxed) < 96 {
-                let word = |at: usize| u64::from(u32::from_le_bytes(p[at..at + 4].try_into().unwrap()));
-                klog::record(
-                    b"AllocC",
-                    word(0x10) << 32 | u64::from(seg_pref),
-                    info.size as u64,
-                    word(0xd2) << 32 | word(0xce),
-                    u64::from(info.preferred_segment) << 32 | u64::from(info.flags),
-                );
-            }
-        }
         info.physical_adapter_index = 0;
         info.h_allocation = raw;
         info.allocation_priority = 0x7800_0000; // D3DDDI_ALLOCATIONPRIORITY_NORMAL
@@ -3765,6 +3744,12 @@ unsafe extern "system" fn dxgk_ddi_open_allocation(h_device: Pvoid, args: Pvoid)
                         0x1000
                     };
                     pdata[0xce..0xd6].copy_from_slice(&aligned.to_le_bytes());
+                }
+                // This buffer, not the one of CreateAllocation, is what user mode gets back.
+                if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE
+                    && sub_magic == nv_win_abi::wddm::NVL_ESC_CLIENT_SIGNATURE
+                {
+                    publish_cuda_allocation(pdata, crate::hw_exec::is_ampere());
                 }
             }
         }
