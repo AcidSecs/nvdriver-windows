@@ -163,7 +163,14 @@ impl Metadata {
     /// Page class, size and alignment, as `PageInput::select` of the ordinary query: 2 MiB from that size on, 64 KiB for
     /// surfaces with blocks, compressed ones, image pools and everything of 256 KiB and more, 4 KiB for the rest and
     /// for system memory. A size is a multiple of 64 KiB at most.
-    fn pages(&self, local: bool, flags: u64, tiled: bool, compressed: bool, size: u64) -> (u32, u64, u32) {
+    fn pages(
+        &self,
+        local: bool,
+        flags: u64,
+        tiled: bool,
+        compressed: bool,
+        size: u64,
+    ) -> (u32, u64, u32) {
         let usage = self.surface.words[0];
         let special = usage & (1 << 18 | 1 << 21) != 0;
         let wide = tiled || compressed || usage & (1 << 25) != 0 || size >= 4 * K64;

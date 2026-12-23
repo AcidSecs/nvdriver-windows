@@ -15,6 +15,7 @@ pub mod groups;
 pub mod guard;
 mod identity;
 pub mod memory;
+pub mod private_facts;
 pub use identity::ControlStorage;
 mod packet;
 pub mod process;
@@ -1911,6 +1912,7 @@ pub fn fill_umdriver_private_with_inventory(
         let [caps, mhz] = cpu.adapter_words();
         out[0x40..0x44].copy_from_slice(&caps.to_le_bytes());
         out[0x44..0x48].copy_from_slice(&mhz.to_le_bytes());
+        cpu.write_adapter_block(out);
         // 621.01 0x14196963e..64b. Truncate to whole MiB before rounding
         // to an eight-MiB multiple. The source is DXGK_DEVICE_INFO +0x28.
         let mib = ((system_memory_bytes >> 20) as u32).wrapping_add(7) & !7;

@@ -46,6 +46,14 @@ impl CpuInfo {
         [self.first[0] | (self.first[1] << 8), self.first[2]]
     }
 
+    /// The first 0x58 bytes of the control, from the type to the family: the private data of an adapter have them at `+0x1573`
+    /// (621.47 0x14195db60).
+    pub(super) fn write_adapter_block(&self, out: &mut [u8]) {
+        let mut all = [0; 0x6c];
+        let _ = self.write_control(&mut all);
+        out[0x1573..0x15cb].copy_from_slice(&all[..0x58]);
+    }
+
     // 0x1401cbf20. Platform reads are provided by the caller only at start.
     #[inline(never)]
     pub fn detect(

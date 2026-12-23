@@ -42,14 +42,8 @@ fn current_and_statistics_follow_distinct_transitions() {
                 assert!(!c.active);
                 let inc = u64::from(incoming == Mode::Incoming);
                 let out = u64::from(outgoing == Mode::Outgoing);
-                assert_eq!(
-                    (a.incoming_count, a.incoming_bytes),
-                    (inc, inc * bytes)
-                );
-                assert_eq!(
-                    (a.outgoing_count, a.outgoing_bytes),
-                    (out, out * bytes)
-                );
+                assert_eq!((a.incoming_count, a.incoming_bytes), (inc, inc * bytes));
+                assert_eq!((a.outgoing_count, a.outgoing_bytes), (out, out * bytes));
             }
         }
     }

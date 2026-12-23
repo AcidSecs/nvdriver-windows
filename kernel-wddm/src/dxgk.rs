@@ -136,7 +136,7 @@ use nv_win_core::mmu::{update::Entry as DxgkPte, Aperture};
 use nv_win_core::paging;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, stock_answers,
+    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, private_facts, stock_answers,
     RmServer,
 };
 use nv_win_core::scheduler::{self, Observation, Preemption};
@@ -3589,6 +3589,20 @@ unsafe fn clocks_now(ctx: *mut WddmAdapterContext) -> Option<[u32; 3]> {
     ctx.clocks_khz
 }
 
+/// Puts the version of Windows into the private data of an adapter ([`private_facts::os_version`]).
+#[inline(never)]
+unsafe fn fill_os_version(out: &mut [u8]) {
+    // SAFETY: zero is valid for every scalar and the service pack array.
+    let mut version: crate::nt::OsVersionInfoEx = unsafe { core::mem::zeroed() };
+    version.size = private_facts::OS_VERSION_BYTES as u32;
+    if unsafe { crate::nt::KeGetCurrentIrql() } == 0
+        && unsafe { crate::nt::RtlGetVersion(&mut version) } == 0
+    {
+        let bytes = (&raw const version).cast::<[u8; private_facts::OS_VERSION_BYTES]>();
+        private_facts::os_version(unsafe { &*bytes }, out);
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
     query: *mut DxgkArgQueryAdapterInfo,
@@ -3656,6 +3670,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
                         }
+                        private_facts::adapter_number(before, out);
+                        unsafe { fill_os_version(out) };
                         if out.len() == UMDRIVERPRIVATE_SIZE_621 {
                             let fields = {
                                 // SAFETY: QueryAdapterInfo runs at PASSIVE_LEVEL; lock_raise_to_dpc
