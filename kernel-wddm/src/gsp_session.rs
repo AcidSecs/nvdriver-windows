@@ -2496,6 +2496,7 @@ impl GspRuntimeSession {
                         }
                         if !is_cpu_local
                             && need <= payload.len()
+                            && !nv_win_core::rmapi::stock_answers::is_control(ch.cmd)
                             && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];

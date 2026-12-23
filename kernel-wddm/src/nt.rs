@@ -488,6 +488,8 @@ unsafe extern "system" {
         alertable: u8,
         interval: *const i64,
     ) -> NtStatusRaw;
+    /// 100 ns since 1601.
+    pub fn KeQuerySystemTimePrecise(now: *mut i64);
     pub fn KeQueryUnbiasedInterruptTime() -> u64;
 
     pub fn KeBugCheckEx(

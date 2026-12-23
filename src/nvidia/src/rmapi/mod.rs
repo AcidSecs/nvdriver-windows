@@ -22,6 +22,7 @@ pub mod programs;
 pub mod recovery;
 pub mod runlist;
 pub mod stock_answers;
+pub mod time_pairs;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
@@ -1146,8 +1147,16 @@ impl RmServer {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let inline_params = &mut payload[RmControlInlineHeader::SIZE..need];
-        hdr.status = self
-            .dispatch_control_params(identity, hdr.h_client, hdr.h_object, hdr.cmd, inline_params)
+        hdr.status = stock_answers::control(identity, hdr.cmd, inline_params)
+            .unwrap_or_else(|| {
+                self.dispatch_control_params(
+                    identity,
+                    hdr.h_client,
+                    hdr.h_object,
+                    hdr.cmd,
+                    inline_params,
+                )
+            })
             .0;
         hdr.encode(&mut payload[..RmControlInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;

@@ -20,7 +20,7 @@ use crate::nt::{
 use crate::process_exit;
 use crate::sync::SpinLock;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use nv_win_abi::wddm::{
     esc_id, NvAdminIoctlHeader, NvlEscapeHeader, IOCTL_NV_ADMIN_ENUM_ADAPTERS,
     IOCTL_NV_ADMIN_ESCAPE, NVL_ESC_HEADER_BYTES, NVL_ESC_STATUS_SUCCESS,
@@ -639,6 +639,38 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 }
 
+/// Who has the control device open: file object and process.
+static OPEN: [(AtomicUsize, AtomicU64); 32] =
+    [const { (AtomicUsize::new(0), AtomicU64::new(0)) }; 32];
+
+fn note_open(file: usize, major: u8) {
+    let (from, to) = if major == IRP_MJ_CREATE {
+        (0, file)
+    } else {
+        (file, 0)
+    };
+    for (place, process) in &OPEN {
+        if place
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            process.store(crate::process_exit::current_process(), Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Writes the programs that have the control device open into the log (`AdmOpen`). Windows cannot unload this driver file before
+/// they are gone, and until then the card does not start with it again (`STATUS_DRIVER_FAILED_PRIOR_UNLOAD`).
+pub fn log_open() {
+    for (place, process) in &OPEN {
+        if place.load(Ordering::Acquire) != 0 {
+            let process = process.load(Ordering::Acquire);
+            klog::record(b"AdmOpen", process, 0, 0, 0);
+        }
+    }
+}
+
 /// Multiplexer matching `nvlddmkm.sys` `0x141996c70`: intercepts `0x90DE` (`NvAdminDevice`)
 /// IRPs and forwards all WDDM device IRPs directly to `dxgkrnl`'s saved `MajorFunction[mj]`.
 unsafe extern "system" fn nvwin_major_dispatch(
@@ -657,7 +689,10 @@ unsafe extern "system" fn nvwin_major_dispatch(
 
     if dev_type == NV_ADMIN_DEVICE_TYPE {
         return match mj as u8 {
-            IRP_MJ_CREATE | IRP_MJ_CLOSE => unsafe { complete_irp(irp, NtStatus::SUCCESS, 0) },
+            IRP_MJ_CREATE | IRP_MJ_CLOSE => {
+                note_open(unsafe { (*stack).file_object } as usize, mj as u8);
+                unsafe { complete_irp(irp, NtStatus::SUCCESS, 0) }
+            }
             IRP_MJ_DEVICE_CONTROL => unsafe { handle_admin_device_control(irp) },
             IRP_MJ_INTERNAL_DEVICE_CONTROL => unsafe { handle_peer(irp) },
             _ => unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) },

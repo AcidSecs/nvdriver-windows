@@ -50,6 +50,16 @@ impl GpuProperties {
         }
     }
 
+    /// A single card as 621.47 reports it: an RTX PRO 4000 Blackwell has flag 10h and SLI status 0, a GeForce card has no flag
+    /// and status 40h (`NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED`).
+    pub const fn card(id: u32, professional: bool) -> Self {
+        Self {
+            activity: if professional { 0 } else { 0x40 },
+            mode_55d3: professional,
+            ..Self::single_board(id)
+        }
+    }
+
     pub(super) fn flags(&self, members: u32) -> u32 {
         // 140122B30 returns 3 before considering either of the lower modes.
         let mode = !self.mode_55d6 && (self.mode_55d4 || self.mode_55d3);

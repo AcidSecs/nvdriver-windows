@@ -5,6 +5,8 @@
 //! An answer is a number in the packet header, not an NV_STATUS: 1 is success, a negative one says why there is no answer.
 
 use super::gpu_list;
+use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::ProbedIdentity;
 use nv_win_abi::wddm::{esc_id, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE};
 use nv_win_abi::NvStatus;
 
@@ -14,6 +16,42 @@ fn word(p: &[u8], i: usize) -> u32 {
 
 fn put(p: &mut [u8], i: usize, v: u32) {
     p[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+const DISPLAY_CAPS: u32 = 0x0073_0101;
+const DISPLAY_HEADS: u32 = 0x0073_0102;
+const DISPLAY_ACTIVE: u32 = 0x0073_010c;
+/// Unknown name, on the NV2081 object: zeros.
+const BINARY_0108: u32 = 0x2081_0108;
+
+/// Whether [`control`] answers this control. The firmware must not be asked then.
+pub fn is_control(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        DISPLAY_CAPS | DISPLAY_HEADS | DISPLAY_ACTIVE | BINARY_0108
+    )
+}
+
+/// Controls of the RM that no code of this driver stands behind, answered as recorded on cards without a monitor. A card that
+/// says it has no display heads makes nvoglv64.dll present the pictures of a Vulkan window itself, which Windows refuses.
+pub fn control(identity: Option<ProbedIdentity>, cmd: u32, p: &mut [u8]) -> Option<NvStatus> {
+    match (cmd, p.len()) {
+        (DISPLAY_CAPS, 2) => p.copy_from_slice(match identity?.arch_family {
+            ArchFamily::Ampere => &[0x81, 0x6f],
+            ArchFamily::Ada => &[0x81, 0x2f],
+            _ => &[0x91, 0x2c],
+        }),
+        // All of them, or with flag 1 only those a client drives.
+        (DISPLAY_HEADS, 12) => {
+            let heads = if word(p, 1) & 1 == 0 { 4 } else { 0 };
+            put(p, 2, heads);
+        }
+        // The display of a head: none.
+        (DISPLAY_ACTIVE, 20) => p[12..].fill(0),
+        (BINARY_0108, _) => p.fill(0),
+        _ => return None,
+    }
+    Some(NvStatus::OK)
 }
 
 /// The number in the header when the RM refused a control.
@@ -177,6 +215,25 @@ mod tests {
             assert_eq!(answer, Some(Ok(code)), "{id:x}");
             assert_eq!(after[..words.len()], *words);
         }
+    }
+
+    #[test]
+    fn a_card_without_a_monitor_has_display_heads() {
+        let heads = |flags: u32| {
+            let mut p = [0u8; 12];
+            put(&mut p, 1, flags);
+            assert_eq!(control(None, DISPLAY_HEADS, &mut p), Some(NvStatus::OK));
+            [0, 1, 2].map(|i| word(&p, i))
+        };
+        assert_eq!([heads(0), heads(1)], [[0, 0, 4], [0, 1, 0]]);
+        let mut p = [0u8; 20];
+        put(&mut p, 1, 3);
+        put(&mut p, 3, 7);
+        assert_eq!(control(None, DISPLAY_ACTIVE, &mut p), Some(NvStatus::OK));
+        assert_eq!([0, 1, 2, 3, 4].map(|i| word(&p, i)), [0, 3, 0, 0, 0]);
+        assert_eq!(control(None, 0x0073_0120, &mut p), None);
+        assert!(is_control(DISPLAY_HEADS) && !is_control(0x0073_0120));
+        assert_eq!(control(None, DISPLAY_CAPS, &mut [0; 2]), None);
     }
 
     #[test]

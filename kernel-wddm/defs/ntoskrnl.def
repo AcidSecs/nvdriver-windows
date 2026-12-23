@@ -42,6 +42,7 @@ EXPORTS
     KeLeaveCriticalRegion
     KeLowerIrql
     KeQueryActiveProcessorCountEx
+    KeQuerySystemTimePrecise
     KeQueryUnbiasedInterruptTime
     KeReadStateEvent
     KeReleaseInStackQueuedSpinLock

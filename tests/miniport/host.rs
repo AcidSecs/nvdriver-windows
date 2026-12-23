@@ -110,6 +110,10 @@ unsafe extern "system" fn ExFreePoolWithTag(ptr: crate::nt::Pvoid, _: u32) {
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn KeQuerySystemTimePrecise(now: *mut i64) {
+    unsafe { now.write(0) };
+}
+#[unsafe(no_mangle)]
 extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
     // On this test thread only, publish each scripted response *after*
     // the corresponding command. A pre-existing response would correctly

@@ -9,6 +9,8 @@ mod allocation;
 mod clock;
 #[path = "dxgk/ended.rs"]
 mod ended;
+#[path = "dxgk/gpu_time.rs"]
+mod gpu_time;
 #[path = "dxgk/page_table.rs"]
 mod page_table;
 #[path = "dxgk/paging_sync.rs"]
@@ -2811,6 +2813,13 @@ unsafe fn start_runtime(
     // Earlier stage results are independent of instance attachment.
     ctx.rm_server
         .complete_gpu_init(nv_win_abi::NvStatus::OK, uuid.unwrap_or_default());
+    let (vendor, device, ..) =
+        nv_win_core::hardware::pci_config_header_ids(&ctx.pci_snapshot.config);
+    let professional = nv_win_core::hardware::admit_pci_device(vendor, device)
+        .is_some_and(|product| !product.name.contains("GeForce"));
+    let id = ctx.rm_server.gpu_id();
+    ctx.rm_server
+        .set_gpu_properties(nv_win_core::rmapi::groups::GpuProperties::card(id, professional));
     ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
         identity,
         ctx.preemption_settings,
@@ -2963,6 +2972,7 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
 
 unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid) -> NtStatusRaw {
     klog::record(b"RemoveDevice", 0, 0, 0, 0);
+    crate::admin::log_open();
     unsafe { klog::flush_to_file() };
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
@@ -8197,6 +8207,19 @@ unsafe fn answer_who_uses_the_card(ctx: &WddmAdapterContext, packet: &mut [u8]) 
 
 /// Answers an escape for our own adapter.
 pub(crate) unsafe fn run_escape(
+    miniport_device_context: Pvoid,
+    escape: *const DxgkArgEscape,
+) -> NtStatusRaw {
+    let status = unsafe { run_packet(miniport_device_context, escape) };
+    if status == NtStatus::SUCCESS.raw()
+        && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
+    {
+        gpu_time::fill_pairs(&ctx.bar0_map, packet);
+    }
+    status
+}
+
+unsafe fn run_packet(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
 ) -> NtStatusRaw {
