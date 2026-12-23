@@ -91,6 +91,12 @@ const KMD_CH_STRIDE: u64 = 0x0002_0000;
 /// `0x0000_00ff_fc00_0000..0x0000_00ff_fd00_0000` (16 MiB): 16 channels x 7 siblings x 128 KiB
 const KMD_SIB_VA_BASE: u64 = 0x0000_00ff_fc00_0000;
 const KMD_SIB_CH_STRIDE: u64 = 0x0010_0000; // 1 MiB per HwChannel (up to 8 x 128 KiB)
+const _: () = {
+    use nv_win_core::mmu::{RAY_TRACING_PAGE, RAY_TRACING_PAGE_BYTES};
+    let siblings_end = KMD_SIB_VA_BASE + KMD_CH_BASE_WINDOWS as u64 * KMD_SIB_CH_STRIDE;
+    assert!(RAY_TRACING_PAGE >= siblings_end);
+    assert!(RAY_TRACING_PAGE + RAY_TRACING_PAGE_BYTES as u64 <= KMD_VA_BASE);
+};
 const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000; // 128 KiB per sibling channel
 const GR0_SIBLING_COUNT: usize = 7;
 const SIB_GPFIFO_RING_BYTES: usize = 0x4000; // 16 KiB = 2,048 GPFIFO entries per sibling
@@ -589,10 +595,36 @@ pub struct HwVaSpace {
     pub kmd_gr_pts: [Option<DmaAllocation>; KMD_GR_PT_SLOTS],
     /// PD0 page and page tables of the windows from the 17th on.
     pub kmd_ext_dma: Option<DmaAllocation>,
+    /// The memory at `RAY_TRACING_PAGE`.
+    pub ray_tracing_dma: Option<DmaAllocation>,
     /// Mapped GPU VAs for the 8 GPU-global GR context buffers inside this VASpace.
     pub global_gr_vas: [u64; GR_GLOBAL_COUNT],
     /// Next free 64 KiB-aligned GPU VA inside `KMD_GR_VA_BASE..KMD_VA_BASE`.
     pub next_gr_va: u64,
+}
+
+impl HwVaSpace {
+    /// Gives back the driver's own page tables and pages. GSP-RM must not know the address space any more.
+    fn release(&mut self) {
+        for page in [
+            &mut self.pd4_dma,
+            &mut self.pd3_dma,
+            &mut self.kmd_pd1_dma,
+            &mut self.kmd_pd0_dma,
+            &mut self.kmd_pt_dma,
+            &mut self.kmd_ext_dma,
+            &mut self.ray_tracing_dma,
+        ]
+        .into_iter()
+        .chain(&mut self.kmd_gr_pts)
+        {
+            page.take();
+        }
+        self.global_gr_vas = [0; GR_GLOBAL_COUNT];
+        self.next_gr_va = KMD_GR_VA_BASE;
+        self.root_pd2_pa = 0;
+        self.in_use = false;
+    }
 }
 
 /// GPU-wide global GR context buffer descriptors & DMA allocations (`GB202` `bClientRmAllocatedCtxBuffer`).
@@ -1077,7 +1109,23 @@ impl HwExecManager {
         va.kmd_pd0_dma = Some(kmd_pd0);
         va.kmd_pt_dma = Some(kmd_pt);
         va.next_gr_va = KMD_GR_VA_BASE;
+        if unsafe { self.map_ray_tracing_page(idx) }.is_none() {
+            self.vaspaces[idx].release();
+            return None;
+        }
         Some(idx)
+    }
+
+    /// An address space of its own gets memory of its own: programs can write there.
+    #[inline(never)]
+    unsafe fn map_ray_tracing_page(&mut self, va_idx: usize) -> Option<()> {
+        use nv_win_core::mmu::{RAY_TRACING_PAGE, RAY_TRACING_PAGE_BYTES};
+        let memory =
+            unsafe { DmaAllocation::alloc_coherent(RAY_TRACING_PAGE_BYTES, DEFAULT_DMA_MAX_PHYS)? };
+        let base = memory.phys_addr();
+        self.vaspaces[va_idx].ray_tracing_dma = Some(memory);
+        unsafe { self.map_gr_va_at(va_idx, RAY_TRACING_PAGE, base, RAY_TRACING_PAGE_BYTES) }
+            .map(|_| ())
     }
 
     /// Patches `PD2[3]` inside WDDM's CPU-mapped root `PD2` page to point to our KMD subtree.
@@ -1619,19 +1667,7 @@ impl HwExecManager {
             let va = &mut self.vaspaces[va_idx];
             va.gsp_vaspace_handle = 0;
             va.pd_bound = false;
-            va.pd4_dma.take();
-            va.pd3_dma.take();
-            va.kmd_pd1_dma.take();
-            va.kmd_pd0_dma.take();
-            va.kmd_pt_dma.take();
-            va.kmd_ext_dma.take();
-            for pt in &mut va.kmd_gr_pts {
-                pt.take();
-            }
-            va.global_gr_vas = [0; GR_GLOBAL_COUNT];
-            va.next_gr_va = KMD_GR_VA_BASE;
-            va.root_pd2_pa = 0;
-            va.in_use = false;
+            va.release();
             flush_tlb_gb202(bar0);
         } else {
             // GSP-RM may still use all of it: keep the memory (leaked) rather than free it under the GPU.
@@ -2406,19 +2442,7 @@ impl HwExecManager {
                     );
                     self.vaspaces[v].gsp_vaspace_handle = 0;
                 }
-                self.vaspaces[v].pd4_dma.take();
-                self.vaspaces[v].pd3_dma.take();
-                self.vaspaces[v].kmd_pd1_dma.take();
-                self.vaspaces[v].kmd_pd0_dma.take();
-                self.vaspaces[v].kmd_pt_dma.take();
-                self.vaspaces[v].kmd_ext_dma.take();
-                for pt in &mut self.vaspaces[v].kmd_gr_pts {
-                    pt.take();
-                }
-                self.vaspaces[v].global_gr_vas = [0; GR_GLOBAL_COUNT];
-                self.vaspaces[v].next_gr_va = KMD_GR_VA_BASE;
-                self.vaspaces[v].root_pd2_pa = 0;
-                self.vaspaces[v].in_use = false;
+                self.vaspaces[v].release();
             }
         }
         let idx = unsafe { self.get_or_create_vaspace(root_pd2_pa)? };
@@ -4041,19 +4065,7 @@ impl HwExecManager {
                             }
                         }
                         self.vaspaces[va_idx].gsp_vaspace_handle = 0;
-                        self.vaspaces[va_idx].pd4_dma.take();
-                        self.vaspaces[va_idx].pd3_dma.take();
-                        self.vaspaces[va_idx].kmd_pd1_dma.take();
-                        self.vaspaces[va_idx].kmd_pd0_dma.take();
-                        self.vaspaces[va_idx].kmd_pt_dma.take();
-                        self.vaspaces[va_idx].kmd_ext_dma.take();
-                        for pt in &mut self.vaspaces[va_idx].kmd_gr_pts {
-                            pt.take();
-                        }
-                        self.vaspaces[va_idx].global_gr_vas = [0; GR_GLOBAL_COUNT];
-                        self.vaspaces[va_idx].next_gr_va = KMD_GR_VA_BASE;
-                        self.vaspaces[va_idx].root_pd2_pa = 0;
-                        self.vaspaces[va_idx].in_use = false;
+                        self.vaspaces[va_idx].release();
                     }
                 }
                 break;
@@ -4443,16 +4455,7 @@ impl HwExecManager {
                             );
                         }
                     }
-                    mgr.vaspaces[i].pd4_dma.take();
-                    mgr.vaspaces[i].pd3_dma.take();
-                    mgr.vaspaces[i].kmd_pd1_dma.take();
-                    mgr.vaspaces[i].kmd_pd0_dma.take();
-                    mgr.vaspaces[i].kmd_pt_dma.take();
-                    mgr.vaspaces[i].kmd_ext_dma.take();
-                    for pt in &mut mgr.vaspaces[i].kmd_gr_pts {
-                        pt.take();
-                    }
-                    mgr.vaspaces[i].in_use = false;
+                    mgr.vaspaces[i].release();
                 }
             }
             for b in &mut mgr.gr_global.bufs {

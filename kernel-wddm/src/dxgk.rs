@@ -5189,8 +5189,11 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
             let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
             if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
-                // Stock 621.47 sets this for every context on every node. NVENC gives up without it.
+                // Stock 621.47 sets both for every context on every node. NVENC gives up without the first one, ray tracing without
+                // the second one.
                 pdata[0x0d7c..0x0d80].copy_from_slice(&1u32.to_le_bytes());
+                pdata[0x0d90..0x0d98]
+                    .copy_from_slice(&nv_win_core::mmu::RAY_TRACING_PAGE.to_le_bytes());
             }
             if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE && sub_magic == 0x4e56_4458 {
                 pdata[0x0d70..0x0d74].copy_from_slice(&handle.to_le_bytes());

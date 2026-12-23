@@ -30,6 +30,9 @@ const BINARY_0108: u32 = 0x2081_0108;
 const DIAG_1105: u32 = 0x208f_1105;
 /// `NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE`: 1 is off.
 const ACCOUNTING_STATE: u32 = 0x0000_0b02;
+/// `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`: up to 32 GPUs and what they can do with each other's memory.
+const PEER_CAPS: u32 = 0x0000_012b;
+const PEER_CAPS_BYTES: usize = 0x209c;
 
 /// Whether [`control`] answers this control. The firmware must not be asked then.
 pub fn is_control(cmd: u32) -> bool {
@@ -43,7 +46,25 @@ pub fn is_control(cmd: u32) -> bool {
             | BINARY_0108
             | DIAG_1105
             | ACCOUNTING_STATE
+            | PEER_CAPS
     )
+}
+
+/// No GPU reaches the memory of another one. 621.47 says the same about these cards.
+fn peer_caps(p: &mut [u8]) {
+    const GPUS: usize = 32;
+    const CAPS: usize = GPUS + 1;
+    const PEER_IDS: usize = CAPS + 6;
+    const NOT_SUPPORTED: u8 = 5;
+    let gpus = (word(p, GPUS) as usize).min(GPUS);
+    for (i, v) in [0x800, 0, 0].into_iter().enumerate() {
+        put(p, CAPS + i, v);
+    }
+    // Reads, writes, NVLink, atomics and so on, a byte for each.
+    p[4 * (CAPS + 3)..][..9].fill(NOT_SUPPORTED);
+    for i in 0..gpus * gpus {
+        put(p, PEER_IDS + i, u32::MAX);
+    }
 }
 
 /// Controls of the RM that no code of this driver stands behind, answered as recorded on cards without a monitor. A card that
@@ -77,6 +98,7 @@ pub fn control(identity: Option<ProbedIdentity>, cmd: u32, p: &mut [u8]) -> Opti
             put(p, 1, 0);
         }
         (ACCOUNTING_STATE, 12) => put(p, 2, 1),
+        (PEER_CAPS, PEER_CAPS_BYTES) => peer_caps(p),
         (BINARY_0108, _) => p.fill(0),
         _ => return None,
     }
@@ -290,6 +312,26 @@ mod tests {
         assert_eq!(control(None, DIAG_1105, &mut p[..8]), Some(NvStatus::OK));
         assert_eq!([0, 1].map(|i| word(&p, i)), [2, 0]);
         assert_eq!(control(None, DIAG_1105, &mut p), None);
+    }
+
+    #[test]
+    fn gpus_do_not_reach_each_others_memory() {
+        // The words of the recording: the RTX 4060 and the RTX 3050.
+        let mut p = vec![0u8; PEER_CAPS_BYTES];
+        for (i, v) in [(0, 0x100), (1, 0xb00), (32, 2)] {
+            put(&mut p, i, v);
+        }
+        assert_eq!(control(None, PEER_CAPS, &mut p), Some(NvStatus::OK));
+        let words: Vec<u32> = (0..p.len() / 4).map(|i| word(&p, i)).collect();
+        assert_eq!(words[..3], [0x100, 0xb00, 0]);
+        assert_eq!(words[32..39], [2, 0x800, 0, 0, 0x0505_0505, 0x0505_0505, 5]);
+        assert_eq!(words[39..43], [u32::MAX; 4]);
+        assert!(words[43..].iter().all(|w| *w == 0));
+        put(&mut p, 32, u32::MAX);
+        assert_eq!(control(None, PEER_CAPS, &mut p), Some(NvStatus::OK));
+        assert_eq!(word(&p, 39 + 1024), 0);
+        assert_eq!(control(None, PEER_CAPS, &mut p[..16]), None);
+        assert!(is_control(PEER_CAPS));
     }
 
     #[test]
