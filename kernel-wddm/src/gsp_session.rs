@@ -16,6 +16,7 @@ use core::mem::size_of;
 use core::ptr;
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
+use nv_win_core::gpu::channel_errors::ChannelErrors;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::fsp::{self, COT_PACKET_BYTES, FRTS_BYTES};
 use nv_win_core::gpu::ga10x_gsp::{
@@ -256,6 +257,10 @@ pub struct GspRuntimeSession {
     sizing_unit: u64,
     /// Startup snapshot for GR discovery on this internal subdevice.
     pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
+    /// Channels GSP-RM has shut down, as fresh as the last message taken from its queue.
+    pub channel_errors: ChannelErrors,
+    /// When the completion poller last took the messages from the queue.
+    pub errors_read_us: u64,
     pub internal_subdevice: u32,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
@@ -499,6 +504,12 @@ impl GspRuntimeSession {
                     }
                     match RecoveryEvent::decode(&rpc, body) {
                         Ok(Some(fault)) => {
+                            self.channel_errors.report(
+                                fault.engine,
+                                fault.channel,
+                                fault.exception,
+                                fault.address,
+                            );
                             klog::record(
                                 b"GspRc",
                                 u64::from(fault.engine),

@@ -62,7 +62,7 @@ impl Drop for GspLockGuard<'_> {
     }
 }
 use crate::gsp_session::GspRuntimeSession;
-use crate::hw_exec::HwExecManager;
+use crate::hw_exec::{HwChannel, HwExecManager};
 use crate::klog;
 use crate::nt::{
     CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
@@ -84,6 +84,7 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::NtStatus;
+use nv_win_core::gpu::channel_errors::Fault;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
@@ -152,7 +153,45 @@ const _: () = {
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, submission_fence_id) == 0x08);
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, node_ordinal) == 0x0c);
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, engine_ordinal) == 0x10);
+    assert!(offset_of!(DxgkArgCbNotifyInterruptData, payload_tail) == 0x18);
 };
+
+/// `DXGK_INTERRUPT_DMA_PAGE_FAULTED`: a packet failed. `dxgkrnl` takes the packets before it as completed, stops the
+/// device it came from and hands `D3DKMTGetDeviceState` what follows here; the other devices go on.
+const INTERRUPT_DMA_PAGE_FAULTED: u32 = 9;
+
+/// `DmaPageFaulted` of `DXGKARGCB_NOTIFY_INTERRUPT_DATA` (d3dkmddi.h of the WDK, WDDM 2.0 and later).
+fn page_fault_data(
+    fence: u32,
+    node: u32,
+    engine: u32,
+    fault: Fault,
+) -> DxgkArgCbNotifyInterruptData {
+    // `DXGK_FAULT_ERROR_CODE`: 0 = page fault, else bit 0 = "code of this driver" and the code above it.
+    let code = if fault.address != 0 {
+        0
+    } else {
+        fault.code << 1 | 1
+    };
+    DxgkArgCbNotifyInterruptData {
+        interrupt_type: INTERRUPT_DMA_PAGE_FAULTED,
+        _pad0: 0,
+        submission_fence_id: fence, // +0x08 FaultedFenceId
+        node_ordinal: 0,
+        engine_ordinal: 0, // +0x10 FaultedPrimitiveAPISequenceNumber: unknown
+        _pad1: 0,
+        payload_tail: [
+            0,             // +0x18 FaultedPipelineStage, FaultedBindTableEntry: unknown
+            0,             // +0x20 PageFaultFlags
+            fault.address, // +0x28 FaultedVirtualAddress
+            u64::from(engine) << 32 | u64::from(node), // +0x30 NodeOrdinal, EngineOrdinal
+            u64::from(code) << 32, // +0x38 PageTableLevel, FaultErrorCode
+            0,             // +0x40 FaultedProcessHandle: the fence names the packet
+        ],
+        flags: 0,
+        _pad2: 0,
+    }
+}
 
 /// Exact x64 WDDM `DXGKRNL_INTERFACE` (`dispmprt.h`) passed as arg 3 to `DxgkDdiStartDevice`.
 #[repr(C)]
@@ -4566,6 +4605,64 @@ unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
     unsafe { scan_channel_fences_ex(ptr).0 }
 }
 
+/// While a channel stands still, the messages of GSP-RM are read this often: nothing interrupts the driver for them.
+const READ_ERRORS_US: u64 = 20_000;
+/// How long a channel may stand still before the driver gives it up although GSP-RM reports no error. A job may take
+/// that long, so this is only here for a PC whose own GPU watchdog (TDR) is off: there a job that never ends would
+/// freeze the desktop.
+const GIVE_UP_US: u64 = 60_000_000;
+
+/// The error that ended `ch`, on which nothing has finished for `still_us`. The caller owns the GSP session.
+unsafe fn channel_failure(
+    ch: &HwChannel,
+    still_us: u64,
+    session: *mut GspRuntimeSession,
+    bar: &mut MappedBar0,
+    now_us: u64,
+) -> Option<Fault> {
+    if still_us < READ_ERRORS_US {
+        return None;
+    }
+    if let Some(session) = unsafe { session.as_mut() } {
+        if now_us.saturating_sub(session.errors_read_us) >= READ_ERRORS_US {
+            session.errors_read_us = now_us;
+            session.drain_events_to_klog(bar);
+        }
+        let fault = ch.failure(&session.channel_errors);
+        if fault.is_some() {
+            return fault;
+        }
+    }
+    (still_us > GIVE_UP_US).then(Fault::default)
+}
+
+/// `ch` is dead. Its job is reported as failed, and nobody waits for the ones behind it, up to `sub`: they never run.
+/// The caller owns the GSP session, which keeps the channel in place.
+unsafe fn fail_channel(ptr: *mut WddmAdapterContext, ch: &HwChannel, sub: u32, fault: Fault) {
+    let lane = gp_lane(ch.node_ordinal, ch.engine_ordinal.load(Ordering::Acquire));
+    let failed = lane.and_then(|lane| {
+        let _guard = unsafe { (*ptr).state_lock.lock_raise_to_dpc() };
+        let records = unsafe { &mut (*ptr).tracking[lane] };
+        records.fail_context(ch.context_handle, fault)
+    });
+    ch.release_dead(sub);
+    // `DmaFault`: node << 32 | fence, GPU address, error number of GSP-RM. `HwRel`: node, last fence, context.
+    klog::record(
+        b"DmaFault",
+        u64::from(ch.node_ordinal) << 32 | u64::from(failed.unwrap_or(0)),
+        fault.address,
+        u64::from(fault.code),
+        0,
+    );
+    klog::record(
+        b"HwRel",
+        u64::from(ch.node_ordinal),
+        u64::from(sub),
+        u64::from(ch.context_handle),
+        0,
+    );
+}
+
 #[inline(never)]
 unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) else {
@@ -4649,7 +4746,13 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                     }
                 } else {
                     let since = ch.pending_since_us.load(Ordering::Acquire);
-                    if now_us.saturating_sub(since) > 500_000
+                    let still_us = now_us.saturating_sub(since);
+                    if let Some(fault) =
+                        unsafe { channel_failure(ch, still_us, session, bar, now_us) }
+                    {
+                        unsafe { fail_channel(ptr, ch, sub, fault) };
+                        any_advanced = true;
+                    } else if still_us > 500_000
                         && ch
                             .hung_logged
                             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -4768,55 +4871,6 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                         if !session.is_null() {
                             unsafe { (*session).drain_events_to_klog(bar) };
                         }
-                    } else if now_us.saturating_sub(since) > 4_000_000
-                        && ch
-                            .hung_logged
-                            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        // Bring-up diagnostic: a second look four seconds into the
-                        // stall, with any GSP event (Xid text, RC, MMU fault) logged.
-                        let (gget, gput) = if let Some(ref ud) = ch.userd_dma {
-                            let up = ud.as_ptr().cast::<u32>();
-                            unsafe {
-                                (
-                                    core::ptr::read_volatile(up.add(0x88 / 4)),
-                                    core::ptr::read_volatile(up.add(0x8c / 4)),
-                                )
-                            }
-                        } else {
-                            (0, 0)
-                        };
-                        klog::record(
-                            b"HwHung2",
-                            u64::from(ch.node_ordinal),
-                            u64::from(gget),
-                            u64::from(gput),
-                            u64::from(ch.work_submit_token),
-                        );
-                        crate::hw_exec::diag_chram_point(bar, ch.work_submit_token, 9, gget);
-                        if !session.is_null() {
-                            unsafe { (*session).drain_events_to_klog(bar) };
-                        }
-                        // Bring-up aid, only reached after a four second stall: publish the
-                        // stalled fences from the CPU so the waiters are released and the
-                        // process can be stopped without freezing the desktop. The work was
-                        // NOT executed; results of that process are invalid.
-                        unsafe { core::ptr::write_volatile(sem_va as *mut u64, u64::from(sub)) };
-                        let mut rs = 0usize;
-                        while rs < ch.siblings.len() {
-                            if let Some(t) = ch.siblings[rs].submitted_fence.load(Ordering::Acquire)
-                            {
-                                let sv = ch.siblings[rs].sem_cpu_va.load(Ordering::Acquire);
-                                if sv != 0 {
-                                    unsafe {
-                                        core::ptr::write_volatile(sv as *mut u64, u64::from(t))
-                                    };
-                                }
-                            }
-                            rs += 1;
-                        }
-                        klog::record(b"HwRel", u64::from(ch.node_ordinal), u64::from(sub), 0, 0);
                     }
                 }
             }
@@ -6797,16 +6851,19 @@ unsafe extern "system" fn sync_completion_window(data: Pvoid) -> u8 {
             }
             window.progress.publish_ticket(engine, record);
             lane.completed.store(record.fence, Ordering::Release);
-            let mut packet = DxgkArgCbNotifyInterruptData {
-                interrupt_type: 1,
-                _pad0: 0,
-                submission_fence_id: record.fence,
-                node_ordinal: node,
-                engine_ordinal: engine,
-                _pad1: 0,
-                payload_tail: [0; 6],
-                flags: 0,
-                _pad2: 0,
+            let mut packet = match record.fault {
+                Some(fault) => page_fault_data(record.fence, node, engine, fault),
+                None => DxgkArgCbNotifyInterruptData {
+                    interrupt_type: 1,
+                    _pad0: 0,
+                    submission_fence_id: record.fence,
+                    node_ordinal: node,
+                    engine_ordinal: engine,
+                    _pad1: 0,
+                    payload_tail: [0; 6],
+                    flags: 0,
+                    _pad2: 0,
+                },
             };
             unsafe { notify(iface.device_handle, &mut packet) };
             target.dpc.published();

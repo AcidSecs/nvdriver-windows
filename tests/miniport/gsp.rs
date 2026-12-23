@@ -884,7 +884,7 @@ fn inactive_directories_cannot_supply_an_alias_or_reserve_a_queue() {
         );
         backing::expect("");
         let next = hw.next_rm_handle;
-        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 0) }.is_none());
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 0, false) }.is_none());
         assert_eq!(hw.next_rm_handle, next);
         assert_eq!(queue_pages(hw), 0);
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 0);
@@ -1129,18 +1129,18 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     unsafe { hw.ensure_paging_surface(0, s, kind) }.unwrap();
     backing::expect("CMOA");
 
-    // Verify adapter-wide scheduler (9 nodes, selected ordinal 5) and padding aliases.
+    // Verify adapter-wide scheduler (14 nodes, selected ordinal 5) and padding aliases.
     let sched_ptr = hw.adapter_scheduler_dma().unwrap().as_ptr();
     let pad_ptr = hw.adapter_padding_dma().unwrap().as_ptr();
     assert_eq!(hw.adapter_scheduler_dma().unwrap().size(), 65536);
     assert_eq!(hw.adapter_padding_dma().unwrap().size(), 0x2000);
-    // 9-node table: d[0] completion at 5*32 = 0xa0, d[2] gate at 288+144+5*16 = 0x200.
+    // 14-node table: d[0] completion at 5*32 = 0xa0, d[2] gate at 448+224+5*16 = 0x2f0.
     assert_eq!(
         unsafe { sched_ptr.add(0xa0).cast::<u32>().read_volatile() },
         0
     );
     assert_eq!(
-        unsafe { sched_ptr.add(0x200).cast::<u32>().read_volatile() },
+        unsafe { sched_ptr.add(0x2f0).cast::<u32>().read_volatile() },
         0xfeed
     );
     assert_eq!(
@@ -1155,19 +1155,19 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     assert!(ptes0[32..34].iter().all(|&p| p & 1 != 0));
     assert!(ptes0[34..].iter().all(|&p| p == 0));
 
-    // Modify another row's gate (node 0 gate at 288+144 = 0x1b0); idempotent call preserves it.
+    // Modify another row's gate (node 0 gate at 448+224 = 0x2a0); idempotent call preserves it.
     unsafe {
         hw.adapter_scheduler_dma()
             .unwrap()
             .as_ptr()
             .cast_mut()
-            .add(0x1b0)
+            .add(0x2a0)
             .cast::<u32>()
             .write_volatile(0xf00d);
     }
     unsafe { hw.ensure_paging_surface(0, s, kind) }.unwrap();
     assert_eq!(
-        unsafe { sched_ptr.add(0x1b0).cast::<u32>().read_volatile() },
+        unsafe { sched_ptr.add(0x2a0).cast::<u32>().read_volatile() },
         0xf00d
     );
     backing::expect("CMOA");
@@ -1208,7 +1208,8 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     let group0 = hw.next_rm_handle;
     push_create(&mut f, &mut msg_slot, group0, 0);
     f.bar.write32(BELL, 0);
-    let idx0 = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, PAGING_NODE, 0, 0) }.unwrap();
+    let idx0 =
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, PAGING_NODE, 0, 0, false) }.unwrap();
     assert_eq!(idx0, 0);
     assert!(hw.channels[0].ready);
     assert!(hw.channels[0].primary_bound());
@@ -1270,7 +1271,7 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     assert_eq!(hw.adapter_scheduler_dma().unwrap().as_ptr(), sched_ptr);
     assert_eq!(hw.adapter_padding_dma().unwrap().as_ptr(), pad_ptr);
     assert_eq!(
-        unsafe { sched_ptr.add(0x1b0).cast::<u32>().read_volatile() },
+        unsafe { sched_ptr.add(0x2a0).cast::<u32>().read_volatile() },
         0xf00d
     );
 
@@ -1278,7 +1279,9 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     let group1 = hw.next_rm_handle;
     push_create(&mut f, &mut msg_slot, group1, 0x56);
     f.bar.write32(BELL, 0);
-    assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 12, PAGING_NODE, 1, 0) }.is_none());
+    assert!(
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 12, PAGING_NODE, 1, 0, false) }.is_none()
+    );
     // VA 0 still holds slot 0 until reclaimed, so VA 1 allocates channel slot 1.
     assert!(!hw.channels[0].in_use);
     assert!(hw.channels[1].in_use);
@@ -1527,7 +1530,10 @@ fn fail_copy_channel(
         if failed == 0 {
             for pair in [[0x10, 0x55501c], [0x55501c, 0x10]] {
                 set_parent(hw, 192, pair);
-                assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+                assert!(
+                    unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0, false) }
+                        .is_none()
+                );
                 assert_eq!(hw.next_rm_handle, first);
                 assert_eq!(queue_pages(hw), 0);
                 let pd = hw.vaspaces[0].kmd_pd0_dma.as_ref().unwrap();
@@ -1546,7 +1552,9 @@ fn fail_copy_channel(
             unsafe { last.write_volatile(0x12345001) };
             set_parent(hw, 192, [0x10, 0x101c]);
             hw.vaspaces[0].kmd_gr_pts[192] = Some(pt);
-            assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+            assert!(
+                unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0, false) }.is_none()
+            );
             assert_eq!(hw.next_rm_handle, first);
             assert_eq!(queue_pages(hw), 1);
             assert_eq!(unsafe { last.read_volatile() }, 0x12345001);
@@ -1555,7 +1563,7 @@ fn fail_copy_channel(
             set_parent(hw, 192, [0x10, 0x10]);
         }
     }
-    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
+    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0, false) };
     if registered {
         // This fixture explicitly requests fresh kind selection.
         check_queue_words(hw, 0x68f);
@@ -1568,7 +1576,7 @@ fn fail_copy_channel(
         }
         let before = hw.next_rm_handle;
         // The failed queue still owns those translations. No slot reuse.
-        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0, false) }.is_none());
         assert_eq!(before, hw.next_rm_handle);
     }
     assert_eq!(result, None);
@@ -1588,7 +1596,7 @@ fn fail_copy_channel(
         assert!(ch.instance_dma.is_some() && ch.userd_dma.is_some() && ch.mthdbuf_dma.is_some());
         assert_eq!(ch.gpfifo_dma.is_some(), !registered);
         let before = hw.next_rm_handle;
-        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0, false) }.is_none());
         assert_eq!(before, hw.next_rm_handle);
         // Repeated destroy must not retry an ambiguous command, release
         // the directory, or recycle its storage on behalf of this owner.
@@ -1929,6 +1937,7 @@ fn run_copy_attempt(
             nv_win_core::wddm_state::PAGING_NODE,
             0,
             0,
+            false,
         )
     };
     assert_eq!(result, enabled.then_some(0));
@@ -1941,7 +1950,7 @@ fn run_copy_attempt(
         let node = nv_win_core::wddm_state::PAGING_NODE;
         hw.vaspaces[0].pd_bound = false;
         assert_eq!(
-            unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 0) },
+            unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 0, false) },
             None
         );
         hw.vaspaces[0].pd_bound = true;
@@ -1949,12 +1958,14 @@ fn run_copy_attempt(
         for (client, device) in [(456, 234), (123, 567), (0, 234), (123, 0), (123, 234)] {
             s.static_info.internal_client = client;
             s.static_info.internal_device = device;
-            let found = unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 0) };
+            let found =
+                unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 0, false) };
             assert_eq!(found, ((client, device) == (123, 234)).then_some(0));
         }
         if service {
             assert!(
-                unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 1) }.is_none()
+                unsafe { hw.ensure_channel_live(s, &mut f.bar, context, node, 0, 1, true) }
+                    .is_none()
             );
         }
         assert_eq!(hw.next_rm_handle, next);
@@ -2524,7 +2535,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         hw.fb_cpu = (0x60_0000_0000, 0x8_0000_0000);
         s.static_info.fb_length = 0x7_f000_0000;
     }
-    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) };
+    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9, true) };
     for (table, index) in [(32, 0), (33, 512)] {
         let pt = hw.vaspaces[0].kmd_gr_pts[table].as_ref().unwrap();
         for (i, bytes) in unsafe { pt.as_bytes() }
@@ -2613,7 +2624,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             assert_eq!(sib.gpfifo_dma.is_some(), at >= index);
             assert!(!sib.ready);
         }
-        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) }.is_none());
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9, true) }.is_none());
         if refusal {
             let members = if at == 10 { 1 } else { 2 };
             assert_eq!(queue_pages(hw), 96 + 514 + 25 * members);
@@ -2650,7 +2661,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         assert_eq!(sib.gp_put, 0);
     }
     assert_eq!(
-        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) },
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9, true) },
         None
     );
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), sent);
@@ -3213,7 +3224,7 @@ fn private_queue_mapping_is_all_or_nothing() {
         } else if let Allocation(n) = fault {
             crate::host::fail_allocation(n);
         }
-        let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 0) };
+        let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 0, false) };
         crate::host::fail_allocation(0);
         assert!(result.is_none());
         assert_eq!(
@@ -3334,7 +3345,8 @@ fn refuse_private_group(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture,
     rpc.rpc_result = 0;
     pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
     f.bar.write32(NV_PGSP_QUEUE_TAIL_0, seq + 1);
-    let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, vi, 0) };
+    let result =
+        unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, vi, 0, false) };
     assert!(result.is_none());
 
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), seq + 1);
@@ -3374,7 +3386,8 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
         let handle = hw.next_rm_handle;
         let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
         f.bar.write32(NV_PGSP_CMDQ_TAIL_0, head);
-        let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, 0, 0) };
+        let result =
+            unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, 0, 0, false) };
         assert!(result.is_none());
         if count == peer {
             hw.reclaim_directory(0, 0, Some(unsafe { &mut *f.session }), &mut f.bar);

@@ -367,6 +367,10 @@ unsafe extern "system" fn IoGetDeviceObjectPointer(
     file: *mut *mut FileObject,
     device: *mut *mut DeviceObject,
 ) -> i32 {
+    // Only the survey tests have a PCI bus. Without one no adapter is found beside ours.
+    if SURVEY.get().is_null() {
+        return -1;
+    }
     let path = unsafe { &*path };
     assert_eq!(
         (path.length, path.maximum_length, access),

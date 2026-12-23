@@ -23,6 +23,7 @@ pub mod service;
 pub mod staging;
 pub mod topology;
 
+use crate::gpu::channel_errors::Fault;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// 140e2e95f uses the sign of the subtraction. The separate 140e25810
@@ -318,6 +319,8 @@ pub struct SubmissionRecord {
     pub issued: bool,
     pub finished: bool,
     pub withdrawn: bool,
+    /// The GPU gave up on this work: Windows is told that it failed, never that it completed.
+    pub fault: Option<Fault>,
 }
 
 impl SubmissionRecord {
@@ -347,6 +350,7 @@ impl SubmissionRecord {
             issued: false,
             finished: false,
             withdrawn: false,
+            fault: None,
         }
     }
 
@@ -806,6 +810,24 @@ impl Tracking {
         }
     }
 
+    /// The channel of `context` is dead: the oldest work it was given failed with `fault`. Nothing behind that runs any
+    /// more, and Windows stops the device it came from, so the rest counts as finished. Returns the fence that failed.
+    pub fn fail_context(&mut self, context: u32, fault: Fault) -> Option<u32> {
+        let mut failed = None;
+        for offset in 0..self.end.wrapping_sub(self.processed) {
+            let r = &mut self.records[self.slot(self.processed.wrapping_add(offset))];
+            if r.context != context || !r.eligible() || r.finished || r.withdrawn {
+                continue;
+            }
+            r.finished = true;
+            if failed.is_none() {
+                r.fault = Some(fault);
+                failed = Some(r.fence);
+            }
+        }
+        failed
+    }
+
     /// The next record must be both owned and ready. In particular an
     /// aborted descriptor may still have outstanding DMA on its channel.
     pub fn ready(&self) -> bool {
@@ -1146,6 +1168,58 @@ mod tests {
         queue.record(2).unwrap().flags &= !HOLD;
         assert_eq!(queue.retire(|_| true), Some(59));
         assert_eq!(queue.outstanding(), 0);
+    }
+
+    /// A dead channel fails its oldest work only, in order with the work of other contexts, and holds nothing back.
+    #[test]
+    fn a_dead_channel_fails_the_work_it_stopped_at() {
+        let mut q = Tracking::new();
+        for (seq, context) in [(1, 7), (2, 9), (3, 7), (4, 7), (5, 9), (6, 7)] {
+            let ticket = q
+                .accept(SubmissionRecord::new(seq, 47 + seq, context, true))
+                .unwrap();
+            // The last one is still waiting for its turn on the ring.
+            if seq < 6 {
+                assert!(q.begin_issue(ticket, context, 1));
+                assert!(q.end_issue(ticket, false));
+            }
+        }
+        q.observe(|r| r.fence == 48);
+        let fault = Fault {
+            address: 0x7_0000_0000,
+            code: 31,
+        };
+        assert_eq!(q.fail_context(11, fault), None);
+        assert_eq!(q.fail_context(7, fault), Some(50));
+        // Everything on its channel is finished now, but the work of context 9 keeps its place in front of it.
+        assert_eq!(q.fail_context(7, Fault::default()), None);
+        let mut reported = [(0, None); 5];
+        let mut slots = reported.iter_mut();
+        let mut report = |q: &mut Tracking| {
+            q.process_ready(
+                32,
+                || None,
+                |event, r, _| {
+                    if event == Retirement::Report {
+                        *slots.next().unwrap() = (r.fence, r.fault);
+                    }
+                },
+            )
+        };
+        assert_eq!(report(&mut q), Some(48));
+        q.observe(|r| r.context == 9);
+        assert_eq!(report(&mut q), Some(52));
+        assert_eq!(
+            reported,
+            [
+                (48, None),
+                (49, None),
+                (50, Some(fault)),
+                (51, None),
+                (52, None)
+            ]
+        );
+        assert_eq!(q.unprocessed_front().unwrap().fence, 53);
     }
 
     #[test]

@@ -2306,6 +2306,7 @@ fn legacy_channel_without_ring_storage_cannot_report_an_observation() {
 fn physical_caps_preserve_storage_and_report_the_actual_paging_mode() {
     // 621.01 14195259f..269a, single member, WDDM 2.6. Firmware and
     // GSP are absent. Exercise all byte stores and guard the tail.
+    // The node count includes the five video nodes.
     with_adapter(|ctx| {
         let handle = 0x12345678abcdu64;
         ctx.dxgk_interface.device_handle = handle as Handle;
@@ -2313,7 +2314,7 @@ fn physical_caps_preserve_storage_and_report_the_actual_paging_mode() {
             let mut out = [fill; 32];
             assert_eq!(segment_query(ctx, 15, &mut out), 0);
             let mut expected = [fill; 32];
-            expected[..2].copy_from_slice(&9u16.to_le_bytes());
+            expected[..2].copy_from_slice(&14u16.to_le_bytes());
             expected[2..4].copy_from_slice(&5u16.to_le_bytes());
             expected[8..16].copy_from_slice(&handle.to_le_bytes());
             expected[16] = (fill & !1) | 6;
@@ -2431,6 +2432,8 @@ fn private_creation_never_manufactures_channel_identifiers() {
         assert_eq!(unsafe { dxgk_ddi_destroy_context(arg.h_context) }, 0);
         let mut expected = ordinary_payload();
         expected[0xd70..0xd98].fill(0);
+        // The channel of the context is valid: nvEncodeAPI64.dll does not start without it.
+        expected[0xd7c..0xd80].copy_from_slice(&1u32.to_le_bytes());
         expected[0xd80..0xd84].copy_from_slice(&1u32.to_le_bytes());
         expected[0xd90..0xd98].copy_from_slice(&0x0000_00ff_f900_0000u64.to_le_bytes());
         // 0xd98..0xdac is preserved untouched by 1418d9f30.
@@ -6440,6 +6443,100 @@ fn fresh_channel_first_fence_zero_and_sibling_arm_seed_baseline() {
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
     });
+}
+
+/// GSP-RM shut the channel of a context down. The job it stopped at is reported as a page fault and the ones behind it as
+/// done, in order with the jobs of other contexts: nobody waits for work that never runs.
+#[test]
+fn a_dead_channel_is_an_error_for_the_job_it_stopped_at() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null() && !ctx.gsp_session.is_null());
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let mut sems = [1u64, 3];
+        for (i, (context, done, last)) in [(7, 1, 5), (9, 3, 4)].into_iter().enumerate() {
+            let ch = &mut hw.channels[i];
+            ch.context_handle = context;
+            ch.chan_handle = i as u32 + 1;
+            ch.engine_type = 1;
+            ch.work_submit_token = 0x4000_0001 + i as u32;
+            ch.in_use = true;
+            ch.ready = true;
+            ch.sem_cpu_va
+                .store(from_mut(&mut sems[i]) as u64, Ordering::Release);
+            ch.notified_fence.store(done, Ordering::Release);
+            ch.submitted_fence.store(last, Ordering::Release);
+        }
+        for (seq, fence, context) in [(1, 2, 7), (2, 3, 7), (3, 4, 9), (4, 5, 7)] {
+            let ticket = accept_submission(
+                &ctx.lanes[0],
+                &mut ctx.tracking[0],
+                seq,
+                fence,
+                context,
+                true,
+            );
+            assert!(ctx.tracking[0].begin_issue(ticket, if context == 7 { 1 } else { 2 }, 10));
+            assert!(ctx.tracking[0].end_issue(ticket, false));
+        }
+        let errors = unsafe { &(*ctx.gsp_session).channel_errors };
+        errors.report(1, 1, 31, 0x7_0000_0000);
+        // Work that has only just been handed over is not looked at.
+        assert_eq!(
+            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
+            (true, false)
+        );
+        for _ in 0..READ_ERRORS_US {
+            unsafe { KeQueryUnbiasedInterruptTime() };
+        }
+        assert_eq!(
+            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
+            (true, true)
+        );
+        run_completion(ctx, 0);
+        // The fence id of a fault stands where that of a completion does, its node does not.
+        assert_eq!(trace.packets, [[9, 2, 0, 0, 0, 0], [1, 3, 0, 0, 0, 0]]);
+        // The job of the other context is still running.
+        assert_eq!(ctx.tracking[0].outstanding(), 2);
+        assert_eq!(sems, [5, 3]);
+        unsafe { core::ptr::write_volatile(&mut sems[1], 4) };
+        assert_eq!(
+            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
+            (true, true)
+        );
+        run_completion(ctx, 0);
+        assert_eq!(trace.packets[2..], [[1, 4, 0, 0, 0, 0], [1, 5, 0, 0, 0, 0]]);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        assert_eq!(
+            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
+            (false, false)
+        );
+        unsafe { ExFreePoolWithTag(ctx.gsp_session.cast(), NVWIN_POOL_TAG) };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.gsp_session = null_mut();
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
+fn a_page_fault_carries_its_address_and_any_other_error_its_number() {
+    let at = |fault| page_fault_data(48, 5, 1, fault);
+    let fault = at(Fault {
+        address: 0x7_0000_0000,
+        code: 31,
+    });
+    assert_eq!((fault.interrupt_type, fault.submission_fence_id), (9, 48));
+    assert_eq!(fault.payload_tail, [0, 0, 0x7_0000_0000, 1 << 32 | 5, 0, 0]);
+    let other = at(Fault {
+        address: 0,
+        code: 13,
+    });
+    assert_eq!(other.payload_tail[4], (13 << 1 | 1) << 32);
 }
 
 #[test]

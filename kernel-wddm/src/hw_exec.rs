@@ -30,6 +30,7 @@ use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
+use nv_win_core::gpu::channel_errors::{ChannelErrors, Fault};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{encode_dual_pde0_v3, encode_pde_v3, Aperture, K4, V3_PDE_INVALID};
 use nv_win_core::scheduler::publication::{Cache, Source};
@@ -689,6 +690,8 @@ pub struct HwChannel {
     pub twod_handle: u32,
     pub copy_handle: u32,
     pub work_submit_token: u32,
+    /// `NV2080_ENGINE_TYPE` the channel was made for.
+    pub engine_type: u32,
     /// CA6F reply +8C. This value is separate from the host Device
     /// channel list and must never be used as a completion signal.
     pub class_output: u32,
@@ -934,6 +937,37 @@ fn sleep_100us() {
 }
 
 impl HwChannel {
+    /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
+    pub fn failure(&self, errors: &ChannelErrors) -> Option<Fault> {
+        errors
+            .find(self.engine_type, self.work_submit_token)
+            .or_else(|| {
+                self.siblings
+                    .iter()
+                    .filter(|s| s.ready)
+                    .find_map(|s| errors.find(ENGINE_GR0, s.work_submit_token))
+            })
+    }
+
+    /// Publishes the fences of a dead channel from the CPU, so that the driver does not wait for them any more. `sub`
+    /// is the last one of the channel itself. The work was not executed: see `Tracking::fail_context`.
+    pub fn release_dead(&self, sub: u32) {
+        for sib in &self.siblings {
+            let (va, target) = (
+                sib.sem_cpu_va.load(Ordering::Acquire),
+                sib.submitted_fence.load(Ordering::Acquire),
+            );
+            if let (true, Some(target)) = (va != 0, target) {
+                unsafe { ptr::write_volatile(va as *mut u64, u64::from(target)) };
+            }
+        }
+        let va = self.sem_cpu_va.load(Ordering::Acquire);
+        if va != 0 {
+            unsafe { ptr::write_volatile(va as *mut u64, u64::from(sub)) };
+        }
+        fence(Ordering::SeqCst);
+    }
+
     /// Seed the channel semaphore and unobserved baseline when transitioning
     /// from idle (first submission or after a >= 2^31 fence jump) so a stale
     /// zero in `sem_dma` can never falsely satisfy a wrapped or high-half fence.
@@ -2015,7 +2049,7 @@ impl HwExecManager {
             // 14198220a invokes 14197fa50 inside the constructor. Do
             // not visit the next member on failure. Storage order is
             // independent of construction order (producer lives last).
-            let Some(token) = Self::submit_token(gsp, bar0, chan_h) else {
+            let Some(token) = Self::submit_token(gsp, bar0, ENGINE_GR0, chan_h) else {
                 break;
             };
             self.channels[ch_idx].siblings[s].work_submit_token = token;
@@ -2031,6 +2065,7 @@ impl HwExecManager {
     fn submit_token(
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
+        engine: u32,
         channel: u32,
     ) -> Option<u32> {
         let mut bytes = [0u8; 4];
@@ -2042,7 +2077,12 @@ impl HwExecManager {
             &mut bytes,
         );
         let token = u32::from_le_bytes(bytes);
-        (matches!(result, Ok(NvStatus::OK)) && token != 0).then_some(token)
+        if !matches!(result, Ok(NvStatus::OK)) || token == 0 {
+            return None;
+        }
+        // The id may have belonged to a channel that failed. Reports on that one came before this reply.
+        gsp.channel_errors.clear(engine, token);
+        Some(token)
     }
 
     /// One enable for the current shared group. For the compact copy
@@ -2625,6 +2665,7 @@ impl HwExecManager {
         ch.ready = false;
         ch.context_handle = context_handle;
         ch.node_ordinal = node_ordinal;
+        ch.engine_type = engine_type;
         ch.vaspace_idx = va_idx;
         ch.rm_client = client;
         ch.gp_put = 0;
@@ -2763,7 +2804,7 @@ impl HwExecManager {
             self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)?;
             unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
             // 140e0f091..af: complete primary setup before v168.
-            primary_token = Self::submit_token(gsp, bar0, chan_h);
+            primary_token = Self::submit_token(gsp, bar0, engine_type, chan_h);
             if primary_token.is_some() && members != 0 {
                 num_siblings = unsafe {
                     self.alloc_gr0_siblings(
@@ -2781,7 +2822,7 @@ impl HwExecManager {
             }
         } else if let nv_win_core::rmapi::ChannelEngine::Video(engine) = route {
             unsafe { self.start_video_engine(gsp, bar0, va_idx, ch_idx, chan_h, engine)? };
-            primary_token = Self::submit_token(gsp, bar0, chan_h);
+            primary_token = Self::submit_token(gsp, bar0, engine_type, chan_h);
         } else if service.is_some() && !self.vaspaces[va_idx].paging.software(chan_h, &mut objects)
         {
             // Preserve the channel and any created child for reverse teardown.
@@ -2826,7 +2867,7 @@ impl HwExecManager {
                     .paging
                     .copy(chan_h, h_ce, &mut objects)
             {
-                Self::submit_token(gsp, bar0, chan_h)
+                Self::submit_token(gsp, bar0, engine_type, chan_h)
             } else {
                 None
             };
