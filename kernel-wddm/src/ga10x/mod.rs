@@ -322,14 +322,22 @@ impl Ga10xLive {
         unsafe { &*self.gsp }.static_gmc.heap_limit
     }
 
-    /// Where WDDM's VRAM segment may start: [`Self::vram_heap_base`] rounded up to 2 MiB (the gap below it is the
-    /// KMD's own VRAM). 0 when GSP-RM is down or reported nothing.
-    pub fn vram_segment_base(&self) -> u64 {
-        if self.gsp.is_null() {
-            return 0;
+    /// VRAM that the driver keeps for itself, on 2 MiB: base and size. It is the start of GSP-RM's free client heap.
+    /// (0, 0) when GSP-RM is down or reported nothing.
+    pub fn vram_own(&self, bar1_size: u64) -> (u64, u64) {
+        let heap = self.vram_heap_base();
+        if heap == 0 {
+            return (0, 0);
         }
-        let b = unsafe { &*self.gsp }.static_gmc.heap_base;
-        (b + 0x1f_ffff) & !0x1f_ffff
+        // Without Resizable BAR the CPU sees 256 MiB of VRAM, and Windows needs most of them.
+        let size = if bar1_size >= 1 << 30 { 128 } else { 32 } << 20;
+        ((heap + 0x1f_ffff) & !0x1f_ffff, size)
+    }
+
+    /// Where WDDM's VRAM segment may start: after [`Self::vram_own`]. 0 when GSP-RM is down or reported nothing.
+    pub fn vram_segment_base(&self, bar1_size: u64) -> u64 {
+        let (base, size) = self.vram_own(bar1_size);
+        base + size
     }
 
     /// Copies what the WDDM layer reads from GSP-RM's static info (VRAM size, BAR PDE bases,

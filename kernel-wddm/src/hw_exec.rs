@@ -23,9 +23,9 @@ use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
-    encode_dual_pde0_v2, encode_dual_pde0_v3, encode_pde_v2, encode_pde_v3,
-    encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Protection, Pte, K4,
-    V2_PDE_INVALID, V3_PDE_INVALID,
+    encode_dual_pde0_v2, encode_dual_pde0_v3, encode_pde_v2, encode_pde_v3, encode_pte,
+    encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture, Protection, Pte, K4,
+    M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 
 pub const MAX_HW_VASPACES: usize = 32;
@@ -109,6 +109,8 @@ const GR_GLOBAL_COUNT: usize = 9;
 /// GFXP_CTRL_BLK, UNRESTRICTED_PRIV_ACCESS_MAP, FECS_EVENT, PRIV_ACCESS_MAP.
 /// PRIVILEGE_KERNEL channels on PF map bufferId = 11 (UNRESTRICTED_PRIV_ACCESS_MAP), NOT 10.
 const GR_GLOBAL_IDS: [u16; GR_GLOBAL_COUNT] = [3, 4, 5, 6, 7, 8, 11, 9, 10];
+/// The first ones are for the work of the shader stages.
+const GR_GLOBAL_RENDER: usize = 4;
 /// Their slots in `engineContextBuffersInfo` (`0x2080_0a32`).
 const GR_GLOBAL_SLOTS: [usize; GR_GLOBAL_COUNT] =
     [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x18, 0x17, 0x18];
@@ -245,6 +247,17 @@ pub fn is_ampere() -> bool {
 #[inline]
 pub fn is_ada() -> bool {
     ADA.load(Ordering::Relaxed)
+}
+
+/// Lets the directory entry (PD0) at `entry` point to a table of 4 KiB pages in system memory.
+unsafe fn write_table_entry(entry: *mut u64, table: u64) -> Option<()> {
+    let system = Aperture::SystemCoherent;
+    let [lo, hi] = mmu_dual_pde0(None, Some((table, system, is_ampere()))).ok()?;
+    unsafe {
+        ptr::write_volatile(entry, lo);
+        ptr::write_volatile(entry.add(1), hi);
+    }
+    Some(())
 }
 
 /// Single PDE in the adapter's format (Ver2 on GA10x, Ver3 on GB202).
@@ -525,10 +538,11 @@ const ENGINE_GR0: u32 = 1;
 const ENGINE_COPY0: u32 = 9;
 /// The second of the two copy engines that share GR's runlist (GA10x), used by runqueue 1.
 const ENGINE_COPY1: u32 = 0x0a;
-/// `NV2080_CTRL_CMD_CE_GET_CAPS_V2`: engine type, then its capability bytes.
-const CTRL_CE_GET_CAPS_V2: u32 = 0x2080_2a03;
-/// `NV2080_CTRL_CE_CAPS_CE_GRCE`, in the first of them: shares the runlist of the graphics engine.
-const CE_CAPS_GRCE: u8 = 1;
+/// `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB`: a bit for each copy engine that nothing is behind.
+const CTRL_CE_UPDATE_CLASS_DB: u32 = 0x2080_2a06;
+/// `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`: how many engines, then their types.
+const CTRL_GPU_GET_ENGINES_V2: u32 = 0x2080_0170;
+const GET_ENGINES_MAX: usize = 84;
 /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE_ONE | NVOS04_FLAGS_GROUP_CHANNEL_THREAD_ONE`: a compute channel in the group's
 /// ASYNC subcontext, fed by GR's second runqueue. The stock driver gives a group's compute child these flags.
 const COMPUTE_CHILD_FLAGS: u32 = 1 << 28 | 1 << 4;
@@ -575,7 +589,7 @@ pub struct GrGlobalCtx {
     pub header_bytes: usize,
     pub patch_size: usize,
     pub sizes: [usize; GR_GLOBAL_COUNT],
-    pub bufs: [Option<DmaAllocation>; GR_GLOBAL_COUNT],
+    pub bufs: [Option<ContextBuffer>; GR_GLOBAL_COUNT],
     /// Status of the last `PROMOTE_CTX`.
     pub promote_status: u32,
     /// GA10x golden context: an attempt was made / GSP-RM captured the image.
@@ -713,8 +727,8 @@ pub struct HwChannel {
     pub gpfifo_dma: Option<DmaAllocation>,
     pub fence_pb_dma: Option<DmaAllocation>,
     pub sem_dma: Option<DmaAllocation>,
-    pub main_ctx_dma: Option<DmaAllocation>,
-    pub patch_ctx_dma: Option<DmaAllocation>,
+    pub main_ctx_dma: Option<ContextBuffer>,
+    pub patch_ctx_dma: Option<ContextBuffer>,
     pub num_siblings: u8,
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
 }
@@ -736,10 +750,124 @@ impl HwChannel {
 
 /// BAR1's CPU physical address once BAR1 is a 1:1 window onto VRAM (GA10x after `ga10x_bar1_physical`), else 0.
 pub static BAR1_PHYS: AtomicU64 = AtomicU64::new(0);
-/// GA10x: VRAM the KMD may use for itself (base, size): the free heap below WDDM's segment 0, from GSP-RM's heap
-/// start up to the segment base (rounded up to 2 MiB). 0 when there is none.
-pub static KMD_VRAM_BASE: AtomicU64 = AtomicU64::new(0);
-pub static KMD_VRAM_SIZE: AtomicU64 = AtomicU64::new(0);
+/// VRAM that the driver keeps for itself below WDDM's segment 1 (GA10x and AD10x): base and number of 2 MiB pages, 0 when
+/// there is none, and a bit for each page in use.
+static OWN_VRAM: AtomicU64 = AtomicU64::new(0);
+static OWN_VRAM_PAGES: AtomicU32 = AtomicU32::new(0);
+static OWN_VRAM_USED: AtomicU64 = AtomicU64::new(0);
+
+/// Before the first channel of a start: the driver's own VRAM, base and size in bytes. Nobody uses it yet.
+pub fn own_vram((base, size): (u64, u64)) {
+    OWN_VRAM_USED.store(0, Ordering::Relaxed);
+    OWN_VRAM.store(base, Ordering::Relaxed);
+    OWN_VRAM_PAGES.store((size / M2).min(63) as u32, Ordering::Release);
+}
+
+/// 2 MiB pages of the driver's own VRAM, one after the other.
+pub struct OwnVram {
+    first: u32,
+    pages: u32,
+}
+
+impl OwnVram {
+    /// Zeroed. `None` when so much is not free, or the CPU cannot reach it. PASSIVE_LEVEL.
+    fn alloc(size: usize) -> Option<Self> {
+        let bar1 = BAR1_PHYS.load(Ordering::Relaxed);
+        let all = OWN_VRAM_PAGES.load(Ordering::Acquire);
+        let pages = (size as u64).div_ceil(M2) as u32;
+        if bar1 == 0 || pages == 0 || pages > all {
+            return None;
+        }
+        let block = (1u64 << pages) - 1;
+        let first = (0..=all - pages).find(|first| {
+            let mask = block << first;
+            OWN_VRAM_USED
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    (used & mask == 0).then_some(used | mask)
+                })
+                .is_ok()
+        })?;
+        let own = Self { first, pages };
+        let bytes = own.bytes();
+        let view = unsafe {
+            crate::nt::MmMapIoSpaceEx(
+                bar1 + own.address(),
+                bytes,
+                crate::nt::PAGE_READWRITE | crate::nt::PAGE_WRITECOMBINE,
+            )
+        };
+        if view.is_null() {
+            return None;
+        }
+        let words = view.cast::<u64>();
+        for i in 0..bytes / 8 {
+            unsafe { ptr::write_volatile(words.add(i), 0) };
+        }
+        fence(Ordering::SeqCst);
+        // Reading brings the last writes to the card.
+        let _ = unsafe { ptr::read_volatile(words.add(bytes / 8 - 1)) };
+        unsafe { crate::nt::MmUnmapIoSpace(view, bytes) };
+        Some(own)
+    }
+
+    fn address(&self) -> u64 {
+        OWN_VRAM.load(Ordering::Relaxed) + u64::from(self.first) * M2
+    }
+
+    fn bytes(&self) -> usize {
+        self.pages as usize * M2 as usize
+    }
+}
+
+impl Drop for OwnVram {
+    fn drop(&mut self) {
+        let mask = ((1u64 << self.pages) - 1) << self.first;
+        OWN_VRAM_USED.fetch_and(!mask, Ordering::AcqRel);
+    }
+}
+
+/// A context buffer of an engine. Those that the graphics engine works with all the time belong into VRAM: from system
+/// memory a change of the context took 100 us, and what one shader stage gives to the next went over PCI Express.
+pub enum ContextBuffer {
+    System(DmaAllocation),
+    Video(OwnVram),
+}
+
+impl ContextBuffer {
+    /// Zeroed, in VRAM as long as there is some. PASSIVE_LEVEL.
+    unsafe fn alloc(size: usize) -> Option<Self> {
+        if let Some(own) = OwnVram::alloc(size) {
+            return Some(Self::Video(own));
+        }
+        unsafe { DmaAllocation::alloc_coherent(size, DEFAULT_DMA_MAX_PHYS) }.map(Self::System)
+    }
+
+    fn address(&self) -> u64 {
+        match self {
+            Self::System(dma) => dma.phys_addr(),
+            Self::Video(own) => own.address(),
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::System(dma) => dma.size(),
+            Self::Video(own) => own.bytes(),
+        }
+    }
+
+    /// `physAttr` of `PROMOTE_CTX`: VRAM (0), or APERTURE_COH_SYS (1) | GPU_CACHEABLE_NO (1 << 2).
+    fn attributes(&self) -> u32 {
+        match self {
+            Self::System(_) => 5,
+            Self::Video(_) => 0,
+        }
+    }
+
+    fn is_video(&self) -> bool {
+        matches!(self, Self::Video(_))
+    }
+}
 
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
 pub struct HwExecManager {
@@ -974,7 +1102,45 @@ impl HwExecManager {
         fence(Ordering::SeqCst);
     }
 
-    /// Maps system memory at an address of the windows from the 17th on. Builds their tables the first time.
+    /// The directory entry (PD0, two words) of the 2 MiB at `va`, for the windows from the 17th on together with the
+    /// address of its table of 4 KiB pages. Builds these tables the first time.
+    #[inline(never)]
+    unsafe fn ext_entry(&mut self, va_idx: usize, va: u64) -> Option<(*mut u64, u64)> {
+        let index = (va.checked_sub(KMD_EXT_VA_BASE)? / M2) as usize;
+        if index >= KMD_EXT_TABLES {
+            return None;
+        }
+        let va = &mut self.vaspaces[va_idx];
+        if va.kmd_ext_dma.is_none() {
+            let bytes = 0x1000 * (1 + KMD_EXT_TABLES);
+            let mut ext = unsafe { DmaAllocation::alloc_coherent(bytes, DEFAULT_DMA_MAX_PHYS)? };
+            let base = ext.phys_addr();
+            let entries = ext.as_mut_ptr().cast::<u64>();
+            for i in 0..bytes / 8 {
+                unsafe { ptr::write_volatile(entries.add(i), mmu_pde_invalid()) };
+            }
+            for i in 0..KMD_EXT_TABLES {
+                let table = base + 0x1000 * (1 + i as u64);
+                unsafe { write_table_entry(entries.add(i * 2), table)? };
+            }
+            fence(Ordering::SeqCst);
+            let pde = mmu_pde(base, Aperture::SystemCoherent, is_ampere()).ok()?;
+            let pd1 = va.kmd_pd1_dma.as_mut()?;
+            unsafe {
+                ptr::write_volatile(pd1.as_mut_ptr().cast::<u64>().add(KMD_EXT_PD1_INDEX), pde);
+            }
+            va.kmd_ext_dma = Some(ext);
+            klog::record(b"HwExtVa", va_idx as u64, base, 0, 0);
+        }
+        let ext = va.kmd_ext_dma.as_mut()?;
+        let table = ext.phys_addr() + 0x1000 * (1 + index as u64);
+        Some((
+            unsafe { ext.as_mut_ptr().cast::<u64>().add(index * 2) },
+            table,
+        ))
+    }
+
+    /// Maps system memory at an address of the windows from the 17th on.
     #[inline(never)]
     unsafe fn map_ext_pages(
         &mut self,
@@ -987,36 +1153,12 @@ impl HwExecManager {
         if va_start < KMD_EXT_VA_BASE || end > KMD_EXT_VA_END {
             return None;
         }
-        let va = &mut self.vaspaces[va_idx];
-        if va.kmd_ext_dma.is_none() {
-            let bytes = 0x1000 * (1 + KMD_EXT_TABLES);
-            let mut ext = unsafe { DmaAllocation::alloc_coherent(bytes, DEFAULT_DMA_MAX_PHYS)? };
-            let base = ext.phys_addr();
-            let entries = ext.as_mut_ptr().cast::<u64>();
-            for i in 0..bytes / 8 {
-                unsafe { ptr::write_volatile(entries.add(i), mmu_pde_invalid()) };
-            }
-            for i in 0..KMD_EXT_TABLES as u64 {
-                let table = base + 0x1000 * (1 + i);
-                let pde = mmu_dual_pde0(None, Some((table, Aperture::SystemCoherent, is_ampere())));
-                let Ok([lo, hi]) = pde else {
-                    return None;
-                };
-                unsafe {
-                    ptr::write_volatile(entries.add(i as usize * 2), lo);
-                    ptr::write_volatile(entries.add(i as usize * 2 + 1), hi);
-                }
-            }
-            fence(Ordering::SeqCst);
-            let pde = mmu_pde(base, Aperture::SystemCoherent, is_ampere()).ok()?;
-            let pd1 = va.kmd_pd1_dma.as_mut()?;
-            unsafe {
-                ptr::write_volatile(pd1.as_mut_ptr().cast::<u64>().add(KMD_EXT_PD1_INDEX), pde);
-            }
-            va.kmd_ext_dma = Some(ext);
-            klog::record(b"HwExtVa", va_idx as u64, base, 0, 0);
+        for i in va_start / M2..end.div_ceil(M2) {
+            // A large page may have been here (`map_large`).
+            let (entry, table) = unsafe { self.ext_entry(va_idx, i * M2)? };
+            unsafe { write_table_entry(entry, table)? };
         }
-        let ext = va.kmd_ext_dma.as_mut()?;
+        let ext = self.vaspaces[va_idx].kmd_ext_dma.as_mut()?;
         let first = 512 + ((va_start - KMD_EXT_VA_BASE) >> 12) as usize;
         for i in 0..pages {
             let pte = mmu_pte_kind(
@@ -1064,19 +1206,15 @@ impl HwExecManager {
             let slot = pd0_idx - KMD_GR_PD0_START;
             if self.vaspaces[va_idx].kmd_gr_pts[slot].is_none() {
                 let pt = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
-                let pt_pa = pt.phys_addr();
-                if let Some(ref mut pd0) = self.vaspaces[va_idx].kmd_pd0_dma {
-                    if let Ok([lo, hi]) =
-                        mmu_dual_pde0(None, Some((pt_pa, Aperture::SystemCoherent, is_ampere())))
-                    {
-                        unsafe {
-                            let dst = pd0.as_mut_ptr().cast::<u64>().add(pd0_idx * 2);
-                            ptr::write_volatile(dst, lo);
-                            ptr::write_volatile(dst.add(1), hi);
-                        }
-                    }
-                }
                 self.vaspaces[va_idx].kmd_gr_pts[slot] = Some(pt);
+            }
+            if p == 0 || cur_va % M2 == 0 {
+                // The first time, and when a large page was here (`map_large`).
+                let table = self.vaspaces[va_idx].kmd_gr_pts[slot].as_ref()?.phys_addr();
+                let pd0 = self.vaspaces[va_idx].kmd_pd0_dma.as_mut()?;
+                unsafe {
+                    write_table_entry(pd0.as_mut_ptr().cast::<u64>().add(pd0_idx * 2), table)?
+                };
             }
             let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
             if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {
@@ -1099,12 +1237,56 @@ impl HwExecManager {
         Some(va_start)
     }
 
+    /// Maps 2 MiB pages of the driver's own VRAM into the window of the graphics context buffers. The caller flushes
+    /// the TLB.
+    #[inline(never)]
+    unsafe fn map_large(
+        &mut self,
+        va_idx: usize,
+        va_start: u64,
+        address: u64,
+        size: usize,
+    ) -> Option<u64> {
+        let pages = (size as u64).div_ceil(M2);
+        if va_start % M2 != 0 {
+            return None;
+        }
+        for i in 0..pages {
+            let va = va_start + i * M2;
+            let entry = if va < KMD_EXT_VA_END {
+                unsafe { self.ext_entry(va_idx, va)?.0 }
+            } else {
+                let index = ((va >> 21) & 0xff) as usize;
+                if va < KMD_GR_VA_BASE || va >= KMD_VA_BASE {
+                    return None;
+                }
+                let pd0 = self.vaspaces[va_idx].kmd_pd0_dma.as_mut()?;
+                unsafe { pd0.as_mut_ptr().cast::<u64>().add(index * 2) }
+            };
+            let page = Pte {
+                address: address + i * M2,
+                aperture: Aperture::Video,
+                protection: Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            };
+            let pte = encode_pte(Architecture::Ampere, page, M2).ok()?;
+            unsafe {
+                ptr::write_volatile(entry, pte);
+                ptr::write_volatile(entry.add(1), 0);
+            }
+        }
+        fence(Ordering::SeqCst);
+        Some(va_start)
+    }
+
     #[inline(never)]
     unsafe fn alloc_and_map_gr_va(
         &mut self,
         va_idx: usize,
         phys_base: u64,
         size: usize,
+        video: bool,
     ) -> Option<u64> {
         let aligned = (size + 0xfff) & !0xfff;
         // GA10x: each buffer's VA aligned to its size (`kgraphicsMapCtxBuffer` needs it for the attribute CB).
@@ -1117,7 +1299,11 @@ impl HwExecManager {
         if va_start.checked_add(aligned as u64)? > KMD_CH_GR_VA_BASE {
             return None;
         }
-        let mapped = unsafe { self.map_gr_va_at(va_idx, va_start, phys_base, aligned)? };
+        let mapped = if video {
+            unsafe { self.map_large(va_idx, va_start, phys_base, aligned)? }
+        } else {
+            unsafe { self.map_gr_va_at(va_idx, va_start, phys_base, aligned)? }
+        };
         self.vaspaces[va_idx].next_gr_va = va_start + (aligned as u64);
         Some(mapped)
     }
@@ -1220,11 +1406,16 @@ impl HwExecManager {
         let mut g = 0usize;
         while g < GR_GLOBAL_COUNT {
             if gsz[g] > 0 {
-                let dma = unsafe { DmaAllocation::alloc_coherent(gsz[g], DEFAULT_DMA_MAX_PHYS) };
-                if dma.is_none() {
+                let buffer = if g < GR_GLOBAL_RENDER {
+                    unsafe { ContextBuffer::alloc(gsz[g]) }
+                } else {
+                    unsafe { DmaAllocation::alloc_coherent(gsz[g], DEFAULT_DMA_MAX_PHYS) }
+                        .map(ContextBuffer::System)
+                };
+                if buffer.is_none() {
                     klog::record(b"GrOom", g as u64, gsz[g] as u64, 0, 0);
                 }
-                self.gr_global.bufs[g] = dma;
+                self.gr_global.bufs[g] = buffer;
             }
             g += 1;
         }
@@ -1422,33 +1613,39 @@ impl HwExecManager {
         win: usize,
         chan_h: u32,
         instance_dma: &DmaAllocation,
-    ) -> (Option<DmaAllocation>, Option<DmaAllocation>, u64, u64) {
+    ) -> (Option<ContextBuffer>, Option<ContextBuffer>, u64, u64) {
         if !unsafe { self.ensure_gr_global_ctx(gsp, bar0) } {
             return (None, None, 0, 0);
         }
-        let Some(main_dma) = (unsafe {
-            DmaAllocation::alloc_coherent(self.gr_global.main_size, DEFAULT_DMA_MAX_PHYS)
-        }) else {
-            klog::record(b"GrOom", 0xfe, self.gr_global.main_size as u64, 0, 0);
+        let (main_size, patch_size) = (self.gr_global.main_size, self.gr_global.patch_size);
+        // MAIN and PATCH share their pages of VRAM. In system memory each has its own buffer.
+        let patch_off = ((main_size as u64) + 0xffff) & !0xffff;
+        let own = OwnVram::alloc(patch_off as usize + patch_size)
+            .filter(|own| own.bytes() as u64 <= KMD_CH_GR_STRIDE);
+        let system = |size: usize| {
+            unsafe { DmaAllocation::alloc_coherent(size, DEFAULT_DMA_MAX_PHYS) }
+                .map(ContextBuffer::System)
+        };
+        let (main_dma, patch_dma) = match own {
+            Some(own) => (Some(ContextBuffer::Video(own)), None),
+            None if patch_size > 0 => (system(main_size), system(patch_size)),
+            None => (system(main_size), None),
+        };
+        let Some(main_dma) = main_dma else {
+            klog::record(b"GrOom", 0xfe, main_size as u64, 0, 0);
             return (None, None, 0, 0);
         };
-        let patch_dma = if self.gr_global.patch_size > 0 {
-            unsafe {
-                DmaAllocation::alloc_coherent(self.gr_global.patch_size, DEFAULT_DMA_MAX_PHYS)
-            }
-        } else {
-            None
-        };
+        let video = main_dma.is_video();
 
         // Ensure GPU-global GR buffers are mapped into `va_idx` (once per VASpace).
         let mut g = 0usize;
         while g < GR_GLOBAL_COUNT {
             if g != GR_GLOBAL_NONMAPPED && self.vaspaces[va_idx].global_gr_vas[g] == 0 {
-                if let Some((pa, sz)) = self.gr_global.bufs[g]
+                if let Some((pa, sz, video)) = self.gr_global.bufs[g]
                     .as_ref()
-                    .map(|d| (d.phys_addr(), d.size()))
+                    .map(|d| (d.address(), d.size(), d.is_video()))
                 {
-                    if let Some(va) = unsafe { self.alloc_and_map_gr_va(va_idx, pa, sz) } {
+                    if let Some(va) = unsafe { self.alloc_and_map_gr_va(va_idx, pa, sz, video) } {
                         self.vaspaces[va_idx].global_gr_vas[g] = va;
                     }
                 }
@@ -1457,17 +1654,23 @@ impl HwExecManager {
         }
         // Map per-channel MAIN + PATCH into fixed non-leaking 4 MiB slot for window `win`.
         let ch_gr_base = window_vas(win).context;
-        let Some(main_va) = (unsafe {
-            self.map_gr_va_at(va_idx, ch_gr_base, main_dma.phys_addr(), main_dma.size())
-        }) else {
+        let main_pa = main_dma.address();
+        let mapped = if video {
+            unsafe { self.map_large(va_idx, ch_gr_base, main_pa, main_dma.size()) }
+        } else {
+            unsafe { self.map_gr_va_at(va_idx, ch_gr_base, main_pa, main_size) }
+        };
+        let Some(main_va) = mapped else {
             return (Some(main_dma), patch_dma, 0, 0);
         };
-        let patch_off = ((main_dma.size() as u64) + 0xffff) & !0xffff;
-        let patch_va = match patch_dma.as_ref() {
-            Some(d) => unsafe {
-                self.map_gr_va_at(va_idx, ch_gr_base + patch_off, d.phys_addr(), d.size())
-            },
-            None => None,
+        let patch = if video && patch_size > 0 {
+            Some((main_pa + patch_off, main_va + patch_off))
+        } else {
+            patch_dma.as_ref().and_then(|d| {
+                let va = ch_gr_base + patch_off;
+                let va = unsafe { self.map_gr_va_at(va_idx, va, d.address(), d.size())? };
+                Some((d.address(), va))
+            })
         };
 
         // Synchronous GB202 TLB + L2 flush so GSP/FECS sees the newly mapped GR context buffer PTEs.
@@ -1484,7 +1687,7 @@ impl HwExecManager {
         let mut count = 0usize;
         let push_entry = |buf: &mut [u8],
                           idx: &mut usize,
-                          pa: u64,
+                          (pa, attributes): (u64, u32),
                           va: u64,
                           sz: u64,
                           buf_id: u16,
@@ -1498,8 +1701,7 @@ impl HwExecManager {
             if init {
                 buf[base..base + 8].copy_from_slice(&pa.to_le_bytes());
                 buf[base + 16..base + 24].copy_from_slice(&sz.to_le_bytes());
-                // physAttr = APERTURE_COH_SYS (1) | (GPU_CACHEABLE_NO (1) << 2) = 0x5
-                buf[base + 24..base + 28].copy_from_slice(&0x5u32.to_le_bytes());
+                buf[base + 24..base + 28].copy_from_slice(&attributes.to_le_bytes());
             }
             buf[base + 8..base + 16].copy_from_slice(&va.to_le_bytes());
             buf[base + 28..base + 30].copy_from_slice(&buf_id.to_le_bytes());
@@ -1512,19 +1714,19 @@ impl HwExecManager {
         push_entry(
             &mut self.rpc_buf,
             &mut count,
-            main_dma.phys_addr(),
+            (main_pa, main_dma.attributes()),
             main_va,
-            main_dma.size() as u64,
+            main_size as u64,
             0,
             true,
         );
-        if let (Some(pd), Some(pva)) = (&patch_dma, patch_va) {
+        if let Some((patch_pa, patch_va)) = patch {
             push_entry(
                 &mut self.rpc_buf,
                 &mut count,
-                pd.phys_addr(),
-                pva,
-                pd.size() as u64,
+                (patch_pa, main_dma.attributes()),
+                patch_va,
+                patch_size as u64,
                 2,
                 true,
             );
@@ -1537,9 +1739,9 @@ impl HwExecManager {
                 push_entry(
                     &mut self.rpc_buf,
                     &mut count,
-                    gd.phys_addr(),
+                    (gd.address(), gd.attributes()),
                     gva,
-                    gd.size() as u64,
+                    self.gr_global.sizes[gi] as u64,
                     GR_GLOBAL_IDS[gi],
                     first_init && GR_GLOBAL_INIT_ONCE[gi],
                 );
@@ -1566,14 +1768,16 @@ impl HwExecManager {
         let inst_p = instance_dma.as_ptr().cast::<u32>();
         let wfi_lo = unsafe { ptr::read_volatile(inst_p.add(0x210 / 4)) };
         let wfi_hi = unsafe { ptr::read_volatile(inst_p.add(0x214 / 4)) };
+        // `GrProm`: status, buffers, address in the instance block, MAIN's physical address with bit 0 = VRAM.
         klog::record(
             b"GrProm",
             u64::from(st),
             count as u64,
-            u64::from(wfi_lo),
-            u64::from(wfi_hi),
+            u64::from(wfi_hi) << 32 | u64::from(wfi_lo),
+            main_pa | u64::from(video),
         );
-        (Some(main_dma), patch_dma, main_va, patch_va.unwrap_or(0))
+        let patch_va = patch.map_or(0, |(_, va)| va);
+        (Some(main_dma), patch_dma, main_va, patch_va)
     }
 
     /// Binds a separate ZCull context-switch buffer to a promoted GR0 channel via
@@ -1722,17 +1926,28 @@ impl HwExecManager {
             return ENGINE_COPY0;
         }
         if self.copy_engines[0] == 0 {
+            let word = |buf: &[u8], i: usize| {
+                u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap())
+            };
+            // Copy engines that GSP-RM lists although nothing is behind them.
+            zero_slice(&mut self.rpc_buf[..4]);
+            let _ =
+                gsp.forward_rm_control_live(bar0, CTRL_CE_UPDATE_CLASS_DB, &mut self.rpc_buf[..4]);
+            let empty = word(&self.rpc_buf, 0);
+            let list = 4 + 4 * GET_ENGINES_MAX;
+            zero_slice(&mut self.rpc_buf[..list]);
+            let _ = gsp.forward_rm_control_live(
+                bar0,
+                CTRL_GPU_GET_ENGINES_V2,
+                &mut self.rpc_buf[..list],
+            );
             let mut found = [ENGINE_COPY0; 2];
             let mut n = 0usize;
-            for engine in ENGINE_COPY0..ENGINE_COPY0 + 10 {
-                self.rpc_buf[..4].copy_from_slice(&engine.to_le_bytes());
-                zero_slice(&mut self.rpc_buf[4..8]);
-                let status =
-                    gsp.forward_rm_control_live(bar0, CTRL_CE_GET_CAPS_V2, &mut self.rpc_buf[..8]);
-                if matches!(status, Ok(NvStatus::OK)) && self.rpc_buf[4] & CE_CAPS_GRCE == 0 {
-                    if n < 2 {
-                        found[n..].fill(engine);
-                    }
+            for i in 0..(word(&self.rpc_buf, 0) as usize).min(GET_ENGINES_MAX) {
+                let engine = word(&self.rpc_buf, 1 + i);
+                let own_runlist = engine > ENGINE_COPY1 && engine < ENGINE_COPY0 + 10;
+                if own_runlist && empty >> (engine - ENGINE_COPY0) & 1 == 0 && n < 2 {
+                    found[n..].fill(engine);
                     n += 1;
                 }
             }
@@ -1741,8 +1956,8 @@ impl HwExecManager {
                 b"CopyEng",
                 u64::from(found[0]),
                 u64::from(found[1]),
-                n as u64,
-                0,
+                u64::from(empty),
+                u64::from(word(&self.rpc_buf, 0)),
             );
         }
         self.copy_engines[usize::from(node_ordinal == 2)]
@@ -2454,8 +2669,8 @@ impl HwExecManager {
         let mut i2m_h = 0u32;
         let mut twod_h = 0u32;
         let mut copy_h = 0u32;
-        let mut main_ctx_dma: Option<DmaAllocation> = None;
-        let mut patch_ctx_dma: Option<DmaAllocation> = None;
+        let mut main_ctx_dma: Option<ContextBuffer> = None;
+        let mut patch_ctx_dma: Option<ContextBuffer> = None;
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
         let mut num_siblings: u8 = 0;
@@ -2606,14 +2821,14 @@ impl HwExecManager {
                 )
             };
             if is_ampere() && node_ordinal == 3 {
-                if let Some(main) = main_ctx_dma.as_ref() {
+                if let Some(ContextBuffer::System(main)) = main_ctx_dma.as_ref() {
                     self.log_context_headers(main);
                 }
             }
         } else if let Some(engine) = video {
             let (dma, object) =
                 unsafe { self.start_video_engine(gsp, bar0, va_idx, win, chan_h, engine) };
-            main_ctx_dma = dma;
+            main_ctx_dma = dma.map(ContextBuffer::System);
             let Some(object) = object else {
                 // The group goes first: the engine may still know the context buffer, which this function frees.
                 let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
@@ -3932,7 +4147,7 @@ impl HwExecManager {
             );
         }
         if is_ampere() && ch.node_ordinal == 3 {
-            if let Some(main) = ch.main_ctx_dma.as_ref() {
+            if let Some(ContextBuffer::System(main)) = ch.main_ctx_dma.as_ref() {
                 self.log_context_headers(main);
             }
         }

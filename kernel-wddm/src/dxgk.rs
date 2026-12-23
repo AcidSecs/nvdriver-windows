@@ -2405,13 +2405,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                     unsafe { (*ctx.hw_exec).identity = Some(identity) };
                                 }
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
-                                let seg_base = gsp.ga10x.vram_segment_base();
-                                let heap = gsp.ga10x.vram_heap_base();
-                                if heap != 0 && seg_base > heap {
-                                    crate::hw_exec::KMD_VRAM_BASE.store(heap, Ordering::Relaxed);
-                                    crate::hw_exec::KMD_VRAM_SIZE
-                                        .store(seg_base - heap, Ordering::Relaxed);
-                                }
+                                let bar1_size = ctx.adapter.bar1.size;
+                                let seg_base = gsp.ga10x.vram_segment_base(bar1_size);
+                                crate::hw_exec::own_vram(gsp.ga10x.vram_own(bar1_size));
                                 unsafe {
                                     ga10x_bar1_physical(
                                         &mut ctx.bar0_map,
@@ -3077,7 +3073,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     .filter(|g| g.ga10x.is_up())
                     .and_then(|g| {
                         ga10x_seg3_range(
-                            g.ga10x.vram_segment_base(),
+                            g.ga10x.vram_segment_base(ctx.adapter.bar1.size),
                             g.ga10x.vram_heap_limit(),
                             ctx.adapter.bar1.size,
                         )
@@ -3093,7 +3089,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             // GA10x: segment 0 starts at GSP-RM's free heap, not in the VRAM it reserves below it.
                             let vram_base = unsafe { ctx.gsp_session.as_ref() }
                                 .filter(|g| g.ga10x.is_up())
-                                .map_or(0, |g| g.ga10x.vram_segment_base());
+                                .map_or(0, |g| g.ga10x.vram_segment_base(ctx.adapter.bar1.size));
                             VRAM_SEG_BASE.store(vram_base, Ordering::Relaxed);
                             let heap_limit = unsafe { ctx.gsp_session.as_ref() }
                                 .filter(|g| g.ga10x.is_up())
