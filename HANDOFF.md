@@ -23,6 +23,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · The three timeouts were the probe writing out of bounds, not the host aperture; suite run with the aperture on (20.0.16.2529, pre-flight)
+
+- VM run, `20.0.16.2529` (`0ed4b9f`), hot install under the guard, switches OFF: `tlbprobe.py` hangs again at its 1 GiB DEFAULT case, live dump `0x141` and bugcheck `0x116` at 04:40. The aperture was not in use, so it is not the cause of this timeout, nor, by the same position in the same probe, of the two before it (04:20 on `2527`, 04:30 on `2528`).
+- The log written through at the timeout survived this time (`C:\Temp\agentwork\tdr\k0440.txt`): `HwHung` node 3 channel `44h`, a GSP event `40001h`, `RstEngine` node 3, then `RstTimeout` and `RstTmoRet` `C0000001h`.
+- Cause, a defect in the probe: its output buffer is 16 MiB, bound as a root UAV (no bounds check in D3D12), and the 1 GiB case dispatches 2^24 elements of 4 bytes, so 48 MiB of writes land past the buffer in unmapped or foreign GPU virtual address space. With the buffer at 64 MiB the probe completes all twenty cases on `2529` without switches (`C:\Temp\agentwork\gap\nv2529_tlb_off.json`); the 1 GiB cases read at the same rate as the smaller ones.
+- Two driver defects this exposed, both open: a GPU fault caused by an application is not recovered per channel (the engine stays hung until the timeout), and `DxgkDdiResetFromTimeout` returns `C0000001h`, which turns a recoverable timeout into bugcheck `0x116`. Stock's handling of either is not derived yet.
+- The same probe gives the size of cause (B) again: reading UPLOAD buffers is about 55 times slower than DEFAULT buffers on this build (system memory behind the GPU).
+- Guest after the reboot: `2529` without switches, Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, marker removed after five minutes.
+- Plan: one guarded boot of `2529` (marker 0, last good `C:\Temp\pkg_2520`, which ignores the values) with `Trial\Bar1` = 1 and `Trial\HostAperture` = 1 made non-volatile for that boot (`C:\Temp\agentwork\tdr\bar1_persist.ps1`), because the suite cannot run after a device restart (the session locks). After five minutes up: the probes (`gap\ap_seq.sh`, corrected probe), then the suite `wk`, `sn`, `sbedx`, `cp`. The values are deleted afterwards (`bar1_unpersist.ps1`) whatever the result.
+
 ## 2026-12-23 · 736 · 20.0.16.2528 with the host aperture: second timeout, its log file all zeros; the MMU invalidate serialized and the log written through (build 20.0.16.2529, pre-flight)
 
 - VM run, `20.0.16.2528` (`9c3c519`), hot install under the guard, both volatile switches: `upcheck.py`, `upgpu.py` and `upwhere.py` end normally (logs after each: `C:\Temp\agentwork\gap\ap_seq_klog_*.txt`, host aperture maps and unmaps traced, teardown clean at 04:30:02). `tlbprobe.py` then runs eight DEFAULT-heap cases; live dump `0x141` at 04:30:04, device removed at the warm-up of the 1 GiB case, bugcheck `0x116` (`C0000001h`, 3): `C:\Temp\agentwork\tdr\an_WATCHDOG-20261223-0430.txt`, `an_122326-7156-01.txt`. Same shape as the `2527` timeout: detected two to three seconds after `upwhere.py` ends. Which node hung is not known.
