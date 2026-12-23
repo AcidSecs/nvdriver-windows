@@ -2327,10 +2327,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         Err(status) => return status,
     }
     let ptr = miniport_device_context.cast::<WddmAdapterContext>();
-    // Diagnostic switch of build 2525; absent on an installed system.
-    let trial = unsafe { driver_settings::trial_dword("SubmitTlb") }.unwrap_or(0);
-    crate::hw_exec::SUBMIT_TLB_TRIAL.store(trial, Ordering::Relaxed);
-    klog::record(b"TrialTlb", u64::from(trial), 0, 0, 0);
+    // Diagnostic switch of build 2526; absent on an installed system.
+    let peek = unsafe { driver_settings::trial_dword("Peek") }.unwrap_or(0);
+    crate::admin::PEEK_TRIAL.store(peek, Ordering::Relaxed);
+    klog::record(b"TrialPeek", u64::from(peek), 0, 0, 0);
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(

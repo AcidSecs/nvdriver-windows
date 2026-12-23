@@ -19,7 +19,7 @@ use crate::nt::{
 };
 use crate::sync::SpinLock;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use nv_win_abi::wddm::{
     esc_id, NvAdminIoctlHeader, NvlEscapeHeader, IOCTL_NV_ADMIN_ENUM_ADAPTERS,
     IOCTL_NV_ADMIN_ESCAPE, NVL_ESC_HEADER_BYTES, NVL_ESC_STATUS_SUCCESS,
@@ -38,6 +38,85 @@ static ADMIN_USE_FALLBACK_NAME: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
+
+/// Diagnostic of build 2526: read-only inspection of BAR0 registers and of
+/// video memory through the BAR0 window. Refused unless the experimenter
+/// created `Trial\Peek` = 1 before the device started.
+pub const IOCTL_NV_ADMIN_PEEK: u32 = 0x08DE_00E0;
+pub static PEEK_TRIAL: AtomicU32 = AtomicU32::new(0);
+static PEEK_BUSY: AtomicBool = AtomicBool::new(false);
+/// Request: `{ u32 kind, u32 words, u64 address }`. Kind 0 reads 32-bit
+/// BAR0 registers at offset `address`, kind 1 reads video memory at
+/// `address`. The reply is `words` 32-bit values.
+const PEEK_REQUEST_BYTES: usize = 16;
+const PEEK_MAX_WORDS: usize = 1024;
+
+/// # Safety
+/// PASSIVE_LEVEL, with `buf` the METHOD_BUFFERED system buffer.
+#[inline(never)]
+unsafe fn handle_peek(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
+    use nv_win_core::gpu::MmioAccess;
+    if PEEK_TRIAL.load(Ordering::Relaxed) != 1 {
+        return Err(NtStatus::INVALID_DEVICE_REQUEST);
+    }
+    if in_len < PEEK_REQUEST_BYTES || buf.len() < PEEK_REQUEST_BYTES {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let kind = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let words = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    let address = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    if words == 0 || words > PEEK_MAX_WORDS || words * 4 > buf.len() || address & 3 != 0 {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let ctx_ptr = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
+    if ctx_ptr.is_null() {
+        return Err(NtStatus::NO_SUCH_DEVICE);
+    }
+    if PEEK_BUSY.swap(true, Ordering::AcqRel) {
+        return Err(NtStatus::INVALID_DEVICE_REQUEST);
+    }
+    // SAFETY: the context is published only while the device is started;
+    // the busy flag keeps a second window user out.
+    let bar0 = unsafe { &mut (*ctx_ptr).bar0_map };
+    let mut result = Ok(words * 4);
+    match kind {
+        0 => {
+            let end = address.checked_add(words as u64 * 4);
+            if end.is_none_or(|end| end > 0x100_0000) {
+                result = Err(NtStatus::INVALID_PARAMETER);
+            } else {
+                for i in 0..words {
+                    let value = bar0.read32(address as u32 + (i as u32) * 4);
+                    buf[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        1 => {
+            let mut done = 0;
+            while done < words && result.is_ok() {
+                let mut chunk = [0u32; 32];
+                let n = (words - done).min(chunk.len());
+                match nv_win_core::mmu::window::read32s(
+                    bar0,
+                    address + done as u64 * 4,
+                    &mut chunk[..n],
+                ) {
+                    Ok(()) => {
+                        for (i, value) in chunk[..n].iter().enumerate() {
+                            let at = (done + i) * 4;
+                            buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                        done += n;
+                    }
+                    Err(_) => result = Err(NtStatus::INVALID_PARAMETER),
+                }
+            }
+        }
+        _ => result = Err(NtStatus::INVALID_PARAMETER),
+    }
+    PEEK_BUSY.store(false, Ordering::Release);
+    result
+}
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
     [const { AtomicUsize::new(0) }; IRP_MJ_COUNT];
 
@@ -520,7 +599,8 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     let supported_ioctl = ioctl == IOCTL_NV_ADMIN_ESCAPE
         || ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS
         || ioctl == IOCTL_NV_ADMIN_READ_KLOG
-        || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG;
+        || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG
+        || ioctl == IOCTL_NV_ADMIN_PEEK;
     if (ioctl & 0x3) != 0 || !supported_ioctl {
         klog::record(b"AdmUn", u64::from(ioctl), in_len as u64, out_len as u64, 0);
         return unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) };
@@ -538,6 +618,18 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
+    }
+    if ioctl == IOCTL_NV_ADMIN_PEEK {
+        if sys_buf.is_null() || out_len == 0 || in_len == 0 {
+            return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
+        }
+        // The system buffer holds max(in_len, out_len) bytes; the reply
+        // may use only out_len of them.
+        let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        return match unsafe { handle_peek(buf, in_len.min(out_len)) } {
+            Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
+            Err(status) => unsafe { complete_irp(irp, status, 0) },
+        };
     }
     // METHOD_BUFFERED, 14198aef0. Screen lengths before constructing a
     // slice. The output may be larger than the initialized input.

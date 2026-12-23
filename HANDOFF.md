@@ -23,6 +23,27 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · The invalidate before a submission is not what the workloads lose; CPU path to video memory through the BAR0 window derived (diagnostic build 20.0.16.2526, pre-flight)
+
+- VM run, `20.0.16.2525` (`41cea69`, `.sys` SHA-256 `E553F8B1...`, guarded trial, marker removed after five minutes each boot), switch off: `TlbFl` in klog gives about 10 us of CPU per flush (frame-buffer flush 0.6 us, register invalidate 6.7 us, L2 wait 2.8 us at 4,292 MHz). `gpubench3.py` as `2524`.
+- VM run, `2525` with `Trial\SubmitTlb` = 1 (no register invalidate before a submission), `C:\Temp\agentwork\gap\nv2525_on_b3.json`: 7 ms frames with the allocation thread 136.9 FPS at 2,042 create + release per second (switch off 130.5 at 1,818; stock with hardware scheduling off 141.3 at 1,363); 1 ms round trip with the thread 1.194 ms (1.246; stock 1.169). So the register invalidate is about 60% of the per-allocation cost in the probe. `upcheck.py` passes, no fault record.
+- VM run, the suite with the switch on for one guarded boot (the value was made non-volatile for that boot and deleted afterwards; labels `gap-2525-tlbon-wk2`, `gap-2525-tlbon-rest`):
+
+  | Workload | stock 32.0.16.2147 | 2524 | 2525, no invalidate before a submission |
+  |---|---:|---:|---:|
+  | Wukong 1080p Cinematic | 121 FPS (110 with hardware scheduling off) | 104 / 103 / 101 | 104 / 102 / 102 (5th percentile 93 / 91 / 91, minimum 55 / 64 / 64) |
+  | Cyberpunk 2077 | 67.56 FPS | 70.02 / 70.31 / 69.87 | 69.33 / 69.41 / 69.96 |
+  | Steel Nomad | 14,147 | 12,615 / 12,613 / 12,622 | 12,670 / 12,620 / 12,710 |
+  | Solar Bay Extreme DX12 | 51,483 | 43,651 / 43,348 / 43,446 | 43,849 / 44,217 / 44,062 |
+
+  No workload moves. The hypothesis is closed for the four workloads: the cost exists in the probe and is not what they lose. The register invalidate stays (dropping it is not derived and buys nothing measured); the `2525` diagnostic code is removed again, the tree's driver logic equals `2524` (`a1fd17c`).
+- What remains, by measurement: (B) CPU-visible allocations live in system memory (a pass reading an UPLOAD constant buffer 8.62 ms against 0.48 ms on stock; Steel Nomad and Solar Bay are GPU-bound and hardware scheduling is 1% of Steel Nomad); (A) the polling completion thread (one core, Wukong); hardware scheduling (half of the Wukong gap, measured on stock).
+- `[D]` 621.47, how host RM reaches video memory without BAR1 or BAR2, chip index 41h: access routine 14065eee0 reads the current window base (slot `+350h` = 140a396f0), moves it only when the access does not fit in the 1 MiB behind it (slot `+348h` = 140a3a7a0: low 16 bits of the offset must be zero, value = offset >> 16, accepted up to `7FFFFFh` by 140a3c460), reads or writes BAR0 `700000h` + distance with 8, 16, 32 or two 32-bit accesses, and writes the previous base back. The register is word `D40h` of the block that 140a38a40 creates at BAR0 `10F000h` (140a39b00 index 0); 140a3c300 reads it and keeps bits 22:0, 140a3c470 replaces bits 22:0 and keeps the rest. Inferred, not read: that the parent of that block (`gpu+2098h`) is BAR0 offset 0.
+- Layout facts already in the repository: the firmware's static information gives `bar1_pde_base` `7_EFB6_2000h` and `bar2_pde_base` `7_EFD7_2000h` (`reports/wave15`); `2523` read the BAR1 block register as an instance block at `7_EFD7_0000h`. That is the order of 1406f9960: BAR1 instance block, BAR2 instance block one page later, then the BAR2 tables.
+- Build `2526` is a diagnostic build with no change of driver behaviour: `nv_win_core::mmu::window` (the window arithmetic and a read that restores the base, four unit tests) and admin control `08DE00E0h`, which reads BAR0 registers or video memory through the window and is refused unless the volatile value `Trial\Peek` = 1 existed at device start. Purpose: read the instance block and page directory the firmware left bound to BAR1, and the interrupt tree registers under load (open item (b) of `rea_submit_intr.md`), without one build per question.
+- `[V]` `validate_all.ps1` 6/6, largest stack 984 (`C:\Temp\agentwork\gap\validate_2526.log`).
+- Plan: guarded trial (marker 0, last good `C:\Temp\pkg_2520`), reboot, five minutes up with the depth probe, marker removed. Then the volatile switch and a device restart, and reads only: `10FD40h`; `B80F60h` / `B80F64h`; the instance block words `200h`..`20Ch`; the directory they point to; the interrupt tree. A hang or bugcheck there costs one reboot into the state without the switch.
+
 ## 2026-12-23 · 736 · Build 20.0.16.2524 measured: the allocation wait is gone, the suite does not move; each allocation now costs about 50 us of submission time (diagnostic build 20.0.16.2525, pre-flight)
 
 - VM run, `20.0.16.2524` (`a1fd17c`, `.sys` SHA-256 `51976758...`, guarded trial, boot 02:23 PST): Status OK, MTT only, depth probe `0x00ff00`, `upcheck.py` passes, marker removed after five minutes. No fault record in klog after the whole suite (the `2450` fault did not return in three Cyberpunk runs).

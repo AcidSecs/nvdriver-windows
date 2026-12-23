@@ -11,6 +11,7 @@ pub mod progress;
 pub mod root;
 pub mod update;
 pub mod wddm;
+pub mod window;
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
