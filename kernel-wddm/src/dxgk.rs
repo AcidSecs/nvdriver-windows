@@ -381,6 +381,9 @@ pub struct WddmAdapterContext {
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
     pub gsp_lock: AtomicU32,
+    /// The last answer of `clocks_now` and its time. Guarded by `gsp_lock`.
+    clocks_khz: Option<[u32; 3]>,
+    clocks_us: u64,
     // Owned by this adapter. gp_lane uses 8 * NodeOrdinal + EngineOrdinal.
     lanes: [SchedulerLane; GP_LANES],
     /// Bitmask of lanes with active tracked/submitted/preemption work so the
@@ -2415,6 +2418,9 @@ unsafe fn finish_start(
         (*ptr).access.bind();
     }
     set_active_adapter_ctx(ptr);
+    // The first words of the board's ROM: can its version be read here, for `nvidia-smi`?
+    let rom = |at: u32| u64::from(unsafe { &(*ptr).bar0_map }.read32(0x30_0000 + at));
+    klog::record(b"Prom", rom(0), rom(4), rom(0x10), rom(0x14));
     unsafe { klog::flush_to_file() };
     status
 }
@@ -3402,6 +3408,34 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
     }
 }
 
+/// The clocks for `nvidia-smi`, asked from GSP-RM at most ten times a second. `None` when nothing is known.
+///
+/// # Safety
+/// PASSIVE_LEVEL with none of our locks held. `ctx` is a started adapter.
+unsafe fn clocks_now(ctx: *mut WddmAdapterContext) -> Option<[u32; 3]> {
+    const FRESH_US: u64 = 100_000;
+    // Somebody else may have the session for long, and an old answer is good enough.
+    let mut tries = 20;
+    let _owner = loop {
+        if let Some(owner) = GspLockGuard::try_acquire(unsafe { &(*ctx).gsp_lock }) {
+            break owner;
+        }
+        tries -= 1;
+        if tries == 0 {
+            return None;
+        }
+        unsafe { crate::nt::KeStallExecutionProcessor(50) };
+    };
+    let ctx = unsafe { &mut *ctx };
+    let now = crate::nt::qpc_us();
+    if ctx.clocks_khz.is_none() || now.saturating_sub(ctx.clocks_us) >= FRESH_US {
+        let session = unsafe { ctx.gsp_session.as_mut() }?;
+        ctx.clocks_khz = session.clocks_now(&mut ctx.bar0_map);
+        ctx.clocks_us = now;
+    }
+    ctx.clocks_khz
+}
+
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
     query: *mut DxgkArgQueryAdapterInfo,
@@ -3453,6 +3487,18 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 pid,
                                 out,
                             );
+                            // The clocks of this moment, over the fixed ones: graphics, memory, video.
+                            if unsafe { crate::nt::KeGetCurrentIrql() } == 0 {
+                                let adapter = miniport_device_context.cast();
+                                for (i, khz) in unsafe { clocks_now(adapter) }
+                                    .into_iter()
+                                    .flatten()
+                                    .enumerate()
+                                {
+                                    let at = 0xa8 + i * 4;
+                                    out[at..at + 4].copy_from_slice(&khz.to_le_bytes());
+                                }
+                            }
                         }
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
@@ -4536,6 +4582,13 @@ unsafe fn synchronize_preemption(
     status >= 0 && ret != 0
 }
 
+/// Nothing has finished or come in for this long: the job on the card is a long one.
+const LONG_JOB_US: u64 = 3_000;
+/// How often the poller looks for the end of a long job.
+const LONG_JOB_REST_US: i64 = 500;
+/// The poller stays awake this long after the last job, for the next one of a burst.
+const BURST_US: u64 = 1_000;
+
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
@@ -4552,8 +4605,11 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         unsafe { PsTerminateSystemThread(NtStatus::INSUFFICIENT_RESOURCES.raw()) };
         return;
     }
-    let mut last_active_us: u64 = 0;
+    unsafe { (*ptr).poller.open_timer() };
     let mut last_retire_us: u64 = 0;
+    // Since when nothing has come in and nothing has finished, and whether something was on the card then.
+    let mut moved_us = crate::nt::qpc_us();
+    let mut was_pending = false;
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -4562,7 +4618,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             continue;
         }
         let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-        let (fences_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
+        let called = unsafe { (*ptr).poller.called() };
+        let (seen_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
+        // While somebody else has the session there is no answer, and the last one still holds.
+        let no_answer = !seen_pending && unsafe { (*ptr).gsp_lock.load(Ordering::Relaxed) } != 0;
+        let fences_pending = seen_pending || (no_answer && was_pending);
+        was_pending = fences_pending;
         let periodic_retire = cur_us.saturating_sub(last_retire_us) >= 1_000;
         let run_retire = fences_advanced || periodic_retire;
         if run_retire {
@@ -4571,28 +4632,25 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
-        // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
-        // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
-        // yield cleanly via KeDelayExecutionThread when genuinely idle.
-        if any_pending {
-            last_active_us = cur_us;
+        // The poller spins while short jobs come and go, so that a D3D12 frame of many passes never waits for a
+        // 15.6 ms clock tick. It rests during a long job, whose end may be seen half a millisecond late, and when
+        // there is nothing to do. New work ends a rest at once (`WakeAfter`), so no processor core is kept busy.
+        let now_us = crate::nt::qpc_us();
+        if called || fences_advanced {
+            moved_us = now_us;
         }
-        let recently_active = any_pending || cur_us.saturating_sub(last_active_us) < 250_000;
+        let quiet_us = now_us.saturating_sub(moved_us);
         if any_pending {
-            core::hint::spin_loop();
-        } else if recently_active {
-            let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(100);
-            while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
-                && !ctx.poller.stopping()
-                && ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire)
-            {
+            if quiet_us < LONG_JOB_US || !unsafe { ctx.poller.rest_for(LONG_JOB_REST_US) } {
                 core::hint::spin_loop();
             }
+        } else if quiet_us < BURST_US {
+            core::hint::spin_loop();
         } else {
-            let interval: i64 = -10_000;
-            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            unsafe { ctx.poller.rest() };
         }
     }
+    unsafe { (*ptr).poller.close_timer() };
     unsafe { PsTerminateSystemThread(0) };
 }
 
@@ -6046,6 +6104,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let _wake = poller::WakeAfter(&ctx.poller);
     let arg = unsafe { &*args };
     let fence_id = arg.submission_fence_id;
     let (ch, node_ord, physical, policy, original_device) = if arg.h_context.is_null() {
@@ -6303,6 +6362,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let _wake = poller::WakeAfter(&ctx.poller);
     let (mut ch, node_ord, physical, mut policy, original_device) = if arg.h_context.is_null() {
         (
             0,
@@ -7416,6 +7476,7 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let _wake = poller::WakeAfter(&ctx.poller);
     let arg = unsafe { &*args };
     let fence = arg.preemption_fence_id;
     let node_ord = arg.node_ordinal;

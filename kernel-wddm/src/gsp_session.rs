@@ -2085,6 +2085,32 @@ impl GspRuntimeSession {
         res
     }
 
+    /// The graphics, memory and video clocks of this moment in kHz, 0 for one that stands still: an idle card
+    /// switches its graphics clock off.
+    pub fn clocks_now(&mut self, bar0: &mut MappedBar0) -> Option<[u32; 3]> {
+        const DOMAINS: [u32; 3] = [0x1, 0x10, 0x10_0000];
+        const RECORD: usize = 0x30;
+        if !self.ready {
+            return None;
+        }
+        let mut request = [0u8; 8 + DOMAINS.len() * RECORD];
+        request[4..8].copy_from_slice(&(DOMAINS.len() as u32).to_le_bytes());
+        for (i, domain) in DOMAINS.iter().enumerate() {
+            let at = 8 + i * RECORD + 4;
+            request[at..at + 4].copy_from_slice(&domain.to_le_bytes());
+        }
+        if self.query_clocks_9004_via_1037(bar0, &mut request) != Ok(NvStatus::OK) {
+            return None;
+        }
+        Some(core::array::from_fn(|i| {
+            let at = 8 + i * RECORD + 8;
+            match u32::from_le_bytes(request[at..at + 4].try_into().unwrap()) {
+                u32::MAX => 0,
+                khz => khz,
+            }
+        }))
+    }
+
     /// Allocates an RM object live on RTX 5090 GSP-RM (`func::GSP_RM_ALLOC = 0x67`, `RmAllocHeader`).
     #[inline(never)]
     pub(crate) fn forward_rm_alloc_live(

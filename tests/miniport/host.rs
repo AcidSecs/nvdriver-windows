@@ -253,6 +253,34 @@ unsafe extern "system" fn PsSetCreateProcessNotifyRoutineEx(
     }
 }
 
+/// No fine timers here: the poller spins during a long job.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ExAllocateTimer(
+    _: Option<unsafe extern "system" fn(crate::nt::Pvoid, crate::nt::Pvoid)>,
+    _: crate::nt::Pvoid,
+    _: u32,
+) -> crate::nt::Pvoid {
+    core::ptr::null_mut()
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ExSetTimer(
+    _: crate::nt::Pvoid,
+    _: i64,
+    _: i64,
+    _: crate::nt::Pvoid,
+) -> u8 {
+    unreachable!("no timer was handed out")
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ExDeleteTimer(
+    _: crate::nt::Pvoid,
+    _: u8,
+    _: u8,
+    _: crate::nt::Pvoid,
+) -> u8 {
+    unreachable!("no timer was handed out")
+}
+
 /// No other image of this driver runs here, so no question goes to one.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn IoBuildDeviceIoControlRequest(
@@ -284,7 +312,12 @@ unsafe extern "system" fn KeWaitForSingleObject(
     timeout: *const i64,
 ) -> i32 {
     debug_assert_eq!((reason, mode, alert), (0, 0, 0));
-    debug_assert!(timeout.is_null());
+    if !timeout.is_null() {
+        // The poller rests on a synchronization event: the wait takes it, or times out.
+        std::thread::yield_now();
+        let set = unsafe { AtomicUsize::from_ptr(m.cast()) }.swap(0, Ordering::AcqRel) != 0;
+        return if set { 0 } else { 0x102 };
+    }
     if let Some(status) = worker::try_join(m) {
         return status;
     }

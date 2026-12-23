@@ -2,7 +2,10 @@ LIBRARY ntoskrnl.exe
 EXPORTS
     DbgPrintEx
     ExAllocatePool2
+    ExAllocateTimer
+    ExDeleteTimer
     ExFreePoolWithTag
+    ExSetTimer
     IoAllocateIrp
     IoBuildDeviceIoControlRequest
     IoBuildSynchronousFsdRequest

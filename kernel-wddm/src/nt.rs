@@ -608,6 +608,16 @@ unsafe extern "system" {
 
     pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
 
+    /// `ExAllocateTimer`. Null on failure. The callback gets the timer and `context`, at `DISPATCH_LEVEL`.
+    pub fn ExAllocateTimer(
+        callback: Option<unsafe extern "system" fn(Pvoid, Pvoid)>,
+        context: Pvoid,
+        attributes: u32,
+    ) -> Pvoid;
+    /// Times in 100 ns, below zero from now on.
+    pub fn ExSetTimer(timer: Pvoid, due: i64, period: i64, parameters: Pvoid) -> u8;
+    pub fn ExDeleteTimer(timer: Pvoid, cancel: u8, wait: u8, parameters: Pvoid) -> u8;
+
     pub fn PsGetCurrentThread() -> Pvoid;
     pub fn KeReadStateEvent(event: *mut KEvent) -> i32;
     pub fn KeWaitForMultipleObjects(
@@ -625,6 +635,14 @@ unsafe extern "system" {
 #[cfg_attr(not(test), link(name = "ntoskrnl"))]
 unsafe extern "C" {
     pub fn DbgPrintEx(component_id: u32, level: u32, format: *const u8, ...) -> NtStatusRaw;
+}
+
+/// Microseconds from the performance counter. `KeQueryUnbiasedInterruptTime` stands still between two clock ticks,
+/// which are 15.6 ms apart by default.
+pub fn qpc_us() -> u64 {
+    let mut frequency = 0i64;
+    let count = unsafe { KeQueryPerformanceCounter(&mut frequency) } as u64;
+    (u128::from(count) * 1_000_000 / u128::from(frequency.max(1) as u64)) as u64
 }
 
 const USER_VA_MIN: u64 = 0x0000_0000_0001_0000;
