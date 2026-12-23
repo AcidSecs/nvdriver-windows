@@ -1644,6 +1644,7 @@ pub fn fill_umdriver_private_with_vram(
                 // Stock 621.47 (AD102, AD107) lists c7b5/c56f, not c8b5/c86f; D3D needs 902d and a140 (issue #105).
                 &[
                     0xc9c0, 0xc997, 0xc7b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080, 0xa0bc,
+                    0xc9b0,
                 ]
             }
             _ => &[
@@ -3736,8 +3737,9 @@ mod tests {
     }
 
     #[test]
-    fn ga107_rtx3050_and_ad107_rtx4060_umdriver_private_match_stock() {
-        // Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of stock 621.47 on 10de:2584 and 10de:2882.
+    fn ga107_ad107_ad102_umdriver_private_match_stock() {
+        // Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of stock 621.47 on 10de:2584, 10de:2882 and
+        // 10de:2684.
         struct Want {
             chip: u32,
             family: ArchFamily,
@@ -3781,6 +3783,20 @@ mod tests {
                 zcull_total: 192,
                 name: b"NVIDIA GeForce RTX 4060\0",
             },
+            Want {
+                chip: 0x192,
+                family: ArchFamily::Ada,
+                device: 0x2684,
+                compute: 0xc9c0,
+                sms: 128,
+                sm_arch: 0x0809,
+                isa: 0x7005,
+                lanes: 0x4000,
+                gpcs: 11,
+                tpcs: 64,
+                zcull_total: 1024,
+                name: b"NVIDIA GeForce RTX 4090\0",
+            },
         ];
         for w in cases {
             let (boot0, boot42) = ((w.chip << 20) | 0xa1, (w.chip << 20) | (0xa1 << 12));
@@ -3792,7 +3808,7 @@ mod tests {
                 gsp_abi: GspAbiVersion::R620,
                 gsp_firmware: Some("gsp_ga10x.bin"),
             };
-            assert_eq!(id.boot_id.implementation, 7);
+            assert_eq!(id.boot_id.implementation, w.chip & 0xf);
             let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
             fill_umdriver_private_with_vram(Some(id), 1, 0x0100, 0, &mut umd).unwrap();
             let rd = |o: usize| u32::from_le_bytes(umd[o..o + 4].try_into().unwrap());
