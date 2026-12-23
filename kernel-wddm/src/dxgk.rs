@@ -2789,6 +2789,19 @@ unsafe fn start_runtime(
                 });
             }
             gsp.r620_engines = Some(ctx.rm_server.engines);
+            // Only read: how fast the tensor cores may multiply. `TensRate`: gate, readout, the two speed registers. A
+            // readout of 0 is full rate.
+            {
+                use nv_win_core::gpu::ada_tensor_unlock as tensor;
+                let at = |register| u64::from(ctx.bar0_map.read32(register));
+                klog::record(
+                    b"TensRate",
+                    at(tensor::ADA_FEAT_PLM),
+                    at(tensor::AMP_ADA_FEAT_READOUT_1),
+                    at(tensor::ADA_SM_SPEED_SELECT_0),
+                    at(tensor::ADA_SM_SPEED_SELECT_1),
+                );
+            }
             // Each finished job wakes the completion poller. Only with message-signaled interrupts.
             ctx.notifications = if unsafe { ctx.resources.message_interrupt() } {
                 unsafe { query_notifications(gsp, &mut ctx.bar0_map) }.unwrap_or_default()
