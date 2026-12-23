@@ -133,9 +133,189 @@ pub fn method_header(
     Ok((opcode << 29) | (u32::from(count) << 16) | (u32::from(subchannel) << 13) | (method >> 2))
 }
 
+/// The channel of a context and the seven others of its group.
+pub const JOB_LISTS: usize = 8;
+
+/// The entries of a job that brings them in its private data (CUDA), by channel.
+///
+/// nvcuda64.dll 621.47, entries from 354h on: `[18h]` of them are for the channel of the context. `[178h]` is the number of other
+/// channels (7), and from 17ch on each of them has two numbers: how many entries, and where they start, in bytes from the first
+/// entry of the job. The lists run at the same time, and one of them may wait for another one: OptiX builds in a list of its own
+/// while the channel of the context waits for the end of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobLists {
+    /// Entries per channel, that of the context first. They stand one list behind the other.
+    pub counts: [u8; JOB_LISTS],
+    /// The data names entries that are not in it, or that have no room.
+    pub lost: bool,
+}
+
+impl JobLists {
+    /// Where the entries start in data that names lists.
+    pub const NAMED: usize = 0x354;
+
+    /// Puts the entries of a job into `out`. `old_host` leaves out what only Hopper and later know
+    /// ([`GpEntry::sets_segment_base`]).
+    pub fn read(data: &[u8], first: usize, old_host: bool, out: &mut [u64]) -> Self {
+        let word = |at: usize| match data.get(at..at + 4) {
+            Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize,
+            None => 0,
+        };
+        let there = data.len().saturating_sub(first) / 8;
+        let named = first == Self::NAMED;
+        let others = if named {
+            word(0x178).min(JOB_LISTS - 1)
+        } else {
+            0
+        };
+        let mut lists = Self::default();
+        let mut n = 0usize;
+        for list in 0..=others {
+            let (count, start) = match list {
+                0 if named => (word(0x18), 0),
+                0 => (there, 0),
+                _ => (word(0x174 + 8 * list), word(0x178 + 8 * list) / 8),
+            };
+            for i in 0..count {
+                let at = start + i;
+                if at >= there {
+                    lists.lost = true;
+                    break;
+                }
+                let at = first + 8 * at;
+                let entry = GpEntry(word(at) as u64 | (word(at + 4) as u64) << 32);
+                if entry == GpEntry::NOP || (old_host && entry.sets_segment_base()) {
+                    continue;
+                }
+                if n >= out.len().min(255) {
+                    lists.lost = true;
+                    break;
+                }
+                out[n] = entry.0;
+                n += 1;
+                lists.counts[list] += 1;
+            }
+        }
+        lists
+    }
+
+    /// Number of entries in all lists.
+    pub fn total(&self) -> usize {
+        self.counts.iter().map(|&n| usize::from(n)).sum()
+    }
+
+    /// The list of entry `index`.
+    pub fn list_of(counts: &[u8; JOB_LISTS], index: usize) -> usize {
+        let mut end = 0;
+        for (list, &n) in counts.iter().enumerate() {
+            end += usize::from(n);
+            if index < end {
+                return list;
+            }
+        }
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Private data of a job as nvcuda64.dll 621.47 wrote it on an RTX 4060: words that are not 0, and the entries.
+    fn job(words: &[(usize, u32)], entries: &[u64]) -> ([u8; 0x400], usize) {
+        let mut data = [0u8; 0x400];
+        for &(at, value) in words {
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut end = JobLists::NAMED;
+        for entry in entries {
+            data[end..end + 8].copy_from_slice(&entry.to_le_bytes());
+            end += 8;
+        }
+        (data, end)
+    }
+
+    fn read(job: &([u8; 0x400], usize), old_host: bool, out: &mut [u64]) -> JobLists {
+        JobLists::read(&job.0[..job.1], JobLists::NAMED, old_host, out)
+    }
+
+    /// OptiX builds a structure: the channel of the context copies the triangle and waits for value 3 of a semaphore. The build
+    /// is in a stream. Its list waits, builds (value 2) and then writes the 3.
+    const BUILD: [u64; 4] = [
+        0x8803_007c_2834,
+        0x1803_00a0_035c,
+        0x32_f803_03c0_0100,
+        0x3803_00a0_0374,
+    ];
+    const BUILD_WORDS: [(usize, u32); 14] = [
+        (0x00, 0x4e56_4441),
+        (0x04, 0x1_0004),
+        (0x0c, 0x354),
+        (0x18, 1),
+        (0x178, 7),
+        (0x17c, 3),
+        (0x180, 8),
+        (0x188, 0x20),
+        (0x190, 0x20),
+        (0x198, 0x20),
+        (0x1a0, 0x20),
+        (0x1a8, 0x20),
+        (0x1b0, 0x20),
+        (0x1b8, 0),
+    ];
+
+    #[test]
+    fn a_stream_has_a_list_of_its_own() {
+        let mut out = [0u64; 64];
+        let lists = read(&job(&BUILD_WORDS, &BUILD), true, &mut out);
+        assert_eq!(lists.counts, [1, 3, 0, 0, 0, 0, 0, 0]);
+        assert!(!lists.lost && lists.total() == 4 && out[..4] == BUILD);
+        let of = |i| JobLists::list_of(&lists.counts, i);
+        assert_eq!([of(0), of(1), of(2), of(3), of(4)], [0, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn an_ordinary_job_has_one_list() {
+        let words = [(0x0c, 0x354), (0x18, 1), (0x178, 7), (0x180, 8)];
+        let mut out = [0u64; 64];
+        let lists = read(&job(&words, &BUILD[..1]), true, &mut out);
+        assert_eq!(
+            (lists.counts, lists.lost),
+            ([1, 0, 0, 0, 0, 0, 0, 0], false)
+        );
+        // A copy engine has no other channels and no table. The entry for the segment is not for this card.
+        let entries = [0x4_0000_0000, 0x4003_0260_0dcc];
+        let words = [(0x0c, 0x354), (0x18, 2)];
+        let data = job(&words, &entries);
+        let lists = read(&data, true, &mut out);
+        assert!(lists.counts[0] == 1 && lists.total() == 1 && out[0] == entries[1]);
+        let lists = read(&data, false, &mut out);
+        assert!(lists.total() == 2 && out[..2] == entries);
+        // Data without lists: all entries are for the channel of the context.
+        let lists = JobLists::read(&data.0[0x324..data.1], 0x30, true, &mut out);
+        assert!(lists.counts[0] == 1 && !lists.lost && out[0] == entries[1]);
+    }
+
+    #[test]
+    fn a_list_that_is_not_there_is_reported() {
+        let mut out = [0u64; 64];
+        let cut = job(&BUILD_WORDS, &BUILD[..3]);
+        let lists = read(&cut, true, &mut out);
+        assert!(lists.lost && lists.counts[..2] == [1, 2]);
+        let far = job(
+            &[(0x18, u32::MAX), (0x178, 9), (0x17c, 1), (0x180, u32::MAX)],
+            &BUILD,
+        );
+        let lists = read(&far, true, &mut out);
+        assert!(lists.lost && lists.total() == 4);
+        // More entries than room.
+        let lists = read(&job(&BUILD_WORDS, &BUILD), true, &mut out[..2]);
+        assert!(lists.lost && lists.total() == 2);
+        assert_eq!(
+            JobLists::read(&[], JobLists::NAMED, true, &mut out).total(),
+            0
+        );
+    }
 
     #[test]
     fn gpfifo_entry_and_method_header_match_nvdriver() {

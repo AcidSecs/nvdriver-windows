@@ -190,6 +190,7 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::{NtStatus, NvStatus};
+use nv_win_core::channels::{JobLists, JOB_LISTS};
 use nv_win_core::gpu::board_info;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::chip_arch::NV_PMC_BOOT_0;
@@ -421,8 +422,10 @@ pub struct PendingD3dSub {
     pub extra_gp: u64,
     /// The context had no channel yet, or jobs that waited for it (`opening`).
     pub waits: bool,
-    /// GPFIFO entries that came with the submission itself (CUDA), for a job that waits for its channel.
+    /// GPFIFO entries that came with the submission itself (CUDA), for a job that waits for its channel, and how many of them
+    /// each channel of the group gets (`JobLists::counts`, all 0 when the job does not say it).
     pub inline_n: u32,
+    pub inline_lists: [u8; JOB_LISTS],
     pub inline_gp: [u64; 64],
 }
 
@@ -440,6 +443,7 @@ impl PendingD3dSub {
             extra_gp: 0,
             waits: false,
             inline_n: 0,
+            inline_lists: [0; JOB_LISTS],
             inline_gp: [0; 64],
         }
     }
@@ -4366,7 +4370,17 @@ unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSu
         } else {
             let bar0 = &mut ctx.bar0_map;
             crate::hw_exec::flush_before_job(bar0);
-            unsafe { hw.submit_async(bar0, ch_idx, inline, item.fence_id, item.eng_ord, 0) }
+            unsafe {
+                hw.submit_async(
+                    bar0,
+                    ch_idx,
+                    inline,
+                    &item.inline_lists,
+                    item.fence_id,
+                    item.eng_ord,
+                    0,
+                )
+            }
         }
     } else {
         // No channel for this context: the work cannot run. `D3dNoCh`: context, node << 32 | fence.
@@ -6228,8 +6242,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     // CRITICAL: use `dma_buffer_umd_private_data_size` (actual UMD payload copied by dxgkrnl),
     // NOT `dma_buffer_private_data_size` (full reusable 0x400 kernel buffer with stale tail bytes!).
     let mut gp_entries = [0u64; 64];
+    let mut gp_lists = JobLists::default();
     let mut gp_count = 0usize;
-    let mut gp_overflow = false;
     let mut d3d_gp_va = 0u64;
     let mut d3d_gp_count = 0u32;
     let mut d3d_sub_gp_va = 0u64;
@@ -6251,23 +6265,14 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
         if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
             let off = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap()) as usize;
-            if (off == 0x30 || off == 0x354) && off + 8 <= pdata.len() {
-                // CUDA nvcuda64.dll NVDA private data: raw 64-bit GPFIFO entries at [off..].
-                let mut pos = off;
-                let old_host = crate::hw_exec::is_ampere();
-                while pos + 8 <= pdata.len() {
-                    let entry = u64::from_le_bytes(pdata[pos..pos + 8].try_into().unwrap());
-                    if entry != 0
-                        && !(old_host && nv_win_core::channels::GpEntry(entry).sets_segment_base())
-                    {
-                        if gp_count < gp_entries.len() {
-                            gp_entries[gp_count] = entry;
-                            gp_count += 1;
-                        } else {
-                            gp_overflow = true;
-                        }
-                    }
-                    pos += 8;
+            // An address at 20h: the entries are in memory of the GPU, and what follows 354h is old (621.47 140e3c72a).
+            let resident = pdata.get(0x20..0x28).is_some_and(|b| b != [0; 8]);
+            if (off == 0x30 || (off == JobLists::NAMED && !resident)) && off + 8 <= pdata.len() {
+                gp_lists = JobLists::read(pdata, off, crate::hw_exec::is_ampere(), &mut gp_entries);
+                gp_count = gp_lists.total();
+                if off != JobLists::NAMED {
+                    // This data has no lists. `submit_async` looks at the pushbuffers.
+                    gp_lists.counts = [0; JOB_LISTS];
                 }
             }
             if gp_count == 0 && (off == 0x180 || off == 0x354) {
@@ -6349,13 +6354,13 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             }
         }
     }
-    if gp_overflow {
+    if gp_lists.lost {
         klog::record(
             b"SubGp",
             u64::from(ch),
             (u64::from(node_ord) << 32) | u64::from(fence_id),
             gp_count as u64,
-            u64::from(gp_overflow),
+            u64::from_le_bytes(gp_lists.counts),
         );
     }
     // The DMA buffer of a present (`present.rs`) is the work itself. It goes behind the jobs of its context in the queue.
@@ -6376,7 +6381,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             arg.dma_buffer_size,
             false,
         ) {
-            Ok(entry) => (gp_entries[0], gp_count) = (entry.0, 1),
+            Ok(entry) => {
+                gp_entries[0] = entry.0;
+                gp_lists.counts[0] = 1;
+                gp_count = 1;
+            }
             Err(_) => klog::record(
                 b"PresVa",
                 u64::from(ch),
@@ -6417,6 +6426,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.extra_gp = d3d_extra_gp;
             slot.waits = waits;
             slot.inline_n = gp_count as u32;
+            slot.inline_lists = gp_lists.counts;
             slot.inline_gp[..gp_count].copy_from_slice(&gp_entries[..gp_count]);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
@@ -6453,6 +6463,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         &mut ctx.bar0_map,
                         ch_idx,
                         &gp_entries[..gp_count],
+                        &gp_lists.counts,
                         fence_id,
                         eng_ord,
                         SUBMIT_FAST_SPIN_US,

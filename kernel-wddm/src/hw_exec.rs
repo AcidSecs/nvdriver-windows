@@ -19,7 +19,7 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
-use nv_win_core::channels::{GpEntry, HostFormat};
+use nv_win_core::channels::{GpEntry, HostFormat, JobLists, JOB_LISTS};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
@@ -98,7 +98,7 @@ const _: () = {
     assert!(RAY_TRACING_PAGE + RAY_TRACING_PAGE_BYTES as u64 <= KMD_VA_BASE);
 };
 const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000; // 128 KiB per sibling channel
-const GR0_SIBLING_COUNT: usize = 7;
+const GR0_SIBLING_COUNT: usize = JOB_LISTS - 1;
 const SIB_GPFIFO_RING_BYTES: usize = 0x4000; // 16 KiB = 2,048 GPFIFO entries per sibling
 const SIB_GPFIFO_ENTRIES: u32 = (SIB_GPFIFO_RING_BYTES / 8) as u32;
 const SIB_GPFIFO_MASK: u32 = SIB_GPFIFO_ENTRIES - 1;
@@ -707,6 +707,17 @@ unsafe fn write_fence(
         unsafe { ptr::write_volatile(at.add(i), word) };
     }
     offset
+}
+
+/// Which channel of its group runs an entry of a job.
+#[derive(Clone, Copy)]
+pub enum Lists<'a> {
+    /// The channel of the context runs all of them.
+    Own,
+    /// The job says it (`JobLists::counts`).
+    Named(&'a [u8; JOB_LISTS]),
+    /// The pushbuffer says it: each channel has a ring of 4 MiB, one behind the other (old data of the CUDA library).
+    ByRing,
 }
 
 /// Sibling hardware channel (`subctx 1..7`) inside a `GR0` TSG for concurrent multi-PB execution.
@@ -2360,7 +2371,7 @@ impl HwExecManager {
         bar0: &mut MappedBar0,
         ch_idx: usize,
         s: usize,
-        entries: &[u64],
+        entries: impl Iterator<Item = u64>,
         fence_id: u32,
     ) {
         let sib = &mut self.channels[ch_idx].siblings[s];
@@ -2373,11 +2384,9 @@ impl HwExecManager {
         };
         let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
         let mut put = sib.gp_put;
-        for &entry in entries {
-            if entry != 0 {
-                unsafe { ptr::write_volatile(gp_ptr.add((put & SIB_GPFIFO_MASK) as usize), entry) };
-                put = (put + 1) & SIB_GPFIFO_MASK;
-            }
+        for entry in entries.filter(|&entry| entry != 0) {
+            unsafe { ptr::write_volatile(gp_ptr.add((put & SIB_GPFIFO_MASK) as usize), entry) };
+            put = (put + 1) & SIB_GPFIFO_MASK;
         }
         let slot_off =
             unsafe { write_fence(fence_pb, &mut sib.fence_slot, sib.sem_va, fence_id, false) };
@@ -2411,9 +2420,7 @@ impl HwExecManager {
         entry: u64,
         fence_id: u32,
     ) {
-        let arr = [entry];
-        let slice = if entry != 0 { &arr[..] } else { &[][..] };
-        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id) };
+        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, [entry].into_iter(), fence_id) };
     }
 
     /// Ensures the `HwVaSpace` has a live GSP-RM `FERMI_VASPACE_A` bound to `PD4 -> PD3 -> root_pd2_pa`.
@@ -3645,16 +3652,23 @@ impl HwExecManager {
     /// Returns `true` if hardware already completed `fence_id` (caller notifies immediately),
     /// or `false` if left pending for the background completion poller thread (preventing
     /// `GR0` <-> `COPY0` cross-channel scheduler deadlocks on `dxgmms2`).
+    /// `counts`: how many entries each channel of the group gets, all 0 when the job does not say it.
     #[inline(never)]
     pub unsafe fn submit_async(
         &mut self,
         bar0: &mut MappedBar0,
         ch_idx: usize,
         entries: &[u64],
+        counts: &[u8; JOB_LISTS],
         fence_id: u32,
         engine_ordinal: u32,
         fast_spin_us: u64,
     ) -> bool {
+        let lists = if *counts == [0; JOB_LISTS] {
+            Lists::ByRing
+        } else {
+            Lists::Named(counts)
+        };
         unsafe {
             self.submit_async_ex(
                 bar0,
@@ -3663,7 +3677,7 @@ impl HwExecManager {
                 fence_id,
                 engine_ordinal,
                 fast_spin_us,
-                true,
+                lists,
             )
         }
     }
@@ -3677,16 +3691,14 @@ impl HwExecManager {
         fence_id: u32,
         engine_ordinal: u32,
         fast_spin_us: u64,
-        allow_subctx: bool,
+        lists: Lists,
     ) -> bool {
-        // Group GR0 entries by their 4 MiB subcontext pushbuffer ring (relative to subctx 0 ring base)
-        // so wrapped/split multi-segment entries stay ordered on their own subcontext channel while
-        // distinct subcontext rings (PB0..PB7) execute concurrently on sibling TSG channels.
-        let use_subctx = allow_subctx
-            && self.channels[ch_idx].node_ordinal == 0
-            && self.channels[ch_idx].num_siblings > 0
-            && !entries.is_empty();
-        if use_subctx && self.channels[ch_idx].pb0_ring_base == 0 {
+        // The channels of a group run at the same time, and a job can use several of them. One of them may wait for what another
+        // one does, so each entry has to go to the channel that it is meant for.
+        let use_subctx =
+            self.channels[ch_idx].node_ordinal == 0 && self.channels[ch_idx].num_siblings > 0;
+        let by_ring = matches!(lists, Lists::ByRing) && use_subctx && !entries.is_empty();
+        if by_ring && self.channels[ch_idx].pb0_ring_base == 0 {
             // Subcontext 0 PB ring is 2 MiB-aligned (e.g. 0x2_0060_0000), followed by 4 MiB-strided
             // subcontexts 0..7 (0x2_0060_0000, 0x2_00a0_0000, ..., 0x2_0220_0000).
             let mut min_base = u64::MAX;
@@ -3702,8 +3714,31 @@ impl HwExecManager {
                 self.channels[ch_idx].pb0_ring_base = min_base;
             }
         }
-        let ring_base = self.channels[ch_idx].pb0_ring_base;
+        let ring_base = if by_ring {
+            self.channels[ch_idx].pb0_ring_base
+        } else {
+            0
+        };
         let num_sibs = self.channels[ch_idx].num_siblings as usize;
+        let mut ready = 0u32;
+        for (s, sibling) in self.channels[ch_idx].siblings.iter().enumerate() {
+            ready |= u32::from(use_subctx && s < num_sibs && sibling.ready) << s;
+        }
+        // 0 is the channel of the context, n its sibling n - 1. What is for a channel that is not there runs on that of the context.
+        let channel_of = move |index: usize, entry: u64| -> usize {
+            let n = match lists {
+                Lists::Named(counts) => JobLists::list_of(counts, index),
+                Lists::ByRing if ring_base != 0 => {
+                    ((entry & 0x0000_00ff_ffff_fffc).wrapping_sub(ring_base) >> 22) as usize
+                }
+                _ => 0,
+            };
+            if (1..=GR0_SIBLING_COUNT).contains(&n) && (ready >> (n - 1)) & 1 != 0 {
+                n
+            } else {
+                0
+            }
+        };
         self.channels[ch_idx]
             .last_gp_count
             .store(entries.len() as u32, Ordering::Release);
@@ -3734,18 +3769,8 @@ impl HwExecManager {
             };
             let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
             let mut put = ch.gp_put;
-            for &e in entries {
-                if e == 0 {
-                    continue;
-                }
-                let is_primary = if use_subctx && ring_base != 0 {
-                    let va = e & 0x0000_00ff_ffff_fffc;
-                    let slot = (va.wrapping_sub(ring_base) >> 22) as usize;
-                    slot == 0 || slot > num_sibs
-                } else {
-                    true
-                };
-                if is_primary {
+            for (i, &e) in entries.iter().enumerate() {
+                if e != 0 && channel_of(i, e) == 0 {
                     unsafe { ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), e) };
                     put = (put + 1) & GPFIFO_MASK;
                 }
@@ -3773,34 +3798,18 @@ impl HwExecManager {
             bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
         }
 
-        // 2. Enqueue sibling subcontext entries (slot 1..=num_sibs) onto their dedicated TSG sibling channels.
-        if use_subctx && ring_base != 0 {
-            let mut s = 0usize;
-            while s < num_sibs {
-                if self.channels[ch_idx].siblings[s].ready {
-                    let mut bucket = [0u64; 8];
-                    let mut bcnt = 0usize;
-                    for &e in entries {
-                        if e == 0 {
-                            continue;
-                        }
-                        let va = e & 0x0000_00ff_ffff_fffc;
-                        let slot = (va.wrapping_sub(ring_base) >> 22) as usize;
-                        if slot == s + 1 && bcnt < bucket.len() {
-                            bucket[bcnt] = e;
-                            bcnt += 1;
-                        }
-                    }
-                    if bcnt > 0 {
-                        self.channels[ch_idx].siblings[s]
-                            .submitted_fence
-                            .store(fence_id, Ordering::Release);
-                        unsafe {
-                            self.ring_sibling_slice(bar0, ch_idx, s, &bucket[..bcnt], fence_id);
-                        }
-                    }
-                }
-                s += 1;
+        // 2. Enqueue the entries of the siblings and ring their doorbells.
+        for s in 0..num_sibs.min(GR0_SIBLING_COUNT) {
+            let of_sibling = entries
+                .iter()
+                .enumerate()
+                .filter(|&(i, &e)| e != 0 && channel_of(i, e) == s + 1)
+                .map(|(_, &e)| e);
+            if ready >> s & 1 != 0 && of_sibling.clone().next().is_some() {
+                self.channels[ch_idx].siblings[s]
+                    .submitted_fence
+                    .store(fence_id, Ordering::Release);
+                unsafe { self.ring_sibling_slice(bar0, ch_idx, s, of_sibling, fence_id) };
             }
         }
 
@@ -4428,12 +4437,23 @@ impl HwExecManager {
                 .submitted_fence
                 .store(fence_id, Ordering::Release);
             unsafe {
-                self.ring_sibling_slice(bar0, ch_idx, 0, &sub_entries[..sub_n], fence_id);
+                let entries = sub_entries[..sub_n].iter().copied();
+                self.ring_sibling_slice(bar0, ch_idx, 0, entries, fence_id);
             }
         }
         let ptr = self.d3d_gp_scratch.as_ptr();
         let entries = unsafe { core::slice::from_raw_parts(ptr, n) };
-        unsafe { self.submit_async_ex(bar0, ch_idx, entries, fence_id, engine_ordinal, 0, false) }
+        unsafe {
+            self.submit_async_ex(
+                bar0,
+                ch_idx,
+                entries,
+                fence_id,
+                engine_ordinal,
+                0,
+                Lists::Own,
+            )
+        }
     }
 
     /// Tears down all live channels & VASpaces and frees the `HwExecManager` pool block.
