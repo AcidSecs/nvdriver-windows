@@ -2521,33 +2521,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     hw.gr_global.patch_size = 4096;
     let video = MAIN_IN_VIDEO.get();
     if video {
-        let bar1 = std::boxed::Box::leak(std::boxed::Box::new(crate::bar1::Bar1::new()));
-        let mutex =
-            std::boxed::Box::leak(std::boxed::Box::new(crate::sync::DispatchMutex::uninit()));
-        unsafe { mutex.init() };
-        // The bind registers lie beyond this fixture's BAR0 mapping.
-        struct Idle;
-        impl nv_win_core::gpu::MmioAccess for Idle {
-            fn read32(&self, _: u32) -> u32 {
-                0
-            }
-            fn write32(&mut self, _: u32, _: u32) {}
-        }
-        // Fresh pool behind every mapping fails the translation probe.
-        assert!(!unsafe {
-            bar1.start(
-                &mut Idle,
-                0x60_0000_0000,
-                0x8_0000_0000,
-                0x7_8c00_0000,
-                false,
-            )
-        });
-        assert!(!bar1.usable() && bar1.host_aperture().is_none());
-        bar1.trust();
-        assert!(bar1.usable() && bar1.host_aperture().is_none());
-        hw.bar1 = bar1;
-        hw.bar1_mutex = mutex;
+        hw.fb_cpu = (0x60_0000_0000, 0x8_0000_0000);
         s.static_info.fb_length = 0x7_f000_0000;
     }
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) };

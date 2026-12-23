@@ -169,32 +169,6 @@ unsafe fn query_value(key: Handle, name: &str) -> Option<Value> {
     })
 }
 
-/// A switch for an experiment on a trial build. The key is created by the
-/// experimenter as a volatile key, so no switch outlives a boot; nothing
-/// in an installed package creates it.
-///
-/// # Safety
-/// PASSIVE_LEVEL.
-#[inline(never)]
-pub(super) unsafe fn trial_dword(name: &str) -> Option<u32> {
-    const TEXT: &[u8; 71] =
-        b"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\nvdriver_wddm\\Trial";
-    let mut buf = crate::klog::ascii_utf16(TEXT);
-    let path = UnicodeString {
-        length: (TEXT.len() * 2) as u16,
-        maximum_length: (TEXT.len() * 2) as u16,
-        buffer: buf.as_mut_ptr(),
-    };
-    let mut key = null_mut();
-    let status = unsafe { open_name(&path, null_mut(), KEY_READ, &mut key)? };
-    if status < 0 || key.is_null() {
-        return None;
-    }
-    let value = unsafe { query_value(key, name) };
-    unsafe { ZwClose(key) };
-    value?.dword()
-}
-
 /// DriverModel is the only consumer of the mutable driver-wide choice.
 /// 141939D40 and 14193A623 publish to the same global. Each device
 /// retains its own adapter choice across subsequent StartDevice calls.

@@ -14,16 +14,6 @@ pub const LOCAL: u32 = 2;
 pub const APERTURE_MASK: u32 = 1 << (APERTURE - 1);
 pub const LOCAL_MASK: u32 = 1 << (LOCAL - 1);
 
-/// `DXGK_CPUHOSTAPERTURE` of the local segment. 621.47 1419a2e44..
-/// 1419a2e60: the CPU address is the BAR1 base plus the offset of the
-/// range reserved in the BAR1 address space, and the length is in
-/// 64 KiB units.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HostAperture {
-    pub physical: u64,
-    pub pages: u32,
-}
-
 /// Segment zero supplies host PFNs in the implicit system segment.
 pub const fn gmmu_aperture(segment_id: u32) -> Aperture {
     if segment_id == LOCAL {

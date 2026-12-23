@@ -4,7 +4,6 @@
 #![no_std]
 
 pub mod admin;
-pub mod bar1;
 pub mod dma;
 pub mod dxgk;
 pub mod firmware;

@@ -23,6 +23,7 @@ pub const MAX_WDDM_DEVICES: usize = 64;
 pub const MAX_WDDM_CONTEXTS: usize = 128;
 pub const MAX_WDDM_PROCESSES: usize = 64;
 pub const MAX_WDDM_HW_QUEUES: usize = 64;
+pub const MAX_HOST_APERTURE_MAPS: usize = 32;
 pub const MAX_PENDING_FENCES: usize = 32;
 
 /// User submissions run on unprivileged channels, including auxiliaries.
@@ -1236,6 +1237,26 @@ impl WddmHwQueueEntry {
     }
 }
 
+/// WDDM 2.0 CPU host aperture page mapping (`DxgkDdiMapCpuHostAperture`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuHostApertureMap {
+    pub in_use: bool,
+    pub alloc_handle: u64,
+    pub aperture_offset_pages: u64,
+    pub page_count: u64,
+}
+
+impl CpuHostApertureMap {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            alloc_handle: 0,
+            aperture_offset_pages: 0,
+            page_count: 0,
+        }
+    }
+}
+
 /// One-based segment IDs from fill_segment_descriptor4.
 pub const WDDM_SEGMENT_VRAM: u32 = crate::segments::LOCAL;
 pub const WDDM_SEGMENT_APERTURE: u32 = crate::segments::APERTURE;
@@ -1723,8 +1744,7 @@ pub struct WddmState {
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
-    /// Bytes programmed into the CPU host aperture, adapter `+D018h`.
-    host_aperture_bytes: u64,
+    host_aperture_maps: [CpuHostApertureMap; MAX_HOST_APERTURE_MAPS],
     pending_fences: [PendingFenceInterrupt; MAX_PENDING_FENCES],
 }
 
@@ -1759,7 +1779,7 @@ impl WddmState {
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
-            host_aperture_bytes: 0,
+            host_aperture_maps: [CpuHostApertureMap::empty(); MAX_HOST_APERTURE_MAPS],
             pending_fences: [PendingFenceInterrupt::empty(); MAX_PENDING_FENCES],
         }
     }
@@ -2372,23 +2392,47 @@ impl WddmState {
         Ok(0)
     }
 
-    /// Bytes currently programmed into the CPU host aperture (`+0xd010`
-    /// in 621.01, B401; adapter `+D018h` in 621.47).
+    /// Total mapped CPU host aperture bytes across active mappings (`+0xd010`, B401).
     pub fn cpu_aperture_mapped_bytes(&self) -> u64 {
-        self.host_aperture_bytes
+        let mut total = 0u64;
+        for m in &self.host_aperture_maps {
+            if m.in_use {
+                total = total.saturating_add(m.page_count.saturating_mul(4096));
+            }
+        }
+        total
     }
 
-    /// 621.47 1419a4876..1419a4881: every run that
-    /// `DxgkDdiMapCpuHostAperture` programs adds its bytes.
-    pub fn add_cpu_aperture_bytes(&mut self, bytes: u64) {
-        self.host_aperture_bytes = self.host_aperture_bytes.wrapping_add(bytes);
+    /// Tracks a CPU aperture range. Hardware page programming is still outstanding.
+    #[inline(never)]
+    pub fn map_cpu_host_aperture(
+        &mut self,
+        alloc_handle: u64,
+        aperture_offset_pages: u64,
+        page_count: u64,
+    ) -> NvStatus {
+        let Some(slot) = self.host_aperture_maps.iter_mut().find(|m| !m.in_use) else {
+            return NvStatus::INSUFFICIENT_RESOURCES;
+        };
+        *slot = CpuHostApertureMap {
+            in_use: true,
+            alloc_handle,
+            aperture_offset_pages,
+            page_count,
+        };
+        NvStatus::OK
     }
 
-    /// `DxgkDdiUnmapCpuHostAperture` subtracts the bytes of a call that
-    /// succeeded as a whole and clamps at zero (621.01 14199cd03..12,
-    /// 14199cdb4).
-    pub fn sub_cpu_aperture_bytes(&mut self, bytes: u64) {
-        self.host_aperture_bytes = self.host_aperture_bytes.saturating_sub(bytes);
+    /// Unmaps a CPU host aperture range (`DxgkDdiUnmapCpuHostAperture`).
+    #[inline(never)]
+    pub fn unmap_cpu_host_aperture(&mut self, aperture_offset_pages: u64) -> NvStatus {
+        for m in &mut self.host_aperture_maps {
+            if m.in_use && m.aperture_offset_pages == aperture_offset_pages {
+                *m = CpuHostApertureMap::empty();
+                return NvStatus::OK;
+            }
+        }
+        NvStatus::OBJECT_NOT_FOUND
     }
 
     /// Creates a WDDM 2.4 Hardware Queue (`DxgkDdiCreateHwQueue`).
@@ -3117,14 +3161,16 @@ mod tests {
     }
 
     #[test]
-    fn cpu_aperture_accounting_adds_runs_and_clamps_at_zero() {
+    fn cpu_aperture_bookkeeping_keeps_both_full_width_inputs() {
         let mut state = WddmState::new();
-        state.add_cpu_aperture_bytes(0x1_0000_0040 << 16);
-        state.add_cpu_aperture_bytes(0x1_0000);
-        assert_eq!(state.cpu_aperture_mapped_bytes(), 0x1_0000_0041 << 16);
-        state.sub_cpu_aperture_bytes(0x1_0000);
-        state.sub_cpu_aperture_bytes(u64::MAX);
-        assert_eq!(state.cpu_aperture_mapped_bytes(), 0);
+        let handle = 0xffff_8888_0000_1234;
+        let pages = 0x1_0000_0040;
+        assert_eq!(state.map_cpu_host_aperture(handle, 17, pages), NvStatus::OK);
+        let record = &state.host_aperture_maps[0];
+        assert_eq!(record.alloc_handle, handle);
+        assert_eq!(record.page_count, pages);
+        assert_eq!(state.unmap_cpu_host_aperture(17), NvStatus::OK);
+        assert!(!state.host_aperture_maps[0].in_use);
     }
 
     #[test]
@@ -3796,7 +3842,7 @@ mod tests {
 
         // 2. Device + VRAM allocation + CPU host aperture map/unmap
         let dev = st.create_device(0).unwrap();
-        let _alloc = st
+        let alloc = st
             .create_allocation(&WddmAllocationDesc {
                 device_handle: dev,
                 size: 0x4000,
@@ -3808,7 +3854,10 @@ mod tests {
                 format: 21,
             })
             .unwrap();
-        st.add_cpu_aperture_bytes(4 << 16);
+        assert_eq!(
+            st.map_cpu_host_aperture(u64::from(alloc.handle), 0x10, 4),
+            NvStatus::OK
+        );
 
         // 3. BuildPagingBuffer(UpdatePageTable) -> GMMU Ver3 PTE programming
         let mut ptes = [0u64; 4];
@@ -3908,7 +3957,7 @@ mod tests {
         assert_eq!(st.restart_from_timeout(), NvStatus::OK);
         assert!(!st.watchdog.tdr_in_progress);
 
-        st.sub_cpu_aperture_bytes(4 << 16);
+        assert_eq!(st.unmap_cpu_host_aperture(0x10), NvStatus::OK);
         assert_eq!(st.destroy_hw_queue(hwq), NvStatus::OK);
         assert_eq!(st.destroy_process(proc_h), NvStatus::OK);
     }
