@@ -19,7 +19,7 @@ use crate::process_exit::current_process;
 use core::ptr::{from_mut, null, null_mut, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::NtStatus;
-use nv_win_core::rmapi::RmServer;
+use nv_win_core::rmapi::{gpu_list, RmServer};
 
 /// A question from one image to another. Sent as `IRP_MJ_INTERNAL_DEVICE_CONTROL`, which user mode cannot do.
 pub const IOCTL_PEER: u32 = 0x08de_00f8;
@@ -367,10 +367,18 @@ pub unsafe fn before(ctx: &mut WddmAdapterContext, buf: &mut [u8]) -> Option<NtS
 /// # Safety
 /// As [`before`].
 pub unsafe fn after(ctx: &mut WddmAdapterContext, buf: &mut [u8]) {
+    if unsafe { KeGetCurrentIrql() } != 0 {
+        return;
+    }
+    if word(buf, 0x10) == gpu_list::ID && buf.len() == 0x30 + gpu_list::BYTES {
+        let mut list = [(0, 0); MAX_GPUS];
+        let n = unsafe { all_gpus(ctx, &mut list) };
+        gpu_list::write(&mut buf[0x30..], list[..n].iter().map(|g| g.0));
+        return;
+    }
     if word(buf, 0x10) != RM_CONTROL_INLINE
         || word(buf, 0x34) != word(buf, 0x30)
         || word(buf, 0x40) != 0
-        || unsafe { KeGetCurrentIrql() } != 0
     {
         return;
     }

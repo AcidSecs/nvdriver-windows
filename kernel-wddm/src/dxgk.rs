@@ -134,7 +134,8 @@ use nv_win_core::mmu::{update::Entry as DxgkPte, Aperture};
 use nv_win_core::paging;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, RmServer,
+    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, stock_answers,
+    RmServer,
 };
 use nv_win_core::scheduler::{self, Observation, Preemption};
 use nv_win_core::segments;
@@ -8149,16 +8150,17 @@ unsafe fn escape_with_peers(
         packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         return NtStatus::SUCCESS.raw();
     }
-    if let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
-        && let Some(status) = unsafe { crate::peers::before(ctx, packet) }
-    {
-        return status;
-    }
-    let status = unsafe { run_escape(miniport_device_context, escape) };
+    let theirs = unsafe { escape_packet(miniport_device_context, escape) }
+        .and_then(|(ctx, packet)| unsafe { crate::peers::before(ctx, packet) });
+    let status =
+        theirs.unwrap_or_else(|| unsafe { run_escape(miniport_device_context, escape) });
     if status == NtStatus::SUCCESS.raw()
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
     {
-        unsafe { crate::peers::after(ctx, packet) };
+        if theirs.is_none() {
+            unsafe { crate::peers::after(ctx, packet) };
+        }
+        stock_answers::finish(packet);
     }
     status
 }

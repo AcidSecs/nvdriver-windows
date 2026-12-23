@@ -10,6 +10,7 @@ pub mod channel;
 mod classes;
 mod dma;
 pub mod framebuffer;
+pub mod gpu_list;
 pub mod groups;
 pub mod guard;
 mod identity;
@@ -20,6 +21,7 @@ pub mod process;
 pub mod programs;
 pub mod recovery;
 pub mod runlist;
+pub mod stock_answers;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
@@ -1209,13 +1211,6 @@ impl RmServer {
                 payload[0..4].copy_from_slice(&1u32.to_le_bytes());
                 Ok(())
             }
-            esc_id::KMD_QUERY_NVENC_CAPS => {
-                if payload.len() < 4 {
-                    return Err(NvStatus::INVALID_ARGUMENT);
-                }
-                payload[0..4].copy_from_slice(&controls::NVENC_SESSIONS_UNLIMITED.to_le_bytes());
-                Ok(())
-            }
             esc_id::KMD_QUERY_TCC_MODE | esc_id::KMD_NVML_QUERY_POWER_STATE => {
                 payload.fill(0);
                 if !payload.is_empty() {
@@ -1395,18 +1390,6 @@ impl RmServer {
                 }
                 Ok(())
             }
-            esc_id::KMD_CUDA_QUERY_UVA_RANGE => {
-                // `nvcuda64.dll` (`0x1804c5b75` / `0x1804df83e`, `0x45` B = `0x30` hdr + 21 B):
-                // payload[0] = valid (1), payload[5..13] = va_start, payload[13..21] = va_end.
-                if payload.len() < 0x15 {
-                    return Err(NvStatus::INVALID_ARGUMENT);
-                }
-                payload.fill(0);
-                payload[0] = 1;
-                payload[5..13].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
-                payload[13..21].copy_from_slice(&0x0000_7000_0000_0000u64.to_le_bytes());
-                Ok(())
-            }
             esc_id::KMD_CUDA_QUERY_VA_162 => {
                 // `nvcuda64.dll` (`0x1804c70a3`, `0x50` B = `0x30` hdr + `0x20` B):
                 // writes 64-bit GPU VA/handle to payload[0x18..0x20].
@@ -1505,6 +1488,11 @@ impl RmServer {
         let total_size = buf.len();
         let mut alloc_failed = false;
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..];
+        if let Some(answer) = stock_answers::answer(hdr.escape_id, self.gpu_id(), payload) {
+            let code = answer?;
+            buf[0x2c..0x30].copy_from_slice(&code.to_le_bytes());
+            return Ok(total_size);
+        }
         match hdr.escape_id {
             esc_id::KMD_QUERY_RECOVERY_STATS => return self.recovery.query(self.gpu_id(), buf),
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
@@ -1554,8 +1542,6 @@ impl RmServer {
             | esc_id::KMD_D3D_SET_CTX_PROP
             | esc_id::KMD_D3D_QUERY_152
             | esc_id::KMD_D3D_QUERY_06B
-            | esc_id::KMD_QUERY_NVENC_CAPS
-            | esc_id::KMD_CUDA_QUERY_UVA_RANGE
             | esc_id::KMD_QUERY_WDDM_CAPS
             | esc_id::KMD_QUERY_TCC_MODE
             | esc_id::KMD_CUDA_INIT_ADAPTER
@@ -5948,7 +5934,7 @@ mod tests {
                     .try_into()
                     .unwrap()
             ),
-            0x0000_0100_0000_0000
+            0x2000_0000
         );
 
         // 0x0100_0057 KMD_GET_DEVICE_CONTEXT_HANDLE (0x38 B)
