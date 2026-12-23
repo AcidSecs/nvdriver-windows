@@ -3202,7 +3202,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 match fill_page_table_level_desc_ex(
                     level_index,
-                    LEAF_PAGE_TABLES_IN_VRAM && !crate::hw_exec::is_ampere(),
+                    LEAF_PAGE_TABLES_IN_VRAM,
                     out,
                 ) {
                     Ok(()) => {
