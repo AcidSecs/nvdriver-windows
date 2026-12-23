@@ -3090,6 +3090,13 @@ impl HwExecManager {
     }
 
     /// Finds the active `HwChannel` index for `context_handle`.
+    /// There is a channel for this context, working or not.
+    pub fn has_channel(&self, context_handle: u32) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.in_use && c.context_handle == context_handle)
+    }
+
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use

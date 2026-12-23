@@ -81,6 +81,50 @@ fn sleep_us(us: u64) {
     }
 }
 
+/// One wait of 5 us for GSP-RM, number `n` of this call. Most answers take 0.1 to 10 ms, less than a clock tick, so the
+/// thread stays awake for them; now and then it lets others onto its processor.
+#[inline(never)]
+fn stay_awake(n: u32) {
+    if n % 32 == 31 && !crate::sync::SpinLock::at_or_above_dpc() {
+        unsafe { KeDelayExecutionThread(0, 0, &0) };
+    } else {
+        unsafe { crate::nt::KeStallExecutionProcessor(5) };
+    }
+}
+
+/// Logs the calls to GSP-RM that take 1 ms and more, the first 256 of them. `RpcSlow`: function, command or class, us.
+struct Timed {
+    function: u32,
+    what: u32,
+    began: u64,
+}
+
+impl Timed {
+    fn new(function: u32, what: u32) -> Self {
+        Self {
+            function,
+            what,
+            began: crate::nt::qpc_us(),
+        }
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let took = crate::nt::qpc_us().saturating_sub(self.began);
+        if took >= 1_000 && LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
+            klog::record(
+                b"RpcSlow",
+                u64::from(self.function),
+                u64::from(self.what),
+                took,
+                0,
+            );
+        }
+    }
+}
+
 /// Returns current kernel interrupt time in microseconds (`ntoskrnl.exe!KeQueryUnbiasedInterruptTime`).
 #[inline]
 fn now_us() -> u64 {
@@ -440,7 +484,7 @@ impl GspRuntimeSession {
         timeout_us: u64,
     ) -> Result<Option<Msg620>, NvStatus> {
         let deadline = now_us().saturating_add(timeout_us);
-        let mut spun_us = 0u32;
+        let mut waits = 0u32;
         let mut dma = QueueDma {
             shm: self
                 .shm_dma
@@ -473,9 +517,9 @@ impl GspRuntimeSession {
             if now_us() >= deadline {
                 return Ok(None);
             }
-            if spun_us < 2000 {
-                unsafe { crate::nt::KeStallExecutionProcessor(5) };
-                spun_us += 5;
+            if waits < 4_000 {
+                stay_awake(waits);
+                waits += 1;
             } else {
                 sleep_us(1000);
             }
@@ -1969,6 +2013,7 @@ impl GspRuntimeSession {
         let encoded_len = req_hdr
             .encode(params, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let _timed = Timed::new(func::GSP_RM_CONTROL, cmd);
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
         let dl = now_us().saturating_add(limit_us);
         use nv_win_core::gpu::gsp_rpc::{rpc_status, ContinuationAssembler, RPC_MAX_LENGTH_620};
@@ -2150,6 +2195,7 @@ impl GspRuntimeSession {
         let Ok(len) = req.encode(params, &mut self.wire_buf) else {
             return AllocReceipt::Absent(NvStatus::INVALID_ARGUMENT);
         };
+        let _timed = Timed::new(func::GSP_RM_ALLOC, class);
         let seq = match self.push_wire_rpc(Some(bar0), func::GSP_RM_ALLOC, len) {
             Ok(seq) => seq,
             // A failed single-chunk send never published its cursor.
@@ -2234,6 +2280,7 @@ impl GspRuntimeSession {
         let encoded_len = req
             .encode(&mut self.wire_buf[..FREE_PAYLOAD_BYTES])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let _timed = Timed::new(func::FREE, object);
         let seq = self.push_wire_rpc(Some(bar0), func::FREE, encoded_len)?;
         let dl = now_us().saturating_add(500_000);
         while now_us() < dl {

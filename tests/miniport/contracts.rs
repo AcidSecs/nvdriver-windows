@@ -191,6 +191,7 @@ fn context(ctx: &mut WddmAdapterContext) -> WddmContextWrapper {
         node_ordinal: 0,
         physical_adapter: 0,
         process: 0,
+        lazy: false,
     }
 }
 
@@ -6511,6 +6512,71 @@ fn a_dead_channel_is_an_error_for_the_job_it_stopped_at() {
         assert_eq!(trace.packets[2..], [[1, 4, 0, 0, 0, 0], [1, 5, 0, 0, 0, 0]]);
         assert_eq!(ctx.tracking[0].outstanding(), 0);
         assert_eq!(scan_nodes(ctx), (false, false));
+        unsafe { ExFreePoolWithTag(ctx.gsp_session.cast(), NVWIN_POOL_TAG) };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.gsp_session = null_mut();
+        ctx.hw_exec = null_mut();
+    });
+}
+
+/// A context has no channel until its first job comes. When none can be made, the job fails and holds nobody up.
+#[test]
+fn the_first_job_opens_its_context() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        // It is not ready, so there will be no channel.
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null() && !ctx.gsp_session.is_null());
+        let mut c = context(ctx);
+        c.lazy = true;
+        for address in [0x5000, 0x6000] {
+            let arg = DxgkArgSetRootPageTable {
+                h_context: from_mut(&mut c).cast(),
+                segment_id: 0,
+                num_entries: 512,
+                segment_offset: address,
+                ..unsafe { core::mem::zeroed() }
+            };
+            unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &arg) };
+        }
+        // The last root counts, and nothing was asked of GSP-RM.
+        assert_eq!(ctx.unopened.iter().filter(|r| r.context != 0).count(), 1);
+        assert_eq!(ctx.unopened[0].address, 0x6000);
+        assert!(unsafe { &*ctx.hw_exec }
+            .channels
+            .iter()
+            .all(|ch| !ch.in_use));
+        for (n, handle) in [(0u32, c.handle), (1, c.handle + 1)] {
+            let fence = 21 + n;
+            let ticket = accept_submission(
+                &ctx.lanes[0],
+                &mut ctx.tracking[0],
+                1 + n,
+                fence,
+                handle,
+                true,
+            );
+            let slot = &mut ctx.d3d_q[n as usize];
+            *slot = unsafe { core::mem::zeroed() };
+            slot.kind = scheduler::SUBMIT;
+            slot.ticket = ticket;
+            slot.ch = handle;
+            slot.fence_id = fence;
+            slot.sequence = 1 + n;
+            slot.pre_n = 1;
+            slot.pre_gp[0] = 0x400000 | (21u64 << 42);
+            ctx.lanes[0].queued.fetch_add(1, Ordering::AcqRel);
+        }
+        ctx.d3d_q_tail.store(2, Ordering::Release);
+        unsafe { service_deferred_submissions(ctx) };
+        assert!(ctx.unopened.iter().all(|r| r.context == 0));
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        assert_eq!(ctx.lanes[0].queued.load(Ordering::Acquire), 0);
+        assert_eq!(trace.packets, [[9, 21, 0, 0, 0, 0], [9, 22, 0, 0, 0, 0]]);
         unsafe { ExFreePoolWithTag(ctx.gsp_session.cast(), NVWIN_POOL_TAG) };
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.gsp_session = null_mut();

@@ -429,6 +429,8 @@ pub struct WddmAdapterContext {
     pub exec_lock: AtomicU32,
     /// Threads of `ended` that are at work.
     stops: AtomicU32,
+    /// Contexts without a channel so far. Guarded by `state_lock`.
+    unopened: [ContextRoot; nv_win_core::wddm_state::MAX_WDDM_CONTEXTS],
     /// The last answer of `clocks_now` and its time. Guarded by `gsp_lock`.
     clocks_khz: Option<[u32; 3]>,
     clocks_us: u64,
@@ -466,6 +468,34 @@ struct WddmContextWrapper {
     physical_adapter: u32,
     /// The program that made it.
     process: u64,
+    /// Its channel is made with the first job.
+    lazy: bool,
+}
+
+/// Where the page tables of a context begin: what `open_context` needs to make its channel.
+///
+/// A program's context gets its channel with its first job. A Vulkan program opens every queue of the card, `ffmpeg` 60 of
+/// them, and most never see a job, while GSP-RM takes 10 to 80 ms for each channel.
+#[derive(Clone, Copy)]
+struct ContextRoot {
+    /// 0: a free place.
+    context: u32,
+    node: u32,
+    process: u64,
+    segment: u32,
+    entries: u32,
+    address: u64,
+}
+
+impl ContextRoot {
+    const NONE: Self = Self {
+        context: 0,
+        node: 0,
+        process: 0,
+        segment: 0,
+        entries: 0,
+        address: 0,
+    };
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -2312,6 +2342,7 @@ unsafe fn admit_start(
     ctx.gsp_lock.store(0, Ordering::Release);
     ctx.exec_lock.store(0, Ordering::Release);
     ctx.stops.store(0, Ordering::Release);
+    ctx.unopened.fill(ContextRoot::NONE);
     rm_pool::initialize(&mut ctx.rm_server);
     Ok(true)
 }
@@ -5168,19 +5199,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    let (ctx_h, node_ord, process) = if arg.h_context.is_null() {
-        (0u32, 0u32, 0)
+    let (ctx_h, node_ord, process, lazy) = if arg.h_context.is_null() {
+        (0u32, 0u32, 0, false)
     } else {
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
-        (cw.handle, cw.node_ordinal, cw.process)
-    };
-    let ap = segments::gmmu_aperture(arg.segment_id);
-    let (members, children) = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        (
-            ctx.wddm_state.gp_members(ctx_h),
-            ctx.wddm_state.gp_children(ctx_h),
-        )
+        (cw.handle, cw.node_ordinal, cw.process, cw.lazy)
     };
     klog::record(
         b"SetRootPT",
@@ -5197,18 +5220,109 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     {
         return;
     }
-    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-    let _exec_guard = GspLockGuard::acquire(&ctx.exec_lock);
+    let root = ContextRoot {
+        context: ctx_h,
+        node: node_ord,
+        process,
+        segment: arg.segment_id,
+        entries: arg.num_entries,
+        address: arg.segment_offset,
+    };
+    if lazy {
+        // `exec_lock` first: the first job may come at the same moment and open the context with the root before this.
+        let _exec = GspLockGuard::acquire(&ctx.exec_lock);
+        let open = unsafe { (*ctx.hw_exec).has_channel(ctx_h) };
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        if !open && leave_unopened(&mut ctx.unopened, root) {
+            return;
+        }
+    }
+    let ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });
+    let _exec_guard = GspLockGuard::acquire(unsafe { &(*ptr).exec_lock });
+    let retired = unsafe { open_context(ptr, &root) };
+    drop(_exec_guard);
+    drop(_gsp_guard);
+    drop(retired);
+}
+
+/// Notes the root of a context without a channel, or its new one. False when there is no place left.
+fn leave_unopened(unopened: &mut [ContextRoot], root: ContextRoot) -> bool {
+    let known = unopened.iter().position(|r| r.context == root.context);
+    let place = known.or_else(|| unopened.iter().position(|r| r.context == 0));
+    if let Some(i) = place {
+        unopened[i] = root;
+    }
+    place.is_some()
+}
+
+/// Takes the root of a context out of the list: the caller opens it, or it is gone.
+fn take_unopened(unopened: &mut [ContextRoot], context: u32) -> Option<ContextRoot> {
+    let place = unopened
+        .iter_mut()
+        .find(|r| r.context == context && context != 0)?;
+    Some(core::mem::replace(place, ContextRoot::NONE))
+}
+
+/// Makes the channel of a context whose first job has come. The root leaves the list under `gsp_lock`, which DestroyContext
+/// takes too: so no channel is made for a context that is gone.
+///
+/// # Safety
+/// The completion poller only, without `gsp_lock` and `exec_lock`.
+#[inline(never)]
+unsafe fn open_with_first_job(ptr: *mut WddmAdapterContext, context: u32) {
+    let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });
+    let _exec_guard = GspLockGuard::acquire(unsafe { &(*ptr).exec_lock });
+    let root = {
+        let _guard = unsafe { (*ptr).state_lock.lock_raise_to_dpc() };
+        take_unopened(unsafe { &mut (*ptr).unopened }, context)
+    };
+    let Some(root) = root else {
+        return;
+    };
+    let began = crate::nt::qpc_us();
+    let retired = unsafe { open_context(ptr, &root) };
+    // `Opened`: context, node, time in us.
+    klog::record(
+        b"Opened",
+        u64::from(context),
+        u64::from(root.node),
+        crate::nt::qpc_us().saturating_sub(began),
+        0,
+    );
+    drop(_exec_guard);
+    drop(_gsp_guard);
+    drop(retired);
+}
+
+/// Binds the page tables of a context and makes its channel. Returns what the caller frees without locks.
+///
+/// # Safety
+/// PASSIVE_LEVEL. The caller owns `gsp_lock` and `exec_lock`.
+#[inline(never)]
+unsafe fn open_context(
+    ptr: *mut WddmAdapterContext,
+    root: &ContextRoot,
+) -> Option<crate::dma::physical::Allocation> {
+    let ctx = unsafe { &mut *ptr };
+    let (ctx_h, node_ord) = (root.context, root.node);
+    let ap = segments::gmmu_aperture(root.segment);
+    let (members, children) = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        (
+            ctx.wddm_state.gp_members(ctx_h),
+            ctx.wddm_state.gp_children(ctx_h),
+        )
+    };
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
     // PageTableSegmentId is zero at all four levels on this adapter.
-    let binding = if arg.segment_id == 0 && arg.num_entries as usize > crate::hw_exec::KMD_PD2_INDEX
-    {
+    let binding = if root.segment == 0 && root.entries as usize > crate::hw_exec::KMD_PD2_INDEX {
         let retained = {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             retained_directories(&ctx.paging_batches, &ctx.tracking)
         };
-        unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, retained, ap) }
+        unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, root.address, retained, ap) }
     } else {
         None
     };
@@ -5219,7 +5333,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 &ctx.state_lock,
                 &mut ctx.wddm_state,
                 ctx_h,
-                arg.segment_offset,
+                root.address,
                 pde,
             )?
         };
@@ -5239,7 +5353,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 children,
             )
         }?;
-        hw.channels[ch].process = process;
+        hw.channels[ch].process = root.process;
         let installed = hw.installed_directory(ch)?;
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state
@@ -5262,10 +5376,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             u64::from(binding.is_some()),
         );
     }
-    let retired = hw.take_retired_queue();
-    drop(_exec_guard);
-    drop(_gsp_guard);
-    drop(retired);
+    hw.take_retired_queue()
 }
 
 unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
@@ -5821,6 +5932,8 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             physical_adapter: 0,
             policy,
             process: crate::process_exit::current_process(),
+            // Windows' own contexts (bit 0) have their channel from the start.
+            lazy: arg.flags & 5 == 4,
         })
     };
     arg.h_context = raw;
@@ -5869,6 +5982,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
             };
             let retained = {
                 let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                take_unopened(&mut ctx.unopened, w.handle);
                 ctx.wddm_state.withdraw_context_root(w.handle);
                 let hw = unsafe { &*ctx.hw_exec };
                 for (i, records) in ctx.tracking.iter_mut().enumerate() {
@@ -7270,6 +7384,7 @@ unsafe fn service_deferred_submissions_ex(
     ctx: &mut WddmAdapterContext,
     fences_advanced: bool,
 ) -> bool {
+    let ptr = core::ptr::from_mut(ctx);
     let mut any_pending = false;
     let mut drained_any = false;
     if ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire) {
@@ -7332,6 +7447,19 @@ unsafe fn service_deferred_submissions_ex(
                     } else {
                         None
                     };
+                    // The first job of a context: its channel comes first, and then this item again.
+                    if need_channel && !withdrawn && selected.is_none() {
+                        let context = item.ch;
+                        let unopened = {
+                            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                            ctx.unopened.iter().any(|r| r.context == context)
+                        };
+                        if unopened {
+                            drop(_owner);
+                            unsafe { open_with_first_job(ptr, context) };
+                            continue;
+                        }
+                    }
                     let done = if !need_channel {
                         issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
                             .then_some(true)

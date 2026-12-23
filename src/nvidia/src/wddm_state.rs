@@ -19,9 +19,10 @@ use crate::mmu::{self, Aperture, Architecture, VaSpace, K4};
 use allocation::access::{State as Access, Versions};
 use nv_win_abi::NvStatus;
 
-pub const MAX_WDDM_DEVICES: usize = 64;
-pub const MAX_WDDM_CONTEXTS: usize = 128;
-pub const MAX_WDDM_PROCESSES: usize = 64;
+/// Of all programs together. One `ffmpeg` with Vulkan has 60 contexts.
+pub const MAX_WDDM_DEVICES: usize = 256;
+pub const MAX_WDDM_CONTEXTS: usize = 512;
+pub const MAX_WDDM_PROCESSES: usize = 256;
 pub const MAX_WDDM_HW_QUEUES: usize = 64;
 pub const MAX_HOST_APERTURE_MAPS: usize = 32;
 pub const MAX_PENDING_FENCES: usize = 32;
