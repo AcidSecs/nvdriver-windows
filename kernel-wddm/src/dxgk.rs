@@ -3320,7 +3320,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             // GA10x: 64 KiB pages for VRAM. DualPteSupported (bit 7), and the 64 KiB leaf table
                             // (32 entries) as a whole 4 KiB page so its address is a page number.
                             // LargePageSupported (bit 6): an entry of level 1 may be a page of 2 MiB.
-                            out[0x00] |= 0xc0;
+                            // ZeroInPteSupported (bit 2): ranges that read as zero, see `mmu_unmapped`.
+                            out[0x00] |= 0xc4;
                             out[0x0c..0x10].copy_from_slice(&0x1000u32.to_le_bytes());
                         }
                         NtStatus::SUCCESS.raw()
@@ -5535,7 +5536,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 )
                                 .unwrap_or(0)
                             } else {
-                                0
+                                crate::hw_exec::mmu_unmapped(src.flags, 0)
                             };
                             unsafe {
                                 core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
@@ -5545,9 +5546,9 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                             // The 64 KiB page table comes in its own list (DualPteSupported). A page of 2 MiB may come in
                             // either one, and takes the place of the 64 KiB table.
                             let list = upd.p_page_table_entries_64kb;
-                            let wide = (!list.is_null() && crate::hw_exec::is_ampere())
-                                .then(|| unsafe { *list.add(if repeat { 0 } else { i }) })
-                                .filter(|b| b.flags & 3 == 1);
+                            let listed = (!list.is_null() && crate::hw_exec::is_ampere())
+                                .then(|| unsafe { *list.add(if repeat { 0 } else { i }) });
+                            let wide = listed.filter(|b| b.flags & 3 == 1);
                             let is_large = |e: &DxgkPte| e.flags & PTE_LARGE_PAGE != 0;
                             let large = if valid && is_large(&src) {
                                 Some(src)
@@ -5568,6 +5569,11 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                             let small = (valid && !is_large(&src)).then_some((pa, ap, !cached));
                             let [mut lo, hi] = crate::hw_exec::mmu_dual_pde0(big, small)
                                 .unwrap_or([crate::hw_exec::mmu_pde_invalid(); 2]);
+                            if wide.is_none() && !valid {
+                                // Neither list maps anything: 2 MiB that fault, or that read as zero.
+                                let zero = listed.filter(|b| b.flags & 3 == 3).unwrap_or(src);
+                                lo = crate::hw_exec::mmu_unmapped(zero.flags, lo);
+                            }
                             if let Some(e) = large {
                                 let (address, aperture, _) = table(e);
                                 let page = Pte {
@@ -5623,7 +5629,10 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 crate::hw_exec::mmu_pde(pa, ap, !cached)
                                     .unwrap_or(crate::hw_exec::mmu_pde_invalid())
                             } else {
-                                crate::hw_exec::mmu_pde_invalid()
+                                crate::hw_exec::mmu_unmapped(
+                                    src.flags,
+                                    crate::hw_exec::mmu_pde_invalid(),
+                                )
                             };
                             unsafe {
                                 core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
