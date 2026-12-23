@@ -2889,6 +2889,18 @@ impl HwExecManager {
             u64::from(engine_type),
         );
         ch.num_siblings = num_siblings;
+        // `HwIntr`: engine type, channel token, and NV_RAMFC_INTR_NOTIFY_CTRL as GSP-RM filled it: the vector of the
+        // channel's NON_STALL_INTERRUPT.
+        if let Some(instance) = ch.instance_dma.as_ref() {
+            let word = unsafe { ptr::read_volatile(instance.as_ptr().cast::<u32>().add(62)) };
+            klog::record(
+                b"HwIntr",
+                u64::from(engine_type),
+                u64::from(ch.work_submit_token),
+                u64::from(word),
+                0,
+            );
+        }
         diag_fifo_table(gsp, bar0);
 
         // 14197F960 calls E30480 before 1982310. Resolve the registered

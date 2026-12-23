@@ -2741,6 +2741,18 @@ unsafe fn query_notifications(
     let table = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), KERNEL_TABLE_SIZE) };
     let status = gsp.forward_rm_control_live(bar, CMD_KERNEL_TABLE, table);
     let found = Notifications::from_table(table);
+    // `IntrTab`: four engines each, as engine << 48 | stall vector << 32 | notification vector.
+    let word = |at: usize| u32::from_le_bytes(table[at..at + 4].try_into().unwrap());
+    let row = |i: usize| {
+        let at = 4 + i * 16;
+        u64::from(word(at) & 0xffff) << 48
+            | u64::from(word(at + 8) & 0xffff) << 32
+            | u64::from(word(at + 12))
+    };
+    let count = (word(0) as usize).min(128);
+    for i in (0..count).step_by(4) {
+        klog::record(b"IntrTab", row(i), row(i + 1), row(i + 2), row(i + 3));
+    }
     unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
     found.filter(|_| status == Ok(nv_win_abi::NvStatus::OK))
 }
