@@ -34,11 +34,13 @@ impl Link {
     }
 
     /// The card itself, the port above it and the board: all the same without a PCI Express switch on the board. The root
-    /// port (4, 6, 8 and 0ah) has a config space of its own.
+    /// port (4, 6, 8 and 0ah) has a config space of its own; both ends of a link have the same speed and width.
     fn entry(self, index: u32, value: u32) -> u32 {
         match index {
             0x03 | 0x05 | 0x16 => self.capabilities,
             0x07 | 0x09 | 0x17 => self.status,
+            // NVAPI reads the width between the card and the PC here. The port also says that the link is there (bit 29).
+            0x0a if value == 0 => self.status & 0x13ff_0040 | 1 << 29,
             // Generations as numbers from 0: of the system (bits 12 to 15), right now (16 to 19) and of the card (20 to 23).
             0x14 | 0x2d | 0x2f | 0x30 => {
                 let now = (self.status >> 16 & 0xf).saturating_sub(1);
@@ -131,5 +133,9 @@ mod tests {
         // The sixth pair is behind the count.
         assert_eq!(words(&p)[9..], [0x14, 0x3_004d, 3, 5]);
         finish(&mut p[..3], 0, None);
+        // Eight lanes above the card; an answer of the firmware stays.
+        let link = Link::read(config).unwrap();
+        assert_eq!(link.entry(0x0a, 0), 0x3084_0040);
+        assert_eq!(link.entry(0x0a, 7), 7);
     }
 }
