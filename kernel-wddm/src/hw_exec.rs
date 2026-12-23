@@ -1567,18 +1567,23 @@ impl HwExecManager {
         {
             return false;
         }
-        let map = unsafe { crate::nt::MmMapIoSpaceEx(bar1 + pa, len, crate::nt::PAGE_READWRITE) };
-        if map.is_null() {
+        // Written in bursts. One word at a time took 33 ms for the image of one graphics context.
+        let map = |protect| unsafe { crate::nt::MmMapIoSpaceEx(bar1 + pa, len, protect) };
+        let mut at = map(crate::nt::PAGE_READWRITE | crate::nt::PAGE_WRITECOMBINE);
+        if at.is_null() {
+            at = map(crate::nt::PAGE_READWRITE);
+        }
+        if at.is_null() {
             return false;
         }
-        let words = map.cast::<u64>();
+        let words = at.cast::<u64>();
         let mut i = 0usize;
         while i < len / 8 {
             unsafe { ptr::write_volatile(words.add(i), 0) };
             i += 1;
         }
         fence(Ordering::SeqCst);
-        unsafe { crate::nt::MmUnmapIoSpace(map, len) };
+        unsafe { crate::nt::MmUnmapIoSpace(at, len) };
         true
     }
 
