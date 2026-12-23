@@ -4295,6 +4295,37 @@ fn release_stuck_channel(ch: &crate::hw_exec::HwChannel, sem_va: u64, sub: u32) 
     unsafe { core::ptr::write_volatile(sem_va as *mut u64, u64::from(sub)) };
 }
 
+/// Klog `VidDone` for the first 64 finished jobs of the video engines: node << 32 | fence, time since the submission in
+/// us, idle state of the engine's falcon (0 = nothing running), context.
+fn log_video_done(
+    bar0: &mut crate::pci::MappedBar0,
+    identity: Option<nv_win_core::gpu::ProbedIdentity>,
+    ch: &crate::hw_exec::HwChannel,
+    fence: u32,
+    now_us: u64,
+) {
+    use nv_win_core::gpu::MmioAccess;
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    let Some(engine) = nv_win_core::rmapi::video::engine(identity, ch.node_ordinal) else {
+        return;
+    };
+    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    let falcon = match engine.role {
+        0x13 => 0x1c_8000,
+        0x1a => 0x84_8000,
+        _ => 0x84_4000,
+    };
+    klog::record(
+        b"VidDone",
+        u64::from(ch.node_ordinal) << 32 | u64::from(fence),
+        now_us.saturating_sub(ch.pending_since_us.load(Ordering::Acquire)),
+        u64::from(bar0.read32(falcon + 0x4c)),
+        u64::from(ch.context_handle),
+    );
+}
+
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
@@ -4398,6 +4429,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                                 ch.stall_fence.store(0, Ordering::Release);
                             }
                             STAT_N_CH.fetch_add(1, Ordering::Relaxed);
+                            log_video_done(&mut ctx.bar0_map, hw.identity, ch, done, now_us);
                             // Reported by `report_finished_packets`, in the node's submission order.
                             if let Some(fifo) = NODE_FIFO.get(ch.node_ordinal as usize) {
                                 fifo.mark_context_done_to(ch.context_handle, done);
