@@ -23,6 +23,7 @@ use nv_win_core::channels::{
     GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse, JOB_LISTS,
 };
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
+use nv_win_core::gpu::submit_fence::{fence_after, needs_new_start};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
     encode_dual_pde0_v2, encode_dual_pde0_v3, encode_page_v2, encode_pde_v2, encode_pde_v3,
@@ -666,6 +667,18 @@ fn last_fence(semaphore: Option<&DmaAllocation>) -> u32 {
     })
 }
 
+/// Gives the semaphore of a channel without open jobs the fence before `next`, when what stands there would look like the end of
+/// that job. `last` is the fence of its last job, 0 when it had none.
+fn start_fences(semaphore: &AtomicU64, last: u32, next: u32) -> bool {
+    let va = semaphore.load(Ordering::Acquire);
+    let anew = va != 0 && needs_new_start(last, next);
+    if anew {
+        unsafe { ptr::write_volatile(va as *mut u64, u64::from(next.wrapping_sub(1))) };
+        fence(Ordering::SeqCst);
+    }
+    anew
+}
+
 /// Slots of 64 bytes in a channel's fence pushbuffer. The rest of the page (from 0xF80) holds its init methods.
 const FENCE_SLOTS: u32 = 62;
 
@@ -831,7 +844,36 @@ pub struct HwChannel {
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
 }
 
+impl SiblingChannel {
+    /// Its next job reports `fence_id` when it ends.
+    fn expect(&self, fence_id: u32) {
+        let last = self.submitted_fence.load(Ordering::Acquire);
+        if last == 0 || last_fence(self.sem_dma.as_ref()) == last {
+            start_fences(&self.sem_cpu_va, last, fence_id);
+        }
+        self.submitted_fence.store(fence_id, Ordering::Release);
+    }
+}
+
 impl HwChannel {
+    /// A job of this channel has not been seen to end.
+    pub fn has_open_jobs(&self) -> bool {
+        fence_after(
+            self.submitted_fence.load(Ordering::Acquire),
+            self.notified_fence.load(Ordering::Acquire),
+        )
+    }
+
+    /// Its next job reports `fence_id` when it ends.
+    fn expect(&self, fence_id: u32) {
+        let last = self.submitted_fence.load(Ordering::Acquire);
+        if !self.has_open_jobs() && start_fences(&self.sem_cpu_va, last, fence_id) {
+            let before = fence_id.wrapping_sub(1);
+            self.notified_fence.store(before, Ordering::Release);
+            self.submitted_fence.store(before, Ordering::Release);
+        }
+    }
+
     /// Takes the whole group off its engine, whether its job has ended or not. When the job does not let go, GSP-RM resets
     /// the engine, which takes seconds. True: nothing of it runs any more.
     ///
@@ -3830,6 +3872,8 @@ impl HwExecManager {
             ch.last_gp2.store(entry(2), Ordering::Release);
         }
 
+        self.channels[ch_idx].expect(fence_id);
+
         // 1. Enqueue all slot-0 (primary) entries + WFI semaphore release and ring primary doorbell.
         let node = self.channels[ch_idx].node_ordinal;
         let video = nv_win_core::rmapi::video::engine(self.identity, node).is_some();
@@ -3882,9 +3926,7 @@ impl HwExecManager {
                 .filter(|&(i, &e)| e != 0 && channel_of(i, e) == s + 1)
                 .map(|(_, &e)| e);
             if ready >> s & 1 != 0 && of_sibling.clone().next().is_some() {
-                self.channels[ch_idx].siblings[s]
-                    .submitted_fence
-                    .store(fence_id, Ordering::Release);
+                self.channels[ch_idx].siblings[s].expect(fence_id);
                 unsafe { self.ring_sibling_slice(bar0, ch_idx, s, 0, of_sibling, fence_id) };
             }
         }
@@ -4579,18 +4621,13 @@ impl HwExecManager {
         if staged != [0; JOB_LISTS] || !ends.is_empty() {
             flush_before_job(bar0);
         } else {
-            let ch = &self.channels[ch_idx];
-            if ch.submitted_fence.load(Ordering::Acquire)
-                <= ch.notified_fence.load(Ordering::Acquire)
-            {
+            if !self.channels[ch_idx].has_open_jobs() {
                 return Some(true);
             }
         }
         for (s, &count) in staged[1..].iter().enumerate() {
             if count != 0 {
-                self.channels[ch_idx].siblings[s]
-                    .submitted_fence
-                    .store(fence_id, Ordering::Release);
+                self.channels[ch_idx].siblings[s].expect(fence_id);
                 let none = core::iter::empty();
                 unsafe { self.ring_sibling_slice(bar0, ch_idx, s, count, none, fence_id) };
             }

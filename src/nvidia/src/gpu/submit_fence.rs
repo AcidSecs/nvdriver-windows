@@ -31,6 +31,16 @@ pub fn fence_after(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000_0000
 }
 
+/// Whether the semaphore of a channel without open jobs has to get a new value before the job with fence `next`: what stands there
+/// would look like the end of that job. `last` is the fence of its last job, 0 when it had none.
+///
+/// The semaphore of a new channel is 0, and that is "after" every fence of the upper half of the range. A node gets there after
+/// 2^31 jobs.
+#[inline]
+pub fn needs_new_start(last: u32, next: u32) -> bool {
+    last == 0 || !fence_after(next, last)
+}
+
 /// New value for a per-node "highest fence" watermark when `fence` is observed, or `None` when
 /// the watermark must stay (it is already at or after `fence`). 0 means "nothing recorded yet".
 #[inline]
@@ -408,6 +418,33 @@ mod tests {
         assert!(!fence_after(0xFFFF_FFF0, 3));
         // Half the range apart is never "after".
         assert!(!fence_after(0x8000_0000, 0));
+    }
+
+    /// How the driver sees the end of a job: the semaphore is at its fence or after it.
+    fn ended(semaphore: u32, fence: u32) -> bool {
+        !fence_after(fence, semaphore)
+    }
+
+    #[test]
+    fn a_job_does_not_look_ended_before_it_ran() {
+        for next in [1, 2, 5000, 0x8000_0000, 0x8000_0001, 0xffff_ffff, 1] {
+            for last in [0, 1, 4999, 0x7fff_fffe, 0x9000_0000, 0xffff_fff0] {
+                if last == next {
+                    continue;
+                }
+                let semaphore = if needs_new_start(last, next) {
+                    next.wrapping_sub(1)
+                } else {
+                    last
+                };
+                assert!(!ended(semaphore, next), "{last:#x} {next:#x}");
+                assert!(ended(next, next));
+            }
+        }
+        // A new channel, and one that had no job for 2^31 others.
+        assert!(ended(0, 0x8000_0001) && needs_new_start(0, 0x8000_0001));
+        assert!(ended(7, 0x8000_0008) && needs_new_start(7, 0x8000_0008));
+        assert!(!needs_new_start(4999, 5000));
     }
 
     #[test]

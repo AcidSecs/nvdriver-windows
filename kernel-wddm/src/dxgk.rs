@@ -2994,22 +2994,23 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
                 if ch.in_use && ch.node_ordinal == node {
                     let sub = ch.submitted_fence.load(Ordering::Acquire);
                     let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
-                    if sem_va != 0 && sub > 0 {
+                    if sub == 0 {
+                        continue;
+                    }
+                    if sem_va != 0 {
                         unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
                     }
-                    ch.notified_fence.fetch_max(sub, Ordering::AcqRel);
-                    if sub > last_fence {
-                        last_fence = sub;
-                    }
+                    ch.notified_fence.store(sub, Ordering::Release);
+                    last_fence = raise_watermark(last_fence, sub).unwrap_or(last_fence);
                 }
             }
             if (node as usize) < 8 {
                 let sub_max = LAST_SUBMITTED_NODE_FENCE[node as usize].load(Ordering::Acquire);
-                if sub_max > last_fence {
-                    last_fence = sub_max;
+                if sub_max != 0 {
+                    last_fence = raise_watermark(last_fence, sub_max).unwrap_or(last_fence);
                 }
-                if last_fence > 0 {
-                    LAST_NOTIFIED_NODE_FENCE[node as usize].fetch_max(last_fence, Ordering::AcqRel);
+                if last_fence != 0 {
+                    raise_node_watermark(&LAST_NOTIFIED_NODE_FENCE[node as usize], last_fence);
                 }
             }
         }
@@ -3912,11 +3913,11 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         let fence = s.data.submission_fence_id;
         if node < 8 {
             let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-            if fence <= prev && prev.wrapping_sub(fence) < 0x8000_0000 {
+            if prev != 0 && !fence_after(fence, prev) {
                 return 0;
             }
             let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
-            if sub_max != 0 && fence > sub_max && fence.wrapping_sub(sub_max) < 0x8000_0000 {
+            if sub_max != 0 && fence_after(fence, sub_max) {
                 return 0;
             }
             LAST_NOTIFIED_NODE_FENCE[node].store(fence, Ordering::Release);
@@ -4229,7 +4230,7 @@ unsafe fn notify_dma_finished_sync(
         }
     }
     if (node_ordinal as usize) < ctx.last_completed_fence.len() {
-        ctx.last_completed_fence[node_ordinal as usize].fetch_max(fence_id, Ordering::Release);
+        raise_node_watermark(&ctx.last_completed_fence[node_ordinal as usize], fence_id);
     }
     let Some(sync_exec) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
         return;
@@ -4369,7 +4370,7 @@ unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSu
     let fifo = NODE_FIFO.get(item.node_ord as usize);
     if fifo.is_some() {
         let prev = LAST_NOTIFIED_NODE_FENCE[item.node_ord as usize].load(Ordering::Acquire);
-        if item.fence_id <= prev && prev.wrapping_sub(item.fence_id) < 0x8000_0000 {
+        if prev != 0 && !fence_after(item.fence_id, prev) {
             // A reset has taken it back.
             return;
         }
@@ -5872,7 +5873,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
     if (node_ord as usize) < 8 {
-        LAST_SUBMITTED_NODE_FENCE[node_ord as usize].fetch_max(fence_id, Ordering::AcqRel);
+        raise_node_watermark(&LAST_SUBMITTED_NODE_FENCE[node_ord as usize], fence_id);
     }
     track_submission(fence_id, 0, node_ord, eng_ord);
     klog::record(
@@ -6207,7 +6208,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
     if (node_ord as usize) < 8 {
-        LAST_SUBMITTED_NODE_FENCE[node_ord as usize].fetch_max(fence_id, Ordering::AcqRel);
+        raise_node_watermark(&LAST_SUBMITTED_NODE_FENCE[node_ord as usize], fence_id);
     }
     track_submission(fence_id, ch, node_ord, eng_ord);
     // The paging context: its DMA buffer holds the copy-engine methods BuildPagingBuffer wrote for TRANSFER/FILL
@@ -6452,8 +6453,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     } else if !ctx.hw_exec.is_null() {
         let hw = unsafe { &mut *ctx.hw_exec };
         if let Some(ch_idx) = channel {
-            let in_flight = hw.channels[ch_idx].submitted_fence.load(Ordering::Acquire)
-                > hw.channels[ch_idx].notified_fence.load(Ordering::Acquire);
+            let in_flight = hw.channels[ch_idx].has_open_jobs();
             if gp_count > 0 || in_flight {
                 if let Some(fifo) = NODE_FIFO.get(node_ord as usize) {
                     fifo.mark_on_gpu(fence_id, crate::nt::qpc_us());
@@ -7212,8 +7212,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         let hw = unsafe { &*ctx.hw_exec };
         for ch in hw.channels.iter() {
             let sub = ch.submitted_fence.load(Ordering::Acquire);
-            let done = ch.notified_fence.load(Ordering::Acquire);
-            if sub > done {
+            if ch.has_open_jobs() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                 if sem_va != 0 {
                     unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
