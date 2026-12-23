@@ -113,8 +113,10 @@ unsafe extern "system" fn stop_job(order: Pvoid) {
         }
         ctx.poller.wake();
     }
+    // Nothing after this but the return: the I/O manager then ends the thread and gives back its reference to the driver
+    // object. A thread that ended itself with `PsTerminateSystemThread` would keep that reference, and the image could not
+    // leave the memory until the next start of Windows.
     unsafe { (*adapter).stops.fetch_sub(1, Ordering::AcqRel) };
-    unsafe { PsTerminateSystemThread(0) };
 }
 
 /// Returns when no such thread uses the adapter any more. PASSIVE_LEVEL, without `gsp_lock`.
