@@ -577,8 +577,10 @@ unsafe extern "system" {
     ) -> NtStatusRaw;
     /// References the process it finds. IRQL <= APC_LEVEL.
     pub fn PsLookupProcessByProcessId(process_id: Handle, process: *mut Pvoid) -> NtStatusRaw;
-    /// Nonzero once the process is exiting.
+    /// Nonzero once the process is exiting. That is after the graphics of the program are gone.
     pub fn PsGetProcessExitProcessCalled(process: Pvoid) -> u8;
+    /// `STATUS_PENDING` until the last thread of the process goes.
+    pub fn PsGetProcessExitStatus(process: Pvoid) -> NtStatusRaw;
     /// Until `KeLeaveCriticalRegion` nobody can suspend the calling thread. IRQL <= APC_LEVEL.
     pub fn KeEnterCriticalRegion();
     pub fn KeLeaveCriticalRegion();
