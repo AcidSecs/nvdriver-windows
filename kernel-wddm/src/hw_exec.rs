@@ -459,6 +459,11 @@ fn flush_tlb_ga10x(bar0: &mut MappedBar0) {
 /// Engine types (`NV2080_ENGINE_TYPE_*`, `621.73.03`).
 const ENGINE_GR0: u32 = 1;
 const ENGINE_COPY0: u32 = 9;
+/// The second of the two copy engines that share GR's runlist (GA10x), used by runqueue 1.
+const ENGINE_COPY1: u32 = 0x0a;
+/// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE_ONE | NVOS04_FLAGS_GROUP_CHANNEL_THREAD_ONE`: a compute channel in the group's
+/// ASYNC subcontext, fed by GR's second runqueue. The stock driver gives a group's compute child these flags.
+const COMPUTE_CHILD_FLAGS: u32 = 1 << 28 | 1 << 4;
 
 /// `NV_ADDRESS_SPACE` / `NV_MEMORY_*` (`621.73.03`).
 const ADDR_SYSMEM: u32 = 1;
@@ -513,6 +518,7 @@ pub struct SiblingChannel {
     pub compute_handle: u32,
     pub gr3d_handle: u32,
     pub twod_handle: u32,
+    pub copy_handle: u32,
     pub work_submit_token: u32,
     pub gp_put: u32,
     pub gpfifo_va: u64,
@@ -1441,11 +1447,13 @@ impl HwExecManager {
         tsg_h: u32,
         main_va: u64,
         patch_va: u64,
+        compute_child: bool,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
         let mut created = 0u8;
         let mut s = 0usize;
-        while s < GR0_SIBLING_COUNT {
+        let wanted = if compute_child { 1 } else { GR0_SIBLING_COUNT };
+        while s < wanted {
             let (Some(inst), Some(userd), Some(mthd), Some(gp), Some(fpb), Some(sem)) = (
                 unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
                 unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
@@ -1475,6 +1483,9 @@ impl HwExecManager {
             zero_slice(&mut self.rpc_buf[..0x178]);
             self.rpc_buf[0x08..0x10].copy_from_slice(&gp_va.to_le_bytes());
             self.rpc_buf[0x10..0x14].copy_from_slice(&SIB_GPFIFO_ENTRIES.to_le_bytes());
+            if compute_child {
+                self.rpc_buf[0x14..0x18].copy_from_slice(&COMPUTE_CHILD_FLAGS.to_le_bytes());
+            }
             self.rpc_buf[0x88..0x8c].copy_from_slice(&ENGINE_GR0.to_le_bytes());
             write_mem_desc(&mut self.rpc_buf, 0x98, inst.phys_addr(), 0x1000);
             write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
@@ -1512,29 +1523,63 @@ impl HwExecManager {
             ) {
                 cmp_h = h_cmp;
             }
-            let h_3d = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x10]);
-            self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-            self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-            if matches!(
-                gsp.forward_rm_alloc_live(
+            let mut ce_h = 0u32;
+            if compute_child {
+                // The stock driver's compute child has the copy class of its runqueue's copy engine, and no graphics.
+                let h_ce = self.alloc_rm_handle();
+                zero_slice(&mut self.rpc_buf[..0x08]);
+                self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+                self.rpc_buf[0x04..0x08].copy_from_slice(&ENGINE_COPY1.to_le_bytes());
+                let r_ce = gsp.forward_rm_alloc_live(
                     bar0,
                     client,
                     chan_h,
-                    h_3d,
-                    class_3d(),
-                    &mut self.rpc_buf[..0x10]
-                ),
-                Ok(NvStatus::OK)
-            ) {
-                g3d_h = h_3d;
-            }
-            let h_2d = self.alloc_rm_handle();
-            if matches!(
-                gsp.forward_rm_alloc_live(bar0, client, chan_h, h_2d, CLASS_FERMI_TWOD_A, &mut []),
-                Ok(NvStatus::OK)
-            ) {
-                g2d_h = h_2d;
+                    h_ce,
+                    class_copy(),
+                    &mut self.rpc_buf[..0x08],
+                );
+                if matches!(r_ce, Ok(NvStatus::OK)) {
+                    ce_h = h_ce;
+                }
+                klog::record(
+                    b"HwChild",
+                    u64::from(chan_h),
+                    u64::from(cmp_h),
+                    u64::from(r_ce.map_or_else(|e| e.0, |v| v.0)),
+                    0,
+                );
+            } else {
+                let h_3d = self.alloc_rm_handle();
+                zero_slice(&mut self.rpc_buf[..0x10]);
+                self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
+                self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
+                if matches!(
+                    gsp.forward_rm_alloc_live(
+                        bar0,
+                        client,
+                        chan_h,
+                        h_3d,
+                        class_3d(),
+                        &mut self.rpc_buf[..0x10]
+                    ),
+                    Ok(NvStatus::OK)
+                ) {
+                    g3d_h = h_3d;
+                }
+                let h_2d = self.alloc_rm_handle();
+                if matches!(
+                    gsp.forward_rm_alloc_live(
+                        bar0,
+                        client,
+                        chan_h,
+                        h_2d,
+                        CLASS_FERMI_TWOD_A,
+                        &mut []
+                    ),
+                    Ok(NvStatus::OK)
+                ) {
+                    g2d_h = h_2d;
+                }
             }
             unsafe {
                 self.promote_gr_sibling_ctx(gsp, bar0, va_idx, chan_h, main_va, patch_va, &inst);
@@ -1545,6 +1590,7 @@ impl HwExecManager {
             sib.compute_handle = cmp_h;
             sib.gr3d_handle = g3d_h;
             sib.twod_handle = g2d_h;
+            sib.copy_handle = ce_h;
             sib.work_submit_token = 0;
             sib.gp_put = 0;
             sib.gpfifo_va = gp_va;
@@ -1628,6 +1674,9 @@ impl HwExecManager {
                     }
                     if sib.twod_handle != 0 {
                         push_set_obj(3, CLASS_FERMI_TWOD_A);
+                    }
+                    if sib.copy_handle != 0 {
+                        push_set_obj(4, class_copy());
                     }
                     if nw > 0 {
                         fence(Ordering::SeqCst);
@@ -2217,7 +2266,18 @@ impl HwExecManager {
             }
             // Allocate 7 sibling GR0 channels inside the same TSG BEFORE CTRL_TSG_GPFIFO_SCHEDULE!
             num_siblings = unsafe {
-                self.alloc_gr0_siblings(gsp, bar0, va_idx, ch_idx, tsg_h, main_ctx_va, patch_ctx_va)
+                self.alloc_gr0_siblings(
+                    gsp,
+                    bar0,
+                    va_idx,
+                    ch_idx,
+                    tsg_h,
+                    main_ctx_va,
+                    patch_ctx_va,
+                    // Node 3 runs a second list next to the main one, with macro code of its own: Vulkan loads other
+                    // compute macros there. In the main channel's subcontext those overwrite the main channel's.
+                    is_ampere() && node_ordinal == 3,
+                )
             };
         } else {
             let h_ce = self.alloc_rm_handle();
@@ -3221,6 +3281,10 @@ impl HwExecManager {
                                 if g2 != 0 {
                                     let _ = g.forward_rm_free_live(bar0, client, sh, g2);
                                 }
+                                let ce = self.channels[i].siblings[s].copy_handle;
+                                if ce != 0 {
+                                    let _ = g.forward_rm_free_live(bar0, client, sh, ce);
+                                }
                                 let _ = g.forward_rm_free_live(
                                     bar0,
                                     client,
@@ -3255,6 +3319,7 @@ impl HwExecManager {
                     sib.compute_handle = 0;
                     sib.gr3d_handle = 0;
                     sib.twod_handle = 0;
+                    sib.copy_handle = 0;
                     sib.instance_dma.take();
                     sib.userd_dma.take();
                     sib.mthdbuf_dma.take();
@@ -3628,57 +3693,6 @@ impl HwExecManager {
         if extra_gp != 0 && n > 0 && n < self.d3d_gp_scratch.len() {
             self.d3d_gp_scratch[n] = extra_gp;
             n += 1;
-        }
-        if (((self.channels[ch_idx].node_ordinal == 3 || self.channels[ch_idx].node_ordinal == 4)
-            && n >= 1)
-            || (self.channels[ch_idx].node_ordinal == 0 && n >= 4))
-            && n < 255
-        {
-            if let Some(ref mut fpb) = self.channels[ch_idx].fence_pb_dma {
-                let slot_off = 63usize * 64;
-                let pb = unsafe { fpb.as_mut_ptr().add(slot_off).cast::<u32>() };
-                // Compute (subch 1) SET_SHADER_LOCAL_MEMORY_NON_THROTTLED; 3D (subch 0) local memory.
-                const PRO: [u32; 8] = [
-                    0x2003_20b9,
-                    0,
-                    0x0040_0000,
-                    170,
-                    0x2003_01e6,
-                    0,
-                    0x1000_0000,
-                    0x0000_0200,
-                ];
-                for (i, w) in PRO.iter().enumerate() {
-                    unsafe { core::ptr::write_volatile(pb.add(i), *w) };
-                }
-                let pb_va = self.channels[ch_idx].fence_pb_va + (slot_off as u64);
-                // Node 4 (D3D12 compute queue) has no 3D on subch 0: only the compute part.
-                let pro_len = if self.channels[ch_idx].node_ordinal == 4 {
-                    16
-                } else {
-                    32
-                };
-                if let Ok(gp_fix) = GpEntry::encode(
-                    HostFormat::Hopper { segment_base: 0 },
-                    pb_va,
-                    pro_len,
-                    false,
-                ) {
-                    // Node 0: after the UMD's 3 state entries. Copy/compute queues: first (their last entry is the epilogue).
-                    let ins = if n >= 4 && self.channels[ch_idx].node_ordinal == 0 {
-                        3
-                    } else {
-                        0
-                    };
-                    let mut idx = n;
-                    while idx > ins {
-                        self.d3d_gp_scratch[idx] = self.d3d_gp_scratch[idx - 1];
-                        idx -= 1;
-                    }
-                    self.d3d_gp_scratch[ins] = gp_fix.0;
-                    n += 1;
-                }
-            }
         }
         if n > 0 || sub_n > 0 {
             flush_tlb_gb202(bar0);

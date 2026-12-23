@@ -1853,11 +1853,17 @@ pub fn fill_umdriver_private_with_vram(
         out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
         out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
         out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
-        out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
+        // GR info 0x1c (PES per GPC) and 0x20 (SMs per TPC): boards with a stock table have both from there.
+        let measured = stock_tables::gr_info(specs.pci_device_id).is_some();
+        if !measured {
+            out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
+        }
         // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5).
         let total_lanes = sm_count.saturating_mul(128);
         out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
-        out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
+        if !measured {
+            out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
+        }
         // Cached `NV2080_CTRL_BUS_INFO` table (`0x34` = 52 entries of `(index: u32, data: u32)`)
         // at `+0x13d3..+0x1573`, read directly by `nvoglv64.dll` (`DrvPresentBuffers+0x1b145`)
         // to service `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`0x2080_1823`) without a kernel roundtrip.
