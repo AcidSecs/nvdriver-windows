@@ -34,7 +34,7 @@ Parity comes first: an unlock is only worth having on a driver that already matc
 > **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0) · WDDM 3.3 `20.0.16.2511`) — Installable (`.msi`) & Live-Verified on RTX 5090**
 > `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)) and is **live-verified on an NVIDIA GeForce RTX 5090 (`GB202`)** running **D3D12 & D3D11 3D games and benchmarks** (Cyberpunk 2077 2.51, Black Myth: Wukong, 3DMark Steel Nomad and Solar Bay Extreme incl. DXR ray tracing, Togges, Untitled Goose Game, Wobbly Life), CUDA 13.5 (`llama.cpp`), ONNX Runtime CUDA/cuDNN 9, DirectML/Windows ML (D3D12), OpenGL 4.6, Vulkan 1.4 device enumeration, hardware NVDEC (H.264/HEVC/AV1), **unlocked concurrent NVENC (10/10 sessions)**, and full `nvidia-smi` telemetry (`0 ERR!`).
 >
-> **Honest alpha caveats:** GPU-bound workloads currently reach 77–84% of the stock driver's frame rate ([paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147)), Vulkan device creation and DLSS do not work yet, and bare-metal HDMI/DP monitor scanout and non-`GB202` live Windows silicon bring-up are still in active development — see [Known Limitations](#known-limitations) below.
+> **Honest alpha caveats:** GPU-bound workloads currently reach 86–91% of the stock driver's frame rate ([paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147)), Vulkan device creation and DLSS do not work yet, and bare-metal HDMI/DP monitor scanout and non-`GB202` live Windows silicon bring-up are still in active development — see [Known Limitations](#known-limitations) below.
 
 ---
 
@@ -43,25 +43,25 @@ Parity comes first: an unlock is only worth having on a driver that already matc
 Four built-in, deterministic benchmarks, each run on **both kernel drivers on the same machine**: a physical **NVIDIA GeForce RTX 5090 (`GB202`, 32 GiB)** passed through to a Windows 11 Pro x64 guest (KVM/VFIO, Ryzen 9 9950X, 16 vCPU, 16 GiB). Both drivers use the same NVIDIA user-mode driver (`621.47`), the same settings files and the same single 1920×1080 60 Hz display, so the kernel driver is the only variable. Every number is the median of three scored runs after one discarded warm-up. Neither driver produced a TDR, a display error or an application error during the runs.
 
 <p align="center">
-  <img src="assets/bench-paired-2520.svg" width="880" alt="Paired benchmark results: nvdriver_wddm.sys 20.0.16.2520 relative to stock NVIDIA 621.47 on an RTX 5090" />
+  <img src="assets/bench-paired-2533.svg" width="880" alt="Paired benchmark results: nvdriver_wddm.sys 20.0.16.2533 relative to stock NVIDIA 621.47 on an RTX 5090" />
 </p>
 
-| Benchmark | API · what limits it | Stock NVIDIA `32.0.16.2147` | `nvdriver_wddm.sys` `20.0.16.2520` | nvdriver / stock |
+| Benchmark | API · what limits it | Stock NVIDIA `32.0.16.2147` | `nvdriver_wddm.sys` `20.0.16.2533` | nvdriver / stock |
 |---|---|---:|---:|:---:|
-| **Cyberpunk 2077 2.51** | D3D12 · CPU-bound (~70 FPS) | 67.56 FPS (1% low 55.52) | **70.79 FPS** (1% low 57.97) | **1.05×** |
-| **Black Myth: Wukong** | UE5 D3D12 · GPU-bound | 121 FPS (5th pct 108) | **101 FPS** (5th pct 89) | **0.83×** |
-| **3DMark Steel Nomad** | D3D12 · GPU-bound | 141.48 FPS (1% low 121.64) · score 14,147 | **125.86 FPS** (1% low 111.31) · score 12,585 | **0.89×** |
-| **3DMark Solar Bay Extreme** | D3D12 + DXR · GPU-bound, ray tracing | 360.03 FPS (1% low 253.52) · score 51,483 | **306.67 FPS** (1% low 264.26) · score 43,854 | **0.85×** |
+| **Cyberpunk 2077 2.51** | D3D12 · CPU-bound (~70 FPS) | 67.56 FPS (1% low 55.52) | **70.89 FPS** (1% low 58.31) | **1.05×** |
+| **Black Myth: Wukong** | UE5 D3D12 · GPU-bound | 121 FPS (5th pct 108) | **110 FPS** (5th pct 98) | **0.91×** |
+| **3DMark Steel Nomad** | D3D12 · GPU-bound | 141.48 FPS (1% low 121.64) · score 14,147 | **127.59 FPS** (1% low 113.38) · score 12,758 | **0.90×** |
+| **3DMark Solar Bay Extreme** | D3D12 + DXR · GPU-bound, ray tracing | 360.03 FPS (1% low 253.52) · score 51,483 | **310.84 FPS** (1% low 269.14) · score 44,450 | **0.86×** |
 
-**How to read this.** Where the CPU sets the frame rate (Cyberpunk 2077 at these settings), the pure-Rust driver is level with stock or slightly ahead (1.05×). Where the GPU sets it, nvdriver currently delivers 83–89% of stock in rasterization and 85% in the ray-traced test. Build `20.0.16.2520` writes compressible page kinds as stock does, which brought depth, MSAA and blending cost level with stock and raised Steel Nomad from 0.84× to 0.89× and Solar Bay Extreme from 0.77× to 0.85×; Wukong did not move. The two causes identified for the rest (upload heaps placed in system memory instead of video memory, and a polled rather than interrupt-driven completion path) are tracked in [#131](https://github.com/nvdriver/nvdriver-windows/issues/131). Settings, per-run values, spreads, driver hashes and the method are in [perf/scoreboard.md](perf/scoreboard.md).
+**How to read this.** Where the CPU sets the frame rate (Cyberpunk 2077 at these settings), the pure-Rust driver is level with stock or slightly ahead (1.05×). Where the GPU sets it, nvdriver currently delivers 90–91% of stock in rasterization and 86% in the ray-traced test. Two differences from stock have been found and removed so far: compressible page kinds (`20.0.16.2533`: depth, MSAA and blending cost level with stock) and upload heaps placed in video memory through the BAR1 CPU host aperture instead of system memory (`20.0.16.2530`: Wukong 0.83× to 0.91×). The causes still open (graphics preemption and per-role timeslices, a polled rather than interrupt-driven completion path, and an unexplained overlap of compute and graphics work on stock) are tracked in [#131](https://github.com/nvdriver/nvdriver-windows/issues/131). Settings, per-run values, spreads, driver hashes and the method are in [perf/scoreboard.md](perf/scoreboard.md).
 
-Every screenshot below was captured during the warm-up run of that benchmark on `nvdriver_wddm.sys` `20.0.16.2520`.
+Every screenshot below was captured during the warm-up run of that benchmark on `nvdriver_wddm.sys` `20.0.16.2533`.
 
 | **Cyberpunk 2077 2.51** · D3D12 · 1080p High | **Black Myth: Wukong** · UE5 D3D12 · 1080p Cinematic |
 |---|---|
-| [![Cyberpunk 2077 built-in benchmark running on nvdriver_wddm.sys 20.0.16.2520 (RTX 5090)](assets/bench-cyberpunk-2520.jpg)](assets/bench-cyberpunk-2520.jpg) | [![Black Myth: Wukong Benchmark Tool running on nvdriver_wddm.sys 20.0.16.2520 (RTX 5090)](assets/bench-wukong-2520.jpg)](assets/bench-wukong-2520.jpg) |
+| [![Cyberpunk 2077 built-in benchmark running on nvdriver_wddm.sys 20.0.16.2533 (RTX 5090)](assets/bench-cyberpunk-2533.jpg)](assets/bench-cyberpunk-2533.jpg) | [![Black Myth: Wukong Benchmark Tool running on nvdriver_wddm.sys 20.0.16.2533 (RTX 5090)](assets/bench-wukong-2533.jpg)](assets/bench-wukong-2533.jpg) |
 | **3DMark Steel Nomad** · D3D12 · 4K render | **3DMark Solar Bay Extreme** · D3D12 ray tracing |
-| [![3DMark Steel Nomad running on nvdriver_wddm.sys 20.0.16.2520 (RTX 5090)](assets/bench-steel-nomad-2520.jpg)](assets/bench-steel-nomad-2520.jpg) | [![3DMark Solar Bay Extreme (DX12 ray tracing) running on nvdriver_wddm.sys 20.0.16.2520 (RTX 5090)](assets/bench-solar-bay-extreme-2520.jpg)](assets/bench-solar-bay-extreme-2520.jpg) |
+| [![3DMark Steel Nomad running on nvdriver_wddm.sys 20.0.16.2533 (RTX 5090)](assets/bench-steel-nomad-2533.jpg)](assets/bench-steel-nomad-2533.jpg) | [![3DMark Solar Bay Extreme (DX12 ray tracing) running on nvdriver_wddm.sys 20.0.16.2533 (RTX 5090)](assets/bench-solar-bay-extreme-2533.jpg)](assets/bench-solar-bay-extreme-2533.jpg) |
 
 **Not yet at parity with stock** (each has an issue): DLSS is not offered to games, so Wukong runs FSR on both drivers ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)); the Vulkan ICD enumerates the GPU but device creation fails, so the Vulkan variant of Solar Bay Extreme (stock: 50,552) cannot run yet ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)); used-VRAM, clock and version reporting differ ([#132](https://github.com/nvdriver/nvdriver-windows/issues/132)).
 

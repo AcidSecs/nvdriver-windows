@@ -4,6 +4,13 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 14:30 UTC · Paired suite on `20.0.16.2533` published
+
+- VM run, full paired suite on `20.0.16.2533` (`.sys` SHA-256 `1DD0BA074A960825FF90E9054FF33EA3EDEED6A5E3337F563876E68CE66D8EEE`, guest commit `315c798`), cold boot `2026-12-23T05:38:32` guest time, warm-up + 3 scored runs, no display/driver/application events, `LogonUI` 0. Medians vs. stock `32.0.16.2147` (pass of 2026-12-22): Cyberpunk 70.89 FPS (1.049×), Wukong 110 FPS (0.909×), Steel Nomad 12,758 (0.902×), Solar Bay Extreme DX12 44,450 (0.863×). `compare_cyberpunk.py`: 58 fields matched. Results in `perf/results/2026-12-23/nvdriver-F.json`.
+- Cyberpunk run 3 was marked failed twice by the guest's suite script although the game wrote complete reports: the script tested for process exit before looking for the report. The first attempt's report is used. Order corrected in `perf/harness/paired_suite.ps1`; the guest copy `C:\Temp\suite.ps1` still has the old order.
+- The tree on `main` differs from the measured binary only in the version resource (`20.0.16.2147` from #138/#143 instead of `20.0.16.2171`). Not measured: a build of the merged tree.
+- State left: nvdriver `20.0.16.2533` installed, last good package `C:\Temp\pkg_2533`, boot guard armed, MTT-only display.
+
 ## 2026-12-23 06:00 UTC · Paired suite on `20.0.16.2520` published; `20.0.16.2521` bugchecks at boot
 
 - VM run, full paired suite on `20.0.16.2520` (`.sys` SHA-256 `4B1A21368CEC35E4798AD4924E92FB66B663B401ED69908652285F5CB7E3C709`), cold boot `2026-12-23T00:00:16` guest time, warm-up + 3 scored runs, no display/driver/application events, `LogonUI` 0. Medians vs. stock `32.0.16.2147` (pass of 2026-12-22): Cyberpunk 70.79 FPS (1.048×), Wukong 101 FPS (0.835×), Steel Nomad 12,585 (0.890×), Solar Bay Extreme DX12 43,854 (0.852×). `compare_cyberpunk.py`: 58 fields matched. Results in `perf/results/2026-12-23/nvdriver-E.json`; README, chart and `perf/scoreboard.md` updated.

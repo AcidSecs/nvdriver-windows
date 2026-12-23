@@ -127,8 +127,9 @@ function Run-CP($tag) {
     if (-not $focused -and $el -ge 15) { $focused = Focus 'Cyberpunk2077'; if ($focused) { MoveTo 1919 1079; Start-Sleep 1; Log "cp $tag $(Fg)" } }
     if ($tag -eq 'warm' -and $shots.Count -and $el -ge $shots[0]) { MoveTo 1919 1079; Snap "$out\cp_shot_$($shots[0]).png"; $shots = @($shots | select -Skip 1) }
     if (Get-Process CrashReporter -ea 0) { Log "cp $tag CRASH at $([int]$el)s"; Get-Process CrashReporter,Cyberpunk2077 -ea 0 | Stop-Process -Force; return $false }
-    if (-not (Get-Process Cyberpunk2077 -ea 0)) { Log "cp $tag EXITED at $([int]$el)s"; return $false }
+    # Look for the report before testing for exit: the game exits right after writing it.
     $found = ls $r -Directory -ea 0 | ? { $before -notcontains $_.Name -and (Test-Path "$($_.FullName)\summary.json") } | select -First 1
+    if (-not $found -and -not (Get-Process Cyberpunk2077 -ea 0)) { Log "cp $tag EXITED at $([int]$el)s"; return $false }
   }
   if (-not $found) { Log "cp $tag TIMEOUT"; Get-Process Cyberpunk2077 -ea 0 | Stop-Process -Force; return $false }
   Start-Sleep 3

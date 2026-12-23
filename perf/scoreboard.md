@@ -1,15 +1,15 @@
 # nvdriver-windows Performance Scoreboard
 
-## Paired suite: `nvdriver_wddm.sys` `20.0.16.2520` vs. stock NVIDIA `32.0.16.2147`, 2026-12-23
+## Paired suite: `nvdriver_wddm.sys` `20.0.16.2533` vs. stock NVIDIA `32.0.16.2147`, 2026-12-23
 
 Four built-in benchmarks on the same physical RTX 5090 (`GB202`), Windows 11 Pro x64 (`26300`), KVM/VFIO guest (Ryzen 9 9950X, 16 vCPU, 16 GiB). The kernel driver is the only variable: both use the stock user-mode driver `32.0.16.2147` from `nv_dispi.inf_amd64_da51e5796702c926`, and nvdriver was installed over a complete stock install so the `System32` NVAPI/NVML loaders match it.
 
 | Workload | Stock median | nvdriver median | nvdriver / stock |
 |---|---:|---:|:---:|
-| Cyberpunk 2077 2.51 (CPU-bound) | 67.56 FPS | 70.79 FPS | **1.048×** |
-| Black Myth: Wukong Benchmark Tool | 121 FPS | 101 FPS | **0.835×** |
-| 3DMark Steel Nomad (DX12) | 141.48 FPS | 125.86 FPS | **0.890×** |
-| 3DMark Solar Bay Extreme (DX12 ray tracing) | 360.03 FPS | 306.67 FPS | **0.852×** |
+| Cyberpunk 2077 2.51 (CPU-bound) | 67.56 FPS | 70.89 FPS | **1.049×** |
+| Black Myth: Wukong Benchmark Tool | 121 FPS | 110 FPS | **0.909×** |
+| 3DMark Steel Nomad (DX12) | 141.48 FPS | 127.59 FPS | **0.902×** |
+| 3DMark Solar Bay Extreme (DX12 ray tracing) | 360.03 FPS | 310.84 FPS | **0.863×** |
 
 ### Method
 
@@ -19,18 +19,20 @@ Four built-in benchmarks on the same physical RTX 5090 (`GB202`), Windows 11 Pro
 - **Lows.** Cyberpunk and 3DMark: 1,000 / frame time at ascending index ⌊0.99 × N⌋ from the game's `frames.csv` and 3DMark's per-frame timestamps. Wukong: the tool's own "Low 5th" (it reports whole FPS and writes no frame log).
 - **Settings.** Cyberpunk `UserSettings.json` SHA-256 `9C3416DBAD118E1FC4AB6D864A385E4C599115218FAF03F588464ED068A71B6E` and Wukong `GameUserSettings.ini` SHA-256 `D8B2B3712D7DC17D729222E6F43E97F6886289DC2F26C56BF9AECC714FAC505B` on both drivers. The game rewrites `UserSettings.json` on launch, so the binding check is [`compare_cyberpunk.py`](harness/compare_cyberpunk.py): all 58 comparable report fields match between the six scored runs. Wukong's upscaler is FSR because DLSS is not offered on nvdriver ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)); frame generation is off on both.
 - **Health.** No System display events (4101/4116/4117), no driver warnings and no application errors for `dwm.exe` or the benchmarks during either driver's suite; `LogonUI` absent throughout.
-- **Order.** Stock was measured twice (before and after the nvdriver passes). The table uses the later pass, driven by the same script revision as the nvdriver pass; the earlier pass is listed as a repeatability check. The nvdriver `20.0.16.2520` pass ran on 2026-12-23 after a host reboot, against the 2026-12-22 stock pass; `compare_cyberpunk.py` again matches all 58 report fields between the two.
+- **Order.** Stock was measured twice (before and after the nvdriver passes). The table uses the later pass, driven by the same script revision as the nvdriver pass; the earlier pass is listed as a repeatability check. The nvdriver `20.0.16.2520` and `20.0.16.2533` passes ran on 2026-12-23 after a host reboot, against the 2026-12-22 stock pass; `compare_cyberpunk.py` again matches all 58 report fields between the two.
 
-### Pure-Rust `nvdriver_wddm.sys` `20.0.16.2520` (`nvdriver_wddm.sys` SHA-256 `4B1A21368CEC35E4798AD4924E92FB66B663B401ED69908652285F5CB7E3C709`)
+### Pure-Rust `nvdriver_wddm.sys` `20.0.16.2533` (`nvdriver_wddm.sys` SHA-256 `1DD0BA074A960825FF90E9054FF33EA3EDEED6A5E3337F563876E68CE66D8EEE`)
 
-Boot `2026-12-23T00:00:16`, power plan Balanced, hardware scheduling default. Measured the day after the stock pass, after a host reboot; same guest, settings files and script.
+Boot `2026-12-23T05:38:32`, power plan Balanced, hardware scheduling default. Measured the day after the stock pass, after a host reboot; same guest, settings files and script. The measured binary reports file version `20.0.16.2171`; the tree merged with these results differs from it only in the version resource (`20.0.16.2147`, [#138](https://github.com/nvdriver/nvdriver-windows/pull/138), [#143](https://github.com/nvdriver/nvdriver-windows/pull/143)).
 
 | Workload | Averages (FPS) | Median average | Low | Spread | 3DMark score | Settings (identical on both drivers) |
 |---|---|---:|---|---:|---|---|
-| Cyberpunk 2077 2.51 (D3D12) | 70.15, 71.93, 70.79 | **70.79** | 56.95, 58.14, 57.97 → **57.97** (1% low) | 2.52% | — | 1920×1080 borderless, High preset, FSR 2 Quality (sharpness 0.5), ray tracing off, frame generation off, VSync off, uncapped |
-| Black Myth: Wukong Benchmark Tool 1.0.3.14649 (UE5 D3D12) | 101, 101, 101 | **101** | 89, 89, 89 → **89** (5th pct) | 0.00% | — | 1920×1080 borderless, Cinematic preset, FSR at 100% resolution, full ray tracing off, frame generation off, VSync off, uncapped |
-| 3DMark Steel Nomad 1.0 (D3D12) | 125.55, 126.40, 125.86 | **125.86** | 110.84, 111.36, 111.31 → **111.31** (1% low) | 0.68% | 12,555, 12,640, 12,585 → **12,585** | default run (3840×2160 render target), 3DMark 2.32.8919 |
-| 3DMark Solar Bay Extreme 1.0 (D3D12 + DXR) | 305.32, 306.67, 308.04 | **306.67** | 263.46, 264.26, 266.41 → **264.26** (1% low) | 0.89% | 43,660, 43,854, 44,049 → **43,854** | default run (2560×1440 render target, ray-traced reflections), rendering API DX12, 3DMark 2.32.8919 |
+| Cyberpunk 2077 2.51 (D3D12) | 70.62, 70.89, 71.38 | **70.89** | 57.44, 58.31, 58.41 → **58.31** (1% low) | 1.07% | — | 1920×1080 borderless, High preset, FSR 2 Quality (sharpness 0.5), ray tracing off, frame generation off, VSync off, uncapped |
+| Black Myth: Wukong Benchmark Tool 1.0.3.14649 (UE5 D3D12) | 110, 109, 110 | **110** | 98, 98, 98 → **98** (5th pct) | 0.91% | — | 1920×1080 borderless, Cinematic preset, FSR at 100% resolution, full ray tracing off, frame generation off, VSync off, uncapped |
+| 3DMark Steel Nomad 1.0 (D3D12) | 126.63, 127.59, 127.66 | **127.59** | 113.09, 113.48, 113.38 → **113.38** (1% low) | 0.81% | 12,662, 12,758, 12,765 → **12,758** | default run (3840×2160 render target), 3DMark 2.32.8919 |
+| 3DMark Solar Bay Extreme 1.0 (D3D12 + DXR) | 310.84, 311.15, 310.81 | **310.84** | 269.42, 268.59, 269.14 → **269.14** (1% low) | 0.11% | 44,450, 44,493, 44,446 → **44,450** | default run (2560×1440 render target, ray-traced reflections), rendering API DX12, 3DMark 2.32.8919 |
+
+Cyberpunk run 3: the game completed the run and wrote its report, but the suite script marked it failed because it tested for the game's exit before it looked for the report and the game exited inside the 3 s polling interval. The script retried once and hit the same race. The value used is the report of the first attempt (`benchmark_2026-12-23_05-46-09`); the retry's report is not used. The check order is corrected in `perf/harness/paired_suite.ps1`.
 
 ### Stock NVIDIA `32.0.16.2147` (`nvlddmkm.sys` SHA-256 `65D6A3F5D8AF3955A3E7026FE650343C9C3101B94C14224164A9D27AF6E03774`)
 
@@ -54,12 +56,14 @@ Medians of three scored runs per pass. Each nvdriver build was cold-booted befor
 | nvdriver `20.0.16.2516` (Vulkan enumeration fix; ZCull unbound) | 68.49 | 97 | 11,397 (113.98 FPS) | 36,585 (255.84 FPS) |
 | nvdriver `20.0.16.2518` (per-context ZCull image bound, in video memory) | 69.46 | 97 | 11,458 (114.58 FPS) | 36,485 (255.15 FPS) |
 | nvdriver `20.0.16.2519` (GR main image in video memory) | 70.35 | 100 | 11,914 (119.15 FPS) | 39,408 (275.58 FPS) |
-| nvdriver `20.0.16.2520` (compressible page kinds; 2026-12-23, used above) | 70.79 | 101 | 12,585 (125.86 FPS) | 43,854 (306.67 FPS) |
+| nvdriver `20.0.16.2520` (compressible page kinds; 2026-12-23) | 70.79 | 101 | 12,585 (125.86 FPS) | 43,854 (306.67 FPS) |
+| nvdriver `20.0.16.2533` (upload heaps in video memory through the BAR1 host aperture; 2026-12-23, used above) | 70.89 | 110 | 12,758 (127.59 FPS) | 44,450 (310.84 FPS) |
 
 - The two stock passes differ by 1.2% (Cyberpunk), 1.7% (Wukong) and 0.3% (Steel Nomad). The first stock pass ran Solar Bay Extreme DX12 in a separate session (51,803; 362.27 FPS).
 - In the first stock pass Cyberpunk was launched without forcing foreground focus; later passes force and log it. The first nvdriver pass (`20.0.16.2513`, not listed) had the taskbar over the game for that reason and is excluded.
 - Binding ZCull (`2518`) is within run-to-run spread of `2516` in this suite. Moving the GR main image to video memory (`2519`) is worth 4.0% in Steel Nomad, 3.1% in Wukong and 8.0% in Solar Bay Extreme.
 - Writing the allocation's compressible page kinds (`2520`) is worth 5.6% in Steel Nomad and 11.3% in Solar Bay Extreme over `2519`; Wukong (+1 FPS) and Cyberpunk are within run-to-run spread.
+- Placing upload heaps in video memory through the BAR1 CPU host aperture (`2530` logic, measured as `2533`) is worth 8.9% in Wukong, 1.4% in Steel Nomad and 1.4% in Solar Bay Extreme over `2520`; Cyberpunk is within spread.
 - Stock telemetry during Steel Nomad (`nvidia-smi`, ~2 s samples, separate unscored run): 99–100% utilisation, 549–576 W, graphics clock 2610–2685 MHz. nvdriver `2513`: 98%, 545–568 W; graphics clock read from GSP-RM on `2518`: 2745–2775 MHz. The remaining gap is tracked in [#131](https://github.com/nvdriver/nvdriver-windows/issues/131).
 
 ### Stock-only reference: 3DMark Solar Bay Extreme, Vulkan ray tracing
