@@ -3357,8 +3357,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     }
     // GA10x bring-up: every query and the first 32 output bytes, written through to disk so the
     // record survives a VidMm bugcheck.
+    // 24 and 25 (performance data) come many times a second while a monitor runs and would fill the log.
     let g10 = unsafe { ctx.gsp_session.as_ref() }.is_some_and(|g| g.ga10x.is_up());
-    if g10 {
+    if g10 && !matches!(q.r#type, 24 | 25) {
         let mut w = [0u64; 4];
         if !q.output_data.is_null() {
             let n = (q.output_data_size as usize).min(32);
@@ -5844,7 +5845,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 let old_host = crate::hw_exec::is_ampere();
                 while pos + 8 <= pdata.len() {
                     let entry = u64::from_le_bytes(pdata[pos..pos + 8].try_into().unwrap());
-                    if entry != 0 && !(old_host && nv_win_core::channels::GpEntry(entry).sets_segment_base()) {
+                    if entry != 0
+                        && !(old_host && nv_win_core::channels::GpEntry(entry).sets_segment_base())
+                    {
                         if gp_count < gp_entries.len() {
                             gp_entries[gp_count] = entry;
                             gp_count += 1;
@@ -6548,7 +6551,8 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     reset_pending_preemptions();
     // Find the contexts whose work is really stuck on the GPU before the loop below overwrites
     // their completion semaphores.
-    let mut hung = [(0u32, 0u8, 0u8); crate::hw_exec::MAX_HW_CHANNELS];
+    // On the stack: a frame may have 1 KiB.
+    let mut hung = [(0u32, 0u8, 0u8); 64];
     let n_hung = if ctx.hw_exec.is_null() {
         0
     } else {

@@ -30,9 +30,52 @@ use nv_win_core::mmu::{
 
 pub const MAX_HW_VASPACES: usize = 32;
 /// Channel slots over all processes. A context without a slot gets no channel and its work is lost (`HwNoSlot`).
-pub const MAX_HW_CHANNELS: usize = 64;
-/// Channels in one address space: the KMD's GPU VA windows below hold 16 (`HwChannel::win`).
-const KMD_CH_WINDOWS: usize = 16;
+/// Vulkan programs take one per queue: ffmpeg opens every queue of the board, 60 contexts in all.
+pub const MAX_HW_CHANNELS: usize = 128;
+/// Channels in one address space (`HwChannel::win`): 16 have their addresses in the KMD window below, the others in
+/// the 256 MiB before it ([`KMD_EXT_VA_BASE`]).
+const KMD_CH_WINDOWS: usize = KMD_CH_BASE_WINDOWS + KMD_EXT_WINDOWS;
+const KMD_CH_BASE_WINDOWS: usize = 16;
+const KMD_EXT_WINDOWS: usize = 48;
+/// `PD2[3] -> PD1[510]`, built when an address space gets its 17th channel. One block of system memory holds the PD0
+/// page and the 128 page tables behind it. 48 windows of context buffers (4 MiB), then of sibling channels (1 MiB),
+/// then of rings and semaphores (128 KiB).
+const KMD_EXT_VA_BASE: u64 = 0x0000_00ff_c000_0000;
+const KMD_EXT_PD1_INDEX: usize = 510;
+const KMD_EXT_TABLES: usize = 128;
+const KMD_EXT_VA_END: u64 = KMD_EXT_VA_BASE + (KMD_EXT_TABLES as u64) * 0x20_0000;
+const KMD_EXT_SIB_VA_BASE: u64 = KMD_EXT_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_CH_GR_STRIDE;
+const KMD_EXT_CH_VA_BASE: u64 = KMD_EXT_SIB_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_SIB_CH_STRIDE;
+const _: () =
+    assert!(KMD_EXT_CH_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_CH_STRIDE <= KMD_EXT_VA_END);
+
+/// Addresses of a channel window.
+struct WindowVas {
+    /// GPFIFO ring, fence pushbuffer, semaphore.
+    channel: u64,
+    /// `MAIN` and `PATCH`, or the context of a video engine.
+    context: u64,
+    /// First sibling channel.
+    siblings: u64,
+}
+
+const fn window_vas(win: usize) -> WindowVas {
+    let (channel, context, siblings, n) = if win < KMD_CH_BASE_WINDOWS {
+        (KMD_VA_BASE, KMD_CH_GR_VA_BASE, KMD_SIB_VA_BASE, win)
+    } else {
+        (
+            KMD_EXT_CH_VA_BASE,
+            KMD_EXT_VA_BASE,
+            KMD_EXT_SIB_VA_BASE,
+            win - KMD_CH_BASE_WINDOWS,
+        )
+    };
+    WindowVas {
+        channel: channel + n as u64 * KMD_CH_STRIDE,
+        context: context + n as u64 * KMD_CH_GR_STRIDE,
+        siblings: siblings + n as u64 * KMD_SIB_CH_STRIDE,
+    }
+}
 
 /// Private 2 MiB KMD GPU VA window inside 40-bit GPFIFO segment (`PD2[3] -> PD1[511] -> PD0[255]`).
 /// Covers `512` x `4 KiB` pages: 16 windows (`HwChannel::win`) x 32 pages (`0x2_0000` B per channel).
@@ -43,6 +86,8 @@ pub const KMD_VA_BASE: u64 = 0x0000_00ff_ffe0_0000;
 pub const KMD_GR_VA_BASE: u64 = 0x0000_00ff_f000_0000;
 const KMD_CH_GR_VA_BASE: u64 = 0x0000_00ff_f800_0000;
 const KMD_CH_GR_STRIDE: u64 = 0x0040_0000; // 4 MiB per channel (>= 0x377000 + 0x9000)
+/// GPFIFO ring, fence pushbuffer and semaphore of a channel.
+const KMD_CH_STRIDE: u64 = 0x0002_0000;
 /// `0x0000_00ff_fc00_0000..0x0000_00ff_fd00_0000` (16 MiB): 16 channels x 7 siblings x 128 KiB
 const KMD_SIB_VA_BASE: u64 = 0x0000_00ff_fc00_0000;
 const KMD_SIB_CH_STRIDE: u64 = 0x0010_0000; // 1 MiB per HwChannel (up to 8 x 128 KiB)
@@ -491,6 +536,8 @@ pub struct HwVaSpace {
     pub kmd_pt_dma: Option<DmaAllocation>,
     /// Lazy 4 KiB page tables for `PD0[224..254]` (`KMD_GR_VA_BASE`, 62 MiB GR context window).
     pub kmd_gr_pts: [Option<DmaAllocation>; KMD_GR_PT_SLOTS],
+    /// PD0 page and page tables of the windows from the 17th on.
+    pub kmd_ext_dma: Option<DmaAllocation>,
     /// Mapped GPU VAs for the 8 GPU-global GR context buffers inside this VASpace.
     pub global_gr_vas: [u64; GR_GLOBAL_COUNT],
     /// Next free 64 KiB-aligned GPU VA inside `KMD_GR_VA_BASE..KMD_VA_BASE`.
@@ -797,6 +844,10 @@ impl HwExecManager {
     /// Maps `num_pages` contiguous 4 KiB SysMem pages into `vaspace[va_idx]`'s KMD PT at `gpu_va`.
     #[inline(never)]
     fn map_kmd_pages(&mut self, va_idx: usize, gpu_va: u64, phys_base: u64, num_pages: usize) {
+        if gpu_va < KMD_EXT_VA_END {
+            let _ = unsafe { self.map_ext_pages(va_idx, gpu_va, phys_base, num_pages) };
+            return;
+        }
         let Some(ref mut pt) = self.vaspaces[va_idx].kmd_pt_dma else {
             return;
         };
@@ -824,6 +875,68 @@ impl HwExecManager {
         fence(Ordering::SeqCst);
     }
 
+    /// Maps system memory at an address of the windows from the 17th on. Builds their tables the first time.
+    #[inline(never)]
+    unsafe fn map_ext_pages(
+        &mut self,
+        va_idx: usize,
+        va_start: u64,
+        phys_base: u64,
+        pages: usize,
+    ) -> Option<u64> {
+        let end = va_start.checked_add(pages as u64 * K4)?;
+        if va_start < KMD_EXT_VA_BASE || end > KMD_EXT_VA_END {
+            return None;
+        }
+        let va = &mut self.vaspaces[va_idx];
+        if va.kmd_ext_dma.is_none() {
+            let bytes = 0x1000 * (1 + KMD_EXT_TABLES);
+            let mut ext = unsafe { DmaAllocation::alloc_coherent(bytes, DEFAULT_DMA_MAX_PHYS)? };
+            let base = ext.phys_addr();
+            let entries = ext.as_mut_ptr().cast::<u64>();
+            for i in 0..bytes / 8 {
+                unsafe { ptr::write_volatile(entries.add(i), mmu_pde_invalid()) };
+            }
+            for i in 0..KMD_EXT_TABLES as u64 {
+                let table = base + 0x1000 * (1 + i);
+                let pde = mmu_dual_pde0(None, Some((table, Aperture::SystemCoherent, is_ampere())));
+                let Ok([lo, hi]) = pde else {
+                    return None;
+                };
+                unsafe {
+                    ptr::write_volatile(entries.add(i as usize * 2), lo);
+                    ptr::write_volatile(entries.add(i as usize * 2 + 1), hi);
+                }
+            }
+            fence(Ordering::SeqCst);
+            let pde = mmu_pde(base, Aperture::SystemCoherent, is_ampere()).ok()?;
+            let pd1 = va.kmd_pd1_dma.as_mut()?;
+            unsafe {
+                ptr::write_volatile(pd1.as_mut_ptr().cast::<u64>().add(KMD_EXT_PD1_INDEX), pde);
+            }
+            va.kmd_ext_dma = Some(ext);
+            klog::record(b"HwExtVa", va_idx as u64, base, 0, 0);
+        }
+        let ext = va.kmd_ext_dma.as_mut()?;
+        let first = 512 + ((va_start - KMD_EXT_VA_BASE) >> 12) as usize;
+        for i in 0..pages {
+            let pte = mmu_pte_kind(
+                Pte {
+                    address: phys_base + i as u64 * K4,
+                    aperture: Aperture::SystemCoherent,
+                    protection: Protection::ReadWriteAtomic,
+                    cached: !is_ampere(),
+                    access_counters_disabled: true,
+                },
+                6,
+            )
+            .ok()?;
+            unsafe { ptr::write_volatile(ext.as_mut_ptr().cast::<u64>().add(first + i), pte) };
+        }
+        fence(Ordering::SeqCst);
+        Some(va_start)
+    }
+
     /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
     /// inside `vaspaces[va_idx]`'s 254 MiB KMD GR context window (`PD0[128..254]`).
     #[inline(never)]
@@ -835,10 +948,13 @@ impl HwExecManager {
         size: usize,
     ) -> Option<u64> {
         let aligned = (size + 0xfff) & !0xfff;
+        let pages = aligned / 0x1000;
+        if va_start < KMD_EXT_VA_END {
+            return unsafe { self.map_ext_pages(va_idx, va_start, phys_base, pages) };
+        }
         if va_start < KMD_GR_VA_BASE || va_start.checked_add(aligned as u64)? > KMD_VA_BASE {
             return None;
         }
-        let pages = aligned / 0x1000;
         let mut p = 0usize;
         while p < pages {
             let cur_va = va_start + (p as u64) * K4;
@@ -1144,7 +1260,14 @@ impl HwExecManager {
         let mut owned = r_ch.is_err();
         if matches!(r_ch, Ok(NvStatus::OK)) {
             bufs = unsafe {
-                self.promote_gr_channel_ctx(gsp, bar0, va_idx, KMD_CH_WINDOWS - 1, chan_h, &inst)
+                self.promote_gr_channel_ctx(
+                    gsp,
+                    bar0,
+                    va_idx,
+                    KMD_CH_BASE_WINDOWS - 1,
+                    chan_h,
+                    &inst,
+                )
             };
             if bufs.2 != 0 && self.gr_global.promote_status == 0 {
                 let gr_h = self.alloc_rm_handle();
@@ -1172,6 +1295,7 @@ impl HwExecManager {
             va.kmd_pd1_dma.take();
             va.kmd_pd0_dma.take();
             va.kmd_pt_dma.take();
+            va.kmd_ext_dma.take();
             for pt in &mut va.kmd_gr_pts {
                 pt.take();
             }
@@ -1233,7 +1357,7 @@ impl HwExecManager {
             g += 1;
         }
         // Map per-channel MAIN + PATCH into fixed non-leaking 4 MiB slot for window `win`.
-        let ch_gr_base = KMD_CH_GR_VA_BASE + (win as u64) * KMD_CH_GR_STRIDE;
+        let ch_gr_base = window_vas(win).context;
         let Some(main_va) = (unsafe {
             self.map_gr_va_at(va_idx, ch_gr_base, main_dma.phys_addr(), main_dma.size())
         }) else {
@@ -1501,7 +1625,12 @@ impl HwExecManager {
         let client = gsp.static_info.internal_client;
         let mut created = 0u8;
         let mut s = 0usize;
-        let wanted = if compute_child { 1 } else { GR0_SIBLING_COUNT };
+        let wanted = match self.channels[ch_idx].node_ordinal {
+            _ if compute_child => 1,
+            // A compute queue has one list per job.
+            4 if is_ampere() => 0,
+            _ => GR0_SIBLING_COUNT,
+        };
         while s < wanted {
             let (Some(inst), Some(userd), Some(mthd), Some(gp), Some(fpb), Some(sem)) = (
                 unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
@@ -1515,9 +1644,8 @@ impl HwExecManager {
             ) else {
                 break;
             };
-            let base_va = KMD_SIB_VA_BASE
-                + (self.channels[ch_idx].win as u64) * KMD_SIB_CH_STRIDE
-                + (s as u64) * KMD_SIB_SLOT_STRIDE;
+            let base_va =
+                window_vas(self.channels[ch_idx].win).siblings + (s as u64) * KMD_SIB_SLOT_STRIDE;
             let gp_va = base_va;
             let fpb_va = base_va + 0x1_0000;
             let sem_va = base_va + 0x1_1000;
@@ -1896,6 +2024,7 @@ impl HwExecManager {
                 self.vaspaces[v].kmd_pd1_dma.take();
                 self.vaspaces[v].kmd_pd0_dma.take();
                 self.vaspaces[v].kmd_pt_dma.take();
+                self.vaspaces[v].kmd_ext_dma.take();
                 for pt in &mut self.vaspaces[v].kmd_gr_pts {
                     pt.take();
                 }
@@ -2080,7 +2209,7 @@ impl HwExecManager {
         let fence_pb_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let sem_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
 
-        let ch_va_base = KMD_VA_BASE + (win as u64) * 0x2_0000;
+        let ch_va_base = window_vas(win).channel;
         let gpfifo_va = ch_va_base;
         let fence_pb_va = ch_va_base + 0x1_0000;
         let sem_va = ch_va_base + 0x1_1000;
@@ -2665,7 +2794,7 @@ impl HwExecManager {
         }) else {
             return (None, None);
         };
-        let va = KMD_CH_GR_VA_BASE + (win as u64) * KMD_CH_GR_STRIDE;
+        let va = window_vas(win).context;
         if unsafe { self.map_gr_va_at(va_idx, va, dma.phys_addr(), dma.size()) }.is_none() {
             return (Some(dma), None);
         }
@@ -3547,6 +3676,7 @@ impl HwExecManager {
                         self.vaspaces[va_idx].kmd_pd1_dma.take();
                         self.vaspaces[va_idx].kmd_pd0_dma.take();
                         self.vaspaces[va_idx].kmd_pt_dma.take();
+                        self.vaspaces[va_idx].kmd_ext_dma.take();
                         for pt in &mut self.vaspaces[va_idx].kmd_gr_pts {
                             pt.take();
                         }
@@ -3948,6 +4078,7 @@ impl HwExecManager {
                     mgr.vaspaces[i].kmd_pd1_dma.take();
                     mgr.vaspaces[i].kmd_pd0_dma.take();
                     mgr.vaspaces[i].kmd_pt_dma.take();
+                    mgr.vaspaces[i].kmd_ext_dma.take();
                     for pt in &mut mgr.vaspaces[i].kmd_gr_pts {
                         pt.take();
                     }
