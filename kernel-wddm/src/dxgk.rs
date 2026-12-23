@@ -2832,50 +2832,96 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     p_args: Pvoid,
 ) -> NtStatusRaw {
     // DXGKARG_RESETENGINE: +0x00 NodeOrdinal, +0x04 EngineOrdinal, +0x08 LastAbortedFenceId
-    if !p_args.is_null() {
-        let w = p_args.cast::<u32>();
-        let node = unsafe { *w.add(0) };
-        let eng = unsafe { *w.add(1) };
-        let mut last_fence = 0u32;
-        if !miniport_device_context.is_null() {
-            let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
-            if !ctx.hw_exec.is_null() {
-                let hw = unsafe { &*ctx.hw_exec };
-                for ch in &hw.channels {
-                    if ch.in_use && ch.node_ordinal == node {
-                        let sub = ch.submitted_fence.load(Ordering::Acquire);
-                        let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
-                        if sem_va != 0 && sub > 0 {
-                            unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
-                        }
-                        ch.notified_fence.fetch_max(sub, Ordering::AcqRel);
-                        if sub > last_fence {
-                            last_fence = sub;
-                        }
+    if p_args.is_null() {
+        return NtStatus::SUCCESS.raw();
+    }
+    let w = p_args.cast::<u32>();
+    let node = unsafe { *w.add(0) };
+    let eng = unsafe { *w.add(1) };
+    let mut last_fence = 0u32;
+    let mut n_hung = 0;
+    if !miniport_device_context.is_null() {
+        let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+        // Before the loop below overwrites their semaphores.
+        let mut hung = [(0u32, 0u8, 0u8); 64];
+        if !ctx.hw_exec.is_null() {
+            let hw = unsafe { &*ctx.hw_exec };
+            n_hung = hw.collect_hung_channels(&mut hung);
+            for ch in &hw.channels {
+                if ch.in_use && ch.node_ordinal == node {
+                    let sub = ch.submitted_fence.load(Ordering::Acquire);
+                    let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
+                    if sem_va != 0 && sub > 0 {
+                        unsafe { core::ptr::write_volatile(sem_va as *mut u32, sub) };
                     }
-                }
-                if (node as usize) < 8 {
-                    let sub_max = LAST_SUBMITTED_NODE_FENCE[node as usize].load(Ordering::Acquire);
-                    if sub_max > last_fence {
-                        last_fence = sub_max;
-                    }
-                    if last_fence > 0 {
-                        LAST_NOTIFIED_NODE_FENCE[node as usize]
-                            .fetch_max(last_fence, Ordering::AcqRel);
+                    ch.notified_fence.fetch_max(sub, Ordering::AcqRel);
+                    if sub > last_fence {
+                        last_fence = sub;
                     }
                 }
             }
+            if (node as usize) < 8 {
+                let sub_max = LAST_SUBMITTED_NODE_FENCE[node as usize].load(Ordering::Acquire);
+                if sub_max > last_fence {
+                    last_fence = sub_max;
+                }
+                if last_fence > 0 {
+                    LAST_NOTIFIED_NODE_FENCE[node as usize].fetch_max(last_fence, Ordering::AcqRel);
+                }
+            }
         }
-        unsafe { *w.add(2) = last_fence };
+        unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], Some(node)) };
+    }
+    unsafe { *w.add(2) = last_fence };
+    klog::record(
+        b"ResetEng",
+        u64::from(node),
+        u64::from(eng),
+        u64::from(last_fence),
+        n_hung as u64,
+    );
+    NtStatus::SUCCESS.raw()
+}
+
+/// Reporting the fences of hung work done is not enough: the GPU would keep running it (or stay stuck on it), so the
+/// next submission of that context hangs again or the system freezes. Tears the stuck channels down in GSP-RM and gives
+/// their contexts fresh ones; with `only_node`, those of that node. `hung` is from `collect_hung_channels`.
+#[inline(never)]
+unsafe fn rebuild_hung_channels(
+    ctx: &mut WddmAdapterContext,
+    hung: &[(u32, u8, u8)],
+    only_node: Option<u32>,
+) {
+    // Both reset DDIs run at PASSIVE_LEVEL, which GSP RPCs require; check anyway.
+    if hung.is_empty()
+        || ctx.hw_exec.is_null()
+        || ctx.gsp_session.is_null()
+        || unsafe { crate::nt::KeGetCurrentIrql() } != 0
+    {
+        return;
+    }
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let gsp = unsafe { &mut *ctx.gsp_session };
+    for &(ctx_h, node, va_idx) in hung {
+        let (node, va_idx) = (u32::from(node), usize::from(va_idx));
+        if only_node.is_some_and(|n| n != node) {
+            continue;
+        }
+        let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
+        if ok {
+            TDR_LAST_REBUILT.fetch_add(1, Ordering::AcqRel);
+        }
+        // Klog "TdrRebld": a = context, b = node, c = 1 if a fresh channel is ready.
         klog::record(
-            b"ResetEng",
+            b"TdrRebld",
+            u64::from(ctx_h),
             u64::from(node),
-            u64::from(eng),
-            u64::from(last_fence),
-            0,
+            u64::from(ok),
+            va_idx as u64,
         );
     }
-    NtStatus::SUCCESS.raw()
+    gsp.drain_events_to_klog(&mut ctx.bar0_map);
 }
 
 unsafe extern "system" fn dxgk_ddi_unload() {
@@ -6699,35 +6745,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
             }
         }
     }
-    // Reporting the fences done is not enough: the GPU would keep running (or stay stuck on) the
-    // hung work, so the next submission to that context hangs again or the system freezes.
-    // Tear the stuck channels down in GSP-RM and give their contexts fresh ones.
-    // DxgkDdiResetFromTimeout runs at PASSIVE_LEVEL, which GSP RPCs require; check anyway.
-    if n_hung > 0
-        && !ctx.hw_exec.is_null()
-        && !ctx.gsp_session.is_null()
-        && unsafe { crate::nt::KeGetCurrentIrql() } == 0
-    {
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-        let hw = unsafe { &mut *ctx.hw_exec };
-        let gsp = unsafe { &mut *ctx.gsp_session };
-        for &(ctx_h, node, va_idx) in &hung[..n_hung] {
-            let (node, va_idx) = (u32::from(node), usize::from(va_idx));
-            let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
-            if ok {
-                TDR_LAST_REBUILT.fetch_add(1, Ordering::AcqRel);
-            }
-            // Klog "TdrRebld": a = context, b = node, c = 1 if a fresh channel is ready.
-            klog::record(
-                b"TdrRebld",
-                u64::from(ctx_h),
-                u64::from(node),
-                u64::from(ok),
-                va_idx as u64,
-            );
-        }
-        gsp.drain_events_to_klog(&mut ctx.bar0_map);
-    }
+    unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], None) };
     unsafe { klog::save_reset_log(tdr_no) };
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
