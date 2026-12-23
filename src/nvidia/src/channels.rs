@@ -136,6 +136,20 @@ pub fn method_header(
 /// The channel of a context and the seven others of its group.
 pub const JOB_LISTS: usize = 8;
 
+/// How many channels a context wants next to its own, from the private data of `DxgkDdiCreateContext`.
+///
+/// From 30h on there are two words for each of them, the number of its entries and its flags, and one without entries ends the
+/// list. nvcuda64.dll 621.47 wants seven in the context that runs its streams. Vulkan, OpenGL and Direct3D want none, and neither
+/// do the copy contexts of CUDA. Each channel costs GSP-RM a millisecond and more when a program starts, and again when it ends.
+pub fn other_channels(data: &[u8]) -> u8 {
+    (1..JOB_LISTS as u8)
+        .take_while(|&n| {
+            let at = 0x28 + 8 * usize::from(n);
+            data.get(at..at + 4).is_some_and(|count| count != [0; 4])
+        })
+        .count() as u8
+}
+
 /// The entries of a job that brings them in its private data (CUDA), by channel.
 ///
 /// nvcuda64.dll 621.47, entries from 354h on: `[18h]` of them are for the channel of the context. `[178h]` is the number of other
@@ -219,7 +233,9 @@ impl JobLists {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::vec::Vec;
 
     /// Private data of a job as nvcuda64.dll 621.47 wrote it on an RTX 4060: words that are not 0, and the entries.
     fn job(words: &[(usize, u32)], entries: &[u64]) -> ([u8; 0x400], usize) {
@@ -263,6 +279,54 @@ mod tests {
         (0x1b0, 0x20),
         (0x1b8, 0),
     ];
+
+    /// Private data of a context: words that are not 0, as 621.47 wrote them on the PRO 4000.
+    fn context(words: &[(usize, u32)]) -> u8 {
+        let mut data = [0u8; 0xdf5];
+        for &(at, value) in words {
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        other_channels(&data)
+    }
+
+    #[test]
+    fn only_the_streams_of_cuda_want_other_channels() {
+        let head = [(0x00, 0x4e56_4441), (0x04, 0x1_0004), (0x08, 0xdf5)];
+        let mut streams = Vec::from(head);
+        streams.extend([
+            (0x0c, 0x4e56_2a2a),
+            (0x10, 5),
+            (0x14, 0x420_400c),
+            (0x1c, 0x400),
+        ]);
+        streams.push((0x20, 0xc001));
+        for n in 0..7 {
+            streams.extend([(0x30 + 8 * n, 0x400), (0x34 + 8 * n, 0x100_ff00)]);
+        }
+        assert_eq!(context(&streams), 7);
+        let mut two = head.to_vec();
+        two.extend([(0x30, 0x400), (0x38, 0x400), (0x48, 0x400)]);
+        assert_eq!(context(&two), 2);
+        // The other contexts of CUDA, those of Vulkan, and those of Direct3D (128h is a word of its own).
+        assert_eq!(
+            context(&[(0x0c, 0x4e56_2a2a), (0x10, 5), (0x1c, 0x400), (0x128, 0x0c)]),
+            0
+        );
+        assert_eq!(
+            context(&[
+                (0x0c, 0x4e56_474c),
+                (0x10, 3),
+                (0x24, 0x3000),
+                (0x128, 0x100)
+            ]),
+            0
+        );
+        assert_eq!(
+            context(&[(0x0c, 0x4e56_4458), (0x10, 4), (0x28, 0x80), (0x2c, 0x100)]),
+            0
+        );
+        assert_eq!(other_channels(&[]), 0);
+    }
 
     #[test]
     fn a_stream_has_a_list_of_its_own() {

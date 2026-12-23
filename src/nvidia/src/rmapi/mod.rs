@@ -131,6 +131,8 @@ struct Maker {
     device: u64,
     /// Its place in the order of all clients.
     number: u32,
+    /// How many clients had been made when it was last used.
+    used: u32,
     /// Its device is gone.
     left: bool,
     /// Another image of the driver made it.
@@ -142,6 +144,7 @@ impl Maker {
         process: 0,
         device: 0,
         number: 0,
+        used: 0,
         left: false,
         adopted: false,
     };
@@ -492,9 +495,53 @@ impl RmServer {
         ((0..MAX_CLIENTS).filter(used).count(), most.0, most.1)
     }
 
+    /// A request of `h_client` runs: it is in use.
+    pub fn note_use(&mut self, h_client: u32) {
+        let known = |&c: &u32| h_client != 0 && c == h_client;
+        if let Some(i) = self.clients.iter().position(known) {
+            self.makers[i].used = self.made;
+        }
+    }
+
+    /// The process that has more than half of all places.
+    fn crowd(&self) -> Option<u64> {
+        let of = |i: usize| (self.clients[i] != 0).then_some(self.makers[i].process);
+        let (mut process, mut lead) = (0, 0usize);
+        for other in (0..MAX_CLIENTS).filter_map(of) {
+            if lead == 0 {
+                process = other;
+            }
+            if other == process {
+                lead += 1;
+            } else {
+                lead -= 1;
+            }
+        }
+        let places = (0..MAX_CLIENTS).filter(|&i| of(i) == Some(process));
+        (process != 0 && places.count() > MAX_CLIENTS / 2).then_some(process)
+    }
+
+    /// The client that a program has not used for the longest time, when it has more than half of all places. NVML makes a new
+    /// one each time it is opened and never frees it, and the clients of the second and third card come without a device that
+    /// could tell when it is closed. One that was used since the last 64 were made stays, and so does one whose device is open.
+    fn left_behind(&self, keep: u32) -> Option<usize> {
+        const LATELY: u32 = 64;
+        let process = self.crowd()?;
+        (0..MAX_CLIENTS)
+            .filter(|&i| {
+                let maker = &self.makers[i];
+                self.clients[i] != 0
+                    && self.clients[i] != keep
+                    && maker.process == process
+                    && maker.device == 0
+                    && self.made.wrapping_sub(maker.used) >= LATELY
+            })
+            .min_by_key(|&i| (self.makers[i].used, self.makers[i].number))
+    }
+
     /// Makes room in a full table: takes the oldest client, other than `keep`, that nobody misses. These are, in this order,
     /// one without a process, one whose device is gone, and one of another image without objects here, which comes back when
-    /// it is used again. The other clients of running programs are never taken away.
+    /// it is used again. Of the other clients of running programs only those go that [`Self::left_behind`] finds.
     fn drop_a_client(&mut self, keep: u32) -> Result<usize, NvStatus> {
         let rank = |s: &Self, i: usize| {
             let (client, maker) = (s.clients[i], &s.makers[i]);
@@ -514,10 +561,13 @@ impl RmServer {
             };
             Some((kind, maker.number, i))
         };
-        let (_, _, i) = (0..MAX_CLIENTS)
-            .filter_map(|i| rank(self, i))
-            .min()
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let first = (0..MAX_CLIENTS).filter_map(|i| rank(self, i)).min();
+        let i = match first {
+            Some((_, _, i)) => i,
+            None => self
+                .left_behind(keep)
+                .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?,
+        };
         let client = self.clients[i];
         let _ = self.free_object(client, client);
         Ok(i)
@@ -548,6 +598,7 @@ impl RmServer {
             process: self.caller.process,
             device: self.caller.device,
             number: self.made,
+            used: self.made,
             ..Maker::NONE
         };
         Ok(handle)
@@ -2764,6 +2815,44 @@ mod tests {
         assert!(used <= MAX_CLIENTS && process == 7 && most == used - 1);
         assert_eq!(srv.release_process_clients(7), most);
         assert!(srv.objects.iter().all(|o| !o.in_use));
+    }
+
+    /// The same for the second and third card: NVML asks them without a device, so nobody says when it is closed.
+    #[test]
+    fn a_monitor_can_open_nvml_for_ever_without_a_device() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let others: std::vec::Vec<u32> = (100..200u64)
+            .map(|process| made_by(&mut srv, process, 0).unwrap())
+            .collect();
+        // The program keeps one client in use, and one that came through a device that is still open.
+        let kept = made_by(&mut srv, 7, 0).unwrap();
+        let through = made_by(&mut srv, 7, 0x7000).unwrap();
+        let mut last = 0;
+        for i in 0..3 * MAX_CLIENTS as u32 {
+            last = made_by(&mut srv, 7, 0).unwrap();
+            srv.alloc_object(last, last, 1, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            if i % 16 == 0 {
+                srv.note_use(kept);
+            }
+        }
+        assert!([kept, through, last].iter().all(|&c| srv.has_client(c)));
+        assert!(others.iter().all(|&c| srv.has_client(c)));
+        let (used, process, most) = srv.client_census();
+        assert_eq!((used, process, most), (MAX_CLIENTS, 7, MAX_CLIENTS - 100));
+        // Another program gets a place, too.
+        assert!(made_by(&mut srv, 8, 0).is_ok());
+    }
+
+    /// Two programs that share the table: nobody can tell whose clients are left behind.
+    #[test]
+    fn half_of_the_places_are_not_a_crowd() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        for i in 0..MAX_CLIENTS as u64 {
+            made_by(&mut srv, 1 + i % 2, 0).unwrap();
+        }
+        let refused = made_by(&mut srv, 3, 0);
+        assert_eq!(refused, Err(NvStatus::INSUFFICIENT_RESOURCES));
     }
 
     /// A client of another image comes back when it is used again, so it goes before one that was made here. Not while it

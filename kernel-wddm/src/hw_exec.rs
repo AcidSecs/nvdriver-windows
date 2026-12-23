@@ -802,6 +802,8 @@ pub struct HwChannel {
     pub sem_dma: Option<DmaAllocation>,
     pub main_ctx_dma: Option<ContextBuffer>,
     pub patch_ctx_dma: Option<ContextBuffer>,
+    /// Channels that the context wants next to its own.
+    pub others: u8,
     pub num_siblings: u8,
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
 }
@@ -2060,7 +2062,8 @@ impl HwExecManager {
         self.copy_engines[usize::from(node_ordinal == 2)]
     }
 
-    /// Allocates 7 sibling `GR0` channels inside `tsg_h` before `CTRL_TSG_GPFIFO_SCHEDULE`.
+    /// Makes the other `GR0` channels of the group `tsg_h`, before `CTRL_TSG_GPFIFO_SCHEDULE`: as many as the context wants
+    /// (`others`), and the one for the second list of a compute queue.
     #[inline(never)]
     unsafe fn alloc_gr0_siblings(
         &mut self,
@@ -2072,6 +2075,7 @@ impl HwExecManager {
         main_va: u64,
         patch_va: u64,
         node_ordinal: u32,
+        others: u8,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
         let mut created = 0u8;
@@ -2083,7 +2087,7 @@ impl HwExecManager {
             _ if compute_child => 1,
             // A compute queue has one list per job.
             4 if is_ampere() => 0,
-            _ => GR0_SIBLING_COUNT,
+            _ => GR0_SIBLING_COUNT.min(usize::from(others)),
         };
         while s < wanted {
             let (Some(inst), Some(userd), Some(mthd), Some(gp), Some(fpb), Some(sem)) = (
@@ -2562,6 +2566,7 @@ impl HwExecManager {
         context_handle: u32,
         node_ordinal: u32,
         va_idx: usize,
+        others: u8,
     ) -> Option<usize> {
         self.self_test_failed = false;
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
@@ -2888,7 +2893,7 @@ impl HwExecManager {
                 main_ctx_va = m_va;
                 patch_ctx_va = p_va;
             }
-            // Allocate 7 sibling GR0 channels inside the same TSG BEFORE CTRL_TSG_GPFIFO_SCHEDULE!
+            // The other channels of the group, before CTRL_TSG_GPFIFO_SCHEDULE.
             num_siblings = unsafe {
                 self.alloc_gr0_siblings(
                     gsp,
@@ -2899,6 +2904,7 @@ impl HwExecManager {
                     main_ctx_va,
                     patch_ctx_va,
                     node_ordinal,
+                    others,
                 )
             };
             if is_ampere() && node_ordinal == 3 {
@@ -3059,6 +3065,7 @@ impl HwExecManager {
         ch.main_ctx_va = main_ctx_va;
         ch.patch_ctx_va = patch_ctx_va;
         ch.pb0_ring_base = 0;
+        ch.others = others;
         ch.num_siblings = num_siblings;
         ch.pending_sib_mask.store(0, Ordering::Release);
         ch.instance_dma = Some(instance_dma);
@@ -3506,14 +3513,17 @@ impl HwExecManager {
         }
         let va = &self.vaspaces[va_idx];
         let (root, ap, host) = (va.root_pd2_pa, va.root_ap, va.root_host_pa);
+        let old = |c: &&HwChannel| c.in_use && c.context_handle == context_handle;
+        let others = self.channels.iter().find(old).map_or(0, |c| c.others);
         unsafe { self.destroy_channel(Some(&mut *gsp), bar0, context_handle) };
         // Destroying an address space's last channel frees the address space too: bind it again.
         let Some(va_idx) = (unsafe { self.bind_vaspace_live(gsp, bar0, root, ap, host) }) else {
             return false;
         };
-        unsafe { self.ensure_channel_live(gsp, bar0, context_handle, node_ordinal, va_idx) }
-            .is_some()
-            && !self.self_test_failed
+        let made = unsafe {
+            self.ensure_channel_live(gsp, bar0, context_handle, node_ordinal, va_idx, others)
+        };
+        made.is_some() && !self.self_test_failed
     }
 
     /// There is a channel for this context, working or not.
@@ -3724,6 +3734,21 @@ impl HwExecManager {
         for (s, sibling) in self.channels[ch_idx].siblings.iter().enumerate() {
             ready |= u32::from(use_subctx && s < num_sibs && sibling.ready) << s;
         }
+        if let Lists::Named(counts) = &lists {
+            let missing = |n: &usize| counts[*n] != 0 && (ready >> (n - 1)) & 1 == 0;
+            let missing = (1..JOB_LISTS).filter(missing).count();
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if missing != 0 && LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                // `ListMiss`: a job names lists for channels that are not there: context, node, how many, channels.
+                klog::record(
+                    b"ListMiss",
+                    u64::from(self.channels[ch_idx].context_handle),
+                    u64::from(self.channels[ch_idx].node_ordinal),
+                    missing as u64,
+                    num_sibs as u64,
+                );
+            }
+        }
         // 0 is the channel of the context, n its sibling n - 1. What is for a channel that is not there runs on that of the context.
         let channel_of = move |index: usize, entry: u64| -> usize {
             let n = match lists {
@@ -3877,6 +3902,119 @@ impl HwExecManager {
         }
     }
 
+    /// Waits until the completion poller has gone around twice: after that it no longer looks at a channel that has stopped showing
+    /// its semaphore. It is woken for each round, because it sleeps for a millisecond when nothing runs, and a program that ends
+    /// closes ten channels.
+    fn poller_twice_around(&self) {
+        let first = self.poller_epoch.load(Ordering::Acquire);
+        let start = now_us();
+        let mut woken = 0;
+        loop {
+            let rounds = self
+                .poller_epoch
+                .load(Ordering::Acquire)
+                .wrapping_sub(first);
+            let waited = now_us().saturating_sub(start);
+            if rounds >= 2 || waited > 100_000 {
+                return;
+            }
+            if woken <= rounds {
+                woken = rounds + 1;
+                crate::dxgk::wake_poller();
+            }
+            if waited < 200 {
+                core::hint::spin_loop();
+            } else {
+                sleep_100us();
+            }
+        }
+    }
+
+    /// Frees the objects of a group, its channels and then the group, when GSP-RM did not take them in one step.
+    #[inline(never)]
+    fn free_group_step_by_step(
+        &mut self,
+        g: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        i: usize,
+    ) {
+        let client = g.static_info.internal_client;
+        let device = g.static_info.internal_device;
+        if self.channels[i].compute_handle != 0 {
+            let _ = g.forward_rm_free_live(
+                bar0,
+                client,
+                self.channels[i].chan_handle,
+                self.channels[i].compute_handle,
+            );
+        }
+        if self.channels[i].gr3d_handle != 0 {
+            let _ = g.forward_rm_free_live(
+                bar0,
+                client,
+                self.channels[i].chan_handle,
+                self.channels[i].gr3d_handle,
+            );
+        }
+        if self.channels[i].i2m_handle != 0 {
+            let _ = g.forward_rm_free_live(
+                bar0,
+                client,
+                self.channels[i].chan_handle,
+                self.channels[i].i2m_handle,
+            );
+        }
+        if self.channels[i].twod_handle != 0 {
+            let _ = g.forward_rm_free_live(
+                bar0,
+                client,
+                self.channels[i].chan_handle,
+                self.channels[i].twod_handle,
+            );
+        }
+        if self.channels[i].copy_handle != 0 {
+            let _ = g.forward_rm_free_live(
+                bar0,
+                client,
+                self.channels[i].chan_handle,
+                self.channels[i].copy_handle,
+            );
+        }
+        if self.channels[i].chan_handle != 0 {
+            let _ = g.forward_rm_free_live(
+                bar0,
+                client,
+                self.channels[i].tsg_handle,
+                self.channels[i].chan_handle,
+            );
+        }
+        for s in 0..GR0_SIBLING_COUNT {
+            let sh = self.channels[i].siblings[s].chan_handle;
+            if sh != 0 {
+                let c = self.channels[i].siblings[s].compute_handle;
+                let g3 = self.channels[i].siblings[s].gr3d_handle;
+                let g2 = self.channels[i].siblings[s].twod_handle;
+                if c != 0 {
+                    let _ = g.forward_rm_free_live(bar0, client, sh, c);
+                }
+                if g3 != 0 {
+                    let _ = g.forward_rm_free_live(bar0, client, sh, g3);
+                }
+                if g2 != 0 {
+                    let _ = g.forward_rm_free_live(bar0, client, sh, g2);
+                }
+                let ce = self.channels[i].siblings[s].copy_handle;
+                if ce != 0 {
+                    let _ = g.forward_rm_free_live(bar0, client, sh, ce);
+                }
+                let _ = g.forward_rm_free_live(bar0, client, self.channels[i].tsg_handle, sh);
+            }
+        }
+        if self.channels[i].tsg_handle != 0 {
+            let _ = g.forward_rm_free_live(bar0, client, device, self.channels[i].tsg_handle);
+        }
+    }
+
     /// Destroys a single channel (frees GSP objects and DMA) when a WDDM context is destroyed.
     #[inline(never)]
     pub unsafe fn destroy_channel(
@@ -3887,6 +4025,8 @@ impl HwExecManager {
     ) {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
+                let began = now_us();
+                let mut in_one_step = false;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
                 self.channels[i]
@@ -3895,13 +4035,7 @@ impl HwExecManager {
                 for sib in &mut self.channels[i].siblings {
                     sib.sem_cpu_va.store(0, Ordering::Release);
                 }
-                let ep = self.poller_epoch.load(Ordering::Acquire);
-                let wait_dl = now_us().saturating_add(100_000);
-                while self.poller_epoch.load(Ordering::Acquire).wrapping_sub(ep) < 2
-                    && now_us() < wait_dl
-                {
-                    sleep_100us();
-                }
+                self.poller_twice_around();
                 if let Some(g) = gsp.as_deref_mut() {
                     if g.ready {
                         g.drain_events_to_klog(bar0);
@@ -3952,88 +4086,12 @@ impl HwExecManager {
                                 &mut self.rpc_buf[..0x14],
                             );
                         }
-                        if self.channels[i].compute_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].compute_handle,
-                            );
-                        }
-                        if self.channels[i].gr3d_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].gr3d_handle,
-                            );
-                        }
-                        if self.channels[i].i2m_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].i2m_handle,
-                            );
-                        }
-                        if self.channels[i].twod_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].twod_handle,
-                            );
-                        }
-                        if self.channels[i].copy_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                self.channels[i].copy_handle,
-                            );
-                        }
-                        if self.channels[i].chan_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                self.channels[i].tsg_handle,
-                                self.channels[i].chan_handle,
-                            );
-                        }
-                        for s in 0..GR0_SIBLING_COUNT {
-                            let sh = self.channels[i].siblings[s].chan_handle;
-                            if sh != 0 {
-                                let c = self.channels[i].siblings[s].compute_handle;
-                                let g3 = self.channels[i].siblings[s].gr3d_handle;
-                                let g2 = self.channels[i].siblings[s].twod_handle;
-                                if c != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, c);
-                                }
-                                if g3 != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, g3);
-                                }
-                                if g2 != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, g2);
-                                }
-                                let ce = self.channels[i].siblings[s].copy_handle;
-                                if ce != 0 {
-                                    let _ = g.forward_rm_free_live(bar0, client, sh, ce);
-                                }
-                                let _ = g.forward_rm_free_live(
-                                    bar0,
-                                    client,
-                                    self.channels[i].tsg_handle,
-                                    sh,
-                                );
-                            }
-                        }
-                        if self.channels[i].tsg_handle != 0 {
-                            let _ = g.forward_rm_free_live(
-                                bar0,
-                                client,
-                                device,
-                                self.channels[i].tsg_handle,
-                            );
+                        // 3. The group goes with all its channels and their objects: GSP-RM frees what is below an object first.
+                        let tsg = self.channels[i].tsg_handle;
+                        in_one_step =
+                            g.forward_rm_free_live(bar0, client, device, tsg) == Ok(NvStatus::OK);
+                        if !in_one_step {
+                            self.free_group_step_by_step(g, bar0, i);
                         }
                     }
                 }
@@ -4088,6 +4146,14 @@ impl HwExecManager {
                         self.vaspaces[va_idx].release();
                     }
                 }
+                // `Closed`: context, node, whether the group went in one step, time in us.
+                klog::record(
+                    b"Closed",
+                    u64::from(context_handle),
+                    u64::from(self.channels[i].node_ordinal),
+                    u64::from(in_one_step),
+                    now_us().saturating_sub(began),
+                );
                 break;
             }
         }

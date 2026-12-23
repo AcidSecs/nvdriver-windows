@@ -14,6 +14,8 @@ pub struct Root {
     pub process: u64,
     pub address: u64,
     pub aperture: Aperture,
+    /// Channels that it wants next to its own ([`crate::channels::other_channels`]).
+    pub others: u8,
     state: State,
     /// Jobs of this context that have not been handed to a channel yet.
     jobs: u32,
@@ -60,9 +62,15 @@ impl Root {
             process,
             address,
             aperture,
+            others: 0,
             state: State::Unopened,
             jobs: 0,
         }
+    }
+
+    pub const fn with_others(mut self, others: u8) -> Self {
+        self.others = others;
+        self
     }
 }
 

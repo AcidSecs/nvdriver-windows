@@ -510,6 +510,8 @@ struct WddmContextWrapper {
     process: u64,
     /// Its channel is made with the first job.
     lazy: bool,
+    /// Channels that it wants next to its own.
+    others: u8,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -4119,7 +4121,7 @@ static POLLER_WAKE: PollerWake = PollerWake(core::cell::UnsafeCell::new(KEvent::
 static POLLER_WAKE_READY: AtomicU32 = AtomicU32::new(0);
 
 /// Callable at IRQL <= DISPATCH_LEVEL.
-fn wake_poller() {
+pub(crate) fn wake_poller() {
     if POLLER_WAKE_READY.load(Ordering::Acquire) != 0 {
         unsafe { crate::nt::KeSetEvent(POLLER_WAKE.0.get(), 0, 0) };
     }
@@ -4859,11 +4861,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
     let _dirty = MarkPtDirty;
-    let (ctx_h, node_ord, process, lazy) = if arg.h_context.is_null() {
-        (0u32, 0u32, 0, false)
+    let (ctx_h, node_ord, process, lazy, others) = if arg.h_context.is_null() {
+        (0u32, 0u32, 0, false, 0)
     } else {
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
-        (cw.handle, cw.node_ordinal, cw.process, cw.lazy)
+        (cw.handle, cw.node_ordinal, cw.process, cw.lazy, cw.others)
     };
     let ap = if is_vram_segment(arg.segment_id) {
         Aperture::Video
@@ -4887,7 +4889,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // At PASSIVE_LEVEL (outside state_lock): bind Blackwell PD4->PD3->WDDM PD2 into live GSP-RM
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
     if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && root_pa != 0 {
-        let root = opening::Root::new(ctx_h, node_ord, process, root_pa, ap);
+        let root = opening::Root::new(ctx_h, node_ord, process, root_pa, ap).with_others(others);
         if lazy && !unsafe { (*ctx.hw_exec).has_channel(ctx_h) } {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             if ctx.roots.leave(root) {
@@ -4934,8 +4936,9 @@ unsafe fn open_context(ctx: &mut WddmAdapterContext, root: &opening::Root) -> bo
             {
                 break;
             }
+            let bar0 = &mut ctx.bar0_map;
             let _ =
-                unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, va_idx) };
+                unsafe { hw.ensure_channel_live(gsp, bar0, ctx_h, node_ord, va_idx, root.others) };
             if !hw.self_test_failed {
                 if let Some(i) = hw.find_channel(ctx_h) {
                     hw.channels[i].process = process;
@@ -5204,6 +5207,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         (*w).node_ordinal = arg.node_ordinal;
         (*w).process = crate::process_exit::current_process();
         (*w).lazy = is_user_va;
+        (*w).others = 0;
         arg.h_context = raw;
         if !arg.private_driver_data.is_null() && arg.private_driver_data_size >= 0x0db4 {
             let pdata = core::slice::from_raw_parts_mut(
@@ -5213,6 +5217,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
             let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
             if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
+                (*w).others = nv_win_core::channels::other_channels(pdata);
                 // Stock 621.47 sets both for every context on every node. NVENC gives up without the first one, ray tracing without
                 // the second one.
                 pdata[0x0d7c..0x0d80].copy_from_slice(&1u32.to_le_bytes());
@@ -7038,6 +7043,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
                     let res = {
                         // PASSIVE_LEVEL only: never wait for `gsp_lock` while holding `state_lock`.
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                        ctx.rm_server.note_use(h_client);
                         if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
                             unsafe {
@@ -7094,6 +7100,11 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
         };
         ctx.rm_server
             .set_resident_bytes(allocation::resident_bytes());
+        // The requests for the resource manager name their client first.
+        if esc_id >> 16 == 0x0500 && buf.len() >= 0x34 {
+            let client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+            ctx.rm_server.note_use(client);
+        }
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
             let bar0 = &mut ctx.bar0_map;
