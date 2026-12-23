@@ -125,8 +125,7 @@ impl HwChannel {
         &mut self,
         gsp: &mut GspRuntimeSession,
         bar: &mut MappedBar0,
-        storage: Option<&mut super::private::Reservation>,
-    ) {
+    ) -> bool {
         self.owner = Owner::Unresolved;
         let device = gsp.static_info.internal_device;
         let mut session = Session {
@@ -134,11 +133,9 @@ impl HwChannel {
             bar,
             client: self.rm_client,
         };
-        if session.free(self.tsg_handle, &mut self.chan_handle)
+        // True: nothing is left, and the caller gives the storage back.
+        session.free(self.tsg_handle, &mut self.chan_handle)
             && session.free(device, &mut self.tsg_handle)
-        {
-            self.retire_storage(storage);
-        }
     }
 
     #[inline(never)]
@@ -166,6 +163,7 @@ impl HwChannel {
             sib.work_submit_token = 0;
             sib.submitted_fence.clear();
             sib.sem_cpu_va.store(0, Ordering::Release);
+            sib.gpfifo_va = 0;
             sib.chan_handle = 0;
             sib.compute_handle = 0;
             sib.gr3d_handle = 0;

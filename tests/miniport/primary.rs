@@ -557,16 +557,18 @@ fn unmappable_node_zero_submission_does_not_block_paging_fifo() {
         assert_eq!(enqueue_paging_fill(ctx, c, &mut private, 49), 0);
         assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
 
-        // Consumer must reject and consume node 0's unmappable submission
-        // without fabricating completion, and dispatch the paging fill behind it.
+        // Consumer must report node 0's unmappable submission as failed (9:
+        // the program loses its device), and dispatch the paging fill behind it.
         unsafe { service_deferred_submissions(ctx) };
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
         assert_eq!(ctx.lanes[0].queued.load(Ordering::Acquire), 0);
-        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 1);
         assert_eq!(ctx.bar0_map.read32(BELL), 11);
         let ch = unsafe { &(*ctx.hw_exec).channels[0] };
         assert_eq!(ch.gp_put, 100);
-        assert!(trace.packets.is_empty());
+        assert_eq!(trace.packets.len(), 1);
+        assert_eq!(&trace.packets[0][..2], &[9, 1]);
+        trace.packets.clear();
 
         inject(table, 0x180, 1);
         unsafe {

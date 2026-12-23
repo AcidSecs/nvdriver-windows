@@ -2741,17 +2741,19 @@ unsafe fn query_notifications(
     let table = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), KERNEL_TABLE_SIZE) };
     let status = gsp.forward_rm_control_live(bar, CMD_KERNEL_TABLE, table);
     let found = Notifications::from_table(table);
-    // `IntrTab`: four engines each, as engine << 48 | stall vector << 32 | notification vector.
+    // `IntrVec`: engine (`MC_ENGINE_IDX_*`), its stall and its notification vector.
     let word = |at: usize| u32::from_le_bytes(table[at..at + 4].try_into().unwrap());
-    let row = |i: usize| {
+    for i in 0..(word(0) as usize).min(128) {
         let at = 4 + i * 16;
-        u64::from(word(at) & 0xffff) << 48
-            | u64::from(word(at + 8) & 0xffff) << 32
-            | u64::from(word(at + 12))
-    };
-    let count = (word(0) as usize).min(128);
-    for i in (0..count).step_by(4) {
-        klog::record(b"IntrTab", row(i), row(i + 1), row(i + 2), row(i + 3));
+        if word(at + 12) != u32::MAX {
+            klog::record(
+                b"IntrVec",
+                u64::from(word(at) & 0xffff),
+                u64::from(word(at + 8)),
+                u64::from(word(at + 12)),
+                0,
+            );
+        }
     }
     unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
     found.filter(|_| status == Ok(nv_win_abi::NvStatus::OK))
@@ -4796,10 +4798,23 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     if !manager.is_null() {
         let hw = unsafe { &*manager };
         let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-        let mask = hw.active_channel_mask.load(Ordering::Acquire);
-        let mut rem = if mask != 0 { mask } else { u64::MAX };
-        while rem != 0 {
-            let idx = rem.trailing_zeros() as usize;
+        let known = hw
+            .active_channels
+            .iter()
+            .any(|mask| mask.load(Ordering::Acquire) != 0);
+        let mut word = 0usize;
+        let mut rem = 0u64;
+        while rem != 0 || word < hw.active_channels.len() {
+            if rem == 0 {
+                rem = if known {
+                    hw.active_channels[word].load(Ordering::Acquire)
+                } else {
+                    u64::MAX
+                };
+                word += 1;
+                continue;
+            }
+            let idx = (word - 1) * 64 + rem.trailing_zeros() as usize;
             rem &= rem - 1;
             let ch = &hw.channels[idx];
             let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
@@ -6899,6 +6914,16 @@ fn issue_record(
     records.begin_issue(ticket, channel, scheduler_ticks())
 }
 
+/// The submission of `ticket` can never run. The program it came from loses its device and the node goes on; Windows' own
+/// paging work waits for a reset. The caller owns state_lock.
+fn fail_submission(records: &mut scheduler::Tracking, ticket: u32) {
+    if !records.fail(ticket, Fault::default(), scheduler_ticks())
+        && let Some(record) = records.record(ticket)
+    {
+        record.reject_builder();
+    }
+}
+
 #[cfg(test)]
 fn accept_submission(
     lane: &SchedulerLane,
@@ -7299,9 +7324,7 @@ unsafe fn service_deferred_submissions_ex(
                                 crate::hw_exec::Readiness::Busy => break,
                                 crate::hw_exec::Readiness::Rejected => {
                                     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                    if let Some(record) = ctx.tracking[i].record(item.ticket) {
-                                        record.reject_builder();
-                                    }
+                                    fail_submission(&mut ctx.tracking[i], item.ticket);
                                     dec_queued(lane);
                                     ctx.d3d_q_head
                                         .store(head.wrapping_add(1), Ordering::Release);
@@ -7362,9 +7385,7 @@ unsafe fn service_deferred_submissions_ex(
                                     )
                                 }) else {
                                     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                    if let Some(record) = ctx.tracking[i].record(item.ticket) {
-                                        record.reject_builder();
-                                    }
+                                    fail_submission(&mut ctx.tracking[i], item.ticket);
                                     dec_queued(lane);
                                     ctx.d3d_q_head
                                         .store(head.wrapping_add(1), Ordering::Release);
@@ -7381,17 +7402,23 @@ unsafe fn service_deferred_submissions_ex(
                             u64::from(item.ch),
                             u64::from(item.sequence),
                         );
-                        // A rejected record never reports its fence and waits for an engine
-                        // reset. Video channels can fail to start on their own (firmware
-                        // limits, a missing context buffer), and with the watchdog off that
-                        // blocks the node and the device stop behind it. Retire the skipped
-                        // work so the process can be closed. Nothing was executed.
-                        if !withdrawn && nv_win_core::rmapi::video_node(item.node_ord).is_some() {
-                            issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
-                                .then_some(true)
-                        } else {
-                            None
+                        // Nothing runs, and the program is told that its device is lost. A
+                        // rejected record waits for an engine reset instead: the whole node
+                        // with it, and with the watchdog off the end of the process and the
+                        // stop of the card as well.
+                        {
+                            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                            let records = &mut ctx.tracking[i];
+                            let failed = !withdrawn
+                                && records.fail(item.ticket, Fault::default(), scheduler_ticks());
+                            if !failed && let Some(record) = records.record(item.ticket) {
+                                record.check_channel(false, !withdrawn);
+                            }
+                            dec_queued(lane);
                         }
+                        ctx.d3d_q_head
+                            .store(head.wrapping_add(1), Ordering::Release);
+                        continue;
                     };
                     {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -8221,7 +8248,7 @@ unsafe fn recover_hung_channels(
     tracking: &mut [scheduler::Tracking; GP_LANES],
     paging_batches: &paging::Batches<256>,
 ) -> bool {
-    let mut hung = [0u32; crate::hw_exec::MAX_HW_CHANNELS];
+    let mut hung = [0u32; 64];
     let mut n = 0usize;
     let mut paging_stuck = false;
     if let Some(hw) = unsafe { hw_exec.as_ref() } {

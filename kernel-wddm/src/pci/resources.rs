@@ -224,8 +224,8 @@ impl DeviceResources {
         unsafe {
             walk(self.list, self.bytes, |p, kind| {
                 let flags = p.add(2).cast::<u16>().read_unaligned();
-                found |=
-                    kind == CM_RESOURCE_TYPE_INTERRUPT && flags & CM_RESOURCE_INTERRUPT_MESSAGE != 0;
+                found |= kind == CM_RESOURCE_TYPE_INTERRUPT
+                    && flags & CM_RESOURCE_INTERRUPT_MESSAGE != 0;
                 !found
             })
         };

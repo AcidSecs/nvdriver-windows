@@ -179,6 +179,32 @@ impl HwVaSpace {
         None
     }
 
+    /// Empties the entries of a range. The caller flushes the TLB before it
+    /// frees the memory that was there.
+    #[inline(never)]
+    pub(super) fn unmap_private(&mut self, start: u64, bytes: usize) {
+        for i in 0..bytes as u64 / K4 {
+            let at = start + i * K4 - KMD_GR_VA_BASE;
+            let table = self.kmd_gr_pts.get_mut((at >> 21) as usize);
+            if let Some(Some(page)) = table {
+                let entry = page.as_mut_ptr().cast::<u64>();
+                unsafe { entry.add((at >> 12 & 511) as usize).write_volatile(0) };
+            }
+        }
+    }
+
+    /// Gives an auxiliary range back, from its first address. 0: there was none.
+    pub(super) fn free_auxiliary(&mut self, start: u64) {
+        let Some(at) = start.checked_sub(KMD_SIB_VA_BASE) else {
+            return;
+        };
+        let slot = (at / KMD_SIB_SLOT_STRIDE) as usize;
+        if slot < AUX_VA_COUNT {
+            self.unmap_private(start, KMD_SIB_SLOT_STRIDE as usize);
+            self.auxiliary[slot / 64] &= !(1u64 << (slot % 64));
+        }
+    }
+
     /// Prepare empty, directory-owned leaf tables. Leaving an empty
     /// table on a later error is safe. It contains no borrowed pages.
     #[inline(never)]

@@ -1282,11 +1282,10 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     assert!(
         unsafe { hw.ensure_channel_live(s, &mut f.bar, 12, PAGING_NODE, 1, 0, false) }.is_none()
     );
-    // VA 0 still holds slot 0 until reclaimed, so VA 1 allocates channel slot 1.
-    assert!(!hw.channels[0].in_use);
-    assert!(hw.channels[1].in_use);
-    assert!(!hw.channels[1].ready);
-    assert!(hw.channels[1].primary_bound());
+    // The place of the released channel is free for VA 1.
+    assert!(hw.channels[0].in_use);
+    assert!(!hw.channels[0].ready);
+    assert!(hw.channels[0].primary_bound());
     assert_eq!(f.bar.read32(BELL), 0);
     let mapping1 = hw.queue_mapping(1).unwrap();
     assert_eq!(
@@ -2071,10 +2070,9 @@ fn run_copy_attempt(
             if service {
                 retire_directory(hw, &mut f, mdl);
             } else {
-                // Withdraw the synthetic second user. A retained
-                // directory now owns these mappings independently.
+                // Withdraw the synthetic second user.
                 hw.channels[1].in_use = false;
-                retire_private_directory(hw, &mut f, 96);
+                retire_private_directory(hw, &mut f, 0);
             }
         } else {
             let pinned = crate::host::pool_balance();
@@ -2207,15 +2205,12 @@ fn retire_copy(
     }
     crate::host::script_reply_tail(None);
     if shared {
-        // Only instance, USERD, method buffer and error notifier are
-        // unmapped. All 96 private leaves must still have an owner.
+        // Instance, USERD, method buffer and error notifier, and with them
+        // the private addresses: three allocations and their reservation.
+        // The directory stays for the other channel.
         assert!(hw.vaspaces[0].in_use && hw.channels[1].in_use);
-        assert_eq!(queue_pages(hw), 96);
-        assert_eq!(
-            before - crate::host::pool_balance(),
-            4,
-            "mapped DMA dropped"
-        );
+        assert_eq!(queue_pages(hw), 0);
+        assert_eq!(before - crate::host::pool_balance(), 4 + 4);
     }
     let ch = &hw.channels[0];
     assert!(
@@ -2899,10 +2894,10 @@ fn gr_release(
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
         assert_eq!(crate::host::pool_balance(), before);
     } else {
-        // Primary loses four unaliased allocations, each member
-        // loses three. Keep both sets of queue pages and MAIN/PATCH.
-        assert_eq!(before - crate::host::pool_balance(), 4 + 2 * 3);
-        retire_private_directory(hw, f, 96 + 514 + 2 * 25);
+        // Four unaliased allocations of the primary, its queue with the
+        // reservation, MAIN and PATCH, six for each member.
+        assert_eq!(before - crate::host::pool_balance(), 4 + 4 + 2 + 2 * 6);
+        retire_private_directory(hw, f, 0);
     }
 }
 
@@ -3264,10 +3259,10 @@ fn shared_directory_keeps_private_queue_backing_through_release() {
     assert_eq!(crate::host::pool_balance(), before);
 }
 
-// A confirmed refusal can recycle the RM slot immediately. Its private
-// translations and backing still belong to the original directory.
+// A confirmed refusal gives the private addresses back at once, with the
+// memory behind them. Only the tables stay with their directory.
 #[test]
-fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
+fn a_refused_group_leaves_nothing_mapped() {
     use crate::hw_exec::HwExecManager;
 
     let mut f = Fixture::new();
@@ -3280,7 +3275,7 @@ fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
     assert!(!manager.is_null());
     let hw = unsafe { &mut *manager };
     let empty = crate::host::pool_balance();
-    for (vi, slot) in [(0, 0), (0, 1), (1, 0), (0, 2), (0, 0)] {
+    for (vi, last) in [(0, false), (0, false), (1, false), (0, true), (0, false)] {
         let va = &mut hw.vaspaces[vi];
         if !va.in_use {
             bound_directory(va, 345 + vi as u32);
@@ -3289,33 +3284,16 @@ fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
         refuse_private_group(hw, &mut f, vi);
         assert!(hw.channels.iter().all(|ch| !ch.in_use));
         let va = &hw.vaspaces[vi];
-        for (table, width) in [(192, 64), (252, 32)] {
+        for table in [192, 252] {
             let pt = va.kmd_gr_pts[table].as_ref().unwrap();
-            for (i, word) in unsafe { pt.as_bytes() }
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .enumerate()
-            {
-                // Each mock DMA begins at 1000h. The final tracking
-                // page is a separate allocation after 31 PB pages.
-                let expected = if i >= (slot + 1) * width {
-                    0
-                } else if width == 32 && i % width == 31 {
-                    0x168d
-                } else {
-                    0x168d + (i % width) as u64 * 4096
-                };
-                assert_eq!(u64::from_le_bytes(*word), expected);
-            }
+            assert!(unsafe { pt.as_bytes() }.iter().all(|&b| b == 0));
         }
-        if slot == 2 {
-            retire_private_directory(hw, &mut f, 3 * 96);
+        if last {
+            retire_private_directory(hw, &mut f, 0);
             assert!(hw.vaspaces[1].in_use);
             assert!(hw.vaspaces[1].kmd_gr_pts[192].is_some());
-            // The untouched second directory owns PD0, two tables,
-            // three mapped allocations and one reservation.
-            assert_eq!(crate::host::pool_balance(), empty + 7);
+            // The untouched second directory owns PD0 and two tables.
+            assert_eq!(crate::host::pool_balance(), empty + 3);
         }
     }
     unsafe {
@@ -3352,12 +3330,12 @@ fn refuse_private_group(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture,
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), seq + 1);
 }
 
-// A published mapping outlives even an explicitly rejected group.
-// Exercise the last slot of the last leaf, a wrapped command queue,
-// and the no-space path while another context still owns the directory.
+// One context stays open while the program opens others without end: each
+// gives its place back. Also a wrapped command queue, and the path without
+// a free channel.
 #[test]
-fn private_directory_churn_with_a_peer_and_delayed_retirement() {
-    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS};
+fn private_directory_churn_with_a_peer() {
+    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS, VA_SLOTS};
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
     s.static_info.internal_client = 123;
@@ -3375,40 +3353,28 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
     hw.channels[peer].in_use = true;
     hw.channels[peer].vaspace_idx = 0;
     hw.channels[peer].context_handle = 12;
-    for count in 1..=peer {
+    // More of them than one address space has places.
+    for _ in 0..VA_SLOTS + 8 {
         refuse_private_group(hw, &mut f, 0);
-        assert_eq!(queue_pages(hw), count * 96);
+        assert_eq!(queue_pages(hw), 0);
+        // PD0 and the two leaf tables of the first place.
+        assert_eq!(crate::host::pool_balance(), empty + 3);
         assert!(hw.channels[peer].in_use);
         assert!(hw.channels[..peer].iter().all(|c| !c.in_use));
     }
-    for count in [peer, MAX_HW_CHANNELS] {
-        let held = crate::host::pool_balance();
-        let handle = hw.next_rm_handle;
-        let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
-        f.bar.write32(NV_PGSP_CMDQ_TAIL_0, head);
-        let result =
-            unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, 0, 0, false) };
-        assert!(result.is_none());
-        if count == peer {
-            hw.reclaim_directory(0, 0, Some(unsafe { &mut *f.session }), &mut f.bar);
-            assert!(hw.channels[peer].in_use);
-        }
-        assert_eq!(queue_pages(hw), count * 96);
-        assert_eq!(crate::host::pool_balance(), held);
-        assert_eq!(hw.next_rm_handle, handle);
-        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
-        if count == peer {
-            hw.channels[peer].in_use = false;
-            refuse_private_group(hw, &mut f, 0);
-        }
-    }
-    // PD0, eight GP leaves, four fence leaves, three DMA allocations
-    // plus a reservation for each published slot.
-    assert_eq!(
-        crate::host::pool_balance(),
-        empty + 13 + 4 * MAX_HW_CHANNELS as isize
-    );
-    retire_private_directory(hw, &mut f, MAX_HW_CHANNELS * 96);
+    hw.reclaim_directory(0, 0, Some(unsafe { &mut *f.session }), &mut f.bar);
+    assert!(hw.vaspaces[0].in_use);
+    hw.channels.iter_mut().for_each(|c| c.in_use = true);
+    let handle = hw.next_rm_handle;
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    f.bar.write32(NV_PGSP_CMDQ_TAIL_0, head);
+    let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, 0, 0, false) };
+    assert!(result.is_none());
+    assert_eq!(crate::host::pool_balance(), empty + 3);
+    assert_eq!(hw.next_rm_handle, handle);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+    hw.channels.iter_mut().for_each(|c| c.in_use = false);
+    retire_private_directory(hw, &mut f, 0);
     assert_eq!(crate::host::pool_balance(), empty);
     unsafe {
         core::ptr::drop_in_place(manager);

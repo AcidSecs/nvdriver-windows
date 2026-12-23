@@ -6559,7 +6559,7 @@ fn active_lanes_mask_tracks_and_clears_retired_lane() {
         ch.engine_ordinal.store(0, Ordering::Release);
         ch.sem_cpu_va
             .store(from_mut(&mut sem) as u64, Ordering::Release);
-        hw.active_channel_mask.store(1, Ordering::Release);
+        hw.active_channels[0].store(1, Ordering::Release);
         ch.submitted_fence.store(1, Ordering::Release);
         ch.notified_fence.store(1, Ordering::Release);
         let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 9, true);
@@ -6613,7 +6613,7 @@ fn poller_retire_gate_skips_non_paging_lanes_until_fence_advances() {
         ch.engine_ordinal.store(0, Ordering::Release);
         ch.sem_cpu_va
             .store(from_mut(&mut sem) as u64, Ordering::Release);
-        hw.active_channel_mask.store(1, Ordering::Release);
+        hw.active_channels[0].store(1, Ordering::Release);
         ch.submitted_fence.store(1, Ordering::Release);
         let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 7, true);
         assert!(ctx.tracking[0].begin_issue(ticket, 1, 10));

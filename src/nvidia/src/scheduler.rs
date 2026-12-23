@@ -570,6 +570,20 @@ impl Tracking {
         true
     }
 
+    /// The work of `ticket` can never run: no channel, or a list that no ring takes. It counts as finished with an error,
+    /// and Windows stops the device it came from. A rejected record holds its node until somebody resets the engine.
+    /// False for Windows' own paging work, which no program can lose.
+    pub fn fail(&mut self, ticket: u32, fault: Fault, ticks: u64) -> bool {
+        let paging = self.record(ticket).is_none_or(|r| r.paging.is_some());
+        if paging || !self.begin_issue(ticket, 0, ticks) || !self.end_issue(ticket, true) {
+            return false;
+        }
+        if let Some(record) = self.record(ticket) {
+            record.fault = Some(fault);
+        }
+        true
+    }
+
     /// The synchronized callback runs under the adapter's submission
     /// exclusion. Reset updates neither the report nor a DMA semaphore.
     pub fn reset(
@@ -1168,6 +1182,32 @@ mod tests {
         queue.record(2).unwrap().flags &= !HOLD;
         assert_eq!(queue.retire(|_| true), Some(59));
         assert_eq!(queue.outstanding(), 0);
+    }
+
+    /// Work without a channel is reported, as failed, and the work behind it goes on.
+    #[test]
+    fn work_that_cannot_run_does_not_hold_its_node() {
+        let mut q = Tracking::new();
+        for (seq, context) in [(1, 7), (2, 9)] {
+            q.accept(SubmissionRecord::new(seq, 47 + seq, context, true))
+                .unwrap();
+        }
+        assert!(q.fail(0, Fault::default(), 1));
+        assert!(!q.fail(0, Fault::default(), 1));
+        assert!(q.begin_issue(1, 9, 1) && q.end_issue(1, true));
+        let mut reported = [(0, None); 2];
+        let mut slots = reported.iter_mut();
+        let last = q.process_ready(
+            32,
+            || None,
+            |event, r, _| {
+                if event == Retirement::Report {
+                    *slots.next().unwrap() = (r.fence, r.fault);
+                }
+            },
+        );
+        assert_eq!(last, Some(49));
+        assert_eq!(reported, [(48, Some(Fault::default())), (49, None)]);
     }
 
     /// A dead channel fails its oldest work only, in order with the work of other contexts, and holds nothing back.
