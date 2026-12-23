@@ -156,6 +156,7 @@ mod tests {
         let link = Link {
             capabilities: 0x45_7884,
             status: 0x1084_0140,
+            port: None,
         };
         write_link(&mut out, 0x0b00, Some(link));
         let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());

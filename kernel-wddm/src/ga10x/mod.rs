@@ -454,7 +454,7 @@ pub fn admit_chip(family: nv_win_core::gpu::chip_arch::ArchFamily, implementatio
 }
 
 /// True in a virtual machine; false on bare metal, also when Windows itself is Hyper-V's root partition.
-fn in_hypervisor_guest() -> bool {
+pub(crate) fn in_hypervisor_guest() -> bool {
     use core::arch::x86_64::__cpuid;
     let present = __cpuid(1).ecx & (1 << 31) != 0;
     let (vendor, partition_flags) = if present {

@@ -319,7 +319,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                 nv_win_core::rmapi::controls::finish_bus_info(
                     vslice,
                     ctx.rm_server.gpu_id(),
-                    crate::pci::link(&ctx.bar0_map),
+                    ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
                 );
             }
             s
@@ -345,7 +345,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                                 nv_win_core::rmapi::controls::finish_bus_info(
                                     params_slice,
                                     ctx.rm_server.gpu_id(),
-                                    crate::pci::link(&ctx.bar0_map),
+                                    ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
                                 );
                             }
                             gsp_st

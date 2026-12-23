@@ -2265,6 +2265,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             };
             if pci_bus != 0 {
                 ctx.rm_server.set_gpu_id(pci_bus << 8);
+                ctx.rm_server.set_mainboard(crate::pci::mainboard(pci_bus));
             }
             let gsp = unsafe { &mut *ctx.gsp_session };
             let mut gsp_res = unsafe {
@@ -3187,7 +3188,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         ctx.rm_server.fill_host_words(out);
                         ctx.rm_server.fill_info(
                             ctx.adapter.identity,
-                            crate::pci::link(&ctx.bar0_map),
+                            ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
                             out,
                         );
                         private_facts::adapter_number(before, out);
@@ -7019,7 +7020,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
                     nv_win_core::rmapi::controls::finish_bus_info(
                         vslice,
                         ctx.rm_server.gpu_id(),
-                        crate::pci::link(&ctx.bar0_map),
+                        ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
                     );
                     if !readable || !unsafe { copy_to_user(uptr, &vslice[4..4 + cnt * 8]) } {
                         rm_st = NvStatus::INVALID_POINTER;
