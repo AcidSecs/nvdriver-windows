@@ -17,6 +17,7 @@ pub mod memory;
 pub use identity::ControlStorage;
 mod packet;
 pub mod process;
+pub mod programs;
 pub mod recovery;
 pub mod runlist;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
@@ -2761,7 +2762,8 @@ pub fn fill_driver_caps_for_model(
     // +0x040: SchedulingCaps (matches stock nvlddmkm.sys 0x14195125d = 0x4f)
     out[0x040..0x044].copy_from_slice(&0x4fu32.to_le_bytes());
     // +0x044: MemoryManagementCaps (OutOfOrderLock|DedicatedPaging|Paging|CrossAdapter|VA|GpuMmu|CrossAdapterTexture = 0x77)
-    out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
+    // and ParavirtualizationSupported (0x400): without it dxgkrnl does not show the card to WSL 2 and Hyper-V.
+    out[0x044..0x048].copy_from_slice(&0x0000_0477u32.to_le_bytes());
     // 141951275 reads the same selection as physical adapter query 15.
     out[0x048..0x04C].copy_from_slice(&crate::wddm_state::PAGING_NODE.to_le_bytes());
     // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes
@@ -5069,7 +5071,7 @@ mod tests {
         assert_eq!(&caps_raw[0x48..0x4c], &PAGING.ordinal.to_le_bytes());
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
-            0x77
+            0x477
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),

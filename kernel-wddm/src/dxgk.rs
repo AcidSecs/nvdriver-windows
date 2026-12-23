@@ -99,7 +99,7 @@ use crate::gsp_session::GspRuntimeSession;
 use crate::hw_exec::{HwChannel, HwExecManager, STOP_ASKED, STOP_DONE, STOP_NONE};
 use crate::klog;
 use crate::nt::{
-    CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
+    copy_from_user, copy_to_user, CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
     IofCallDriver, KEvent, KeDelayExecutionThread, KeInitializeEvent, KeQueryUnbiasedInterruptTime,
     KeSetPriorityThread, KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw,
@@ -114,10 +114,10 @@ use core::sync::atomic::AtomicBool;
 use nv_win_abi::wddm::{
     is_supported_dxgk_interface_version, QueryAdapterInfoType,
     DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
-    IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_COMPACT_SIZE,
-    UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
+    IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, NVL_ESC_STATUS_SUCCESS,
+    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
-use nv_win_abi::NtStatus;
+use nv_win_abi::{NtStatus, NvStatus};
 use nv_win_core::gpu::channel_errors::Fault;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::cpu_intr::{
@@ -4573,8 +4573,12 @@ unsafe extern "system" fn dxgk_ddi_destroy_process(
     {
         return NtStatus::INVALID_PARAMETER.raw();
     }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    {
+        let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
+        while ctx.rm_server.release_process_client(h_kmd_process as u64) {}
+    }
     let result = {
-        let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.release_process(h_kmd_process as usize)
     };
@@ -7997,11 +8001,23 @@ unsafe fn escape_packet<'a>(
     Some((ctx, packet))
 }
 
+/// `D3DDDI_ESCAPEFLAGS::VirtualMachineData`: the packet comes from a program in a virtual machine, like that of WSL 2.
+const ESCAPE_FROM_VM: u32 = 0x20;
+
 /// [`run_escape`] with the answers of the other images of this driver.
 unsafe fn escape_with_peers(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
 ) -> NtStatusRaw {
+    if let Some((_, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
+        && unsafe { (*escape).flags } & ESCAPE_FROM_VM != 0
+        && let Some(status) = nv_win_core::gpu::gsp_pointer_controls::packet_with_address(packet)
+    {
+        // The addresses of a virtual machine mean nothing on this side.
+        packet[status..status + 4].copy_from_slice(&NvStatus::INVALID_POINTER.0.to_le_bytes());
+        packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return NtStatus::SUCCESS.raw();
+    }
     if let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
         && let Some(status) = unsafe { crate::peers::before(ctx, packet) }
     {
@@ -8014,6 +8030,36 @@ unsafe fn escape_with_peers(
         unsafe { crate::peers::after(ctx, packet) };
     }
     status
+}
+
+/// What the program learns after the copies from and to its memory.
+fn pointer_status(copied: bool) -> NvStatus {
+    if copied {
+        NvStatus::OK
+    } else {
+        NvStatus::INVALID_POINTER
+    }
+}
+
+/// The question of `nvidia-smi` who uses the card, as an inline RM control. False: something else is asked.
+unsafe fn answer_who_uses_the_card(ctx: &WddmAdapterContext, packet: &mut [u8]) -> bool {
+    use nv_win_core::rmapi::programs;
+    const PARAMS: usize = 0x44;
+    let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+    if packet.len() < PARAMS + programs::BYTES
+        || [word(0x10), word(0x38), word(0x3c)]
+            != [0x0500_002b, programs::CMD, programs::BYTES as u32]
+    {
+        return false;
+    }
+    let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
+        return false;
+    };
+    let owners = hw.channels.iter().filter(|c| c.in_use).map(|c| c.process);
+    let status = programs::answer(&mut packet[PARAMS..PARAMS + programs::BYTES], owners);
+    packet[0x40..0x44].copy_from_slice(&status.0.to_le_bytes());
+    packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+    true
 }
 
 /// Answers an escape for our own adapter.
@@ -8062,6 +8108,9 @@ pub(crate) unsafe fn run_escape(
     // GB203 bring-up (build 2543): stock answers KMD_QUERY_REGISTRY (0x0100_0003) from the
     // adapter's driver key. Fill it in here at PASSIVE_LEVEL; dispatch leaves the value alone.
     unsafe { registry_query_fill(ctx.physical_device_object, buf) };
+    if unsafe { answer_who_uses_the_card(ctx, buf) } {
+        return NtStatus::SUCCESS.raw();
+    }
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
     // before raising to DISPATCH_LEVEL (for both RM_CONTROL 0x0500_0024 and RM_CONTROL_INLINE 0x0500_002b).
     if buf.len() >= 0x50 {
@@ -8086,9 +8135,7 @@ pub(crate) unsafe fn run_escape(
                 && params_uptr < 0x0000_7fff_ffff_0000
             {
                 let mut hdr16 = [0u8; 16];
-                unsafe {
-                    core::ptr::copy_nonoverlapping(params_uptr as *const u8, hdr16.as_mut_ptr(), 16)
-                };
+                unsafe { copy_from_user(params_uptr, &mut hdr16) };
                 let cnt = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as usize;
                 let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
                 (cnt, uptr, 0x4cusize)
@@ -8103,16 +8150,14 @@ pub(crate) unsafe fn run_escape(
             let ep = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, NVWIN_POOL_TAG) };
             if !ep.is_null() {
                 let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
-                unsafe {
-                    core::ptr::copy_nonoverlapping(gr_uptr as *const u8, eslice.as_mut_ptr(), bytes)
-                };
-                nv_win_core::rmapi::fill_gr_info_entries(ctx.adapter.identity, eslice);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(eslice.as_ptr(), gr_uptr as *mut u8, bytes)
+                let answered = unsafe { copy_from_user(gr_uptr, eslice) } && {
+                    nv_win_core::rmapi::fill_gr_info_entries(ctx.adapter.identity, eslice);
+                    unsafe { copy_to_user(gr_uptr, eslice) }
                 };
                 unsafe { ExFreePoolWithTag(ep, NVWIN_POOL_TAG) };
-                buf[status_off..status_off + 4].copy_from_slice(&0u32.to_le_bytes());
-                buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                let status = pointer_status(answered);
+                buf[status_off..status_off + 4].copy_from_slice(&status.0.to_le_bytes());
+                buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                 return NtStatus::SUCCESS.raw();
             }
         }
@@ -8142,9 +8187,7 @@ pub(crate) unsafe fn run_escape(
                 && params_uptr < 0x0000_7fff_ffff_0000
             {
                 let mut h = [0u8; 16];
-                unsafe {
-                    core::ptr::copy_nonoverlapping(params_uptr as *const u8, h.as_mut_ptr(), 16)
-                };
+                unsafe { copy_from_user(params_uptr, &mut h) };
                 (cmd, h, 0x4cusize)
             } else {
                 (0, [0u8; 16], 0)
@@ -8164,40 +8207,30 @@ pub(crate) unsafe fn run_escape(
                         unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), BUS_V2_SIZE) };
                     vslice.fill(0);
                     vslice[0..4].copy_from_slice(&(cnt as u32).to_le_bytes());
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            uptr as *const u8,
-                            vslice[4..4 + cnt * 8].as_mut_ptr(),
-                            cnt * 8,
-                        );
-                    }
+                    let readable = unsafe { copy_from_user(uptr, &mut vslice[4..4 + cnt * 8]) };
                     let rm_st = {
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-                        if !ctx.gsp_session.is_null() {
+                        if !readable {
+                            NvStatus::INVALID_POINTER
+                        } else if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
                             gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
                                 .unwrap_or_else(|status| status)
                         } else {
-                            nv_win_abi::NvStatus::NOT_SUPPORTED
+                            NvStatus::NOT_SUPPORTED
                         }
                     };
-                    let rm_st = nv_win_core::rmapi::controls::finish_bus_info(
+                    let mut rm_st = nv_win_core::rmapi::controls::finish_bus_info(
                         rm_st,
                         ctx.rm_server.gpu_id(),
                         vslice,
                     );
-                    if rm_st == nv_win_abi::NvStatus::OK {
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                vslice[4..4 + cnt * 8].as_ptr(),
-                                uptr as *mut u8,
-                                cnt * 8,
-                            );
-                        }
+                    if rm_st == NvStatus::OK {
+                        rm_st = pointer_status(unsafe { copy_to_user(uptr, &vslice[4..4 + cnt * 8]) });
                     }
                     unsafe { ExFreePoolWithTag(vp, NVWIN_POOL_TAG) };
                     buf[status_off..status_off + 4].copy_from_slice(&rm_st.0.to_le_bytes());
-                    buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                    buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                     return NtStatus::SUCCESS.raw();
                 }
             }
@@ -8215,25 +8248,22 @@ pub(crate) unsafe fn run_escape(
                         unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
                     vslice.fill(0);
                     vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
-                    let rm_st = {
+                    let mut rm_st = {
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
                         let gsp = unsafe { &mut *ctx.gsp_session };
                         gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1037, vslice)
                             .unwrap_or_else(|status| status)
                     };
-                    if rm_st == nv_win_abi::NvStatus::OK {
+                    if rm_st == NvStatus::OK {
                         let gpc_khz = u32::from_le_bytes(vslice[0x20..0x24].try_into().unwrap());
                         let mclk_khz = u32::from_le_bytes(vslice[0x24..0x28].try_into().unwrap());
                         let vid_khz = u32::from_le_bytes(vslice[0x28..0x2c].try_into().unwrap());
                         let mut entry = [0u8; 28];
                         for i in 0..cnt {
                             let ea = uptr.wrapping_add((i * 28) as u64);
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    ea as *const u8,
-                                    entry.as_mut_ptr(),
-                                    28,
-                                );
+                            if !unsafe { copy_from_user(ea, &mut entry) } {
+                                rm_st = NvStatus::INVALID_POINTER;
+                                break;
                             }
                             let dom = u32::from_le_bytes(entry[4..8].try_into().unwrap());
                             let freq_khz = match dom {
@@ -8243,14 +8273,12 @@ pub(crate) unsafe fn run_escape(
                             };
                             entry[8..12].copy_from_slice(&freq_khz.to_le_bytes());
                             entry[12..16].copy_from_slice(&freq_khz.to_le_bytes());
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(entry.as_ptr(), ea as *mut u8, 28);
-                            }
+                            unsafe { copy_to_user(ea, &entry) };
                         }
                     }
                     unsafe { ExFreePoolWithTag(vp, NVWIN_POOL_TAG) };
                     buf[status_off..status_off + 4].copy_from_slice(&rm_st.0.to_le_bytes());
-                    buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                    buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                     return NtStatus::SUCCESS.raw();
                 }
             }
@@ -8282,14 +8310,11 @@ pub(crate) unsafe fn run_escape(
                     bslice[0x38..0x3c].copy_from_slice(&cmd.to_le_bytes());
                     bslice[0x3c..0x40].copy_from_slice(&(psize as u32).to_le_bytes());
                     bslice[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
-                    if psize > 0 {
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                params_uptr as *const u8,
-                                bslice[0x44..total].as_mut_ptr(),
-                                psize,
-                            );
-                        }
+                    if !unsafe { copy_from_user(params_uptr, &mut bslice[0x44..total]) } {
+                        unsafe { ExFreePoolWithTag(bp, NVWIN_POOL_TAG) };
+                        buf[0x4c..0x50].copy_from_slice(&pointer_status(false).0.to_le_bytes());
+                        buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                        return NtStatus::SUCCESS.raw();
                     }
                     let res = {
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
@@ -8307,16 +8332,10 @@ pub(crate) unsafe fn run_escape(
                             dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, bslice)
                         }
                     };
-                    if psize > 0 {
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                bslice[0x44..total].as_ptr(),
-                                params_uptr as *mut u8,
-                                psize,
-                            );
-                        }
+                    let mut rm_st = u32::from_le_bytes(bslice[0x40..0x44].try_into().unwrap());
+                    if !unsafe { copy_to_user(params_uptr, &bslice[0x44..total]) } {
+                        rm_st = pointer_status(false).0;
                     }
-                    let rm_st = u32::from_le_bytes(bslice[0x40..0x44].try_into().unwrap());
                     let esc_st = u32::from_le_bytes(bslice[0x2c..0x30].try_into().unwrap());
                     if rm_st != 0 {
                         klog::record(
@@ -8359,7 +8378,13 @@ pub(crate) unsafe fn run_escape(
     } else {
         (0, 0)
     };
-    let caller = crate::process_exit::current_process();
+    // Windows' own threads run the packets of a virtual machine: its RM clients belong to the process on this side that
+    // stands for the program, and go with it (DxgkDdiDestroyProcess).
+    let caller = if esc.flags & ESCAPE_FROM_VM != 0 {
+        esc.h_kmd_process_handle as u64
+    } else {
+        crate::process_exit::current_process()
+    };
     let res = {
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };

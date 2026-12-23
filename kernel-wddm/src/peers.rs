@@ -198,10 +198,12 @@ fn with_server<R>(ctx: &mut WddmAdapterContext, ask: impl FnOnce(&mut RmServer) 
     ask(&mut ctx.rm_server)
 }
 
-/// Makes a client of another image known here. It belongs to the process that asks, and goes when that one ends.
+/// Makes a client of another image known here. It belongs to the process that asks, and goes when that one ends. One of a
+/// virtual machine comes in a thread of Windows (process 4): it belongs to nobody here and goes when its place is needed.
 fn adopt(ctx: &mut WddmAdapterContext, client: u32) {
+    let owner = Some(current_process()).filter(|&pid| pid != 4);
     with_server(ctx, |s| {
-        s.with_caller(current_process(), |s| s.adopt_client(client));
+        s.with_caller(owner.unwrap_or(0), |s| s.adopt_client(client));
     });
 }
 

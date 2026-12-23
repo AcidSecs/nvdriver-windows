@@ -241,6 +241,29 @@ extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
     std::process::id() as usize as crate::nt::Handle
 }
 
+#[unsafe(no_mangle)]
+extern "system" fn IoGetCurrentProcess() -> crate::nt::Pvoid {
+    std::process::id() as usize as crate::nt::Pvoid
+}
+
+/// The memory of the test itself is the memory of the program.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn MmCopyVirtualMemory(
+    _: crate::nt::Pvoid,
+    from: *const u8,
+    _: crate::nt::Pvoid,
+    to: *mut u8,
+    bytes: usize,
+    _: u8,
+    copied: *mut usize,
+) -> crate::nt::NtStatusRaw {
+    unsafe {
+        core::ptr::copy(from, to, bytes);
+        *copied = bytes;
+    }
+    0
+}
+
 /// The process with this ID is exiting; every other one lives.
 pub static EXITING: AtomicUsize = AtomicUsize::new(0);
 /// Process IDs that `PsLookupProcessByProcessId` finds. The object of a process is its ID.

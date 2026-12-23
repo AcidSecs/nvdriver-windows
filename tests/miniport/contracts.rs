@@ -7102,3 +7102,39 @@ fn an_escape_client_belongs_to_the_calling_process() {
         assert!(!ctx.rm_server.release_process_client(pid));
     });
 }
+
+#[test]
+fn a_client_of_a_virtual_machine_belongs_to_the_process_that_stands_for_it() {
+    with_adapter(|ctx| {
+        let mut packet = crate::process_exit::tests::root_request();
+        let mut escape: DxgkArgEscape = unsafe { core::mem::zeroed() };
+        escape.private_driver_data = packet.as_mut_ptr().cast();
+        escape.private_driver_data_size = packet.len() as u32;
+        escape.flags = ESCAPE_FROM_VM;
+        escape.h_kmd_process_handle = 0x1234_5678_9000usize as Pvoid;
+        assert_eq!(unsafe { dxgk_ddi_escape(from_mut(ctx).cast(), &escape) }, 0);
+        assert_eq!(packet[0x48..0x4c], [0; 4]);
+        let pid = crate::process_exit::current_process();
+        assert!(!ctx.rm_server.release_process_client(pid));
+        assert!(ctx.rm_server.release_process_client(0x1234_5678_9000));
+    });
+}
+
+#[test]
+fn an_address_from_a_virtual_machine_is_never_used() {
+    with_adapter(|ctx| {
+        let mut packet = [0u8; 0x50];
+        packet[0..4].copy_from_slice(b"ADVN");
+        packet[0x10..0x14].copy_from_slice(&0x0500_0024u32.to_le_bytes());
+        packet[0x40..0x48].copy_from_slice(&0x7fff_0000_1000u64.to_le_bytes());
+        packet[0x48..0x4c].copy_from_slice(&16u32.to_le_bytes());
+        let mut escape: DxgkArgEscape = unsafe { core::mem::zeroed() };
+        escape.private_driver_data = packet.as_mut_ptr().cast();
+        escape.private_driver_data_size = packet.len() as u32;
+        escape.flags = ESCAPE_FROM_VM;
+        // The test's `MmCopyVirtualMemory` reads that address and crashes.
+        assert_eq!(unsafe { dxgk_ddi_escape(from_mut(ctx).cast(), &escape) }, 0);
+        assert_eq!(packet[0x4c..0x50], NvStatus::INVALID_POINTER.0.to_le_bytes());
+        assert_eq!(packet[0x2c..0x30], NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+    });
+}
