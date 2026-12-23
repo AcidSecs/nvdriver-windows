@@ -63,8 +63,8 @@ pub(super) unsafe fn look_after(
     }
 }
 
-/// Runs `work` in a thread of its own, which owns `order` from then on and calls `leave` at its end. When there is no
-/// thread, `order` is freed here.
+/// Runs `work` in a thread of its own, which owns `order` from then on, calls `leave` at its end and returns. When there is
+/// no thread, `order` is freed here.
 ///
 /// # Safety
 /// PASSIVE_LEVEL. `order` comes from the pool and is what `work` expects.
@@ -93,14 +93,11 @@ pub(super) unsafe fn spawn(work: unsafe extern "system" fn(Pvoid), order: Pvoid)
     status
 }
 
-/// The last step of such a thread.
-pub(super) fn leave() -> ! {
+/// The last step of such a thread: its start routine returns right after it. The I/O manager then ends the thread and gives
+/// back its reference to the driver object. A thread that ended itself with `PsTerminateSystemThread` would keep that
+/// reference, and the image could not leave the memory until the next start of Windows.
+pub(super) fn leave() {
     THREADS.fetch_sub(1, Ordering::AcqRel);
-    unsafe { PsTerminateSystemThread(0) };
-    // Never reached.
-    loop {
-        core::hint::spin_loop();
-    }
 }
 
 unsafe extern "system" fn stop_job(order: Pvoid) {
@@ -134,7 +131,7 @@ unsafe extern "system" fn stop_job(order: Pvoid) {
         }
         wake_poller();
     }
-    leave()
+    leave();
 }
 
 /// Returns when no such thread is at work any more. PASSIVE_LEVEL, without `gsp_lock`.

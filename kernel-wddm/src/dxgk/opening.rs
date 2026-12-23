@@ -126,5 +126,5 @@ unsafe extern "system" fn open(order: Pvoid) {
         }
         wake_poller();
     }
-    ended::leave()
+    ended::leave();
 }
