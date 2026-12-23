@@ -5,6 +5,7 @@
 pub mod bus_info;
 pub mod controls;
 pub mod cpu;
+pub mod cuda;
 mod escape_table;
 pub mod gpu_list;
 pub mod info_tables;
@@ -1666,31 +1667,33 @@ impl Default for RmServer {
 /// The video libraries' copy of the node table (escape 0x0100000f), 24 B a row: engine type, +4 present, +12 the
 /// flag of the 3D and plain copy nodes, +20 page table levels; the node count is at +0x2e8.
 fn write_node_list(identity: Option<ProbedIdentity>, payload: &mut [u8]) {
-    const NODES: [(u32, bool); 5] = [
-        (1, true),
-        (0x0b, true),
-        (0x0c, true),
-        (0x17, false),
-        (0x18, false),
+    const NODES: [(u32, bool, bool); 5] = [
+        (1, true, true),
+        (0x0b, true, true),
+        (0x0c, true, true),
+        (0x17, true, false),
+        (0x18, true, false),
     ];
     let Some(list) = payload.get_mut(..0x2ec) else {
         return;
     };
     list.fill(0);
+    // The video libraries make no use of the nodes for CUDA: every program sees the first one here.
     let video = (video::BASE_NODES..video::node_count(identity)).map(|n| {
         match video::engine(identity, n) {
-            Some(e) => (e.role, false),
-            None => (video::CUDA_ROLE, true),
+            Some(e) => (e.role, true, false),
+            None if n == cuda::FIRST => (cuda::ROLE, true, true),
+            None => (cuda::ABSENT_ROLE, false, false),
         }
     });
-    for (row, (etype, flag)) in list
+    for (row, (etype, present, flag)) in list
         .as_chunks_mut::<24>()
         .0
         .iter_mut()
         .zip(NODES.into_iter().chain(video))
     {
         row[..4].copy_from_slice(&etype.to_le_bytes());
-        row[4] = 1;
+        row[4] = u8::from(present);
         row[12] = u8::from(flag);
         row[20] = 4;
     }
@@ -2097,7 +2100,7 @@ pub fn fill_umdriver_private_with_vram(
             out[0x73cf..0x73d3].copy_from_slice(&0u32.to_le_bytes());
             out[0x73d3..0x73d7].copy_from_slice(&0u32.to_le_bytes());
             // Boards with stock tables: every row as stock has it (`+0x0c` a graphics class node, `+0x14` page table
-            // levels, `+0x18` a node user mode copies or draws on), the video nodes and the one for CUDA.
+            // levels, `+0x18` a node user mode copies or draws on), and the video nodes. Those for CUDA follow at the end.
             if stock_tables::engines(specs.pci_device_id).is_some() {
                 let mut put = |ordinal: u32, words: [u32; 7]| {
                     let row = &mut out[0x7327 + ordinal as usize * 0x28..][..0x1c];
@@ -2112,9 +2115,8 @@ pub fn fill_umdriver_private_with_vram(
                 put(4, [0x18, 1, 0, 1, 0, 4, 0]);
                 let nodes = video::node_count(identity);
                 for n in video::BASE_NODES..nodes {
-                    match video::engine(identity, n) {
-                        Some(e) => put(n, [e.role, 1, 0, 0, 0, 4, 0]),
-                        None => put(n, [video::CUDA_ROLE, 1, 0, 1, 0, 4, 1]),
+                    if let Some(e) = video::engine(identity, n) {
+                        put(n, [e.role, 1, 0, 0, 0, 4, 0]);
                     }
                 }
                 out[0x77ff..0x7803].copy_from_slice(&nodes.to_le_bytes());
@@ -2261,6 +2263,7 @@ pub fn fill_umdriver_private_with_vram(
         const BRANCH: &[u8] = b"r620_97-3\0";
         out[0xcd78..0xcd78 + BRANCH.len()].copy_from_slice(BRANCH);
         stock_tables::complete_private(specs.pci_device_id, out);
+        cuda::name_node(0, out);
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
@@ -2366,20 +2369,17 @@ pub fn fill_node_metadata(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
-    // DXGK_ENGINE_TYPE: 1=3D, 2=VideoDecode, 3=VideoEncode, 5=Copy, 7=Compute
+    // DXGK_ENGINE_TYPE: 0 = other, 1 = 3D, 2 = video decode, 3 = video encode, 6 = copy. As on stock only an engine of another
+    // type has a name; Windows has names for the rest.
     let video = video::engine(identity, node_ordinal);
     let (eng_type, name): (u32, &[u8]) = match node_ordinal {
         _ if video.is_some() => video.map(|e| (e.kind, e.name)).unwrap(),
-        0 => (1, b"3D"),
-        1 => (5, b"Copy"),
-        2 => (5, b"Paging"),
-        3 => (7, b"Compute"),
-        // Node 4: second Copy node for D3D12 copy queues (the UMD wants engine type 0x18 for
-        // them). Replaces VideoDecode, which had no engine behind it.
-        4 => (5, b"Copy"),
-        5 => (3, b"VideoEncode"),
-        video::CUDA_NODE => (0, b"Cuda"),
-        _ => (7, b"Compute"),
+        0 => (1, b""),
+        1 | 2 => (6, b""),
+        3 => (0, b"Graphics_1"),
+        4 => (0, b"Compute_1"),
+        n if cuda::index(n).is_some() => (0, b"Cuda"),
+        _ => (0, b"Compute"),
     };
     out[0..4].copy_from_slice(&eng_type.to_le_bytes());
     if out.len() >= 0x44 {
@@ -4083,7 +4083,8 @@ mod tests {
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(None, 3, &mut node_raw).unwrap();
-        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 7); // Compute
+        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 0);
+        assert_eq!(&node_raw[4..14], b"G\0r\0a\0p\0h\0");
     }
 
     #[test]
@@ -4613,18 +4614,38 @@ mod tests {
         let mut list = [0xffu8; 0x2ec];
         write_node_list(id, &mut list);
         let at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        assert_eq!((at(&umd, 0x77ff), at(&list, 0x2e8)), (9, 9));
-        for (i, role) in [1, 0x0b, 0x0c, 0x17, 0x18, 0x1a, 0x13, 0x21, 0x24]
-            .into_iter()
-            .enumerate()
-        {
+        assert_eq!((at(&umd, 0x77ff), at(&list, 0x2e8)), (12, 12));
+        let roles = [
+            1, 0x0b, 0x0c, 0x17, 0x18, 0x1a, 0x13, 0x21, 0x24, 2, 2, 2, 0,
+        ];
+        for (i, role) in roles.into_iter().enumerate() {
             assert_eq!(
                 (at(&umd, 0x7327 + i * 0x28), at(&list, i * 24)),
                 (role, role)
             );
-            assert_eq!((at(&umd, 0x732b + i * 0x28), at(&list, i * 24 + 4)), (1, 1));
+            let present = u32::from(i < 9);
+            assert_eq!(
+                (at(&umd, 0x732b + i * 0x28), at(&list, i * 24 + 4)),
+                (present, present)
+            );
         }
-        assert_eq!((at(&umd, 0x7327 + 9 * 0x28), at(&list, 9 * 24)), (0, 0));
+        // A program with another one of the nodes for CUDA: row, attachments and mask move with it.
+        let node = |b: &[u8], n: usize| {
+            [
+                0x7327 + n * 0x28,
+                0x7327 + n * 0x28 + 0x18,
+                0x1d02 + n * 0x110,
+            ]
+            .map(|o| at(b, o))
+        };
+        assert_eq!(at(&umd, 0x1cdb), 0x11f);
+        assert_eq!(node(&umd, 8), [0x24, 1, 0x1b4]);
+        cuda::name_node(2, &mut umd);
+        assert_eq!(at(&umd, 0x1cdb), 0x41f);
+        assert_eq!(node(&umd, 8), [2, 0, 0]);
+        assert_eq!(node(&umd, 10), [0x24, 1, 0x1b4]);
+        assert_eq!(umd[0x1d02..0x1e12], umd[0x1d02 + 10 * 0x110..][..0x110]);
+        assert_eq!(node(&umd, 12), [0, 0, 0]);
     }
 
     #[test]

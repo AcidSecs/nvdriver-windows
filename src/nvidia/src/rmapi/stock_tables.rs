@@ -393,8 +393,8 @@ const WORDS_107: [(usize, u32); 21] = [
     (0xccbc, 1),
     (0xccc0, 1),
     (0xcce8, 1),
-    // Attached nodes 0 to 4 and the one for CUDA, one bit each; their records follow in `write_attachments`.
-    (0x1cdb, 0x1f | 1 << super::video::CUDA_NODE),
+    // Attached nodes 0 to 4, one bit each; their records follow in `write_attachments`.
+    (0x1cdb, 0x1f),
 ];
 const WORDS_2584: [(usize, u32); 13] = [
     (0x0024, 0x60), // memory bus width
@@ -453,9 +453,9 @@ fn engine_mask(device: u16) -> Option<u64> {
 }
 
 /// `+0x1d02`: a record of 0x110 bytes per node with flags, count of copy engines and copy engine. Stock's rows for
-/// the roles of the first five nodes and of the one for CUDA; the video nodes have none.
+/// the roles of the first five nodes; the video nodes have none. The one for CUDA comes from `cuda::name_node`.
 fn write_attachments(out: &mut [u8]) {
-    const ROWS: [(u32, u32); super::video::MAX_NODES as usize] = [
+    const ROWS: [(u32, u32); 8] = [
         (0x1b4, 9),
         (0x1b0, 0xb),
         (0x1b0, 0xc),
@@ -464,7 +464,6 @@ fn write_attachments(out: &mut [u8]) {
         (0, 0),
         (0, 0),
         (0, 0),
-        (0x1b4, 9),
     ];
     for (node, (flags, copy)) in ROWS.into_iter().enumerate() {
         let at = 0x1d02 + node * 0x110;
@@ -564,8 +563,7 @@ mod tests {
             assert_eq!(word(&out, 0x1d02), 0x1b4);
             assert_eq!(word(&out, 0x1d02 + 4 * 0x110), 0x1a4);
             assert_eq!(word(&out, 0x1d02 + 5 * 0x110), 0);
-            assert_eq!(word(&out, 0x1d02 + 8 * 0x110), 0x1b4);
-            assert_eq!(word(&out, 0x1cdb), 0x11f);
+            assert_eq!(word(&out, 0x1cdb), 0x1f);
             let mut short = [0u8; 0x40d];
             complete_compact(device, &mut short);
             assert_eq!(short[0x1c..0x24], 0x0008_0044_0808_1e02u64.to_le_bytes());

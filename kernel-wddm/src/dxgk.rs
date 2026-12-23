@@ -6,6 +6,8 @@
 
 #[path = "dxgk/allocation.rs"]
 mod allocation;
+#[path = "dxgk/cuda_nodes.rs"]
+mod cuda_nodes;
 #[path = "dxgk/ended.rs"]
 mod ended;
 #[path = "dxgk/gpu_time.rs"]
@@ -3185,6 +3187,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         private_facts::adapter_number(before, out);
                         unsafe { fill_os_version(out) };
                         private_facts::display_formats(out);
+                        cuda_nodes::name(out);
                         let (base, end) = unsafe { video_segment(ctx) };
                         private_facts::memory_segments(
                             ctx.rm_server.coherent_aperture(),
@@ -5281,6 +5284,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             paging_companion_node_id: 0,
         };
     }
+    cuda_nodes::context_made(arg.node_ordinal);
     klog::record(
         b"CreateCtx",
         u64::from(handle),
@@ -5296,6 +5300,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let w = unsafe { &*h_context.cast::<WddmContextWrapper>() };
+    cuda_nodes::context_gone(w.node_ordinal);
     klog::record(
         b"DestrCtx",
         u64::from(w.handle),
