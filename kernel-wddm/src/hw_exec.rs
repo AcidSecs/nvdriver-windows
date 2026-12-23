@@ -1048,6 +1048,17 @@ impl HwExecManager {
         // 621.47 141923d20 sizes each context's ZCull image from the same
         // engine-context table (adapter +3B40h). A malformed pair leaves
         // ZCull unbound and does not fail graphics bring-up.
+        // Sizes of the five graphics preemption buffers, engine-context ids
+        // 0Bh..0Fh of the same table (621.47 141976020 keeps them at
+        // adapter +39DCh..+3A00h). Logged only; nothing uses them yet.
+        for id in 0x0b..=0x0f_usize {
+            let word = |o: usize| {
+                u64::from(u32::from_le_bytes(
+                    self.rpc_buf[id * 8 + o..id * 8 + o + 4].try_into().unwrap(),
+                ))
+            };
+            klog::record(b"GfxpBuf", id as u64, word(0), word(4), 0);
+        }
         self.gr_global.zcull = GrBufferSpec::zcull(&self.rpc_buf[..0xd0]).unwrap_or(GrBufferSpec {
             size: 0,
             alignment: 0,
