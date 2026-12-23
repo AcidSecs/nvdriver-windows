@@ -22,6 +22,7 @@ pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod nvlink;
 pub mod ofa_nvjpg;
+pub mod opening;
 pub mod pci_cfg;
 pub mod pre_gsp;
 pub mod rc_watchdog;

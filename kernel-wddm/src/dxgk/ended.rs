@@ -9,8 +9,8 @@ use crate::nt::{IoCreateSystemThread, PsGetProcessExitProcessCalled, PsLookupPro
 
 /// Shorter jobs end by themselves before anybody notices.
 const LONG_US: u64 = 50_000;
-/// Threads of this module that are at work.
-static STOPS: AtomicU32 = AtomicU32::new(0);
+/// Threads of this module and of `opening` that are at work.
+static THREADS: AtomicU32 = AtomicU32::new(0);
 
 struct Order {
     adapter: *mut WddmAdapterContext,
@@ -58,7 +58,18 @@ pub(super) unsafe fn look_after(
         })
     };
     ch.stopping.store(STOP_ASKED, Ordering::Release);
-    STOPS.fetch_add(1, Ordering::AcqRel);
+    if unsafe { spawn(stop_job, raw) } < 0 {
+        ch.stopping.store(STOP_NONE, Ordering::Release);
+    }
+}
+
+/// Runs `work` in a thread of its own, which owns `order` from then on and calls `leave` at its end. When there is no
+/// thread, `order` is freed here.
+///
+/// # Safety
+/// PASSIVE_LEVEL. `order` comes from the pool and is what `work` expects.
+pub(super) unsafe fn spawn(work: unsafe extern "system" fn(Pvoid), order: Pvoid) -> NtStatusRaw {
+    THREADS.fetch_add(1, Ordering::AcqRel);
     let mut thread = core::ptr::null_mut();
     // The I/O manager keeps the image until the thread is gone.
     let status = unsafe {
@@ -69,16 +80,26 @@ pub(super) unsafe fn look_after(
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
-            stop_job,
-            raw,
+            work,
+            order,
         )
     };
     if status < 0 {
-        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
-        ch.stopping.store(STOP_NONE, Ordering::Release);
-        STOPS.fetch_sub(1, Ordering::AcqRel);
+        unsafe { ExFreePoolWithTag(order, NVWIN_POOL_TAG) };
+        THREADS.fetch_sub(1, Ordering::AcqRel);
     } else {
         unsafe { crate::nt::ZwClose(thread) };
+    }
+    status
+}
+
+/// The last step of such a thread.
+pub(super) fn leave() -> ! {
+    THREADS.fetch_sub(1, Ordering::AcqRel);
+    unsafe { PsTerminateSystemThread(0) };
+    // Never reached.
+    loop {
+        core::hint::spin_loop();
     }
 }
 
@@ -113,13 +134,12 @@ unsafe extern "system" fn stop_job(order: Pvoid) {
         }
         wake_poller();
     }
-    STOPS.fetch_sub(1, Ordering::AcqRel);
-    unsafe { PsTerminateSystemThread(0) };
+    leave()
 }
 
 /// Returns when no such thread is at work any more. PASSIVE_LEVEL, without `gsp_lock`.
 pub(super) fn finish() {
-    while STOPS.load(Ordering::Acquire) != 0 {
+    while THREADS.load(Ordering::Acquire) != 0 {
         let interval = -10_000i64;
         unsafe { KeDelayExecutionThread(0, 0, &interval) };
     }

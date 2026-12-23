@@ -6,6 +6,8 @@
 
 #[path = "dxgk/ended.rs"]
 mod ended;
+#[path = "dxgk/opening.rs"]
+mod opening;
 
 use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
@@ -385,6 +387,11 @@ pub struct PendingD3dSub {
     /// GA10x D3D12: the submission's epilogue GPFIFO entry (private data [0x170]: fence and sync releases),
     /// run after the main list; 0 = none.
     pub extra_gp: u64,
+    /// The context had no channel yet, or jobs that waited for it (`opening`).
+    pub waits: bool,
+    /// GPFIFO entries that came with the submission itself (CUDA), for a job that waits for its channel.
+    pub inline_n: u32,
+    pub inline_gp: [u64; 64],
 }
 
 impl PendingD3dSub {
@@ -399,6 +406,9 @@ impl PendingD3dSub {
             sub_gp_count: 0,
             sub_gp_va: 0,
             extra_gp: 0,
+            waits: false,
+            inline_n: 0,
+            inline_gp: [0; 64],
         }
     }
 }
@@ -421,6 +431,11 @@ pub struct WddmAdapterContext {
     pub d3d_q: [PendingD3dSub; 64],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
+    /// See `opening`. Guarded by `state_lock`.
+    roots: opening::Roots,
+    /// Jobs that wait for the channel of their context, oldest first. The completion poller only.
+    waiting: [PendingD3dSub; 64],
+    waiting_n: usize,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     pub poller_thread: Pvoid,
@@ -448,6 +463,8 @@ struct WddmContextWrapper {
     node_ordinal: u32,
     /// The program that made it.
     process: u64,
+    /// Its channel is made with the first job.
+    lazy: bool,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -1786,7 +1803,6 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.bar0_map = MappedBar0::unmapped();
         c.bar1_pa = 0;
         c.bar1_size = 0;
-        c.d3d_q = [PendingD3dSub::zeroed(); 64];
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
         c.gsp_session = GspRuntimeSession::alloc_uninit();
@@ -1970,6 +1986,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
+    ctx.roots.clear();
+    ctx.waiting_n = 0;
     ctx.gsp_lock.store(0, Ordering::Release);
     ctx.rm_server.init_zeroed();
 
@@ -4467,6 +4485,69 @@ fn log_video_done(
     );
 }
 
+/// Hands a job of the queue to its channel, or reports that it is lost.
+///
+/// # Safety
+/// The completion poller only. `item` is a job in `ctx`, and `hw_exec` is there.
+#[inline(never)]
+unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSub) {
+    let item = unsafe { &*item };
+    let fifo = NODE_FIFO.get(item.node_ord as usize);
+    if fifo.is_some() {
+        let prev = LAST_NOTIFIED_NODE_FENCE[item.node_ord as usize].load(Ordering::Acquire);
+        if item.fence_id <= prev && prev.wrapping_sub(item.fence_id) < 0x8000_0000 {
+            // A reset has taken it back.
+            return;
+        }
+    }
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let inline = &item.inline_gp[..(item.inline_n as usize).min(item.inline_gp.len())];
+    let done_now = if let Some(ch_idx) = hw.find_channel(item.ch) {
+        if let Some(fifo) = fifo {
+            fifo.mark_on_gpu(item.fence_id, crate::nt::qpc_us());
+        }
+        if inline.is_empty() {
+            unsafe {
+                hw.submit_d3d_async(
+                    &mut ctx.bar0_map,
+                    ch_idx,
+                    item.gp_va,
+                    item.gp_count,
+                    item.sub_gp_va,
+                    item.sub_gp_count,
+                    item.extra_gp,
+                    item.fence_id,
+                    item.eng_ord,
+                    ctx.bar1_pa,
+                    ctx.bar1_size,
+                )
+            }
+        } else {
+            let bar0 = &mut ctx.bar0_map;
+            crate::hw_exec::flush_before_job(bar0);
+            unsafe { hw.submit_async(bar0, ch_idx, inline, item.fence_id, item.eng_ord, 0) }
+        }
+    } else {
+        // No channel for this context: the work cannot run. `D3dNoCh`: context, node << 32 | fence.
+        klog::record(
+            b"D3dNoCh",
+            u64::from(item.ch),
+            u64::from(item.node_ord) << 32 | u64::from(item.fence_id),
+            u64::from(item.gp_count),
+            inline.len() as u64,
+        );
+        let work = item.gp_count != 0 || !inline.is_empty();
+        if work {
+            fail_lost_work(item.fence_id, item.node_ord);
+        }
+        !work
+    };
+    if done_now {
+        STAT_N_D3D.fetch_add(1, Ordering::Relaxed);
+        defer_dma_completed(item.fence_id, item.node_ord);
+    }
+}
+
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
@@ -4669,58 +4750,17 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
         }
         any_pending |= unsafe { report_finished_packets(ctx) };
-        // Drain any D3D12 submissions queued from DISPATCH_LEVEL and submit them to the GPU.
+        // Jobs that waited for their channel go first, then the queue.
+        any_pending |= unsafe { opening::serve(ctx) };
         while !ctx.hw_exec.is_null() {
             let head = ctx.d3d_q_head.load(Ordering::Acquire);
             let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
             if head == tail {
                 break;
             }
-            let item = ctx.d3d_q[(head & 63) as usize];
             any_pending = true;
-            let already_aborted = (item.node_ord as usize) < 8 && {
-                let prev = LAST_NOTIFIED_NODE_FENCE[item.node_ord as usize].load(Ordering::Acquire);
-                item.fence_id <= prev && prev.wrapping_sub(item.fence_id) < 0x8000_0000
-            };
-            if !already_aborted {
-                let hw = unsafe { &mut *ctx.hw_exec };
-                let done_now = if let Some(ch_idx) = hw.find_channel(item.ch) {
-                    if let Some(fifo) = NODE_FIFO.get(item.node_ord as usize) {
-                        fifo.mark_on_gpu(item.fence_id, crate::nt::qpc_us());
-                    }
-                    unsafe {
-                        hw.submit_d3d_async(
-                            &mut ctx.bar0_map,
-                            ch_idx,
-                            item.gp_va,
-                            item.gp_count,
-                            item.sub_gp_va,
-                            item.sub_gp_count,
-                            item.extra_gp,
-                            item.fence_id,
-                            item.eng_ord,
-                            ctx.bar1_pa,
-                            ctx.bar1_size,
-                        )
-                    }
-                } else {
-                    // No channel for this context: the work cannot run. `D3dNoCh`: context, node << 32 | fence.
-                    klog::record(
-                        b"D3dNoCh",
-                        u64::from(item.ch),
-                        u64::from(item.node_ord) << 32 | u64::from(item.fence_id),
-                        u64::from(item.gp_count),
-                        0,
-                    );
-                    if item.gp_count != 0 {
-                        fail_lost_work(item.fence_id, item.node_ord);
-                    }
-                    item.gp_count == 0
-                };
-                if done_now {
-                    STAT_N_D3D.fetch_add(1, Ordering::Relaxed);
-                    defer_dma_completed(item.fence_id, item.node_ord);
-                }
+            if !unsafe { opening::take(ctx, (head & 63) as usize) } {
+                break;
             }
             ctx.d3d_q_head
                 .store(head.wrapping_add(1), Ordering::Release);
@@ -4953,11 +4993,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
     let _dirty = MarkPtDirty;
-    let (ctx_h, node_ord, process) = if arg.h_context.is_null() {
-        (0u32, 0u32, 0)
+    let (ctx_h, node_ord, process, lazy) = if arg.h_context.is_null() {
+        (0u32, 0u32, 0, false)
     } else {
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
-        (cw.handle, cw.node_ordinal, cw.process)
+        (cw.handle, cw.node_ordinal, cw.process, cw.lazy)
     };
     let ap = if is_vram_segment(arg.segment_id) {
         Aperture::Video
@@ -4981,15 +5021,42 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // At PASSIVE_LEVEL (outside state_lock): bind Blackwell PD4->PD3->WDDM PD2 into live GSP-RM
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
     if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && root_pa != 0 {
+        let root = opening::Root::new(ctx_h, node_ord, process, root_pa, ap);
+        if lazy && !unsafe { (*ctx.hw_exec).has_channel(ctx_h) } {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            if ctx.roots.leave(root) {
+                return;
+            }
+        }
+        let ptr = miniport_device_context.cast::<WddmAdapterContext>();
+        let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });
+        let ctx = unsafe { &mut *ptr };
+        let open = unsafe { open_context(ctx, &root) };
+        if lazy {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            ctx.roots.opened(ctx_h, open);
+        }
+    }
+}
+
+/// Binds the page tables of a context and makes its channel. True when there is one.
+///
+/// # Safety
+/// PASSIVE_LEVEL. The caller owns `gsp_lock`.
+#[inline(never)]
+unsafe fn open_context(ctx: &mut WddmAdapterContext, root: &opening::Root) -> bool {
+    let (ctx_h, node_ord, process) = (root.context, root.node, root.process);
+    let (root_pa, ap) = (root.address, root.aperture);
+    let _dirty = MarkPtDirty;
+    {
         let root_host_pa = root_host_pa_for(ctx, root_pa, ap);
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let hw = unsafe { &mut *ctx.hw_exec };
         let gsp = unsafe { &mut *ctx.gsp_session };
         // GA10x: the golden GR context comes before the first GR channel; without it no GR channel is built.
         let gr_node = ctx_h != 0 && (node_ord == 0 || node_ord == 3 || node_ord == 4);
         if gr_node && !unsafe { hw.ensure_golden_ctx(gsp, &mut ctx.bar0_map) } {
             klog::record(b"GoldNone", u64::from(ctx_h), u64::from(node_ord), 0, 0);
-            return;
+            return false;
         }
         for attempt in 1..=3u64 {
             let Some(va_idx) = (unsafe {
@@ -5019,6 +5086,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 0,
             );
         }
+        hw.find_channel(ctx_h).is_some()
     }
 }
 
@@ -5248,6 +5316,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         (*w).handle = handle;
         (*w).node_ordinal = arg.node_ordinal;
         (*w).process = crate::process_exit::current_process();
+        (*w).lazy = is_user_va;
         arg.h_context = raw;
         if !arg.private_driver_data.is_null() && arg.private_driver_data_size >= 0x0db4 {
             let pdata = core::slice::from_raw_parts_mut(
@@ -5301,13 +5370,14 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         0,
         0,
     );
-    // DxgkDdiDestroyContext runs at PASSIVE_LEVEL: write the klog ring out so each context teardown
-    // (D3D device destruction, failed queue creation) is visible in the file.
-    unsafe { klog::flush_to_file() };
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+            {
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                ctx.roots.forget(w.handle);
+            }
             let gsp_opt = if ctx.gsp_session.is_null() {
                 None
             } else {
@@ -6295,7 +6365,12 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             u64::from(gp_overflow),
         );
     }
-    if gp_count > 0 {
+    // The context has no channel yet, or jobs that waited for it: this one goes to the poller, behind them.
+    let waits = (gp_count > 0 || d3d_gp_count > 0) && {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.roots.has_to_wait(ch)
+    };
+    if gp_count > 0 && !waits {
         // TLB (and on GB202 L2) flush right before the doorbell, so freshly written PTEs/pushbuffers are visible.
         crate::hw_exec::flush_before_job(&mut ctx.bar0_map);
     }
@@ -6303,21 +6378,23 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let mut completed_now = true;
     let q_non_empty =
         ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire);
-    if !ctx.hw_exec.is_null() && (d3d_gp_count > 0 || (gp_count == 0 && q_non_empty)) {
+    if !ctx.hw_exec.is_null() && (waits || d3d_gp_count > 0 || (gp_count == 0 && q_non_empty)) {
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         if tail.wrapping_sub(head) < 64 {
-            ctx.d3d_q[(tail & 63) as usize] = PendingD3dSub {
-                ch,
-                node_ord,
-                eng_ord,
-                fence_id,
-                gp_va: d3d_gp_va,
-                gp_count: d3d_gp_count,
-                sub_gp_count: d3d_sub_gp_count,
-                sub_gp_va: d3d_sub_gp_va,
-                extra_gp: d3d_extra_gp,
-            };
+            let slot = &mut ctx.d3d_q[(tail & 63) as usize];
+            slot.ch = ch;
+            slot.node_ord = node_ord;
+            slot.eng_ord = eng_ord;
+            slot.fence_id = fence_id;
+            slot.gp_va = d3d_gp_va;
+            slot.gp_count = d3d_gp_count;
+            slot.sub_gp_count = d3d_sub_gp_count;
+            slot.sub_gp_va = d3d_sub_gp_va;
+            slot.extra_gp = d3d_extra_gp;
+            slot.waits = waits;
+            slot.inline_n = gp_count as u32;
+            slot.inline_gp[..gp_count].copy_from_slice(&gp_entries[..gp_count]);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
             completed_now = false;
@@ -6330,9 +6407,13 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 u64::from(fence_id),
                 0,
             );
-            if d3d_gp_count > 0 {
+            if waits || d3d_gp_count > 0 {
                 fail_lost_work(fence_id, node_ord);
                 completed_now = false;
+            }
+            if waits {
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                ctx.roots.served(ch);
             }
         }
     } else if !ctx.hw_exec.is_null() {
