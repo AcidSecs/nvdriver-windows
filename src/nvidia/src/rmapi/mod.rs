@@ -1268,19 +1268,9 @@ impl RmServer {
                 Ok(())
             }
             // 0x0100_000f: KMD_GET_NODE_LIST (0x31c B total, 0x2ec B payload, used by `nvcuvid.dll` +0x6a6f).
-            // Layout: payload[i*24..] = { engine_type: u32, reserved: u32, flags: u32, ... }, payload[0x2e8..0x2ec] = node_count.
+            // Layout: see `write_node_list`.
             0x0100_000f => {
-                if payload.len() >= 0x2ec {
-                    // 1=3D/GR0, 11=CE/Copy, 19..21=NVENC0..2, 26/31=NVDEC0..1, 22=OFA0
-                    const NODE_TYPES: [u32; 8] = [1, 11, 19, 20, 21, 26, 31, 22];
-                    payload[..0x2ec].fill(0);
-                    for (i, &etype) in NODE_TYPES.iter().enumerate() {
-                        let off = i * 24;
-                        payload[off..off + 4].copy_from_slice(&etype.to_le_bytes());
-                        payload[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
-                    }
-                    payload[0x2e8..0x2ec].copy_from_slice(&(NODE_TYPES.len() as u32).to_le_bytes());
-                }
+                write_node_list(payload, &self.engines);
                 Ok(())
             }
             // 0x0100_0128: KMD_NVENC_QUERY_UNLIMITED_SESSIONS (0x31 B, 1-byte bool at +0x30).
@@ -1299,7 +1289,11 @@ impl RmServer {
                 }
                 Ok(())
             }
-            0x0100_013f | 0x0100_0089 => Ok(()),
+            0x0100_013f | 0x0100_00ba => {
+                answer_video_session(escape_id, payload);
+                Ok(())
+            }
+            0x0100_0089 => Ok(()),
             // 0x0100_0021: KMD_QUERY_RESET_COUNT (0x38 B, 8-byte payload {is_lost=0, reset_count=0}).
             0x0100_0021 => {
                 payload.fill(0);
@@ -1450,16 +1444,7 @@ impl RmServer {
                 }
             }
             0x0100_000f => {
-                if payload.len() >= 0x2ec {
-                    const NODE_TYPES: [u32; 8] = [1, 11, 19, 20, 21, 26, 31, 22];
-                    payload[..0x2ec].fill(0);
-                    for (i, &etype) in NODE_TYPES.iter().enumerate() {
-                        let off = i * 24;
-                        payload[off..off + 4].copy_from_slice(&etype.to_le_bytes());
-                        payload[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
-                    }
-                    payload[0x2e8..0x2ec].copy_from_slice(&(NODE_TYPES.len() as u32).to_le_bytes());
-                }
+                write_node_list(payload, &self.engines);
             }
             0x0100_0128 => {
                 if !payload.is_empty() {
@@ -1471,7 +1456,8 @@ impl RmServer {
                     payload[0..4].copy_from_slice(&1u32.to_le_bytes());
                 }
             }
-            0x0100_013f | 0x0100_0089 => {}
+            0x0100_013f | 0x0100_00ba => answer_video_session(hdr.escape_id, payload),
+            0x0100_0089 => {}
             0x0100_0021 => {
                 payload.fill(0);
             }
@@ -2532,6 +2518,17 @@ fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory)
     area[..4].copy_from_slice(&mask.to_le_bytes());
 }
 
+const NODE_LEVELS: u8 = 4;
+
+/// Stock keeps an absent engine in its tables with this flag clear (role 2 on AD107).
+fn node_present(ordinal: u32, engines: &engines::EngineInventory) -> bool {
+    video_node(ordinal).is_none_or(|e| engines.registered(engines::internal_id(e.id)))
+}
+
+fn node_bit14(ordinal: u32, node: &EngineNode) -> bool {
+    PAGING.flags(ordinal, node.flags) & 0x4000 != 0
+}
+
 /// GB202 R620 with hardware queues off. QueryAdapterInfo(0) on 621.01
 /// uses role-based records including the cloned copy roles. Use engine IDs for
 /// lookup, as nvwgf2umx does at 0x18021b4a7. Clear unused rows as well.
@@ -2543,19 +2540,49 @@ fn write_node_table(table: &mut [u8], engines: &engines::EngineInventory) {
         .enumerate()
     {
         row[..4].copy_from_slice(&node.id.to_le_bytes());
-        // Stock keeps an absent engine in the table with this flag clear
-        // (role 2 on AD107).
-        row[4] = u8::from(
-            video_node(index as u32).is_none_or(|e| engines.registered(engines::internal_id(e.id))),
-        );
+        row[4] = u8::from(node_present(index as u32, engines));
         // 0x1419443b7..c0, bit 7 in the source node flags.
         row[0x0c] = u8::from(node.flags & 0x80 != 0);
         // The software branch uses four levels on this adapter.
-        row[0x14] = 4;
+        row[0x14] = NODE_LEVELS;
         // 0x1419443cd..f5, per-node bit 14 under adapter bit 45.
-        row[0x18] = u8::from(PAGING.flags(index as u32, node.flags) & 0x4000 != 0);
+        row[0x18] = u8::from(node_bit14(index as u32, node));
     }
     table[0x4d8..0x4dc].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
+}
+
+/// Node list of escape 0x0100000f, read by nvcuvid.dll and nvEncodeAPI64.dll to find their
+/// engines. Rows of six dwords (role, present, 0, bit 14 of the node flags, 0, levels) in
+/// node order, and the count at 0x2e8. Stock 621.47 repeats its private node table here, so
+/// both come from the same nodes: the ordinal found in this list is the one the library
+/// passes to CreateContext.
+fn write_node_list(payload: &mut [u8], engines: &engines::EngineInventory) {
+    let Some(list) = payload.get_mut(..0x2ec) else {
+        return;
+    };
+    list.fill(0);
+    for (index, (node, row)) in NODES
+        .iter()
+        .zip(list.as_chunks_mut::<24>().0.iter_mut())
+        .enumerate()
+    {
+        row[..4].copy_from_slice(&node.id.to_le_bytes());
+        row[4] = u8::from(node_present(index as u32, engines));
+        row[12] = u8::from(node_bit14(index as u32, node));
+        row[20] = NODE_LEVELS;
+    }
+    list[0x2e8..].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
+}
+
+/// Session notes of the video libraries. Stock 621.47 clears the encoder record
+/// (0x0100013f) and the result word of the decoder record (0x010000ba, sent with the
+/// process ID in it) and leaves the rest of the latter alone.
+fn answer_video_session(escape: u32, payload: &mut [u8]) {
+    if escape == 0x0100_013f {
+        payload.fill(0);
+    } else if let Some(word) = payload.get_mut(0x14..0x18) {
+        word.fill(0);
+    }
 }
 
 /// Packed WDK DXGK_NODEMETADATA. The caller has separated the adapter
@@ -5442,6 +5469,36 @@ mod tests {
             assert_eq!(p[8..12], class.to_le_bytes());
             assert!(classes::GB202.contains(&class));
         }
+    }
+
+    #[test]
+    fn node_list_escape_repeats_the_node_table() {
+        let inv =
+            engines::EngineInventory::from_compact_mask([0x0008_1044_3028_6202, 0]).unwrap();
+        let mut list = [0xa5u8; 0x2ec];
+        write_node_list(&mut list, &inv);
+        let row = |n: usize| {
+            [0, 1, 2, 3, 4, 5]
+                .map(|k| u32::from_le_bytes(list[n * 24 + k * 4..][..4].try_into().unwrap()))
+        };
+        assert_eq!(list[0x2e8..], 14u32.to_le_bytes());
+        // As stock lists the same roles on the RTX PRO 4000 Blackwell.
+        for (n, want) in [
+            (0, [1, 1, 0, 1, 0, 4]),
+            (1, [0x0b, 1, 0, 1, 0, 4]),
+            (4, [0x18, 1, 0, 0, 0, 4]),
+            (5, [0x1d, 1, 0, 0, 0, 4]),
+            (6, [0x0e, 1, 0, 1, 0, 4]),
+            (9, [0x1a, 1, 0, 0, 0, 4]),
+            (10, [0x20, 1, 0, 0, 0, 4]),
+            (11, [0x14, 1, 0, 0, 0, 4]),
+            (12, [0x15, 1, 0, 0, 0, 4]),
+            (13, [0x21, 1, 0, 0, 0, 4]),
+        ] {
+            assert_eq!(row(n), want);
+        }
+        assert!(list[14 * 24..0x2e8].iter().all(|&b| b == 0));
+        write_node_list(&mut [0; 0x2eb], &inv);
     }
 
     #[test]
