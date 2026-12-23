@@ -39,7 +39,11 @@ To build, validate, package and test-sign in one step from a normal (non-elevate
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_driver.ps1
 ```
 
-This runs `tools\validate_all.ps1` and then `tools\package_driver.ps1 -StageHostUmdData -Sign -CertStore CurrentUser`. The test certificate (`CN=nvdriver-windows Local Test Signing`, shared with `tools\test_sign.ps1`) is created in `Cert:\CurrentUser\My` on first use (no Administrator needed) and exported to `target\package\nvdriver_wddm_test.cer`. Options: `-SkipChecks` (only the `.sys` build and the kernel hygiene gate, for quick local rebuilds), `-SkipValidate`, `-SkipSign`, and `-UseMachineStore` (sign with an existing certificate in `Cert:\LocalMachine\My`). Installing the package still needs Administrator: run `tools\install_driver.ps1` from an elevated PowerShell; it imports the exported certificate.
+This runs `tools\validate_all.ps1` and then `tools\package_driver.ps1 -StageHostUmdData -Sign -CertStore CurrentUser`. The test certificate (`CN=nvdriver-windows Local Test Signing`, shared with `tools\test_sign.ps1`) is created in `Cert:\CurrentUser\My` on first use (no Administrator needed) and exported as `nvdriver_wddm_test.cer` into the package folder. A package with local host files must stay outside the repository, so that folder is `nvdriver-package` next to the repository folder unless you pass `-PackageDir`. Options: `-SkipChecks` (only the `.sys` build and the kernel hygiene gate, for quick local rebuilds), `-SkipValidate`, `-SkipSign`, and `-UseMachineStore` (sign with an existing certificate in `Cert:\LocalMachine\My`). Installing the package still needs Administrator. From an elevated PowerShell in the repository folder, point the installer at the same folder; it imports the exported certificate:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_driver.ps1 -PackageDir ..\nvdriver-package
+```
 
 ## Hardware Testing Safety & Common VM Setup Gotchas
 
