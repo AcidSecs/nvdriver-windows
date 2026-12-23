@@ -1942,6 +1942,19 @@ impl GspRuntimeSession {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
+        self.forward_rm_control_for(bar0, client, object, cmd, params, 500_000)
+    }
+
+    /// The same with a time limit of the caller's, in microseconds.
+    pub fn forward_rm_control_for(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        limit_us: u64,
+    ) -> Result<NvStatus, NvStatus> {
         use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
         if !self.ready || client == 0 || object == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -1957,7 +1970,7 @@ impl GspRuntimeSession {
             .encode(params, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
-        let dl = now_us().saturating_add(500_000);
+        let dl = now_us().saturating_add(limit_us);
         use nv_win_core::gpu::gsp_rpc::{rpc_status, ContinuationAssembler, RPC_MAX_LENGTH_620};
         let fragmented = total > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
         let mut parts = ContinuationAssembler::new(func::GSP_RM_CONTROL, seq, total);

@@ -241,6 +241,41 @@ extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
     std::process::id() as usize as crate::nt::Handle
 }
 
+/// The process with this ID is exiting; every other one lives.
+pub static EXITING: AtomicUsize = AtomicUsize::new(0);
+/// Process IDs that `PsLookupProcessByProcessId` finds. The object of a process is its ID.
+pub const PROCESSES: core::ops::Range<usize> = 0x2_0000_0000..0x3_0000_0000;
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn PsLookupProcessByProcessId(
+    pid: crate::nt::Handle,
+    process: *mut crate::nt::Pvoid,
+) -> crate::nt::NtStatusRaw {
+    assert!(PROCESSES.contains(&(pid as usize)));
+    unsafe { process.write(pid) };
+    0
+}
+#[unsafe(no_mangle)]
+extern "system" fn PsGetProcessExitProcessCalled(process: crate::nt::Pvoid) -> u8 {
+    u8::from(process as usize == EXITING.load(Ordering::Acquire))
+}
+/// Runs the thread to its end before it returns.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn IoCreateSystemThread(
+    _: crate::nt::Pvoid,
+    thread: *mut crate::nt::Handle,
+    _: u32,
+    _: *mut crate::nt::ObjectAttributes,
+    _: crate::nt::Handle,
+    _: crate::nt::Pvoid,
+    routine: unsafe extern "system" fn(crate::nt::Pvoid),
+    context: crate::nt::Pvoid,
+) -> crate::nt::NtStatusRaw {
+    unsafe { thread.write(core::ptr::dangling_mut::<u64>().cast()) };
+    unsafe { routine(context) };
+    0
+}
+
 /// The number of installed process callbacks. The real call fails with
 /// STATUS_INVALID_PARAMETER for a second install or an unknown removal.
 pub static PROCESS_CALLBACKS: AtomicUsize = AtomicUsize::new(0);

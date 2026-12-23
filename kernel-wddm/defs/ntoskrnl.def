@@ -11,6 +11,7 @@ EXPORTS
     IoBuildSynchronousFsdRequest
     IoCreateDevice
     IoCreateSymbolicLink
+    IoCreateSystemThread
     IoDeleteDevice
     IoDeleteSymbolicLink
     IoEnumerateDeviceObjectList
@@ -67,6 +68,8 @@ EXPORTS
     PsCreateSystemThread
     PsGetCurrentProcessId
     PsGetCurrentThread
+    PsGetProcessExitProcessCalled
+    PsLookupProcessByProcessId
     PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread
     RtlCmDecodeMemIoResource

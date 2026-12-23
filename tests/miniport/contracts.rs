@@ -190,6 +190,7 @@ fn context(ctx: &mut WddmAdapterContext) -> WddmContextWrapper {
         handle: 0xc0000001,
         node_ordinal: 0,
         physical_adapter: 0,
+        process: 0,
     }
 }
 
@@ -6510,6 +6511,67 @@ fn a_dead_channel_is_an_error_for_the_job_it_stopped_at() {
         assert_eq!(trace.packets[2..], [[1, 4, 0, 0, 0, 0], [1, 5, 0, 0, 0, 0]]);
         assert_eq!(ctx.tracking[0].outstanding(), 0);
         assert_eq!(scan_nodes(ctx), (false, false));
+        unsafe { ExFreePoolWithTag(ctx.gsp_session.cast(), NVWIN_POOL_TAG) };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.gsp_session = null_mut();
+        ctx.hw_exec = null_mut();
+    });
+}
+
+/// A program is ended while its job runs on: once the job has lasted for a while, its channel is stopped and the job reported
+/// as failed. The same job of a program that lives goes on.
+#[test]
+fn the_long_job_of_an_ended_program_is_stopped() {
+    const GONE: u64 = 0x2_0000_0001;
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null() && !ctx.gsp_session.is_null());
+        crate::host::EXITING.store(GONE as usize, Ordering::Release);
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let mut sems = [1u64, 1];
+        for (i, process) in [GONE, GONE + 1].into_iter().enumerate() {
+            // Without a handle there is nothing to tell GSP-RM.
+            let ch = &mut hw.channels[i];
+            ch.context_handle = 7 + i as u32;
+            ch.process = process;
+            ch.in_use = true;
+            ch.ready = true;
+            ch.sem_cpu_va
+                .store(from_mut(&mut sems[i]) as u64, Ordering::Release);
+            ch.notified_fence.store(1, Ordering::Release);
+            ch.submitted_fence.store(2 + i as u32, Ordering::Release);
+            let ticket = accept_submission(
+                &ctx.lanes[0],
+                &mut ctx.tracking[0],
+                1 + i as u32,
+                2 + i as u32,
+                7 + i as u32,
+                true,
+            );
+            assert!(ctx.tracking[0].begin_issue(ticket, 1 + i as u32, 10));
+            assert!(ctx.tracking[0].end_issue(ticket, false));
+        }
+        assert_eq!(scan_nodes(ctx), (true, false));
+        assert_eq!(hw.channels[0].stopping.load(Ordering::Acquire), STOP_NONE);
+        for _ in 0..60_000 {
+            unsafe { KeQueryUnbiasedInterruptTime() };
+        }
+        // This look asks for the stop, and finds it done or the next one does.
+        let _ = scan_nodes(ctx);
+        let _ = scan_nodes(ctx);
+        assert_eq!(hw.channels[0].stopping.load(Ordering::Acquire), STOP_DONE);
+        assert_eq!(hw.channels[1].stopping.load(Ordering::Acquire), STOP_NONE);
+        assert_eq!(ctx.stops.load(Ordering::Acquire), 0);
+        run_completion(ctx, 0);
+        assert_eq!(trace.packets, [[9, 2, 0, 0, 0, 0]]);
+        assert_eq!(sems, [2, 1]);
+        assert_eq!(ctx.tracking[0].outstanding(), 1);
+        crate::host::EXITING.store(0, Ordering::Release);
         unsafe { ExFreePoolWithTag(ctx.gsp_session.cast(), NVWIN_POOL_TAG) };
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.gsp_session = null_mut();

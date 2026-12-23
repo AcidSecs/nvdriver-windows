@@ -42,6 +42,11 @@ static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
     [const { AtomicUsize::new(0) }; IRP_MJ_COUNT];
 
+/// The driver object of this image. Null before `hook_major_functions`.
+pub fn driver_object() -> *mut DriverObject {
+    ADMIN_DRIVER_OBJ.load(Ordering::Acquire)
+}
+
 /// Publishes the active started `WddmAdapterContext` so `\\.\NvAdminDevice` reports live silicon identity.
 pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
     process_exit::add_adapter(ctx);

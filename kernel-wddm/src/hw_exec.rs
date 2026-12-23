@@ -166,6 +166,10 @@ const CTRL_STATIC_KGR_GET_CTX_BUFS: u32 = 0x2080_0a32;
 const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
 const CTRL_GPU_EVICT_CTX: u32 = 0x2080_012c;
 const CTRL_CHAN_STOP_CHANNEL: u32 = 0xa06f_0112;
+/// `HwChannel::stopping`: nobody wants the channel to stop; GSP-RM has been asked, once; it is off its engine for good.
+pub const STOP_NONE: u32 = 0;
+pub const STOP_ASKED: u32 = 1;
+pub const STOP_DONE: u32 = 2;
 const CTRL_CHAN_GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
 
 /// Blackwell `GB202` PF VREG MMU TLB invalidate & L2 sysmem invalidate BAR0 offsets (`gb100/dev_vm.h`).
@@ -689,6 +693,10 @@ pub struct HwChannel {
     pub ready: bool,
     pub context_handle: u32,
     pub node_ordinal: u32,
+    /// The program its context belongs to. 0: nobody.
+    pub process: u64,
+    /// `STOP_NONE`, `STOP_ASKED` or `STOP_DONE`: see `dxgk::ended`.
+    pub stopping: AtomicU32,
     pub vaspace_idx: usize,
     /// Its place in the private address windows of that address space.
     slot: usize,
@@ -949,6 +957,23 @@ fn sleep_100us() {
 
 impl HwChannel {
     /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
+    /// Takes the whole group off its engine, whether its job has ended or not. When the job does not let go, GSP-RM resets
+    /// the engine, which takes seconds. True: nothing of it runs any more.
+    ///
+    /// The caller owns the GSP session.
+    pub(crate) fn stop_now(&self, gsp: &mut GspRuntimeSession, bar: &mut MappedBar0) -> bool {
+        const LIMIT_US: u64 = 10_000_000;
+        core::iter::once(self.chan_handle)
+            .chain(self.siblings.iter().map(|s| s.chan_handle))
+            .filter(|&member| member != 0)
+            .all(|member| {
+                let immediate = &mut [1];
+                let cmd = CTRL_CHAN_STOP_CHANNEL;
+                gsp.forward_rm_control_for(bar, self.rm_client, member, cmd, immediate, LIMIT_US)
+                    == Ok(NvStatus::OK)
+            })
+    }
+
     pub fn failure(&self, errors: &ChannelErrors) -> Option<Fault> {
         errors
             .find(self.engine_type, self.work_submit_token)
@@ -2669,6 +2694,8 @@ impl HwExecManager {
         ch.slot = slot;
         ch.owner = release::Owner::Unresolved;
         ch.ready = false;
+        ch.process = 0;
+        ch.stopping.store(STOP_NONE, Ordering::Release);
         ch.context_handle = context_handle;
         ch.node_ordinal = node_ordinal;
         ch.engine_type = engine_type;

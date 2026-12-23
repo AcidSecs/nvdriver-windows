@@ -7,6 +7,8 @@
 mod allocation;
 #[path = "dxgk/clock.rs"]
 mod clock;
+#[path = "dxgk/ended.rs"]
+mod ended;
 #[path = "dxgk/page_table.rs"]
 mod page_table;
 #[path = "dxgk/paging_sync.rs"]
@@ -94,7 +96,7 @@ impl Drop for GspLockGuard<'_> {
     }
 }
 use crate::gsp_session::GspRuntimeSession;
-use crate::hw_exec::{HwChannel, HwExecManager};
+use crate::hw_exec::{HwChannel, HwExecManager, STOP_ASKED, STOP_DONE, STOP_NONE};
 use crate::klog;
 use crate::nt::{
     CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
@@ -425,6 +427,8 @@ pub struct WddmAdapterContext {
     /// which own `gsp_lock` too and take it first, nobody keeps it for long. So jobs start and end while another program
     /// asks GSP-RM something.
     pub exec_lock: AtomicU32,
+    /// Threads of `ended` that are at work.
+    stops: AtomicU32,
     /// The last answer of `clocks_now` and its time. Guarded by `gsp_lock`.
     clocks_khz: Option<[u32; 3]>,
     clocks_us: u64,
@@ -460,6 +464,8 @@ struct WddmContextWrapper {
     handle: u32,
     node_ordinal: u32,
     physical_adapter: u32,
+    /// The program that made it.
+    process: u64,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -2305,6 +2311,7 @@ unsafe fn admit_start(
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.store(0, Ordering::Release);
     ctx.exec_lock.store(0, Ordering::Release);
+    ctx.stops.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
     Ok(true)
 }
@@ -2876,6 +2883,7 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     if status != 0 {
         return status;
     }
+    ended::finish(unsafe { &(*ctx_ptr).stops });
     // A request of the control device that came before `clear_active_adapter_ctx` ends first.
     let _owner = GspLockGuard::acquire(unsafe { &(*ctx_ptr).gsp_lock });
     let ctx = unsafe { &mut *ctx_ptr };
@@ -4821,6 +4829,9 @@ unsafe fn channel_failure(
     bar: &mut MappedBar0,
     now_us: u64,
 ) -> Option<Fault> {
+    if ch.stopping.load(Ordering::Acquire) == STOP_DONE {
+        return Some(Fault::default());
+    }
     if still_us < READ_ERRORS_US {
         return None;
     }
@@ -4963,6 +4974,7 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> Scan {
                 } else {
                     let since = ch.pending_since_us.load(Ordering::Acquire);
                     let still_us = now_us.saturating_sub(since);
+                    unsafe { ended::look_after(ptr, idx, ch, still_us) };
                     if let Some(fault) = unsafe { channel_failure(ch, still_us, ptr, bar, now_us) }
                     {
                         unsafe { fail_channel(ptr, ch, sub, fault) };
@@ -5156,11 +5168,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    let (ctx_h, node_ord) = if arg.h_context.is_null() {
-        (0u32, 0u32)
+    let (ctx_h, node_ord, process) = if arg.h_context.is_null() {
+        (0u32, 0u32, 0)
     } else {
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
-        (cw.handle, cw.node_ordinal)
+        (cw.handle, cw.node_ordinal, cw.process)
     };
     let ap = segments::gmmu_aperture(arg.segment_id);
     let (members, children) = {
@@ -5227,6 +5239,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 children,
             )
         }?;
+        hw.channels[ch].process = process;
         let installed = hw.installed_directory(ch)?;
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state
@@ -5250,6 +5263,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         );
     }
     let retired = hw.take_retired_queue();
+    drop(_exec_guard);
     drop(_gsp_guard);
     drop(retired);
 }
@@ -5806,6 +5820,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             node_ordinal: arg.node_ordinal,
             physical_adapter: 0,
             policy,
+            process: crate::process_exit::current_process(),
         })
     };
     arg.h_context = raw;

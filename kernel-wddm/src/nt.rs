@@ -617,6 +617,23 @@ unsafe extern "system" {
 
     pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
 
+    /// `PsCreateSystemThread` with a reference on `io_object`, a driver or a device, until the thread is gone.
+    pub fn IoCreateSystemThread(
+        io_object: Pvoid,
+        thread_handle: *mut Handle,
+        desired_access: u32,
+        object_attributes: *mut ObjectAttributes,
+        process_handle: Handle,
+        client_id: Pvoid,
+        start_routine: unsafe extern "system" fn(Pvoid),
+        start_context: Pvoid,
+    ) -> NtStatusRaw;
+
+    /// References the process it finds. IRQL <= APC_LEVEL.
+    pub fn PsLookupProcessByProcessId(process_id: Handle, process: *mut Pvoid) -> NtStatusRaw;
+    /// Nonzero once the process is exiting.
+    pub fn PsGetProcessExitProcessCalled(process: Pvoid) -> u8;
+
     /// `ExAllocateTimer`. Null on failure. The callback gets the timer and `context`, at `DISPATCH_LEVEL`.
     pub fn ExAllocateTimer(
         callback: Option<unsafe extern "system" fn(Pvoid, Pvoid)>,
