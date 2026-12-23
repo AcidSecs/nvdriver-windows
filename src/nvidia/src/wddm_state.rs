@@ -431,10 +431,15 @@ pub fn falcon_promotion(
 pub fn falcon_context(reply: &[u8], descriptor: u32) -> Option<(u32, u32)> {
     let word = |at: usize| Some(u32::from_le_bytes(reply.get(at..at + 4)?.try_into().ok()?));
     let count = (word(0)? as usize).min(0x40);
-    (0..count).find_map(|i| {
-        let at = 4 + i * 0x14;
-        (word(at)? == descriptor).then_some((word(at + 8)?, word(at + 12)?))
-    })
+    let find = |same: &dyn Fn(u32) -> bool| {
+        (0..count).find_map(|i| {
+            let at = 4 + i * 0x14;
+            same(word(at)?).then_some((word(at + 8)?, word(at + 12)?))
+        })
+    };
+    // Instances of one engine class share their context size, so another instance answers
+    // for a numbering that differs from ours.
+    find(&|row| row == descriptor).or_else(|| find(&|row| row >> 8 == descriptor >> 8))
 }
 
 /// Standard surface fields used in the NVKM private allocation descriptor.
@@ -4094,7 +4099,7 @@ mod tests {
     fn falcon_context_reads_only_listed_rows() {
         let mut reply = [0u8; 4 + 0x40 * 0x14];
         reply[..4].copy_from_slice(&2u32.to_le_bytes());
-        for (i, row) in [[0x10, 1, 0x100, 3, 0], [0x20, 1, 0x2000, 4, 0], [0x30, 1, 0x40, 5, 0]]
+        for (i, row) in [[0x1000, 1, 0x100, 3, 0], [0x2000, 1, 0x2000, 4, 0], [0x3000, 1, 0x40, 5, 0]]
             .into_iter()
             .enumerate()
         {
@@ -4103,10 +4108,13 @@ mod tests {
                 reply[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
             }
         }
-        assert_eq!(falcon_context(&reply, 0x20), Some((0x2000, 4)));
-        assert_eq!(falcon_context(&reply, 0x30), None);
+        assert_eq!(falcon_context(&reply, 0x2000), Some((0x2000, 4)));
+        assert_eq!(falcon_context(&reply, 0x3000), None);
         reply[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(falcon_context(&reply, 0x30), Some((0x40, 5)));
-        assert_eq!(falcon_context(&reply[..0x20], 0x30), None);
+        assert_eq!(falcon_context(&reply, 0x3000), Some((0x40, 5)));
+        reply[4..8].copy_from_slice(&0x8f99_e100u32.to_le_bytes());
+        assert_eq!(falcon_context(&reply, 0x8f99_e102), Some((0x100, 3)));
+        assert_eq!(falcon_context(&reply, 0xe97b_6c02), None);
+        assert_eq!(falcon_context(&reply[..0x20], 0x3000), None);
     }
 }
