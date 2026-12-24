@@ -1019,6 +1019,22 @@ fn write_mem_desc(buf: &mut [u8], off: usize, base: u64, size: u64) {
     buf[off + 20..off + 24].copy_from_slice(&NV_MEMORY_CACHED.to_le_bytes());
 }
 
+/// Takes all `channels` off the card with one question to GSP-RM.
+#[inline(never)]
+fn stop_all(
+    gsp: &mut GspRuntimeSession,
+    bar0: &mut MappedBar0,
+    client: u32,
+    subdevice: u32,
+    channels: impl Iterator<Item = u32>,
+) -> bool {
+    use nv_win_core::rmapi::stop_channels::{write, BYTES, CONTROL};
+    let mut question = [0; BYTES];
+    write(client, channels, &mut question).is_some()
+        && gsp.forward_rm_control_obj_live(bar0, client, subdevice, CONTROL, &mut question)
+            == Ok(NvStatus::OK)
+}
+
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
     let mut i = 0usize;
@@ -4222,28 +4238,28 @@ impl HwExecManager {
                         let device = g.static_info.internal_device;
                         let subdev = g.static_info.internal_subdevice;
                         // 1. Preempt/idle/unbind sibling channels + primary channel cleanly!
-                        for s in 0..GR0_SIBLING_COUNT {
-                            let sh = self.channels[i].siblings[s].chan_handle;
-                            if sh != 0 {
-                                self.rpc_buf[0] = 0;
+                        let main = self.channels[i].chan_handle;
+                        let others = self.channels[i].siblings.iter().map(|s| s.chan_handle);
+                        let others = others.filter(|&channel| channel != 0);
+                        let together = others.clone().next().is_some()
+                            && stop_all(
+                                g,
+                                bar0,
+                                client,
+                                subdev,
+                                core::iter::once(main).chain(others.clone()),
+                            );
+                        if !together {
+                            for channel in others.chain([main]).filter(|&channel| channel != 0) {
+                                // bImmediate = 0
                                 let _ = g.forward_rm_control_obj_live(
                                     bar0,
                                     client,
-                                    sh,
+                                    channel,
                                     CTRL_CHAN_STOP_CHANNEL,
-                                    &mut self.rpc_buf[..1],
+                                    &mut [0],
                                 );
                             }
-                        }
-                        if self.channels[i].chan_handle != 0 {
-                            self.rpc_buf[0] = 0; // bImmediate = 0
-                            let _ = g.forward_rm_control_obj_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                CTRL_CHAN_STOP_CHANNEL,
-                                &mut self.rpc_buf[..1],
-                            );
                         }
                         // 2. Evict GR0 context buffers from FECS before freeing main_ctx_dma!
                         if is_graphics(self.channels[i].node_ordinal)
