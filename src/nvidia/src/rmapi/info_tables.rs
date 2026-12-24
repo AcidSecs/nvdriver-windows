@@ -34,13 +34,18 @@ pub fn answer(p: &[u8]) -> impl Iterator<Item = u32> + '_ {
 }
 
 /// Entry `index` of the list about the memory as the stock driver has it on two boards with the same answers of GSP-RM: the memory
-/// Windows hands out is all free, and the window to the processor too.
+/// Windows hands out is all free, and the window to the processor too. All but 512 KiB of the memory can be used (20h). The last
+/// three are the mailboxes of one card for another: their size, their alignment, and how far into the window they may be.
 fn fb_entry(said: impl Fn(usize) -> u32, index: usize) -> u32 {
     match index {
         0x0a | 0x12 | 0x16 => said(0x09),
         0x13 => 0,
         0x15 => 0x400,
         0x1d | 0x1f => said(0x05),
+        0x20 => said(0x07).saturating_sub(0x200),
+        0x30 => 0x8_0000,
+        0x31 => 0x1_0000,
+        0x32 => 0x4_0000,
         _ => said(index),
     }
 }
@@ -153,6 +158,10 @@ mod tests {
             [0x80_0000, 0x80, 0x80_0000, 0, 0x400]
         );
         assert_eq!([fb(0x0a), fb(0x12), fb(0x16)], [0x7d_1700; 3]);
+        assert_eq!(
+            [0x20, 0x30, 0x31, 0x32].map(fb),
+            [0x7f_ee00, 0x8_0000, 0x1_0000, 0x4_0000]
+        );
         assert_eq!(
             [bus(0), bus(3), bus(7), bus(0x0d), bus(0x0f)],
             [3, 0x45_7884, 0x1084_0140, 0x2000_0000, 0x0b]
