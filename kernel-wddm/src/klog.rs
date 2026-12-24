@@ -1,4 +1,4 @@
-//! Fixed 4 KiB NonPaged kernel-mode ring/linear diagnostic log readable via
+//! Fixed NonPaged kernel-mode ring/linear diagnostic log readable via
 //! `\\.\NvAdminDevice` (`IOCTL_NV_ADMIN_READ_KLOG = 0x08DE_00F0`).
 //!
 //! Zero heap allocation, zero SIMD, minimal stack frame — lets live bring-up inspect
@@ -10,7 +10,10 @@ use crate::sync::SpinLock;
 pub const IOCTL_NV_ADMIN_READ_KLOG: u32 = 0x08DE_00F0;
 pub const IOCTL_NV_ADMIN_CLEAR_KLOG: u32 = 0x08DE_00F4;
 
-const KLOG_CAP: usize = 65536;
+const KLOG_CAP: usize = 0x4_0000;
+/// The first bytes since the start (or `clear`) stay: a ring alone loses the first failure to its consequences.
+/// The rest of the buffer is the ring with the latest bytes.
+const KLOG_KEEP: usize = 0x3_0000;
 
 struct KlogBuf {
     head: usize,
@@ -43,7 +46,10 @@ pub fn clear() {
 fn push_bytes_locked(buf: &mut KlogBuf, s: &[u8]) {
     for &b in s {
         buf.data[buf.head] = b;
-        buf.head = (buf.head + 1) % KLOG_CAP;
+        buf.head += 1;
+        if buf.head == KLOG_CAP {
+            buf.head = KLOG_KEEP;
+        }
         buf.total = buf.total.saturating_add(1);
     }
 }
@@ -124,15 +130,24 @@ pub fn read_into(out: &mut [u8]) -> usize {
     if n == 0 {
         return 0;
     }
-    let start = if buf.total <= KLOG_CAP {
-        used - n
+    // Oldest to newest: the kept part, then the ring from its oldest byte.
+    let oldest = if buf.total <= KLOG_CAP {
+        KLOG_KEEP
     } else {
-        (buf.head + KLOG_CAP - n) % KLOG_CAP
+        buf.head
     };
-    let first = (KLOG_CAP - start).min(n);
-    out[..first].copy_from_slice(&buf.data[start..start + first]);
-    if first < n {
-        out[first..n].copy_from_slice(&buf.data[..n - first]);
+    for (i, o) in (used - n..used).zip(out.iter_mut()) {
+        let at = if i < KLOG_KEEP {
+            i
+        } else {
+            let ring = i - KLOG_KEEP + oldest;
+            if ring < KLOG_CAP {
+                ring
+            } else {
+                ring - (KLOG_CAP - KLOG_KEEP)
+            }
+        };
+        *o = buf.data[at];
     }
     n
 }

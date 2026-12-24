@@ -592,9 +592,10 @@ pub(crate) struct Monitor {
     thread: AtomicPtr<c_void>,
 }
 
-/// Decodes a raw TSENSE word to hundredths of a degree C, `None` when the sensor is not valid.
+/// Decodes a raw TSENSE word to hundredths of a degree C, `None` when the sensor is not valid. Either of the
+/// bits 30:29 makes it valid: a TU106 sets bit 29 only (`0x20001b50`, 27.3 degC).
 pub const fn tsense_centi_c(raw: u32) -> Option<i64> {
-    if raw & 0x4000_0000 == 0 || raw == u32::MAX {
+    if raw & 0x6000_0000 == 0 || raw == u32::MAX || raw >> 16 == 0xbadf {
         return None;
     }
     let fixed = (((raw << 15) as i32) >> 18) as i64; // 1/32 degC

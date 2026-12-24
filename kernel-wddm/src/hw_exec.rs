@@ -1666,6 +1666,7 @@ impl HwExecManager {
         let Some(va_idx) = (unsafe {
             self.bind_vaspace_live(gsp, bar0, pd2_pa, Aperture::SystemCoherent, pd2_pa)
         }) else {
+            klog::record(b"GoldVas", 0, 0, 0, 0);
             return false;
         };
         unsafe { self.patch_wddm_pd2(pd2_pa, pd2_pa, Aperture::SystemCoherent, pd2.as_mut_ptr()) };
