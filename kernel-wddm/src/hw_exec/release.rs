@@ -115,6 +115,10 @@ impl HwChannel {
         bar: &mut MappedBar0,
         run: bool,
     ) -> bool {
+        #[cfg(test)]
+        if let Some(answer) = crate::host::switched(self.context_handle, run) {
+            return answer;
+        }
         let subdevice = gsp.static_info.internal_subdevice;
         let others = self.siblings.iter().map(|s| s.chan_handle);
         let members = core::iter::once(self.chan_handle).chain(others);

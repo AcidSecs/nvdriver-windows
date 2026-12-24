@@ -12,11 +12,13 @@ unsafe extern "system" fn KeAcquireSpinLockRaiseToDpc(lock: *mut KSpinLock) -> K
     while lock.swap(1, Ordering::Acquire) != 0 {
         std::thread::yield_now();
     }
+    LOCKS.set(LOCKS.get() + 1);
     0
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn KeReleaseSpinLock(lock: *mut KSpinLock, _: Kirql) {
+    LOCKS.set(LOCKS.get() - 1);
     unsafe { AtomicUsize::from_ptr(lock) }.store(0, Ordering::Release);
 }
 
@@ -25,6 +27,7 @@ unsafe extern "system" fn KeQueryPerformanceCounter(frequency: *mut i64) -> i64 
     if !frequency.is_null() {
         unsafe { frequency.write(10_000_000) };
     }
+    others_go_on();
     TEST_TICKS.get()
 }
 
@@ -53,6 +56,62 @@ std::thread_local! {
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
     static FAIL_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static BALANCE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
+    static KEPT: core::cell::RefCell<Option<std::collections::VecDeque<Thread>>> = const { core::cell::RefCell::new(None) };
+    static SWITCH: core::cell::Cell<Option<(Switch, usize)>> = const { core::cell::Cell::new(None) };
+    /// Spin locks that this test thread holds.
+    static LOCKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static OTHERS: core::cell::Cell<Option<(fn(usize), usize)>> = const { core::cell::Cell::new(None) };
+}
+
+/// What the other processors do, whenever the driver asks for the time and holds no spin lock.
+pub fn on_time(hook: Option<(fn(usize), usize)>) {
+    OTHERS.set(hook)
+}
+
+fn others_go_on() {
+    if LOCKS.get() == 0
+        && let Some((hook, argument)) = OTHERS.get()
+    {
+        hook(argument);
+    }
+}
+
+type Thread = (
+    unsafe extern "system" fn(crate::nt::Pvoid),
+    crate::nt::Pvoid,
+);
+/// What GSP-RM answers when a group of channels shall leave the card or come back: the argument, its context, whether it shall run.
+pub type Switch = fn(usize, u32, bool) -> bool;
+
+/// System threads do not run at once, but with [`run_thread`].
+pub fn keep_threads(on: bool) {
+    KEPT.set(on.then(std::collections::VecDeque::new));
+}
+
+pub fn threads() -> usize {
+    KEPT.with_borrow(|kept| kept.as_ref().map_or(0, |k| k.len()))
+}
+
+/// Runs the oldest kept thread to its end.
+pub fn run_thread() {
+    let next = KEPT.with_borrow_mut(|kept| kept.as_mut().and_then(|k| k.pop_front()));
+    if let Some((routine, context)) = next {
+        unsafe { routine(context) };
+    }
+}
+
+pub fn on_switch(hook: Option<(Switch, usize)>) {
+    SWITCH.set(hook)
+}
+
+pub fn switched(context: u32, run: bool) -> Option<bool> {
+    SWITCH
+        .get()
+        .map(|(hook, argument)| hook(argument, context, run))
+}
+
+pub fn pass_time(us: u64) {
+    INTERRUPT_TIME.set(INTERRUPT_TIME.get().wrapping_add(us * 10))
 }
 
 pub fn set_ticks(value: i64) {
@@ -115,6 +174,7 @@ extern "system" fn KeQuerySystemTimePrecise(now: *mut i64) {
 }
 #[unsafe(no_mangle)]
 extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
+    others_go_on();
     // On this test thread only, publish each scripted response *after*
     // the corresponding command. A pre-existing response would correctly
     // be consumed by the unrelated-event drain during destruction.
@@ -308,7 +368,14 @@ unsafe extern "system" fn IoCreateSystemThread(
     context: crate::nt::Pvoid,
 ) -> crate::nt::NtStatusRaw {
     unsafe { thread.write(core::ptr::dangling_mut::<u64>().cast()) };
-    unsafe { routine(context) };
+    let kept = KEPT.with_borrow_mut(|kept| {
+        kept.as_mut()
+            .map(|k| k.push_back((routine, context)))
+            .is_some()
+    });
+    if !kept {
+        unsafe { routine(context) };
+    }
     0
 }
 

@@ -9928,3 +9928,6 @@ unsafe extern "system" fn dxgk_ddi_get_post_composition_caps(
 #[cfg(test)]
 #[path = "../../tests/miniport/contracts.rs"]
 mod contracts;
+#[cfg(test)]
+#[path = "../../tests/miniport/turns.rs"]
+mod turns;

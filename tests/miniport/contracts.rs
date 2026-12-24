@@ -6,7 +6,7 @@ use std::boxed::Box;
 
 // Keep the large per-adapter tables out of the ordinary test stack. The
 // fixture has no physical device, hardware executor or GSP connection.
-fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
+pub(super) fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
