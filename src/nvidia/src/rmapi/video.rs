@@ -1,6 +1,6 @@
 //! Video engines of the GA10x path. Measured on stock 621.47 for the RTX 3050 6GB (GA107) and the RTX 4060 (AD107):
 //! the firmware of both lists NVDEC0, NVENC0 and OFA0, and the stock node table gives them the roles 0x1a, 0x13 and
-//! 0x21. A card has those that its firmware lists.
+//! 0x21. The RTX 2060 SUPER (TU106) has the first two with the same roles, and no OFA. A card has those that its firmware lists.
 use super::{
     board::{board, FIRST_ENCODER},
     cuda, stock_tables,
@@ -41,10 +41,10 @@ pub struct VideoEngine {
 pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEngine> {
     let id = identity.filter(|_| stock_tables::has(identity) && board().known())?;
     // The three classes differ from one generation to the next only in their upper byte.
-    let generation: u32 = if id.arch_family == ArchFamily::Ada {
-        0xc900
-    } else {
-        0xc700
+    let generation: u32 = match id.arch_family {
+        ArchFamily::Turing => 0xc400,
+        ArchFamily::Ada => 0xc900,
+        _ => 0xc700,
     };
     let row = |role, rm, class: u32, falcon: u32, instance, kind, name| VideoEngine {
         role: role + instance,
@@ -72,7 +72,7 @@ pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEng
 /// the tables for user mode say so.
 pub fn node_count(identity: Option<ProbedIdentity>) -> u32 {
     match identity.map(|id| id.arch_family) {
-        Some(ArchFamily::Ampere | ArchFamily::Ada) => MAX_NODES,
+        Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada) => MAX_NODES,
         _ => BASE_NODES,
     }
 }

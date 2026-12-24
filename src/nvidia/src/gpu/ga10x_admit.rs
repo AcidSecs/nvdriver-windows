@@ -1,4 +1,4 @@
-//! Which chips the GA10x start path (FWSEC-FRTS, Booter Load, GSP-RM) brings up.
+//! Which chips the GA10x start path (FWSEC-FRTS, Booter Load, GSP-RM) brings up. Turing takes it too.
 
 use crate::gpu::chip_arch::ArchFamily;
 
@@ -6,9 +6,15 @@ use crate::gpu::chip_arch::ArchFamily;
 pub const fn uses_ga10x_boot(family: ArchFamily, implementation: u32) -> bool {
     match family {
         ArchFamily::Ampere => implementation != 0,
-        ArchFamily::Ada => true,
+        ArchFamily::Turing | ArchFamily::Ada => true,
         _ => false,
     }
+}
+
+/// Whether this build starts GSP-RM on the chip. Turing has not run on a card with this driver: only `ga10x-admit` test
+/// builds touch it, the others refuse the board as before.
+pub const fn starts_gsp(family: ArchFamily, implementation: u32, test_build: bool) -> bool {
+    uses_ga10x_boot(family, implementation) && (test_build || !matches!(family, ArchFamily::Turing))
 }
 
 /// Whether the adapter goes on to WDDM after GSP-RM is up. GA106, GA107 and AD107 ran on cards with this driver; AD102 ran
@@ -45,7 +51,12 @@ mod tests {
             assert_eq!(admitted(ArchFamily::Ada, imp), imp == 2 || imp == 7);
             assert!(!admitted(ArchFamily::Blackwell2, imp));
             assert!(!uses_ga10x_boot(ArchFamily::Blackwell2, imp));
-            assert!(!uses_ga10x_boot(ArchFamily::Turing, imp));
+            assert!(uses_ga10x_boot(ArchFamily::Turing, imp));
+            assert!(!admitted(ArchFamily::Turing, imp));
+            assert!(starts_gsp(ArchFamily::Turing, imp, true));
+            assert!(!starts_gsp(ArchFamily::Turing, imp, false));
+            assert!(starts_gsp(ArchFamily::Ada, imp, false));
+            assert!(!starts_gsp(ArchFamily::Blackwell2, imp, true));
         }
         assert!(!uses_ga10x_boot(ArchFamily::Ampere, 0));
     }

@@ -346,6 +346,9 @@ impl RmServer {
                     0xff1f_e026 if id.arch_family == crate::gpu::chip_arch::ArchFamily::Ada => {
                         0xc997
                     }
+                    0xff1f_e026 if id.arch_family == crate::gpu::chip_arch::ArchFamily::Turing => {
+                        0xc597
+                    }
                     0xff1f_e026 => 0xc797,
                     0xff1f_e02c => 0x902d,
                     0xff1f_e01a => 0xa140,
@@ -357,8 +360,13 @@ impl RmServer {
                 Some(NvStatus::OK)
             }
             // Bit 0: a copy engine that shares GR's runlist (the first two).
+            // The fifth one, on Turing, has not been measured: it gets the caps of the third and fourth.
             CE_GET_CAPS_V2 if params.len() == 8 => match word(params, 0) {
-                e @ 9..=0x0c => {
+                e if (9..=0x0c).contains(&e)
+                    || e == 0x0d
+                        && stock_tables::engines(identity)
+                            .is_some_and(|mut l| l.any(|o| o == e)) =>
+                {
                     params[4..8].copy_from_slice(&[0xe2 | u8::from(e <= 0x0a), 0x03, 0, 0]);
                     Some(NvStatus::OK)
                 }
@@ -1772,14 +1780,8 @@ pub fn fill_umdriver_private_with_vram(
         Some(id) => {
             let dev = match id.arch_family {
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
-                crate::gpu::chip_arch::ArchFamily::Turing => {
-                    if id.boot_id.implementation == 4 {
-                        0x1e81u32
-                    } else {
-                        0x1e04u32
-                    }
-                }
-                crate::gpu::chip_arch::ArchFamily::Ampere
+                crate::gpu::chip_arch::ArchFamily::Turing
+                | crate::gpu::chip_arch::ArchFamily::Ampere
                 | crate::gpu::chip_arch::ArchFamily::Ada => {
                     u32::from(controls::chip_specs(identity).pci_device_id)
                 }
@@ -1901,7 +1903,12 @@ pub fn fill_umdriver_private_with_vram(
                 (1_530_000u32, 877_000u32, 1_350_000u32)
             }
             Some(crate::gpu::chip_arch::ArchFamily::Turing) => {
-                (1_815_000u32, 7_750_000u32, 1_650_000u32)
+                if specs.pci_device_id == 0x1f06 {
+                    // The rated clocks of the stock reply (`+0xcc`, `+0xd0`), and its highest video clock.
+                    (1_665_000u32, 7_001_000u32, 1_950_000u32)
+                } else {
+                    (1_815_000u32, 7_750_000u32, 1_650_000u32)
+                }
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
                 (1_700_000u32, 9_750_000u32, 1_650_000u32)
@@ -2193,8 +2200,11 @@ pub fn fill_umdriver_private_with_vram(
         out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
         // GR info 0x1c (PES per GPC) and 0x20 (SMs per TPC). A board that GSP-RM has described gets both from there at the end.
         out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
-        // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5).
-        let total_lanes = sm_count.saturating_mul(128);
+        // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5). A Turing SM has 64 lanes (880h for the 34
+        // SMs of the RTX 2060 SUPER on stock), a later one 128.
+        let turing =
+            identity.is_some_and(|id| id.arch_family == crate::gpu::chip_arch::ArchFamily::Turing);
+        let total_lanes = sm_count.saturating_mul(if turing { 64 } else { 128 });
         out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
         out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
         // Cached `NV2080_CTRL_BUS_INFO` table (`0x34` = 52 entries of `(index: u32, data: u32)`)
@@ -4496,9 +4506,11 @@ mod tests {
         srv.set_board_uuid(uuid);
         srv.fill_host_words(&mut umd);
         assert_eq!(umd[PRIVATE_UUID..PRIVATE_UUID + 16], uuid);
-        for (device, threed, classes, compute) in
-            [(0x2584, 0xc797, 125, 0xc7c0), (0x2882, 0xc997, 127, 0xc9c0)]
-        {
+        for (device, threed, classes, compute) in [
+            (0x1f06, 0xc597, 110, 0xc5c0),
+            (0x2584, 0xc797, 125, 0xc7c0),
+            (0x2882, 0xc997, 127, 0xc9c0),
+        ] {
             let id = Some(test_cards::start(device));
             for (child, class) in [
                 (0xff1f_e026u32, threed),
@@ -4546,7 +4558,9 @@ mod tests {
             );
             assert_eq!(word(&p, 0), classes);
             let has = |c| (1..=classes as usize).any(|i| word(&p, i) == c);
-            assert!([compute, threed, 0x902d, 0xa140, 0xc56f]
+            let turing = device == 0x1f06;
+            let channel = if turing { 0xc46f } else { 0xc56f };
+            assert!([compute, threed, 0x902d, 0xa140, channel]
                 .into_iter()
                 .all(has));
             assert_eq!(word(&p, classes as usize + 1), 0);
@@ -4556,10 +4570,13 @@ mod tests {
                 srv.dispatch_control_params(id, 0, 0, 0x2080_0170, &mut p),
                 NvStatus::OK
             );
-            assert_eq!(
-                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|i| word(&p, i)),
+            // Five copy engines and no optical flow on Turing.
+            let engines = if turing {
+                [10, 1, 9, 0xa, 0xb, 0xc, 0xd, 0x13, 0x1b, 0x22, 0x26, 0]
+            } else {
                 [10, 1, 9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26, 0x33, 0]
-            );
+            };
+            assert_eq!(core::array::from_fn(|i| word(&p, i)), engines);
 
             let mut p = [0u8; 0x6c];
             assert_eq!(
@@ -4619,10 +4636,14 @@ mod tests {
 
     /// Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of the stock driver on these cards.
     #[test]
-    fn umdriver_private_is_as_stock_on_five_cards() {
+    fn umdriver_private_is_as_stock_on_six_cards() {
         for card in &test_cards::CARDS {
             let id = Some(test_cards::start(card.device));
-            let ada = card.family == ArchFamily::Ada;
+            let (isa, classes) = match card.family {
+                ArchFamily::Turing => (0x6001, 110),
+                ArchFamily::Ada => (0x7005, 127),
+                _ => (0x7002, 125),
+            };
             let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
             fill_umdriver_private_with_vram(id, 1, 0x0100, 0, &mut umd).unwrap();
             let rd = |o: usize| u32::from_le_bytes(umd[o..o + 4].try_into().unwrap());
@@ -4631,8 +4652,7 @@ mod tests {
             }
             assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_DEV_ID), u32::from(card.device));
             assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID), 0x4107_1458);
-            assert_eq!(rd(0x1893), if ada { 0x7005 } else { 0x7002 });
-            assert_eq!(rd(0xb998), if ada { 127 } else { 125 });
+            assert_eq!([rd(0x1893), rd(0xb998)], [isa, classes]);
             for (i, byte) in card.name.iter().chain(&[0]).enumerate() {
                 assert_eq!(umd[0xccf8 + i * 2..][..2], [*byte, 0]);
             }
@@ -4761,10 +4781,13 @@ mod tests {
             u64::from_le_bytes(umd4g[0xb968..0xb970].try_into().unwrap()),
             4u64 << 30
         );
-        assert_eq!(
-            u32::from_le_bytes(umd4g[0xb99c..0xb9a0].try_into().unwrap()),
-            0xc5c0
-        );
+        // The list of classes that the stock driver has on Turing.
+        let class = |i: usize| {
+            let at = 0xb998 + i * 4;
+            u32::from_le_bytes(umd4g[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!(class(0), 110);
+        assert!((1..=110).any(|i| class(i) == 0xc5c0));
         assert_eq!(
             u32::from_le_bytes(umd4g[0x022f..0x0233].try_into().unwrap()),
             48
