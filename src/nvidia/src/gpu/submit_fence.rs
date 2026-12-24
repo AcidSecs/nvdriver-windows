@@ -55,7 +55,8 @@ pub fn raise_watermark(current: u32, fence: u32) -> Option<u32> {
 /// True while the node has submitted work that has not been reported complete.
 #[inline]
 pub fn work_in_flight(last_submitted: u32, last_notified: u32) -> bool {
-    last_submitted != 0 && fence_after(last_submitted, last_notified)
+    // Both are 0 at first. Later a fence of 0 is one like the others: it comes after 2^32 jobs.
+    fence_after(last_submitted, last_notified)
 }
 
 /// Packets one node can have between its submit DDI and its completion report.
@@ -261,7 +262,7 @@ impl NodeFifo {
 
     /// Removes the finished packets at the front and returns what to report, if anything. A failed packet comes alone,
     /// after the ones before it. Packets at or before `last_notified` (already reported, or aborted by a reset) are
-    /// dropped silently; nothing after `limit`, the last submitted packet (0 = nothing), is removed.
+    /// dropped silently; nothing after `limit`, the last submitted packet, is removed.
     pub fn drain(&self, last_notified: u32, limit: u32, now_us: u64) -> Option<Finished> {
         let mut report = None;
         let tail = self.tail.load(Ordering::Acquire);
@@ -272,7 +273,7 @@ impl NodeFifo {
             if fence_after(fence, last_notified) {
                 let state = s.state.load(Ordering::Acquire);
                 let finished = matches!(state, SLOT_DONE | SLOT_FAILED);
-                if !finished || limit == 0 || fence_after(fence, limit) {
+                if !finished || fence_after(fence, limit) {
                     break;
                 }
                 let engine = s.engine.load(Ordering::Relaxed);
@@ -462,6 +463,7 @@ mod tests {
         assert!(work_in_flight(10, 9));
         assert!(!work_in_flight(10, 10));
         assert!(work_in_flight(1, u32::MAX));
+        assert!(work_in_flight(0, u32::MAX));
     }
 
     #[test]
@@ -556,6 +558,18 @@ mod tests {
         assert!(q.is_empty());
     }
 
+    /// After 2^32 jobs a node starts again at 0. The job with this fence was reported only when the next one came, and a
+    /// program that waited for it did not send one.
+    #[test]
+    fn fifo_reports_fence_zero() {
+        let q = NodeFifo::new();
+        assert!(q.push(0, 0xA, 0, 0));
+        assert_eq!(q.drain(u32::MAX, 0, 0), None);
+        q.mark_done(0);
+        assert_eq!(q.drain(u32::MAX, u32::MAX, 0), None);
+        assert_eq!(q.drain(u32::MAX, 0, 0), done(0, 0));
+    }
+
     #[test]
     fn fifo_full_and_wrap() {
         let q = NodeFifo::new();
@@ -571,7 +585,7 @@ mod tests {
             }
             let mut last = base.wrapping_sub(1);
             let end = base.wrapping_add(NODE_FIFO_LEN as u32 - 1);
-            while let Some(f) = q.drain(last, if end == 0 { 1 } else { end }, 0) {
+            while let Some(f) = q.drain(last, end, 0) {
                 last = f.fence;
             }
             assert_eq!(last, end);

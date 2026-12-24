@@ -3000,12 +3000,8 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
             }
             if (node as usize) < NODES {
                 let sub_max = ctx.nodes.submitted[node as usize].load(Ordering::Acquire);
-                if sub_max != 0 {
-                    last_fence = raise_watermark(last_fence, sub_max).unwrap_or(last_fence);
-                }
-                if last_fence != 0 {
-                    raise(&ctx.nodes.notified[node as usize], last_fence);
-                }
+                last_fence = raise_watermark(last_fence, sub_max).unwrap_or(last_fence);
+                raise(&ctx.nodes.notified[node as usize], last_fence);
             }
         }
         rebuilt = unsafe { rebuild_hung_channels(ctx, &hung, Some(node)) };
@@ -5754,13 +5750,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer.
     // Report it after this DDI returns (see `Nodes::done`), never from inside it.
-    if fence_id != 0 {
-        ctx.nodes.done(fence_id, node_ord);
-    }
+    ctx.nodes.done(fence_id, node_ord);
     ctx.stats.submitted(stat_t0_us);
-    if fence_id != 0 {
-        ctx.shared.wake.wake();
-    }
+    ctx.shared.wake.wake();
     NtStatus::SUCCESS.raw()
 }
 
@@ -6134,9 +6126,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         if !ctx.hw_exec.is_null() {
             unsafe { (*ctx.hw_exec).paging_fence_done(ch, fence_id) };
         }
-        if fence_id != 0 {
-            ctx.nodes.done(fence_id, node_ord);
-        }
+        ctx.nodes.done(fence_id, node_ord);
         ctx.shared.wake.wake();
         return NtStatus::SUCCESS.raw();
     }
@@ -7126,10 +7116,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     // Windows takes back everything that is still open. Jobs that wait for their channel must not run any more, and their fences
     // must not be reported: they would come after newer ones, which is bug check 0x119.
     for (notified, submitted) in ctx.nodes.notified.iter().zip(&ctx.nodes.submitted) {
-        let last = submitted.load(Ordering::Acquire);
-        if last != 0 {
-            raise(notified, last);
-        }
+        raise(notified, submitted.load(Ordering::Acquire));
     }
     unsafe { rebuild_hung_channels(ctx, &hung, None) };
     unsafe { klog::save_reset_log(tdr_no) };

@@ -66,7 +66,7 @@ impl Nodes {
             return;
         };
         raise(submitted, fence_id);
-        if fence_id != 0 && !fifo.push(fence_id, context, engine_ordinal, crate::nt::qpc_us()) {
+        if !fifo.push(fence_id, context, engine_ordinal, crate::nt::qpc_us()) {
             // Untracked: the next reported fence covers it, finished or not.
             klog::record(
                 b"FenFull",
