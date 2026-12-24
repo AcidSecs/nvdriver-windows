@@ -3755,6 +3755,8 @@ impl HwExecManager {
     ) {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
+                let began = now_us();
+                let node = self.channels[i].node_ordinal;
                 // The caller has already withdrawn this context's outstanding
                 // records. Close lookup before any destructive operation.
                 self.channels[i].ready = false;
@@ -3780,11 +3782,19 @@ impl HwExecManager {
                 let Some(va) = self.vaspaces.get_mut(vi) else {
                     return;
                 };
-                if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0) {
-                    return;
+                let gone = self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0);
+                if gone {
+                    unsafe { self.give_back_slot(bar0, i) };
+                    self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
                 }
-                unsafe { self.give_back_slot(bar0, i) };
-                self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
+                // `Closed`: context, node, whether GSP-RM has let go of it, time in us.
+                klog::record(
+                    b"Closed",
+                    u64::from(context_handle),
+                    u64::from(node),
+                    u64::from(gone),
+                    now_us().saturating_sub(began),
+                );
                 break;
             }
         }

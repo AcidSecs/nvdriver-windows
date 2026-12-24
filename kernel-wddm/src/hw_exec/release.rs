@@ -180,6 +180,25 @@ impl HwChannel {
         self.context_handle = 0;
     }
 
+    /// The group is gone, with its channels and their objects.
+    fn forget_objects(&mut self) {
+        self.tsg_handle = 0;
+        self.chan_handle = 0;
+        self.compute_handle = 0;
+        self.gr3d_handle = 0;
+        self.i2m_handle = 0;
+        self.twod_handle = 0;
+        self.copy_handle = 0;
+        for sibling in &mut self.siblings {
+            sibling.chan_handle = 0;
+            sibling.compute_handle = 0;
+            sibling.gr3d_handle = 0;
+            sibling.twod_handle = 0;
+            sibling.i2m_handle = 0;
+            sibling.grce_handle = 0;
+        }
+    }
+
     /// The caller has withdrawn admission under the manager guard or
     /// joined the last worker. Match the complete allocation domain before
     /// issuing the first operation. Closing a child can invalidate handles
@@ -253,6 +272,22 @@ impl HwChannel {
             if !session.control(subdevice, CTRL_GPU_EVICT_CTX, &mut eviction) {
                 return false;
             }
+        }
+        // GSP-RM frees first what is below an object, so the group goes with all its channels and their objects in one step. A CUDA
+        // program has 13 channels, with up to 45 objects in one group.
+        match session
+            .gsp
+            .forward_rm_free_live(session.bar, client, device, group)
+        {
+            Ok(NvStatus::OK) => {
+                self.forget_objects();
+                self.owner = Owner::Empty;
+                return true;
+            }
+            // Refused: step by step, up to the object that does not go.
+            Ok(_) => {}
+            // Without an answer nobody knows what is left of it.
+            Err(_) => return false,
         }
         for child in [
             &mut self.compute_handle,
