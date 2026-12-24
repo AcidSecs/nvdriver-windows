@@ -75,6 +75,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_library_says_whether_the_card_may_cache() {
+        for wish in [0u8, 4, 8, 0x14] {
+            let mut p = [0u8; AllocationInput::PRIVATE_BYTES];
+            p[0x10a] = wish;
+            assert_eq!(Metadata::capture(&p).cache(), u32::from(wish));
+        }
+    }
+
+    #[test]
     fn validate_both_subresource_modes_and_callers_original_flags() {
         for flags in [0, SUBRESOURCE, 1 << 50, 1 << 52, u64::MAX] {
             for mode in [0, 1, 2, u32::MAX] {
@@ -262,6 +271,12 @@ impl Metadata {
     /// Cached B+19c..1ef before serialization or caller-specific flags.
     pub fn layout_record(&self) -> &[u8; 0x54] {
         &self.record
+    }
+
+    /// B+1ec. Bits 2 and 3 say whether the card may keep system memory of this allocation in its L2 cache: 1 yes, 2 no. The
+    /// library decides it.
+    pub fn cache(&self) -> u32 {
+        self.record_word(0x50)
     }
 
     /// 1418ca060, 1418d0932. The size/pitch fields are published later,

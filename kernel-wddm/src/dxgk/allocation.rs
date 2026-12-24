@@ -306,6 +306,10 @@ impl Mapped {
         unsafe { (*self.0 .0).metadata.surface.usage() }
     }
 
+    pub(super) fn cache(&self) -> u32 {
+        unsafe { (*self.0 .0).metadata.cache() }
+    }
+
     pub(super) fn pages(&self) -> &PoolPages {
         unsafe { &(*self.0 .0).pages }
     }

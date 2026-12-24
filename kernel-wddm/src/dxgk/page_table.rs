@@ -225,17 +225,11 @@ pub(super) unsafe fn apply(
             alternate_kind: kinds.kinds[1],
             alternate: kinds.compressed,
             special: usage & (1 << 25) != 0,
-            // GB203 bring-up (build 2537): system-memory leaves must use the
-            // coherent aperture (2) when Windows sets CacheCoherent. With
-            // masks == 0 the encoder downgraded every such leaf to the
-            // non-coherent aperture (3), so GPU DMA skipped the CPU cache
-            // snoop on bare-metal Intel: device-to-host copies were hidden
-            // or overwritten by stale cache lines and host-to-device copies
-            // read RAM before the CPU had written its lines back (corrupt
-            // model weights). Per-allocation cache attributes are not
-            // tracked here, so take the safe encoding for every allocation:
-            // coherent (masks bit 6) and not GPU-cached (cache == 0).
-            cache: 0,
+            // 621.47 1419a816b: the card keeps system memory in its L2 cache only when the library asked for it.
+            cache: mapped.as_ref().map_or(0, allocation::Mapped::cache),
+            // System memory stays coherent when Windows sets CacheCoherent. Without bit 6 the encoder takes the
+            // non-coherent aperture, and on bare-metal Intel the card then skips the caches of the processor: it read
+            // memory before the processor had written its lines back, and the processor read old lines.
             masks: 0x40,
             ..nv_win_core::mmu::update::Placement::default()
         })
