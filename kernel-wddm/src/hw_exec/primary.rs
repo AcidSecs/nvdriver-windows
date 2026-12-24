@@ -444,7 +444,7 @@ impl Controller for Io<'_> {
                     .contains32(super::BAR0_L2_SYSMEM_INVALIDATE_COMPLETED)
                     && self.bar.contains32(super::BAR0_MMU_INVALIDATE)
                 {
-                    super::flush_tlb_gb202(self.bar);
+                    super::flush_pages(self.bar);
                 }
                 self.bar
                     .write32(BELL, unsafe { ptr::read_volatile(self.token) });

@@ -3,6 +3,7 @@
 pub(crate) mod bus;
 pub(crate) mod resources;
 use crate::nt::{MmMapIoSpace, MmUnmapIoSpace, Pvoid};
+use core::sync::atomic::{AtomicBool, Ordering};
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_core::gpu::MmioAccess;
 
@@ -12,6 +13,8 @@ pub struct MappedBar0 {
     size: usize,
     secondary: Pvoid,
     secondary_size: usize,
+    /// A page table of the card may have changed since the last flush: every paging operation sets this.
+    pages_changed: AtomicBool,
 }
 
 impl MappedBar0 {
@@ -27,7 +30,30 @@ impl MappedBar0 {
             size: 0,
             secondary: core::ptr::null_mut(),
             secondary_size: 0,
+            pages_changed: AtomicBool::new(true),
         }
+    }
+
+    /// Call after a change to a page table or an address space, before any work that needs it is submitted.
+    pub fn note_changed_pages(&self) {
+        self.pages_changed.store(true, Ordering::Release);
+    }
+
+    /// [`Self::note_changed_pages`] for a holder of none of the locks under which other paths borrow the mapping.
+    ///
+    /// # Safety
+    /// `map` points to a live `MappedBar0`.
+    pub(crate) unsafe fn note_changed_pages_of(map: *const Self) {
+        unsafe { &*(&raw const (*map).pages_changed) }.store(true, Ordering::Release);
+    }
+
+    pub fn has_changed_pages(&self) -> bool {
+        self.pages_changed.load(Ordering::Acquire)
+    }
+
+    /// Before the flush: a change during it may have come too late for it.
+    pub fn begin_flush(&self) {
+        self.pages_changed.store(false, Ordering::Release);
     }
 
     /// # Safety

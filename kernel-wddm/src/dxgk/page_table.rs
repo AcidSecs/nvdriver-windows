@@ -261,7 +261,7 @@ pub(super) unsafe fn apply(
             Error::MissingAllocation => NtStatus::NOT_SUPPORTED,
         })?;
     core::sync::atomic::fence(Ordering::SeqCst);
-    crate::hw_exec::mark_pt_dirty();
+    tables.ctx.bar0_map.note_changed_pages();
     arg.multipass_offset = result.progress;
     Ok(())
 }

@@ -10,26 +10,32 @@ use crate::nt::{
     Handle, IoCreateSymbolicLink, IoDeleteSymbolicLink, PsRemoveLoadImageNotifyRoutine,
     PsSetLoadImageNotifyRoutine, Pvoid, RtlInitUnicodeString, UnicodeString,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nv_win_abi::NtStatus;
 
 /// The link has NVIDIA's name, and it is ours.
 static LINKED: AtomicBool = AtomicBool::new(false);
 static WATCHING: AtomicBool = AtomicBool::new(false);
+/// The control device behind the link: its place in [`crate::admin::NAMES`].
+static PLACE: AtomicUsize = AtomicUsize::new(0);
 static STOCK_LINK: [u16; 32] = crate::admin::utf16z(br"\DosDevices\NvAdminDevice");
 
-/// Gives `device` NVIDIA's name, too, until the stock driver comes. Not when that one is there already, or another image of
-/// this driver has the name.
+/// Gives control device number `place` NVIDIA's name, too, until the stock driver comes. Not when that one is there already, or
+/// another card of this driver has the name.
 ///
 /// # Safety
-/// PASSIVE_LEVEL. `leave` has to run before the image unloads.
-pub unsafe fn enter(device: &UnicodeString) {
+/// PASSIVE_LEVEL. `leave` has to run before the device goes.
+pub unsafe fn enter(place: usize) {
     if WATCHING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut link = UnicodeString::empty();
-    unsafe { RtlInitUnicodeString(&mut link, STOCK_LINK.as_ptr()) };
-    if unsafe { IoCreateSymbolicLink(&link, device) } < 0 {
+    PLACE.store(place, Ordering::Release);
+    let (mut link, mut device) = (UnicodeString::empty(), UnicodeString::empty());
+    unsafe {
+        RtlInitUnicodeString(&mut link, STOCK_LINK.as_ptr());
+        RtlInitUnicodeString(&mut device, crate::admin::NAMES[place].0.as_ptr());
+    }
+    if unsafe { IoCreateSymbolicLink(&link, &device) } < 0 {
         WATCHING.store(false, Ordering::Release);
         return;
     }
@@ -43,16 +49,18 @@ pub unsafe fn enter(device: &UnicodeString) {
     }
 }
 
-/// Takes everything back. On return no callback runs any more.
+/// Takes everything back when control device number `place` had the name. On return no callback runs any more. True: another one
+/// may have the name now.
 ///
 /// # Safety
 /// PASSIVE_LEVEL, with none of our locks held.
-pub unsafe fn leave() {
-    if WATCHING.swap(false, Ordering::AcqRel) {
-        let status = unsafe { PsRemoveLoadImageNotifyRoutine(on_load) };
-        debug_assert!(NtStatus(status).is_success());
-        give_up();
+pub unsafe fn leave(place: usize) -> bool {
+    if PLACE.load(Ordering::Acquire) != place || !WATCHING.swap(false, Ordering::AcqRel) {
+        return false;
     }
+    let status = unsafe { PsRemoveLoadImageNotifyRoutine(on_load) };
+    debug_assert!(NtStatus(status).is_success());
+    give_up()
 }
 
 fn give_up() -> bool {

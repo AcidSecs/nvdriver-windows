@@ -198,13 +198,6 @@ const BAR0_MMU_INVALIDATE: u32 = 0x00b8_30b0;
 const BAR0_L2_SYSMEM_INVALIDATE: u32 = 0x00b8_0f10;
 const BAR0_L2_SYSMEM_INVALIDATE_COMPLETED: u32 = 0x00b8_0f14;
 
-/// Delegated GB202 flush sequence. The poll bounds limit CPU work.
-/// Returning from this function does not certify hardware retirement.
-/// Set whenever any CPU-virtual page table, private KMD mapping, or VASpace
-/// root changes; cleared when `flush_tlb_gb202` performs a full `ALL_PDB | ALL_VA`
-/// MMU TLB invalidation.
-static PT_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-
 // ---- Bring-up diagnostic: FIFO device info (runlist / channel RAM register bases) ----
 // Source of the layout: NVIDIA open-gpu-kernel-modules ctrl2080fifo.h
 // (NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE) and engine_info.h (ENGINE_INFO_TYPE order).
@@ -429,11 +422,6 @@ pub fn diag_fifo_stall(bar0: &mut impl MmioAccess, token: u32) {
     );
 }
 
-#[inline]
-pub fn mark_pt_dirty() {
-    PT_DIRTY.store(true, Ordering::Release);
-}
-
 /// Invalidates SysMem lines in the GB202 L2 cache without nuking the MMU TLB
 /// when no page tables have changed since the last full `flush_tlb_gb202`.
 #[inline(never)]
@@ -449,12 +437,12 @@ pub fn flush_l2_sysmem_gb202(bar0: &mut impl MmioAccess) {
     fence(Ordering::SeqCst);
 }
 
-/// Flushes full MMU TLB + L2 SysMem when page tables changed (`PT_DIRTY`),
+/// Flushes full MMU TLB + L2 SysMem when page tables of the card changed since the last flush,
 /// otherwise only invalidates L2 SysMem lines for CPU-written SysMem pushbuffers.
 #[inline(never)]
-pub fn flush_for_submit_gb202(bar0: &mut impl MmioAccess) {
-    if PT_DIRTY.swap(false, Ordering::AcqRel) {
-        flush_tlb_gb202(bar0);
+pub fn flush_for_submit_gb202(bar0: &mut MappedBar0) {
+    if bar0.has_changed_pages() {
+        flush_pages(bar0);
     } else {
         flush_l2_sysmem_gb202(bar0);
     }
@@ -470,7 +458,16 @@ static TLB_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::uninit();
 static TLB_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static TLB_OVERLAPS: AtomicU32 = AtomicU32::new(0);
 
-/// IRQL <= DISPATCH_LEVEL.
+/// The flush after a change to a page table, a private KMD mapping or a VASpace root. The next job of the
+/// card then needs none of its own, see [`flush_for_submit_gb202`]. IRQL <= DISPATCH_LEVEL.
+#[inline(never)]
+pub fn flush_pages(bar0: &mut MappedBar0) {
+    bar0.begin_flush();
+    flush_tlb_gb202(bar0);
+}
+
+/// Delegated GB202 flush sequence: a full `ALL_PDB | ALL_VA` MMU TLB invalidation. The poll bounds limit
+/// CPU work. Returning from this function does not certify hardware retirement. IRQL <= DISPATCH_LEVEL.
 #[inline(never)]
 pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
     if TLB_BUSY.load(Ordering::Acquire) {
@@ -488,7 +485,6 @@ pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
 
 #[inline(never)]
 fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) {
-    PT_DIRTY.store(false, Ordering::Release);
     fence(Ordering::SeqCst);
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
     bar0.write32(BAR0_UFLUSH_FB_FLUSH, 1);
@@ -1587,7 +1583,7 @@ impl HwExecManager {
         };
         // No fallible return after publishing MAIN or PATCH. The caller
         // retains both even when the promotion control fails.
-        flush_tlb_gb202(bar0);
+        flush_pages(bar0);
         let ok = Self::send_promotion(gsp, bar0, packet, chan_h, 0).is_some();
         if ok {
             self.gr_global.initialized = pending;
@@ -1860,7 +1856,7 @@ impl HwExecManager {
             return fail(5);
         }
         self.channels[ch_idx].zcull_ctx_va = va;
-        flush_tlb_gb202(bar0);
+        flush_pages(bar0);
         let client = gsp.static_info.internal_client;
         let mut params = nv_win_core::wddm_state::zcull_bind_params(client, chan_h, va);
         let result = gsp.forward_rm_control_obj_live(
@@ -2020,7 +2016,7 @@ impl HwExecManager {
         let ch = &mut self.channels[ch_idx];
         ch.main_ctx_dma = Some(dma);
         ch.main_ctx_va = va;
-        flush_tlb_gb202(bar0);
+        flush_pages(bar0);
 
         let packet = falcon_promotion(
             &mut self.rpc_buf,
@@ -2282,7 +2278,7 @@ impl HwExecManager {
                 break;
             }
             // Shared backing is already initialized by the TSG owner.
-            flush_tlb_gb202(bar0);
+            flush_pages(bar0);
             let mut objects = GrObjects::default();
             let built = self.gr_objects(gsp, bar0, chan_h, role, ch_idx, &mut objects);
             let sib = &mut self.channels[ch_idx].siblings[s];
@@ -2312,7 +2308,7 @@ impl HwExecManager {
             self.channels[ch_idx].siblings[s].work_submit_token = token;
             created += 1;
         }
-        flush_tlb_gb202(bar0);
+        flush_pages(bar0);
         created
     }
 
@@ -3206,7 +3202,7 @@ impl HwExecManager {
             if !enabled {
                 return None;
             }
-            flush_tlb_gb202(bar0);
+            flush_pages(bar0);
             ch.start_service(bar0, engine_type, objects).ok()?;
             ch.ready = true;
             gsp.drain_events_to_klog(bar0);
@@ -3269,7 +3265,7 @@ impl HwExecManager {
                     }
                 }
             }
-            flush_tlb_gb202(bar0);
+            flush_pages(bar0);
             // Initialize sem_dma = 0 BEFORE ringing init_gp (SET_OBJECT) so hardware FIFO order
             // binds all subchannels before user fence_id=1 without any 0x55aa sentinel race or
             // 100ms blocking spin inside SubmitCommandVirtual.
@@ -3736,7 +3732,7 @@ impl HwExecManager {
         for sib in &ch.siblings {
             va.free_auxiliary(sib.gpfifo_va);
         }
-        flush_tlb_gb202(bar0);
+        flush_pages(bar0);
         ch.retire_storage(Some(&mut storage));
     }
 

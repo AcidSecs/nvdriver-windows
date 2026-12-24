@@ -32,8 +32,8 @@ mod pstates;
 mod cpu_sample;
 
 use crate::admin::{
-    clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
-    hook_major_functions, set_active_adapter_ctx,
+    card_is_unused, card_runs, card_stops, close_all_doors, close_door, hook_major_functions,
+    open_door,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -43,8 +43,6 @@ pub mod boot_registry;
 mod driver_settings;
 #[path = "rm_pool.rs"]
 pub(crate) mod rm_pool;
-
-static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// A lock for work at PASSIVE_LEVEL. Its owner cannot be suspended: a debugger or a crash report that stops a program would
 /// stop the GPU for everybody.
@@ -395,6 +393,10 @@ pub struct PendingD3dSub {
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
 #[repr(C)]
 pub struct WddmAdapterContext {
+    /// One driver file can run several cards: this is the number of this one, and of its control device (`admin.rs`).
+    pub(crate) card: usize,
+    /// The programs on the nodes for CUDA.
+    cuda: cuda_nodes::Users,
     pub physical_device_object: *mut DeviceObject,
     pub dxgk_interface: DxgkInterface,
     reserve_range: Option<ReserveRange>,
@@ -2158,15 +2160,38 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         rm_pool::initialize(&mut c.rm_server);
         c.wddm_state.init_zeroed();
         c.display.init_zeroed();
-        *miniport_device_context = raw;
     }
-    LIVE_ADAPTER_COUNT.fetch_add(1, Ordering::AcqRel);
-    let admin_st = unsafe { ensure_admin_device_created() };
-    unsafe { &mut *ctx }
-        .rm_server
-        .set_client_range(crate::admin::name_index() as u32);
-    klog::record(b"AddDevice", u64::from(admin_st.raw() as u32), 0, 0, 0);
+    // The number of its control device is the number of the card.
+    let card = match unsafe { open_door() } {
+        Ok(card) => card,
+        Err(status) => {
+            klog::record(b"AddDevice", u64::from(status.raw() as u32), 0, 0, 0);
+            unsafe { free_card(ctx) };
+            return status.raw();
+        }
+    };
+    let c = unsafe { &mut *ctx };
+    c.card = card;
+    c.rm_server.set_client_range(card as u32);
+    unsafe { *miniport_device_context = raw };
+    klog::record(b"AddDevice", 0, card as u64, 0, 0);
     NtStatus::SUCCESS.raw()
+}
+
+/// Gives back the memory of a card that does not run.
+///
+/// # Safety
+/// PASSIVE_LEVEL. Nobody uses `ctx` any more.
+unsafe fn free_card(ctx: *mut WddmAdapterContext) {
+    let c = unsafe { &mut *ctx };
+    if !c.gsp_session.is_null() {
+        unsafe { GspRuntimeSession::destroy(c.gsp_session) };
+        c.gsp_session = core::ptr::null_mut();
+    }
+    unsafe { allocation::drain(c) };
+    c.adapter.remove();
+    drop(c.pci_bus.take());
+    unsafe { ExFreePoolWithTag(ctx.cast(), NVWIN_POOL_TAG) };
 }
 
 const _: () = {
@@ -2392,8 +2417,7 @@ unsafe fn admit_start(
     ctx.unopened.fill(ContextRoot::NONE);
     ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
-    ctx.rm_server
-        .set_client_range(crate::admin::name_index() as u32);
+    ctx.rm_server.set_client_range(ctx.card as u32);
     Ok(true)
 }
 
@@ -2564,7 +2588,7 @@ unsafe fn finish_start(
         }
         (*ptr).access.bind();
     }
-    set_active_adapter_ctx(ptr);
+    unsafe { card_runs(ptr) };
     // The first words of the board's ROM: can its version be read here, for `nvidia-smi`?
     let rom = |at: u32| u64::from(unsafe { &(*ptr).bar0_map }.read32(0x30_0000 + at));
     klog::record(b"Prom", rom(0), rom(4), rom(0x10), rom(0x14));
@@ -3053,17 +3077,17 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
 unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     unsafe { (*ctx_ptr).start_guard.passed() };
     unsafe { (*ctx_ptr).access.unbind() };
-    clear_active_adapter_ctx(ctx_ptr);
+    card_stops(ctx_ptr);
     unsafe { (*ctx_ptr).interrupts.disable(&mut (*ctx_ptr).bar0_map) };
     // Requests of the control device that read the context before it was
     // withdrawn finish before BAR0 is unmapped or the context is freed.
-    unsafe { crate::admin::drain_adapter_users() };
+    unsafe { card_is_unused((*ctx_ptr).card) };
     let status = unsafe { (*ctx_ptr).poller.stop() };
     if status != 0 {
         return status;
     }
     ended::finish(unsafe { &(*ctx_ptr).stops });
-    // A request of the control device that came before `clear_active_adapter_ctx` ends first.
+    // A request of the control device that came before `card_stops` ends first.
     let _owner = GspLockGuard::acquire(unsafe { &(*ctx_ptr).gsp_lock });
     let ctx = unsafe { &mut *ctx_ptr };
     // Preserve the queried progress until StartDevice resets this adapter.
@@ -3121,18 +3145,9 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     if status != 0 {
         return status;
     }
-    let ctx = unsafe { &mut *ctx_ptr };
-    if !ctx.gsp_session.is_null() {
-        unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
-        ctx.gsp_session = core::ptr::null_mut();
-    }
-    unsafe { allocation::drain(ctx) };
-    ctx.adapter.remove();
-    drop(ctx.pci_bus.take());
-    unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
-    if LIVE_ADAPTER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
-        unsafe { destroy_admin_device() };
-    }
+    let card = unsafe { (*ctx_ptr).card };
+    unsafe { free_card(ctx_ptr) };
+    unsafe { close_door(card) };
     NtStatus::SUCCESS.raw()
 }
 
@@ -3632,7 +3647,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
 unsafe extern "system" fn dxgk_ddi_unload() {
     klog::record(b"Unload", 0, 0, 0, 0);
     unsafe { klog::flush_to_file() };
-    unsafe { destroy_admin_device() };
+    unsafe { close_all_doors() };
     unsafe { boot_registry::unpublish() };
 }
 
@@ -3810,7 +3825,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
                         }
                         private_facts::adapter_number(before, out);
-                        cuda_nodes::name(out);
+                        ctx.cuda.name(out);
                         // The same list as `NV2080_CTRL_CMD_BUS_GET_INFO_V2`: nvidia-smi has the link from it.
                         if let Some(list) = out.get_mut(0x13d3..0x1573) {
                             nv_win_core::rmapi::bus_info::finish_entries(
@@ -5860,7 +5875,8 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
     for run in unmap_runs(aperture) {
         ok &= bar1.unmap(&mut bar0, run.aperture_page, run.pages);
     }
-    crate::hw_exec::mark_pt_dirty();
+    // SAFETY: as above; the flag is atomic, and no reference to the whole mapping is formed.
+    unsafe { crate::pci::MappedBar0::note_changed_pages_of(&raw const (*ctx).bar0_map) };
     if ok {
         // SAFETY: `wddm_state` is only reached under `state_lock`.
         let _state = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
@@ -6386,7 +6402,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         })
     };
     arg.h_context = raw;
-    cuda_nodes::context_made(arg.node_ordinal);
+    ctx.cuda.context_made(arg.node_ordinal);
     klog::record(
         b"CreateCtx",
         u64::from(handle),
@@ -6410,10 +6426,10 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         return NtStatus::SUCCESS.raw();
     }
     let w = unsafe { &*h_context.cast::<WddmContextWrapper>() };
-    cuda_nodes::context_gone(w.node_ordinal);
     paging_summary();
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
+        ctx.cuda.context_gone(w.node_ordinal);
         if let Some(lane) = gp_lane(w.node_ordinal, w.physical_adapter) {
             klog::record(
                 b"DestrCtx",
@@ -6807,14 +6823,14 @@ unsafe fn dispatch_paging(
         }
         PagingOperation::MapAperture | PagingOperation::UnmapAperture => {
             // Aperture map/unmap. WDDM 2.6 does not expose MAP_APERTURE_SEGMENT2.
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            crate::hw_exec::flush_pages(&mut ctx.bar0_map);
         }
         PagingOperation::InitContextResource => {
             // DXGK_OPERATION_INIT_CONTEXT_RESOURCE (stock 0x14194aeee)
         }
         PagingOperation::UpdateContextAllocation => {
             // DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION (stock 0x14194af08)
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            crate::hw_exec::flush_pages(&mut ctx.bar0_map);
         }
         PagingOperation::NotifyResidency => {
             // 1419977c0 starts the builder even on the CPU-only route.
@@ -8025,7 +8041,7 @@ unsafe fn service_deferred_submissions_ex(
                                         .store(head.wrapping_add(1), Ordering::Release);
                                     continue;
                                 }
-                                crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+                                crate::hw_exec::flush_pages(&mut ctx.bar0_map);
                                 Some(unsafe {
                                     hw.submit_async(
                                         &mut ctx.bar0_map,
@@ -9470,7 +9486,7 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
     _removal_type: u32,
 ) -> NtStatusRaw {
     if !miniport_device_context.is_null() {
-        clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>());
+        card_stops(miniport_device_context.cast::<WddmAdapterContext>());
     }
     NtStatus::SUCCESS.raw()
 }

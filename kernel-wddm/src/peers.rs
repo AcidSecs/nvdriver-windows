@@ -1,9 +1,7 @@
-//! The other images of this driver. To user mode all NVIDIA adapters belong to one driver: a client that is made on one
-//! adapter is used on all of them, and nvidia-smi asks one adapter about the others. An image knows its own adapter only,
-//! so it asks the images of the others, through their control devices.
-//!
-//! There is more than one image when cards need separate driver files (the one for GA10x keeps its state per image). With a single image nothing here changes
-//! an answer.
+//! The other cards of this driver. To user mode all NVIDIA adapters belong to one driver: a client that is made on one
+//! adapter is used on all of them, and nvidia-smi asks one adapter about the others. A card knows itself only, so it asks the
+//! others through their control devices. It makes no difference whether they share a driver file with it or have one of their
+//! own. With a single card nothing here changes an answer.
 
 use crate::admin;
 use crate::dxgk::{DxgkArgEscape, GspLockGuard, WddmAdapterContext};
@@ -21,7 +19,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::NtStatus;
 use nv_win_core::rmapi::{gpu_list, stock_answers, Caller, RmServer};
 
-/// A question from one image to another. Sent as `IRP_MJ_INTERNAL_DEVICE_CONTROL`, which user mode cannot do.
+/// A question from one card to another. Sent as `IRP_MJ_INTERNAL_DEVICE_CONTROL`, which user mode cannot do.
 pub const IOCTL_PEER: u32 = 0x08de_00f8;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"NVPR");
@@ -74,7 +72,7 @@ impl Drop for Buffer {
     }
 }
 
-/// The control device of another image, open: that image stays loaded.
+/// The control device of another card, open: its image stays loaded.
 struct Peer {
     file: *mut FileObject,
     device: *mut DeviceObject,
@@ -93,9 +91,6 @@ struct Answer {
 
 impl Peer {
     fn open(name: usize) -> Option<Self> {
-        if name == admin::name_index() {
-            return None;
-        }
         let mut text = UnicodeString::empty();
         let (mut file, mut device) = (null_mut(), null_mut());
         let status = unsafe {
@@ -110,7 +105,7 @@ impl Peer {
         unsafe { is_this_driver((*device).driver_object) }.then_some(peer)
     }
 
-    /// PASSIVE_LEVEL, and none of our locks held: the other image takes its own ones and may be asking us.
+    /// PASSIVE_LEVEL, and none of our locks held: the other card takes its own ones and may be asking us.
     fn ask(&self, question: u32, a: u32, b: u32, packet: &mut [u8]) -> Option<Answer> {
         let mut buf = Buffer::new(HEADER + packet.len())?;
         let bytes = buf.bytes();
@@ -167,8 +162,12 @@ impl Peer {
     }
 }
 
-fn peers() -> impl Iterator<Item = Peer> {
-    (0..admin::NAMES.len()).filter_map(Peer::open)
+/// The other cards than this one.
+fn peers(ctx: &WddmAdapterContext) -> impl Iterator<Item = Peer> {
+    let own = ctx.card;
+    (0..admin::NAMES.len())
+        .filter(move |&name| name != own)
+        .filter_map(Peer::open)
 }
 
 /// The adapter's place in the user-mode table of all NVIDIA adapters.
@@ -176,11 +175,11 @@ unsafe fn slot(ctx: &WddmAdapterContext) -> u32 {
     unsafe { adapters_before(ctx.pci_snapshot.bus) }
 }
 
-/// The GPUs of all images in slot order: RM id and slot. The number of them.
+/// The GPUs of all cards in slot order: RM id and slot. The number of them.
 unsafe fn all_gpus(ctx: &WddmAdapterContext, list: &mut [(u32, u32); MAX_GPUS]) -> usize {
     list[0] = (ctx.rm_server.gpu_id(), unsafe { slot(ctx) });
     let mut n = 1;
-    for peer in peers() {
+    for peer in peers(ctx) {
         if let Some(a) = peer.ask(WHO, 0, 0, &mut [])
             && n < MAX_GPUS
         {
@@ -192,18 +191,18 @@ unsafe fn all_gpus(ctx: &WddmAdapterContext, list: &mut [(u32, u32); MAX_GPUS]) 
     n
 }
 
-/// The clients and objects of this image, under the lock of the escape path. PASSIVE_LEVEL.
+/// The clients and objects of this card, under the lock of the escape path. PASSIVE_LEVEL.
 fn with_server<R>(ctx: &mut WddmAdapterContext, ask: impl FnOnce(&mut RmServer) -> R) -> R {
     let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
     ask(&mut ctx.rm_server)
 }
 
-/// Makes a client of another image known here. It belongs to the process that asks, and goes when that one ends.
+/// Makes a client of another card known here. It belongs to the process that asks, and goes when that one ends.
 fn adopt(ctx: &mut WddmAdapterContext, client: u32, caller: Caller) {
     with_server(ctx, |s| s.with_caller(caller, |s| s.adopt_client(client)));
 }
 
-/// The process behind the question of another image. A virtual machine asks in a thread of Windows (process 4): its client
+/// The process behind the question of another card. A virtual machine asks in a thread of Windows (process 4): its client
 /// belongs to nobody here and goes when its place is needed.
 fn asker() -> Caller {
     match current_process() {
@@ -212,10 +211,10 @@ fn asker() -> Caller {
     }
 }
 
-/// Answers another image. `buf` is the system buffer of its request.
+/// Answers another card. `buf` is the system buffer of its request.
 ///
 /// # Safety
-/// PASSIVE_LEVEL. `ctx` is null or the started adapter of this image.
+/// PASSIVE_LEVEL. `ctx` is null or a started adapter.
 pub unsafe fn serve(ctx: *mut WddmAdapterContext, buf: &mut [u8]) -> NtStatus {
     let Some(ctx) = (unsafe { ctx.as_mut() }) else {
         return NtStatus::NO_SUCH_DEVICE;
@@ -284,7 +283,7 @@ const GET_DRAIN_AND_RESET: u32 = 0x279;
 const ASYNC_ATTACH_ID: u32 = 0x289;
 const WAIT_ATTACH_ID: u32 = 0x290;
 
-/// Before this image looks at an escape: what only the other images can answer is answered by them, and a client of theirs
+/// Before this card looks at an escape: what only the other cards can answer is answered by them, and a client of theirs
 /// becomes known here. `Some`: the packet is done.
 ///
 /// # Safety
@@ -301,7 +300,7 @@ pub unsafe fn before(
         if client == ctx.rm_server.gpu_id() || unsafe { KeGetCurrentIrql() } != 0 {
             return None;
         }
-        return peers().find_map(|p| p.ask(RUN_GPU, client, 0, buf).map(|a| a.status));
+        return peers(ctx).find_map(|p| p.ask(RUN_GPU, client, 0, buf).map(|a| a.status));
     }
     if word(buf, 0) != u32::from_le_bytes(*b"ADVN")
         || buf.len() < 0x40
@@ -321,20 +320,20 @@ pub unsafe fn before(
     let (client_known, object_known) = with_server(ctx, |s| {
         (s.knows_client(client), s.knows_object(client, object))
     });
-    // Client 0 is the driver's own one, which every image has.
+    // Client 0 is the driver's own one, which every card has.
     if !client_known && client != 0 {
-        if !peers().any(|p| p.ask(CLIENT, client, 0, &mut []).is_some()) {
+        if !peers(ctx).any(|p| p.ask(CLIENT, client, 0, &mut []).is_some()) {
             return None;
         }
         adopt(ctx, client, caller);
     }
     if object != client && !object_known {
-        return peers().find_map(|p| p.ask(RUN_OBJECT, client, object, buf).map(|a| a.status));
+        return peers(ctx).find_map(|p| p.ask(RUN_OBJECT, client, object, buf).map(|a| a.status));
     }
     if escape == RM_FREE && object == client {
-        // The client goes everywhere. Each image answers for itself.
+        // The client goes everywhere. Each card answers for itself.
         if let Some(mut copy) = Buffer::new(buf.len()) {
-            for peer in peers() {
+            for peer in peers(ctx) {
                 copy.bytes().copy_from_slice(buf);
                 let _ = peer.ask(RUN_OBJECT, client, client, copy.bytes());
             }
@@ -352,7 +351,7 @@ pub unsafe fn before(
             if gpu == own {
                 return None;
             }
-            peers().find_map(|p| p.ask(RUN_GPU, gpu, 0, buf).map(|a| a.status))
+            peers(ctx).find_map(|p| p.ask(RUN_GPU, gpu, 0, buf).map(|a| a.status))
         }
         ATTACH_IDS | DETACH_IDS if buf.len() >= PARAMS + 128 => {
             let mut list = [(0, 0); MAX_GPUS];
@@ -381,7 +380,7 @@ pub unsafe fn before(
     }
 }
 
-/// After this image answered an escape: lists of GPUs get those of the other images, and our own GPU its slot.
+/// After this card answered an escape: lists of GPUs get those of the other cards, and our own GPU its slot.
 ///
 /// # Safety
 /// As [`before`].
