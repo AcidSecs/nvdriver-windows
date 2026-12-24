@@ -1050,6 +1050,32 @@ const SELF_TEST_MAX_US: u64 = 2_000_000;
 /// Hardware channel id in a GA10x work submit token (the runlist id is above it).
 const GA10X_TOKEN_CHID_MASK: u32 = 0xfff;
 
+/// A page of the driver's own VRAM.
+fn own_page(address: u64) -> Pte {
+    Pte {
+        address,
+        aperture: Aperture::Video,
+        protection: Protection::ReadWriteAtomic,
+        cached: true,
+        access_counters_disabled: false,
+    }
+}
+
+/// The table entry for 4 KiB of a context buffer, in the driver's own VRAM or in system memory.
+fn context_page(address: u64, video: bool) -> Option<u64> {
+    if video {
+        return encode_pte(Architecture::Ampere, own_page(address), K4).ok();
+    }
+    let page = Pte {
+        address,
+        aperture: Aperture::SystemCoherent,
+        protection: Protection::ReadWriteAtomic,
+        cached: !is_ampere(),
+        access_counters_disabled: true,
+    };
+    mmu_pte_kind(page, 6).ok()
+}
+
 #[inline(never)]
 fn sleep_100us() {
     if crate::sync::SpinLock::at_or_above_dpc() {
@@ -1231,7 +1257,7 @@ impl HwExecManager {
     #[inline(never)]
     fn map_kmd_pages(&mut self, va_idx: usize, gpu_va: u64, phys_base: u64, num_pages: usize) {
         if gpu_va < KMD_EXT_VA_END {
-            let _ = unsafe { self.map_ext_pages(va_idx, gpu_va, phys_base, num_pages) };
+            let _ = unsafe { self.map_ext_pages(va_idx, gpu_va, phys_base, num_pages, false) };
             return;
         }
         let Some(ref mut pt) = self.vaspaces[va_idx].kmd_pt_dma else {
@@ -1299,7 +1325,7 @@ impl HwExecManager {
         ))
     }
 
-    /// Maps system memory at an address of the windows from the 17th on.
+    /// Maps 4 KiB pages at an address of the windows from the 17th on.
     #[inline(never)]
     unsafe fn map_ext_pages(
         &mut self,
@@ -1307,6 +1333,7 @@ impl HwExecManager {
         va_start: u64,
         phys_base: u64,
         pages: usize,
+        video: bool,
     ) -> Option<u64> {
         let end = va_start.checked_add(pages as u64 * K4)?;
         if va_start < KMD_EXT_VA_BASE || end > KMD_EXT_VA_END {
@@ -1320,17 +1347,7 @@ impl HwExecManager {
         let ext = self.vaspaces[va_idx].kmd_ext_dma.as_mut()?;
         let first = 512 + ((va_start - KMD_EXT_VA_BASE) >> 12) as usize;
         for i in 0..pages {
-            let pte = mmu_pte_kind(
-                Pte {
-                    address: phys_base + i as u64 * K4,
-                    aperture: Aperture::SystemCoherent,
-                    protection: Protection::ReadWriteAtomic,
-                    cached: !is_ampere(),
-                    access_counters_disabled: true,
-                },
-                6,
-            )
-            .ok()?;
+            let pte = context_page(phys_base + i as u64 * K4, video)?;
             unsafe { ptr::write_volatile(ext.as_mut_ptr().cast::<u64>().add(first + i), pte) };
         }
         fence(Ordering::SeqCst);
@@ -1339,7 +1356,6 @@ impl HwExecManager {
 
     /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
     /// inside `vaspaces[va_idx]`'s KMD GR context window (`PD0[0..255]`).
-    #[inline(never)]
     unsafe fn map_gr_va_at(
         &mut self,
         va_idx: usize,
@@ -1347,10 +1363,37 @@ impl HwExecManager {
         phys_base: u64,
         size: usize,
     ) -> Option<u64> {
+        unsafe { self.map_small(va_idx, va_start, phys_base, size, false) }
+    }
+
+    /// Maps a part of the driver's own VRAM into the window of the graphics context buffers. The caller flushes the TLB.
+    unsafe fn map_own(
+        &mut self,
+        va_idx: usize,
+        va_start: u64,
+        address: u64,
+        size: usize,
+    ) -> Option<u64> {
+        if (va_start | address | size as u64).is_multiple_of(M2) {
+            unsafe { self.map_large(va_idx, va_start, address, size) }
+        } else {
+            unsafe { self.map_small(va_idx, va_start, address, size, true) }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn map_small(
+        &mut self,
+        va_idx: usize,
+        va_start: u64,
+        phys_base: u64,
+        size: usize,
+        video: bool,
+    ) -> Option<u64> {
         let aligned = (size + 0xfff) & !0xfff;
         let pages = aligned / 0x1000;
         if va_start < KMD_EXT_VA_END {
-            return unsafe { self.map_ext_pages(va_idx, va_start, phys_base, pages) };
+            return unsafe { self.map_ext_pages(va_idx, va_start, phys_base, pages, video) };
         }
         if va_start < KMD_GR_VA_BASE || va_start.checked_add(aligned as u64)? > KMD_VA_BASE {
             return None;
@@ -1374,16 +1417,7 @@ impl HwExecManager {
             }
             let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
             if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {
-                if let Ok(pte) = mmu_pte_kind(
-                    Pte {
-                        address: phys_base + (p as u64) * K4,
-                        aperture: Aperture::SystemCoherent,
-                        protection: Protection::ReadWriteAtomic,
-                        cached: !is_ampere(),
-                        access_counters_disabled: true,
-                    },
-                    6,
-                ) {
+                if let Some(pte) = context_page(phys_base + (p as u64) * K4, video) {
                     unsafe { ptr::write_volatile(pt.as_mut_ptr().cast::<u64>().add(pt_idx), pte) };
                 }
             }
@@ -1393,8 +1427,7 @@ impl HwExecManager {
         Some(va_start)
     }
 
-    /// Maps 2 MiB pages of the driver's own VRAM into the window of the graphics context buffers. The caller flushes
-    /// the TLB.
+    /// [`Self::map_own`] with pages of 2 MiB.
     #[inline(never)]
     unsafe fn map_large(
         &mut self,
@@ -1403,11 +1436,7 @@ impl HwExecManager {
         address: u64,
         size: usize,
     ) -> Option<u64> {
-        let pages = (size as u64).div_ceil(M2);
-        if va_start % M2 != 0 {
-            return None;
-        }
-        for i in 0..pages {
+        for i in 0..size as u64 / M2 {
             let va = va_start + i * M2;
             let entry = if va < KMD_EXT_VA_END {
                 unsafe { self.ext_entry(va_idx, va)?.0 }
@@ -1419,14 +1448,7 @@ impl HwExecManager {
                 let pd0 = self.vaspaces[va_idx].kmd_pd0_dma.as_mut()?;
                 unsafe { pd0.as_mut_ptr().cast::<u64>().add(index * 2) }
             };
-            let page = Pte {
-                address: address + i * M2,
-                aperture: Aperture::Video,
-                protection: Protection::ReadWriteAtomic,
-                cached: true,
-                access_counters_disabled: false,
-            };
-            let pte = encode_pte(Architecture::Ampere, page, M2).ok()?;
+            let pte = encode_pte(Architecture::Ampere, own_page(address + i * M2), M2).ok()?;
             unsafe {
                 ptr::write_volatile(entry, pte);
                 ptr::write_volatile(entry.add(1), 0);
@@ -1456,7 +1478,7 @@ impl HwExecManager {
             return None;
         }
         let mapped = if video {
-            unsafe { self.map_large(va_idx, va_start, phys_base, aligned)? }
+            unsafe { self.map_own(va_idx, va_start, phys_base, aligned)? }
         } else {
             unsafe { self.map_gr_va_at(va_idx, va_start, phys_base, aligned)? }
         };
@@ -1816,7 +1838,7 @@ impl HwExecManager {
         let ch_gr_base = window_vas(win).context;
         let main_pa = main_dma.address();
         let mapped = if video {
-            unsafe { self.map_large(va_idx, ch_gr_base, main_pa, main_dma.size()) }
+            unsafe { self.map_own(va_idx, ch_gr_base, main_pa, main_dma.size()) }
         } else {
             unsafe { self.map_gr_va_at(va_idx, ch_gr_base, main_pa, main_size) }
         };
@@ -2694,7 +2716,7 @@ impl HwExecManager {
         let buffer = unsafe { ContextBuffer::alloc(&self.shared().own, bytes) }?;
         let (address, size) = (buffer.address(), buffer.size());
         let mapped = if buffer.is_video() {
-            unsafe { self.map_large(va_idx, va, address, size) }
+            unsafe { self.map_own(va_idx, va, address, size) }
         } else {
             unsafe { self.map_gr_va_at(va_idx, va, address, size) }
         };

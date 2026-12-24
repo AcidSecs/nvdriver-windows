@@ -14,6 +14,8 @@ mod cuda_nodes;
 mod ended;
 #[path = "dxgk/gpu_time.rs"]
 mod gpu_time;
+#[path = "dxgk/gsp_lock.rs"]
+mod gsp_lock;
 #[path = "dxgk/nodes.rs"]
 mod nodes;
 #[path = "dxgk/opening.rs"]
@@ -33,6 +35,7 @@ use crate::admin::{
     card_runs, card_stops, close_all_doors, close_door, hook_major_functions, open_door,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+pub(crate) use gsp_lock::{GspLock, GspLockGuard};
 use nodes::{raise, NODES};
 use nv_win_core::gpu::submit_fence::{self, fence_after, raise_watermark};
 use stats::count;
@@ -40,141 +43,6 @@ pub(crate) use wake::Wake;
 
 /// `STATUS_DEVICE_BUSY` (warning severity): returned when the GSP is busy for too long.
 pub(crate) const STATUS_DEVICE_BUSY: NtStatusRaw = 0x8000_0011_u32 as i32;
-
-/// Set once when the GSP lock is ever requested at `DISPATCH_LEVEL` or above (logged once).
-static GSP_LOCK_ELEVATED_SEEN: AtomicU32 = AtomicU32::new(0);
-
-/// Serializes all GSP-RM traffic (`gsp_session`, `rm_server`, `hw_exec` GSP calls).
-///
-/// GSP RPCs poll for their reply for up to hundreds of milliseconds, so this lock must only be
-/// taken at `PASSIVE_LEVEL`/`APC_LEVEL` and never while `state_lock` (a `DISPATCH_LEVEL`
-/// spinlock) is held. Waiters sleep with `KeDelayExecutionThread` instead of spinning; holding a
-/// CPU at `DISPATCH_LEVEL` while another thread runs GSP RPCs caused BUGCHECK 0x133
-/// (`DPC_WATCHDOG_VIOLATION`, `clinfo.exe` escapes) on live RTX 5090 hardware.
-///
-/// Its owner cannot be suspended: a debugger or a crash report that stops a program would stop the GPU for everybody.
-pub(crate) struct GspLockGuard<'a> {
-    lock: &'a AtomicU32,
-    /// Taken below DISPATCH_LEVEL, where threads can be suspended.
-    region: bool,
-}
-impl<'a> GspLockGuard<'a> {
-    fn enter() -> bool {
-        let passive = !crate::sync::SpinLock::at_or_above_dpc();
-        if passive {
-            unsafe { crate::nt::KeEnterCriticalRegion() };
-        }
-        passive
-    }
-
-    fn leave(region: bool) {
-        if region {
-            unsafe { crate::nt::KeLeaveCriticalRegion() };
-        }
-    }
-
-    #[inline]
-    fn try_take(lock: &AtomicU32) -> bool {
-        lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    #[inline]
-    fn now_us() -> u64 {
-        crate::nt::qpc_us()
-    }
-
-    /// One wait step: sleep ~100 us at PASSIVE/APC level, short stall if (wrongly) elevated.
-    #[inline]
-    fn wait_step(elevated: bool) {
-        if elevated {
-            unsafe { crate::nt::KeStallExecutionProcessor(5) };
-            core::hint::spin_loop();
-        } else {
-            let interval_100ns: i64 = -1_000;
-            unsafe {
-                let _ = KeDelayExecutionThread(0, 0, &interval_100ns);
-            }
-        }
-    }
-
-    #[inline]
-    fn note_elevated() {
-        if GSP_LOCK_ELEVATED_SEEN.swap(1, Ordering::Relaxed) == 0 {
-            klog::record(
-                b"GspLkDpc",
-                u64::from(crate::sync::SpinLock::current_irql()),
-                0,
-                0,
-                0,
-            );
-        }
-    }
-
-    /// Blocking acquire. Callers must run at `PASSIVE_LEVEL`/`APC_LEVEL`.
-    #[inline(never)]
-    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
-        let region = Self::enter();
-        if Self::try_take(lock) {
-            return Self { lock, region };
-        }
-        let elevated = crate::sync::SpinLock::at_or_above_dpc();
-        if elevated {
-            Self::note_elevated();
-        }
-        loop {
-            Self::wait_step(elevated);
-            if Self::try_take(lock) {
-                return Self { lock, region };
-            }
-        }
-    }
-
-    /// Acquire with a timeout in microseconds; `None` if the GSP stayed busy. At
-    /// `DISPATCH_LEVEL` or above the wait is additionally capped at 1 ms.
-    #[inline(never)]
-    pub(crate) fn acquire_timeout(lock: &'a AtomicU32, timeout_us: u64) -> Option<Self> {
-        let region = Self::enter();
-        if Self::try_take(lock) {
-            return Some(Self { lock, region });
-        }
-        let elevated = crate::sync::SpinLock::at_or_above_dpc();
-        if elevated {
-            Self::note_elevated();
-        }
-        let limit = if elevated {
-            timeout_us.min(1_000)
-        } else {
-            timeout_us
-        };
-        let deadline = Self::now_us().saturating_add(limit);
-        loop {
-            Self::wait_step(elevated);
-            if Self::try_take(lock) {
-                return Some(Self { lock, region });
-            }
-            if Self::now_us() >= deadline {
-                Self::leave(region);
-                return None;
-            }
-        }
-    }
-
-    pub(crate) fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
-        let region = Self::enter();
-        if Self::try_take(lock) {
-            return Some(Self { lock, region });
-        }
-        Self::leave(region);
-        None
-    }
-}
-impl Drop for GspLockGuard<'_> {
-    fn drop(&mut self) {
-        self.lock.store(0, Ordering::Release);
-        Self::leave(self.region);
-    }
-}
 use crate::gsp_session::{
     GspRuntimeSession, PERF_BOOST_CMD_BOOST_TO_MAX, PERF_BOOST_CUDA, PERF_BOOST_DURATION_INFINITE,
 };
@@ -513,7 +381,10 @@ pub struct WddmAdapterContext {
     pub hw_exec: *mut HwExecManager,
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
-    pub gsp_lock: AtomicU32,
+    /// `gsp_session`, `rm_server` and the calls of `hw_exec` to GSP-RM. Such a call waits for its answer, so this lock is taken
+    /// below DISPATCH_LEVEL only, and never inside of `state_lock`: threads that waited for it at DISPATCH_LEVEL ended in bug
+    /// check 0x133 on an RTX 5090.
+    pub(crate) gsp_lock: GspLock,
     /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
     boosted_us: AtomicU64,
     boosts: AtomicU32,
@@ -2154,7 +2025,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.roots.clear();
     ctx.waiting_n.store(0, Ordering::Release);
-    ctx.gsp_lock.store(0, Ordering::Release);
+    unsafe { ctx.gsp_lock.init() };
     ctx.rm_server.init_zeroed();
     ctx.rm_server.set_client_range(u32::from(ctx.adapter.card));
 
