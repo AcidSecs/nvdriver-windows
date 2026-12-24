@@ -38,10 +38,11 @@ use nv_win_core::mmu::{
 use nv_win_core::rmapi::video::{has_lists, is_graphics};
 pub use own_vram::{OwnMemory, OwnVram};
 
-pub const MAX_HW_VASPACES: usize = 64;
+/// One for each program.
+pub const MAX_HW_VASPACES: usize = 128;
 /// Channel slots over all processes. A context without a slot gets no channel and its work is lost (`HwNoSlot`).
 /// Vulkan programs take one per queue: ffmpeg opens every queue of the board, 60 contexts in all. A CUDA program takes three.
-pub const MAX_HW_CHANNELS: usize = 256;
+pub const MAX_HW_CHANNELS: usize = 4 * MAX_HW_VASPACES;
 /// Channels in one address space (`HwChannel::win`): 16 have their addresses in the KMD window below, the others in
 /// the 256 MiB before it ([`KMD_EXT_VA_BASE`]).
 const KMD_CH_WINDOWS: usize = KMD_CH_BASE_WINDOWS + KMD_EXT_WINDOWS;
