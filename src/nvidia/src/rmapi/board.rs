@@ -17,9 +17,12 @@ const CAPS: usize = 23;
 /// Bytes of a name in `NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS`, with the 0 at its end.
 pub const NAME: usize = 64;
 
-/// What the driver has nodes for, by the number of the engine: graphics, four copy engines, the first decoder, the first encoder,
-/// software, SEC2 and optical flow. The stock driver leaves out the other copy engines too.
-const OFFERED: u64 = 1 << 1 | 0xf << 9 | 1 << 0x13 | 1 << 0x1b | 1 << 0x22 | 1 << 0x26 | 1 << 0x33;
+/// What the driver has nodes for, by the number of the engine: graphics, four copy engines, the first decoder, software, SEC2 and
+/// optical flow. The stock driver leaves out the other copy engines too.
+const OFFERED: u64 = 1 << 1 | 0xf << 9 | 1 << 0x13 | 1 << 0x22 | 1 << 0x26 | 1 << 0x33;
+/// The encoders. There is one node for them, and it gets the first one that the card has: an RTX 4090 has the second and the third.
+pub const FIRST_ENCODER: u32 = 0x1b;
+const ENCODERS: u64 = 7 << FIRST_ENCODER;
 
 /// Which clocks of [`rated`] are meant.
 const BOOST: u32 = 0x400;
@@ -274,7 +277,9 @@ impl Board {
         let engines = list.iter().take(count).fold(0, |all, e| {
             all | 1u64.checked_shl(word(e, 0)).unwrap_or_default()
         });
-        self.engines.store(engines & OFFERED, Ordering::Relaxed);
+        let first = (engines & ENCODERS).isolate_lowest_one();
+        self.engines
+            .store(engines & OFFERED | first, Ordering::Relaxed);
     }
 
     /// Flags (0 is ASCII), then the name.
@@ -455,7 +460,7 @@ mod tests {
             test_cards::answer(card, &board);
             assert!(board.known());
             assert_eq!(board.clocks(), card.clocks);
-            assert_eq!(board.temperatures(), Some(card.temperatures));
+            assert_eq!(board.temperatures(), card.temperatures);
             assert_eq!(board.name().unwrap()[..card.name.len()], *card.name);
             let mut out = vec![0u8; 0xcdf8];
             board.write(&mut out);
@@ -499,6 +504,14 @@ mod tests {
         put(&mut p, 0, u32::MAX);
         board.learn_engines(&p);
         assert_eq!(board.engines(), 0x0008_0044_0808_1e02);
+        // The first encoder is switched off, or all of them are.
+        put(&mut p, 0, list.len() as u32);
+        put(&mut p, 4 + 8 * 4, 0x1d);
+        board.learn_engines(&p);
+        assert_eq!(board.engines(), 0x0008_0044_1008_1e02);
+        put(&mut p, 0, 8);
+        board.learn_engines(&p);
+        assert_eq!(board.engines(), 0x0008_1e02);
     }
 
     #[test]

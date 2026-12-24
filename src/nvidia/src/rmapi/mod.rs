@@ -4619,7 +4619,7 @@ mod tests {
 
     /// Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of the stock driver on these cards.
     #[test]
-    fn umdriver_private_is_as_stock_on_four_cards() {
+    fn umdriver_private_is_as_stock_on_five_cards() {
         for card in &test_cards::CARDS {
             let id = Some(test_cards::start(card.device));
             let ada = card.family == ArchFamily::Ada;

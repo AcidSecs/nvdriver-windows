@@ -4361,7 +4361,7 @@ fn log_video_done(
         return;
     }
     let falcon = match engine.role {
-        0x13 => 0x1c_8000,
+        0x13..=0x15 => 0x1c_8000 + engine.instance * 0x4000,
         0x1a => 0x84_8000,
         _ => 0x84_4000,
     };

@@ -3428,6 +3428,7 @@ impl HwExecManager {
         // NV_NVENC/BSP/OFA_ALLOCATION_PARAMETERS: size, prohibitMultipleInstances, engineInstance.
         zero_slice(&mut self.rpc_buf[..12]);
         self.rpc_buf[..4].copy_from_slice(&12u32.to_le_bytes());
+        self.rpc_buf[8..12].copy_from_slice(&engine.instance.to_le_bytes());
         let st = code(gsp.forward_rm_alloc_live(
             bar0,
             client,

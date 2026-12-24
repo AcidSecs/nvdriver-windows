@@ -191,17 +191,19 @@ mod tests {
 
     #[test]
     fn private_reply_lists_the_engines_and_classes_of_the_board() {
-        for (device, count, features, chip) in [
-            (0x2489u16, 125, 0x1000_0120, b"GA104-A\0"),
-            (0x2507, 125, 0x1000_0120, b"GA106-A\0"),
-            (0x2584, 125, 0x1000_0120, b"GA107-A\0"),
-            (0x2882, 127, 0x1020_0020, b"AD107-A\0"),
+        for (device, count, features, chip, encoder) in [
+            (0x2489u16, 125, 0x1000_0120, b"GA104-A\0", 0x1b),
+            (0x2507, 125, 0x1000_0120, b"GA106-A\0", 0x1b),
+            (0x2584, 125, 0x1000_0120, b"GA107-A\0", 0x1b),
+            (0x2684, 127, 0x1020_0020, b"AD102-A\0", 0x1c),
+            (0x2882, 127, 0x1020_0020, b"AD107-A\0", 0x1b),
         ] {
+            let mask = 0x0008_0044_0008_1e02u64 | 1 << encoder;
             let id = Some(test_cards::start(device));
             let mut out = [0u8; 0xcdf8];
             complete_private(id, &mut out);
             assert_eq!(out[0x1d2], 0x24);
-            assert_eq!(out[0x1d3..0x1db], 0x0008_0044_0808_1e02u64.to_le_bytes());
+            assert_eq!(out[0x1d3..0x1db], mask.to_le_bytes());
             assert_eq!(word(&out, 0xb998), count);
             assert_eq!(word(&out, 0xb99c), 0x0f);
             assert_eq!(word(&out, 0x58), features);
@@ -214,12 +216,12 @@ mod tests {
             assert_eq!(&out[0xcd78..0xcd80], chip);
             let mut short = [0u8; 0x40d];
             complete_compact(id, &mut short);
-            assert_eq!(short[0x1c..0x24], 0x0008_0044_0808_1e02u64.to_le_bytes());
+            assert_eq!(short[0x1c..0x24], mask.to_le_bytes());
             assert_eq!(short[0x57..0x5f], BSP_CAPS);
             assert_eq!(word(&short, 0xe9), count);
             assert!(engines(id)
                 .unwrap()
-                .eq([1, 9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26, 0x33]));
+                .eq([1, 9, 0xa, 0xb, 0xc, 0x13, encoder, 0x22, 0x26, 0x33]));
             assert!(engines(None).is_none() && classes(None).is_none());
         }
         // Before GSP-RM has said anything only what all cards share is there.

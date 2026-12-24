@@ -1,6 +1,7 @@
-//! For the tests: four cards whose owners have read the private data of the adapter with the stock driver, and what GSP-RM says on
-//! them. The driver was 621.47, and 621.24 on the RTX 3060 Ti. The values of that card are from onepercentlows and those of the
-//! RTX 3050 8GB from matiasblancor (PR #87). The stock driver puts the answers of GSP-RM there as they are.
+//! For the tests: five cards whose owners have read the private data of the adapter with the stock driver, and what GSP-RM says on
+//! them. The driver was 621.47, and 621.24 on the RTX 3060 Ti. The values of that card are from onepercentlows, those of the
+//! RTX 3050 8GB from matiasblancor and those of the RTX 4090 from Olif (PR #87). The stock driver puts the answers of GSP-RM there as
+//! they are.
 
 extern crate std;
 use super::board::{board, Board, Clocks, QUESTIONS};
@@ -26,10 +27,12 @@ pub struct Card {
     pub depth: [u32; 10],
     pub depth_buffer: u32,
     pub clocks: Clocks,
-    /// Base, boost, memory.
+    /// Base, boost, memory. The base clock is 0 where nobody has read it.
     pub rated: [u32; 3],
-    /// Tenths of a degree in `DXGK_ADAPTER_PERFDATACAPS`.
-    pub temperatures: (u32, u32),
+    /// Tenths of a degree in `DXGK_ADAPTER_PERFDATACAPS`, where somebody has read them.
+    pub temperatures: Option<(u32, u32)>,
+    /// The numbers of the encoders.
+    pub encoders: &'static [u32],
     /// What the private data has there, as (place, value).
     pub words: &'static [(usize, u32)],
 }
@@ -39,7 +42,7 @@ const fn gr(index: usize, value: u32) -> (usize, u32) {
     (0x01eb + index * 8 + 4, value)
 }
 
-pub static CARDS: [Card; 4] = [
+pub static CARDS: [Card; 5] = [
     Card {
         device: 0x2489,
         chip: 0x174,
@@ -59,7 +62,8 @@ pub static CARDS: [Card; 4] = [
             video: 900_000,
         },
         rated: [1_410_000, 1_755_000, 7_001_000],
-        temperatures: (930, 830),
+        temperatures: Some((930, 830)),
+        encoders: &[0x1b],
         words: &[
             gr(0x07, 5),
             gr(0x08, 0x26),
@@ -116,7 +120,8 @@ pub static CARDS: [Card; 4] = [
             video: 900_000,
         },
         rated: [1_552_000, 1_777_000, 7_001_000],
-        temperatures: (920, 830),
+        temperatures: Some((920, 830)),
+        encoders: &[0x1b],
         words: &[
             gr(0x07, 2),
             gr(0x08, 0x14),
@@ -166,7 +171,8 @@ pub static CARDS: [Card; 4] = [
             video: 900_000,
         },
         rated: [1_042_000, 1_477_000, 7_001_000],
-        temperatures: (920, 830),
+        temperatures: Some((920, 830)),
+        encoders: &[0x1b],
         words: &[
             gr(0x07, 2),
             gr(0x08, 0x12),
@@ -197,6 +203,59 @@ pub static CARDS: [Card; 4] = [
         ],
     },
     Card {
+        device: 0x2684,
+        chip: 0x192,
+        family: ArchFamily::Ada,
+        name: b"NVIDIA GeForce RTX 4090",
+        memory: [24_564 << 10, 384, 72 << 20],
+        clusters: 0xffe,
+        units: &[
+            0, 0x3e, 0x3e, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
+        ],
+        caps_21: 0x40,
+        depth: [1024, 32, 10922, 5120, 352, 384, 2304, 16, 1024, 64],
+        depth_buffer: 0x1b_9600,
+        clocks: Clocks {
+            compute_graphics: 3_105_000,
+            compute_memory: 10_251_000,
+            compute_video: 2_415_000,
+            memory: 10_501_000,
+            video: 1_185_000,
+        },
+        rated: [0, 2_520_000, 10_501_000],
+        temperatures: None,
+        encoders: &[0x1c, 0x1d],
+        words: &[
+            gr(0x07, 0xb),
+            gr(0x08, 0x80),
+            gr(0x09, 0x40),
+            gr(0x0c, 0x809),
+            gr(0x14, 0xc),
+            gr(0x1d, 0x4000),
+            gr(0x22, 0x80),
+            gr(0x23, 0x200),
+            gr(0x36, 0xc),
+            gr(0x37, 5),
+            (0x00c0, 3_105_000),
+            (0x00c4, 10_251_000),
+            (0x00c8, 2_415_000),
+            (0x00cc, 2_520_000),
+            (0x00d0, 10_501_000),
+            (0x00d4, 1_185_000),
+            (0x18bb, 0xffe),
+            (0x18db, 0),
+            (0x18df, 0x3e),
+            (0x18e3, 0x3e),
+            (0x18e7, 0x3f),
+            (0x1907, 0x3f),
+            (0x1adb, 1),
+            (0x1b03, 0xb),
+            (0x6fc3, 0x1b_9600),
+            (0x6fcb, 1024),
+            (0x6fdf, 384),
+        ],
+    },
+    Card {
         device: 0x2882,
         chip: 0x197,
         family: ArchFamily::Ada,
@@ -215,7 +274,8 @@ pub static CARDS: [Card; 4] = [
             video: 1_185_000,
         },
         rated: [1_830_000, 2_475_000, 8_501_000],
-        temperatures: (900, 830),
+        temperatures: Some((900, 830)),
+        encoders: &[0x1b],
         words: &[
             gr(0x07, 3),
             gr(0x08, 0x18),
@@ -247,7 +307,7 @@ pub static CARDS: [Card; 4] = [
     },
 ];
 
-/// The entries of `NV2080_CTRL_GR_INFO` that are the same on all four, and on an RTX 4090 (issue #105) too.
+/// The entries of `NV2080_CTRL_GR_INFO` that are the same on all of them.
 const SHARED: [(u32, u32); 35] = [
     (0x00, 0x1),
     (0x03, 0x200),
@@ -373,18 +433,19 @@ impl Card {
             }
             0x2080_0170 => {
                 // The fifth copy engine is only in the list of GSP-RM.
-                let list = [1, 9, 0xa, 0xb, 0xc, 0xd, 0x13, 0x1b, 0x22, 0x26, 0x33];
-                put(0, list.len() as u32);
-                for (i, engine) in list.into_iter().enumerate() {
+                let others = [1, 9, 0xa, 0xb, 0xc, 0xd, 0x13, 0x22, 0x26, 0x33];
+                put(0, (others.len() + self.encoders.len()) as u32);
+                for (i, &engine) in others.iter().chain(self.encoders).enumerate() {
                     put(4 + i * 4, engine);
                 }
             }
             0x2080_0110 => p[4..4 + self.name.len()].copy_from_slice(self.name),
             0x2080_852a => {
-                put(0x10, 0x00ff_02ff);
-                let (highest, held) = self.temperatures;
-                put(0x38 + 0x10, highest / 10 * 256);
-                put(0x38 + 2 * 0x6c + 0x0c, held / 10 * 256);
+                if let Some((highest, held)) = self.temperatures {
+                    put(0x10, 0x00ff_02ff);
+                    put(0x38 + 0x10, highest / 10 * 256);
+                    put(0x38 + 2 * 0x6c + 0x0c, held / 10 * 256);
+                }
             }
             0x2080_a026 => {
                 let boost = usize::from(p[1] == 4);

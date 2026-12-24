@@ -1,7 +1,10 @@
 //! Video engines of the GA10x path. Measured on stock 621.47 for the RTX 3050 6GB (GA107) and the RTX 4060 (AD107):
 //! the firmware of both lists NVDEC0, NVENC0 and OFA0, and the stock node table gives them the roles 0x1a, 0x13 and
 //! 0x21. A card has those that its firmware lists.
-use super::{board::board, cuda, stock_tables};
+use super::{
+    board::{board, FIRST_ENCODER},
+    cuda, stock_tables,
+};
 use crate::gpu::{chip_arch::ArchFamily, ProbedIdentity};
 
 /// 3D, copy, paging, compute and the second copy node.
@@ -27,6 +30,8 @@ pub struct VideoEngine {
     pub id: u32,
     pub class: u32,
     pub falcon: u32,
+    /// Which one of its kind it is.
+    pub instance: u32,
     /// `DXGK_ENGINE_TYPE` of the node.
     pub kind: u32,
     pub name: &'static [u8],
@@ -41,18 +46,23 @@ pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEng
     } else {
         0xc700
     };
-    let row = |role, rm, class: u32, falcon: u32, kind, name| VideoEngine {
-        role,
-        id: rm,
+    let row = |role, rm, class: u32, falcon: u32, instance, kind, name| VideoEngine {
+        role: role + instance,
+        id: rm + instance,
         class: generation | class,
-        falcon: falcon << 8,
+        falcon: falcon << 8 | instance,
+        instance,
         kind,
         name,
     };
     let engine = match ordinal.checked_sub(BASE_NODES)? {
-        0 => row(0x1a, 0x13, 0xb0, 0x8f_99e1, 2, b""),
-        1 => row(0x13, 0x1b, 0xb7, 0xe9_7b6c, 3, b""),
-        2 => row(0x21, 0x33, 0xfa, 0xdd_7bab, 0, b"OFA_0"),
+        0 => row(0x1a, 0x13, 0xb0, 0x8f_99e1, 0, 2, &b""[..]),
+        1 => {
+            let encoders = board().engines() >> FIRST_ENCODER;
+            let first = encoders.trailing_zeros().min(2);
+            row(0x13, FIRST_ENCODER, 0xb7, 0xe9_7b6c, first, 3, b"")
+        }
+        2 => row(0x21, 0x33, 0xfa, 0xdd_7bab, 0, 0, b"OFA_0"),
         _ => return None,
     };
     (board().engines() >> engine.id & 1 != 0).then_some(engine)
@@ -126,17 +136,20 @@ mod tests {
 
     #[test]
     fn measured_boards_have_three_video_nodes() {
-        for (device, classes) in [
-            (0x2507, [0xc7b0, 0xc7b7, 0xc7fa]),
-            (0x2584, [0xc7b0, 0xc7b7, 0xc7fa]),
-            (0x2882, [0xc9b0, 0xc9b7, 0xc9fa]),
+        for (device, classes, encoder) in [
+            (0x2507, [0xc7b0, 0xc7b7, 0xc7fa], 0),
+            (0x2584, [0xc7b0, 0xc7b7, 0xc7fa], 0),
+            (0x2684, [0xc9b0, 0xc9b7, 0xc9fa], 1),
+            (0x2882, [0xc9b0, 0xc9b7, 0xc9fa], 0),
         ] {
             let id = Some(test_cards::start(device));
             assert_eq!(node_count(id), 12);
             let e = [5, 6, 7].map(|n| engine(id, n).unwrap());
             assert_eq!(e.map(|e| e.class), classes);
-            assert_eq!(e.map(|e| e.id), [0x13, 0x1b, 0x33]);
-            assert_eq!(e.map(|e| e.role), [0x1a, 0x13, 0x21]);
+            assert_eq!(e.map(|e| e.id), [0x13, 0x1b + encoder, 0x33]);
+            assert_eq!(e.map(|e| e.role), [0x1a, 0x13 + encoder, 0x21]);
+            assert_eq!(e.map(|e| e.instance), [0, encoder, 0]);
+            assert_eq!(e[1].falcon, 0xe97b_6c00 | encoder);
             assert!(engine(id, 4).is_none() && engine(id, cuda::FIRST).is_none());
         }
         assert_eq!((0..16).filter(|&n| is_graphics(n)).count(), 3 + cuda::COUNT);
