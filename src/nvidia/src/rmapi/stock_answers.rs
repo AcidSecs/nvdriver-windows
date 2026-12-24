@@ -29,8 +29,11 @@ const DISPLAY_CONNECTED: u32 = 0x0073_0108;
 const BINARY_0108: u32 = 0x2081_0108;
 /// Unknown name, on the NV208F object: 2 and 0. NVML asks it for the checksum of the board's settings.
 const DIAG_1105: u32 = 0x208f_1105;
-/// `NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE`: 1 is off.
+/// `NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE`: 1 is off. This driver keeps no accounts of ended programs, so they can only be
+/// turned off, and there is nothing to clear.
 const ACCOUNTING_STATE: u32 = 0x0000_0b02;
+const SET_ACCOUNTING: u32 = 0x0000_0b01;
+const CLEAR_ACCOUNTING: u32 = 0x0000_0b05;
 /// `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`: up to 32 GPUs and what they can do with each other's memory.
 const PEER_CAPS: u32 = 0x0000_012b;
 const PEER_CAPS_BYTES: usize = 0x209c;
@@ -61,6 +64,8 @@ pub fn is_control(cmd: u32) -> bool {
             | BINARY_0108
             | DIAG_1105
             | ACCOUNTING_STATE
+            | SET_ACCOUNTING
+            | CLEAR_ACCOUNTING
             | PEER_CAPS
             | ENCODER_SESSIONS
             | INSTANCE_ID
@@ -115,6 +120,8 @@ pub fn control(identity: Option<ProbedIdentity>, cmd: u32, p: &mut [u8]) -> Opti
             put(p, 1, 0);
         }
         (ACCOUNTING_STATE, 12) => put(p, 2, 1),
+        (SET_ACCOUNTING, 12) if word(p, 2) != 1 => return Some(NvStatus::NOT_SUPPORTED),
+        (SET_ACCOUNTING, 12) | (CLEAR_ACCOUNTING, 8) => {}
         (PEER_CAPS, PEER_CAPS_BYTES) => peer_caps(p),
         // None, as the stock driver says without statistics of the encoder.
         (ENCODER_SESSIONS, 16) => put(p, 0, 0),
@@ -521,6 +528,15 @@ mod tests {
         put(&mut p, 0, 0xb00);
         assert_eq!(control(None, ACCOUNTING_STATE, &mut p), Some(NvStatus::OK));
         assert_eq!([0, 1, 2].map(|i| word(&p, i)), [0xb00, 0, 1]);
+        assert_eq!(control(None, SET_ACCOUNTING, &mut p), Some(NvStatus::OK));
+        assert_eq!(
+            control(None, CLEAR_ACCOUNTING, &mut p[..8]),
+            Some(NvStatus::OK)
+        );
+        put(&mut p, 2, 0);
+        let on = control(None, SET_ACCOUNTING, &mut p);
+        assert_eq!(on, Some(NvStatus::NOT_SUPPORTED));
+        assert!(is_control(SET_ACCOUNTING) && is_control(CLEAR_ACCOUNTING));
         assert_eq!(control(None, DIAG_1105, &mut p[..8]), Some(NvStatus::OK));
         assert_eq!([0, 1].map(|i| word(&p, i)), [2, 0]);
         assert_eq!(control(None, DIAG_1105, &mut p), None);
