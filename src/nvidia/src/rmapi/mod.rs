@@ -30,6 +30,7 @@ pub mod pstates;
 pub mod recovery;
 pub mod runlist;
 pub mod stock_answers;
+pub mod stop_channels;
 #[cfg(test)]
 mod test_cards;
 pub mod time_pairs;

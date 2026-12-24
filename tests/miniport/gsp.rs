@@ -3015,9 +3015,11 @@ fn a_forced_stop_reaches_every_member_until_one_refuses() {
 }
 
 // The request of `gr_release` that GSP-RM refuses, or one of these.
-const WHOLE_GROUP: usize = 4;
-const NOTHING_REFUSED: usize = 16;
-const NO_ANSWER: usize = 17;
+const WHOLE_GROUP: usize = 5;
+const NOTHING_REFUSED: usize = 17;
+const NO_ANSWER: usize = 18;
+/// GSP-RM stops all channels with the first question.
+const TOGETHER: usize = 19;
 
 // Start from the real allocation path with two member channels. No
 // successful scheduling or simulated hardware retirement is required.
@@ -3033,10 +3035,27 @@ fn gr_release(
     let a = group + 1;
     let b = group + 7;
     let c = group + 9;
-    // Siblings are stored by engine slot, 2 before 31. The STOPs
-    // precede eviction and the release of the group as a whole. When
+    // One question stops all channels. When GSP-RM refuses it, they
+    // stop one by one. Siblings are stored by engine slot, 2 before 31.
+    // The STOPs precede eviction and the release of the group as a whole. When
     // GSP-RM refuses that, channel children, channel and group follow.
     let mut script = std::vec::Vec::new();
+    {
+        use nv_win_core::rmapi::stop_channels;
+        let mut question = [0; stop_channels::BYTES];
+        stop_channels::write(123, [a, c, b].into_iter(), &mut question).unwrap();
+        let mut buf = [0; 1024];
+        let n = RmControlHeader::request(
+            123,
+            999,
+            stop_channels::CONTROL,
+            stop_channels::BYTES as u32,
+            0,
+        )
+        .encode(&question, &mut buf)
+        .unwrap();
+        script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    }
     for channel in [c, b, a] {
         let mut buf = [0; 64];
         let n = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0)
@@ -3075,9 +3094,13 @@ fn gr_release(
         script.push((func::FREE, buf[..n].to_vec()));
     }
     assert_eq!(script.len(), NOTHING_REFUSED);
+    if fail == TOGETHER {
+        script.drain(1..4);
+        script.truncate(3);
+    }
     let expected = match fail {
         // The refusal alone does no harm.
-        WHOLE_GROUP => script.len(),
+        0 | WHOLE_GROUP | TOGETHER => script.len(),
         NOTHING_REFUSED | NO_ANSWER => WHOLE_GROUP + 1,
         _ => fail + 1,
     };
@@ -3086,7 +3109,8 @@ fn gr_release(
     for (i, (func, payload)) in script.iter().take(expected).enumerate() {
         let seq = first + i as u32;
         let mut rpc = RpcHeader::request(*func, payload.len() as u32, seq, 0);
-        let refused = i == fail || i == WHOLE_GROUP && fail < NOTHING_REFUSED;
+        let refused =
+            fail != TOGETHER && (i == 0 || i == fail || i == WHOLE_GROUP && fail < NOTHING_REFUSED);
         rpc.rpc_result = if refused { 0x56 } else { 0 };
         pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, payload, false, None).unwrap();
     }
@@ -3106,7 +3130,7 @@ fn gr_release(
         assert_eq!((rpc.sequence, rpc.function), (seq, *func), "index {i}");
         assert_eq!(payload, body, "index {i}");
     }
-    let held = !matches!(fail, WHOLE_GROUP | NOTHING_REFUSED);
+    let held = !matches!(fail, 0 | WHOLE_GROUP | NOTHING_REFUSED | TOGETHER);
     assert_eq!(hw.channels[0].in_use, held);
     assert_eq!(hw.channels[0].userd_dma.is_some(), held);
     assert!(hw.find_channel(11).is_none());
@@ -3127,7 +3151,7 @@ fn gr_release(
 #[test]
 fn grouped_release_checks_every_member_control_and_free_reply() {
     let before = crate::host::pool_balance();
-    for fail in 0..=NO_ANSWER {
+    for fail in 0..=TOGETHER {
         gr_token_failure(3, Some(fail));
         assert_eq!(crate::host::pool_balance(), before);
     }

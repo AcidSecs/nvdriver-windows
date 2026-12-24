@@ -5,6 +5,7 @@ use super::{
     GspRuntimeSession, HwChannel, HwVaSpace, MappedBar0, NvStatus, CTRL_CHAN_STOP_CHANNEL,
     CTRL_GPU_EVICT_CTX, ENGINE_GR0,
 };
+use nv_win_core::rmapi::stop_channels;
 
 #[repr(u8)]
 pub(super) enum Owner {
@@ -74,6 +75,15 @@ impl Session<'_> {
                 .forward_rm_control_obj_live(self.bar, self.client, target, cmd, data),
             Ok(NvStatus::OK)
         )
+    }
+
+    /// Takes all `channels` off the card with one question.
+    #[inline(never)]
+    fn stop_all(&mut self, subdevice: u32, channels: impl Iterator<Item = u32>) -> bool {
+        let mut question = [0; stop_channels::BYTES];
+        subdevice != 0
+            && stop_channels::write(self.client, channels, &mut question).is_some()
+            && self.control(subdevice, stop_channels::CONTROL, &mut question)
     }
 
     fn free(&mut self, parent: u32, object: &mut u32) -> bool {
@@ -234,15 +244,16 @@ impl HwChannel {
         // Keep the established delegated commands separate from the
         // physical 1402BA310 -> A06F0301 and 141997F09 local paths.
         // A rejected STOP must not progress to eviction or destruction.
-        for sibling in &self.siblings {
-            if sibling.chan_handle != 0
-                && !session.control(sibling.chan_handle, CTRL_CHAN_STOP_CHANNEL, &mut [0])
-            {
-                return false;
+        let siblings = self.siblings.iter().map(|s| s.chan_handle);
+        let siblings = siblings.filter(|&channel| channel != 0);
+        let stopped = siblings.clone().next().is_some()
+            && session.stop_all(subdevice, core::iter::once(parent).chain(siblings.clone()));
+        if !stopped {
+            for channel in siblings.chain([parent]) {
+                if !session.control(channel, CTRL_CHAN_STOP_CHANNEL, &mut [0]) {
+                    return false;
+                }
             }
-        }
-        if !session.control(parent, CTRL_CHAN_STOP_CHANNEL, &mut [0]) {
-            return false;
         }
         if self.zcull_bound {
             // 621.47 14198d890 -> 14198d0e0(context, 0): detach the image
