@@ -8,6 +8,7 @@
 //!
 //! Allocated exclusively in NonPagedPool to maintain `largest_stack <= 1024` and `simd_instructions == 0`.
 
+mod own_vram;
 pub(crate) mod spare;
 
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
@@ -25,6 +26,8 @@ use nv_win_core::channels::{
     ChannelWish, GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse, JOB_LISTS,
 };
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
+use nv_win_core::gpu::channel_errors::ChannelErrors;
+use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::submit_fence::{fence_after, needs_new_start};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
@@ -33,6 +36,7 @@ use nv_win_core::mmu::{
     Protection, Pte, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 use nv_win_core::rmapi::video::{has_lists, is_graphics};
+pub use own_vram::{OwnMemory, OwnVram};
 
 pub const MAX_HW_VASPACES: usize = 64;
 /// Channel slots over all processes. A context without a slot gets no channel and its work is lost (`HwNoSlot`).
@@ -190,18 +194,10 @@ const BAR0_MMU_INVALIDATE: u32 = 0x00b8_30b0;
 const BAR0_L2_SYSMEM_INVALIDATE: u32 = 0x00b8_0f10;
 const BAR0_L2_SYSMEM_INVALIDATE_COMPLETED: u32 = 0x00b8_0f14;
 
-/// A page table may have changed since the last flush: every paging operation sets this, see [`mark_pt_dirty`].
-static PT_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-
-/// Call after a change to a page table or an address space, before any work that needs it is submitted.
-pub fn mark_pt_dirty() {
-    PT_DIRTY.store(true, Ordering::Release);
-}
-
 /// The flush before a job. GA10x and AD10x need one only after a change. Without this every job began with an empty
 /// TLB, and a small one took 30 us longer.
 pub fn flush_before_job(bar0: &mut MappedBar0) {
-    if !is_ampere() || PT_DIRTY.load(Ordering::Acquire) {
+    if !is_ampere() || bar0.has_changed_pages() {
         flush_tlb_gb202(bar0);
     }
 }
@@ -210,8 +206,7 @@ pub fn flush_before_job(bar0: &mut MappedBar0) {
 /// + GPU L2 sysmem cache invalidation so newly updated PTEs/PDEs and user-mode pushbuffers are immediately coherent.
 #[inline(never)]
 pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
-    // Before the flush: a change during it may have come too late for it.
-    PT_DIRTY.store(false, Ordering::Release);
+    bar0.begin_flush();
     if is_ampere() {
         flush_tlb_ga10x(bar0);
         return;
@@ -257,22 +252,31 @@ pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
     fence(Ordering::SeqCst);
 }
 
-/// GA10x (Ampere) adapter: GMMU Ver2 page tables, Ampere classes and the GA10x TLB invalidate. Set once when
-/// a GA10x GSP-RM session is admitted (before any context exists); false = Blackwell GB202 (the default).
-pub static AMPERE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Bit 31: the cards of this driver file are of the GA10x kind. Below it: how many of them there are.
+static KIND: AtomicU32 = AtomicU32::new(0);
+const GA10X_KIND: u32 = 1 << 31;
 
-/// The admitted GA10x-path adapter is an AD10x: everything of [`AMPERE`] holds, only the 3D and compute classes
-/// differ. Set together with [`AMPERE`].
-pub static ADA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-#[inline]
-pub fn is_ampere() -> bool {
-    AMPERE.load(Ordering::Relaxed)
+/// Before a card starts. Cards of the GA10x kind (`ga10x`: GA10x and AD10x) have GMMU Ver2 page tables, classes and a TLB
+/// invalidate of their own. The others are Blackwell GB202. One driver file runs several cards of one kind: false for a card of
+/// the other kind than those that run already.
+pub fn join_cards(ga10x: bool) -> bool {
+    let bit = if ga10x { GA10X_KIND } else { 0 };
+    KIND.try_update(Ordering::AcqRel, Ordering::Acquire, |kind| {
+        let cards = kind & !GA10X_KIND;
+        (cards == 0 || kind & GA10X_KIND == bit).then_some(bit | (cards + 1))
+    })
+    .is_ok()
 }
 
+/// After `join_cards`, when the card has stopped.
+pub fn leave_cards() {
+    KIND.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// The cards of this driver file took the GA10x start path. True on AD10x as well.
 #[inline]
-pub fn is_ada() -> bool {
-    ADA.load(Ordering::Relaxed)
+pub fn is_ampere() -> bool {
+    KIND.load(Ordering::Relaxed) & GA10X_KIND != 0
 }
 
 /// Lets the directory entry (PD0) at `entry` point to a table of 4 KiB pages in system memory.
@@ -384,9 +388,6 @@ fn vram_read64(bar0: &mut MappedBar0, pa: u64) -> u64 {
 /// interrupt or is busy (`HgPbd`: id, INTR_0 0x40108, INTR_1 0x40148, CHID 0x40120 << 32 | STATUS 0x4015c).
 #[inline(never)]
 pub fn log_fifo_state(bar0: &mut MappedBar0) {
-    if !is_ampere() {
-        return;
-    }
     let rows = (bar0.read32(0x0002_24fc) >> 20).min(256);
     let (mut n, mut ty, mut inst, mut rl, mut eng) = (0u32, u32::MAX, 0u32, 0u32, 0u32);
     for i in 0..rows {
@@ -528,37 +529,42 @@ const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
 const CLASS_ADA_COMPUTE_A: u32 = 0xc9c0;
 const CLASS_ADA_A: u32 = 0xc997;
 
-fn class_channel() -> u32 {
-    if is_ampere() {
-        CLASS_AMPERE_CHANNEL_GPFIFO_A
-    } else {
-        CLASS_BLACKWELL_CHANNEL_GPFIFO_B
-    }
+/// The classes of a card.
+#[derive(Clone, Copy)]
+struct Classes {
+    channel: u32,
+    compute: u32,
+    graphics: u32,
+    copy: u32,
 }
-fn class_compute() -> u32 {
-    if is_ada() {
-        CLASS_ADA_COMPUTE_A
-    } else if is_ampere() {
-        CLASS_AMPERE_COMPUTE_B
-    } else {
-        CLASS_BLACKWELL_COMPUTE_B
-    }
-}
-fn class_3d() -> u32 {
-    if is_ada() {
-        CLASS_ADA_A
-    } else if is_ampere() {
-        CLASS_AMPERE_B
-    } else {
-        CLASS_BLACKWELL_B
-    }
-}
-fn class_copy() -> u32 {
-    if is_ampere() {
-        CLASS_AMPERE_DMA_COPY_B
-    } else {
-        CLASS_BLACKWELL_DMA_COPY_B
-    }
+
+const BLACKWELL_CLASSES: Classes = Classes {
+    channel: CLASS_BLACKWELL_CHANNEL_GPFIFO_B,
+    compute: CLASS_BLACKWELL_COMPUTE_B,
+    graphics: CLASS_BLACKWELL_B,
+    copy: CLASS_BLACKWELL_DMA_COPY_B,
+};
+const AMPERE_CLASSES: Classes = Classes {
+    channel: CLASS_AMPERE_CHANNEL_GPFIFO_A,
+    compute: CLASS_AMPERE_COMPUTE_B,
+    graphics: CLASS_AMPERE_B,
+    copy: CLASS_AMPERE_DMA_COPY_B,
+};
+/// AD10x: only the 3D and compute classes differ from GA10x.
+const ADA_CLASSES: Classes = Classes {
+    compute: CLASS_ADA_COMPUTE_A,
+    graphics: CLASS_ADA_A,
+    ..AMPERE_CLASSES
+};
+
+/// What the channels of a card share with the rest of its driver. It belongs to the adapter: it is there before the first channel
+/// and goes after the last one. Zero-valid.
+pub struct Shared {
+    /// Wakes the completion poller of the card.
+    pub(crate) wake: crate::dxgk::Wake,
+    /// Channels GSP-RM has shut down. Only as fresh as the last event drain.
+    pub(crate) errors: ChannelErrors,
+    pub(crate) own: OwnMemory,
 }
 
 /// GA10x TLB invalidate (upstream nvdriver `ga10x_gsp.rs` `VfTlbInvalidate::AllPdbs`): wait idle, write
@@ -906,11 +912,10 @@ impl HwChannel {
     }
 
     /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
-    pub fn failure(&self) -> Option<nv_win_core::gpu::submit_fence::Fault> {
+    pub fn failure(&self, errors: &ChannelErrors) -> Option<nv_win_core::gpu::submit_fence::Fault> {
         if self.stopping.load(Ordering::Acquire) == STOP_DONE {
             return Some(Default::default());
         }
-        let errors = &crate::ga10x::os::CHANNEL_ERRORS;
         errors
             .find(self.engine_type, self.work_submit_token)
             .or_else(|| {
@@ -919,84 +924,6 @@ impl HwChannel {
                     .filter(|s| s.ready)
                     .find_map(|s| errors.find(ENGINE_GR0, s.work_submit_token))
             })
-    }
-}
-
-/// BAR1's CPU physical address once BAR1 is a 1:1 window onto VRAM (GA10x after `ga10x_bar1_physical`), else 0.
-pub static BAR1_PHYS: AtomicU64 = AtomicU64::new(0);
-/// VRAM that the driver keeps for itself below WDDM's segment 1 (GA10x and AD10x): base and number of 2 MiB pages, 0 when
-/// there is none, and a bit for each page in use.
-static OWN_VRAM: AtomicU64 = AtomicU64::new(0);
-static OWN_VRAM_PAGES: AtomicU32 = AtomicU32::new(0);
-static OWN_VRAM_USED: AtomicU64 = AtomicU64::new(0);
-
-/// Before the first channel of a start: the driver's own VRAM, base and size in bytes. Nobody uses it yet.
-pub fn own_vram((base, size): (u64, u64)) {
-    OWN_VRAM_USED.store(0, Ordering::Relaxed);
-    OWN_VRAM.store(base, Ordering::Relaxed);
-    OWN_VRAM_PAGES.store((size / M2).min(63) as u32, Ordering::Release);
-}
-
-/// 2 MiB pages of the driver's own VRAM, one after the other.
-pub struct OwnVram {
-    first: u32,
-    pages: u32,
-}
-
-impl OwnVram {
-    /// Zeroed. `None` when so much is not free, or the CPU cannot reach it. PASSIVE_LEVEL.
-    fn alloc(size: usize) -> Option<Self> {
-        let bar1 = BAR1_PHYS.load(Ordering::Relaxed);
-        let all = OWN_VRAM_PAGES.load(Ordering::Acquire);
-        let pages = (size as u64).div_ceil(M2) as u32;
-        if bar1 == 0 || pages == 0 || pages > all {
-            return None;
-        }
-        let block = (1u64 << pages) - 1;
-        let first = (0..=all - pages).find(|first| {
-            let mask = block << first;
-            OWN_VRAM_USED
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                    (used & mask == 0).then_some(used | mask)
-                })
-                .is_ok()
-        })?;
-        let own = Self { first, pages };
-        let bytes = own.bytes();
-        let view = unsafe {
-            crate::nt::MmMapIoSpaceEx(
-                bar1 + own.address(),
-                bytes,
-                crate::nt::PAGE_READWRITE | crate::nt::PAGE_WRITECOMBINE,
-            )
-        };
-        if view.is_null() {
-            return None;
-        }
-        let words = view.cast::<u64>();
-        for i in 0..bytes / 8 {
-            unsafe { ptr::write_volatile(words.add(i), 0) };
-        }
-        fence(Ordering::SeqCst);
-        // Reading brings the last writes to the card.
-        let _ = unsafe { ptr::read_volatile(words.add(bytes / 8 - 1)) };
-        unsafe { crate::nt::MmUnmapIoSpace(view, bytes) };
-        Some(own)
-    }
-
-    fn address(&self) -> u64 {
-        OWN_VRAM.load(Ordering::Relaxed) + u64::from(self.first) * M2
-    }
-
-    fn bytes(&self) -> usize {
-        self.pages as usize * M2 as usize
-    }
-}
-
-impl Drop for OwnVram {
-    fn drop(&mut self) {
-        let mask = ((1u64 << self.pages) - 1) << self.first;
-        OWN_VRAM_USED.fetch_and(!mask, Ordering::AcqRel);
     }
 }
 
@@ -1009,8 +936,8 @@ pub enum ContextBuffer {
 
 impl ContextBuffer {
     /// Zeroed, in VRAM as long as there is some. PASSIVE_LEVEL.
-    unsafe fn alloc(size: usize) -> Option<Self> {
-        if let Some(own) = OwnVram::alloc(size) {
+    unsafe fn alloc(memory: &OwnMemory, size: usize) -> Option<Self> {
+        if let Some(own) = OwnVram::alloc(memory, size) {
             return Some(Self::Video(own));
         }
         unsafe { DmaAllocation::alloc_coherent(size, DEFAULT_DMA_MAX_PHYS) }.map(Self::System)
@@ -1062,6 +989,7 @@ pub struct HwExecManager {
     pub identity: Option<nv_win_core::gpu::ProbedIdentity>,
     /// The copy engines of nodes 1 and 2, see [`Self::copy_engine`]. 0 = not chosen yet.
     pub copy_engines: [u32; 2],
+    shared: *const Shared,
 }
 
 #[inline(never)]
@@ -1121,7 +1049,10 @@ fn sleep_100us() {
 impl HwExecManager {
     /// Allocates and zero-initializes `HwExecManager` in NonPagedPool.
     #[inline(never)]
-    pub unsafe fn alloc_uninit() -> *mut Self {
+    ///
+    /// # Safety
+    /// `shared` outlives it.
+    pub unsafe fn alloc_uninit(shared: *const Shared) -> *mut Self {
         let raw =
             unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size_of::<Self>(), NVWIN_POOL_TAG) };
         if raw.is_null() {
@@ -1131,9 +1062,27 @@ impl HwExecManager {
         unsafe {
             ptr::write_bytes(p, 0, 1);
             (*p).next_rm_handle = 0x7700_0001;
+            (*p).shared = shared;
             ptr::write(ptr::addr_of_mut!((*p).identity), None);
         }
         p
+    }
+
+    fn shared(&self) -> &'static Shared {
+        // SAFETY: it outlives the manager, whose functions use it for a moment only.
+        unsafe { &*self.shared }
+    }
+
+    fn family(&self) -> Option<ArchFamily> {
+        self.identity.map(|id| id.arch_family)
+    }
+
+    fn classes(&self) -> Classes {
+        match self.family() {
+            Some(ArchFamily::Ada) => ADA_CLASSES,
+            _ if is_ampere() => AMPERE_CLASSES,
+            _ => BLACKWELL_CLASSES,
+        }
     }
 
     #[inline]
@@ -1600,7 +1549,7 @@ impl HwExecManager {
         while g < GR_GLOBAL_COUNT {
             if gsz[g] > 0 {
                 let buffer = if g < GR_GLOBAL_RENDER {
-                    unsafe { ContextBuffer::alloc(gsz[g]) }
+                    unsafe { ContextBuffer::alloc(&self.shared().own, gsz[g]) }
                 } else {
                     unsafe { DmaAllocation::alloc_coherent(gsz[g], DEFAULT_DMA_MAX_PHYS) }
                         .map(ContextBuffer::System)
@@ -1675,6 +1624,7 @@ impl HwExecManager {
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
     ) -> bool {
+        let classes = self.classes();
         if !is_ampere() || self.gr_global.golden_done {
             return true;
         }
@@ -1725,7 +1675,7 @@ impl HwExecManager {
             client,
             device,
             chan_h,
-            class_channel(),
+            classes.channel,
             &mut self.rpc_buf[..0x178],
         );
         let cid = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
@@ -1754,9 +1704,21 @@ impl HwExecManager {
             };
             if bufs.2 != 0 && self.gr_global.promote_status == 0 {
                 let gr_h = self.alloc_rm_handle();
-                let r_3d =
-                    gsp.forward_rm_alloc_live(bar0, client, chan_h, gr_h, class_3d(), &mut []);
-                klog::record(b"Gold3D", code(r_3d), u64::from(class_3d()), bufs.2, bufs.3);
+                let r_3d = gsp.forward_rm_alloc_live(
+                    bar0,
+                    client,
+                    chan_h,
+                    gr_h,
+                    classes.graphics,
+                    &mut [],
+                );
+                klog::record(
+                    b"Gold3D",
+                    code(r_3d),
+                    u64::from(classes.graphics),
+                    bufs.2,
+                    bufs.3,
+                );
                 self.gr_global.golden_done = matches!(r_3d, Ok(NvStatus::OK));
             }
             gsp.drain_events_to_klog(bar0);
@@ -1801,7 +1763,7 @@ impl HwExecManager {
         let (main_size, patch_size) = (self.gr_global.main_size, self.gr_global.patch_size);
         // MAIN and PATCH share their pages of VRAM. In system memory each has its own buffer.
         let patch_off = ((main_size as u64) + 0xffff) & !0xffff;
-        let own = OwnVram::alloc(patch_off as usize + patch_size)
+        let own = OwnVram::alloc(&self.shared().own, patch_off as usize + patch_size)
             .filter(|own| own.bytes() as u64 <= KMD_CH_GR_STRIDE);
         let system = |size: usize| {
             unsafe { DmaAllocation::alloc_coherent(size, DEFAULT_DMA_MAX_PHYS) }
@@ -2159,6 +2121,7 @@ impl HwExecManager {
         node_ordinal: u32,
         others: u8,
     ) -> u8 {
+        let classes = self.classes();
         let client = gsp.static_info.internal_client;
         let mut created = 0u8;
         let mut s = 0usize;
@@ -2214,7 +2177,7 @@ impl HwExecManager {
                 client,
                 tsg_h,
                 chan_h,
-                class_channel(),
+                classes.channel,
                 &mut self.rpc_buf[..0x178],
             );
             if !matches!(r_ch, Ok(NvStatus::OK)) {
@@ -2243,7 +2206,7 @@ impl HwExecManager {
                     client,
                     chan_h,
                     h_cmp,
-                    class_compute(),
+                    classes.compute,
                     &mut self.rpc_buf[..0x10]
                 ),
                 Ok(NvStatus::OK)
@@ -2262,7 +2225,7 @@ impl HwExecManager {
                     client,
                     chan_h,
                     h_ce,
-                    class_copy(),
+                    classes.copy,
                     &mut self.rpc_buf[..0x08],
                 );
                 if matches!(r_ce, Ok(NvStatus::OK)) {
@@ -2286,7 +2249,7 @@ impl HwExecManager {
                         client,
                         chan_h,
                         h_3d,
-                        class_3d(),
+                        classes.graphics,
                         &mut self.rpc_buf[..0x10]
                     ),
                     Ok(NvStatus::OK)
@@ -2350,6 +2313,7 @@ impl HwExecManager {
         ch_idx: usize,
         num_siblings: u8,
     ) {
+        let classes = self.classes();
         let client = gsp.static_info.internal_client;
         let mut ok_cnt = 0u32;
         let mut s = 0usize;
@@ -2378,9 +2342,9 @@ impl HwExecManager {
                 &mut self.rpc_buf[..4],
             );
             let tok = u32::from_le_bytes(self.rpc_buf[0..4].try_into().unwrap());
+            self.shared().errors.clear(ENGINE_GR0, tok);
             let sib = &mut self.channels[ch_idx].siblings[s];
             sib.work_submit_token = tok;
-            crate::ga10x::os::CHANNEL_ERRORS.clear(ENGINE_GR0, tok);
             sib.ready = tok != 0
                 && (matches!(r_tok, Ok(NvStatus::OK)) || matches!(r_tok, Ok(NvStatus(0x40))));
             if sib.ready {
@@ -2398,16 +2362,16 @@ impl HwExecManager {
                         nw += 2;
                     };
                     if sib.gr3d_handle != 0 {
-                        push_set_obj(0, class_3d());
+                        push_set_obj(0, classes.graphics);
                     }
                     if sib.compute_handle != 0 {
-                        push_set_obj(1, class_compute());
+                        push_set_obj(1, classes.compute);
                     }
                     if sib.twod_handle != 0 {
                         push_set_obj(3, CLASS_FERMI_TWOD_A);
                     }
                     if sib.copy_handle != 0 {
-                        push_set_obj(4, class_copy());
+                        push_set_obj(4, classes.copy);
                     }
                     if nw > 0 {
                         fence(Ordering::SeqCst);
@@ -2710,7 +2674,7 @@ impl HwExecManager {
                 let mut taken = self.channels.iter();
                 !taken.any(|c| c.in_use && c.vaspace_idx == va_idx && c.preempt_va == va)
             })?;
-        let buffer = unsafe { ContextBuffer::alloc(bytes) }?;
+        let buffer = unsafe { ContextBuffer::alloc(&self.shared().own, bytes) }?;
         let (address, size) = (buffer.address(), buffer.size());
         let mapped = if buffer.is_video() {
             unsafe { self.map_large(va_idx, va, address, size) }
@@ -2734,6 +2698,7 @@ impl HwExecManager {
         va_idx: usize,
         wish: ChannelWish,
     ) -> Option<usize> {
+        let classes = self.classes();
         self.self_test_failed = false;
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
             return None;
@@ -2897,7 +2862,7 @@ impl HwExecManager {
             client,
             tsg_h,
             chan_h,
-            class_channel(),
+            classes.channel,
             &mut self.rpc_buf[..0x178],
         );
         let st_ch = match res_ch {
@@ -2953,7 +2918,7 @@ impl HwExecManager {
                 client,
                 chan_h,
                 h_cmp,
-                class_compute(),
+                classes.compute,
                 &mut self.rpc_buf[..0x10],
             );
             let s_cmp = match r_cmp {
@@ -2973,7 +2938,7 @@ impl HwExecManager {
                 client,
                 chan_h,
                 h_3d,
-                class_3d(),
+                classes.graphics,
                 &mut self.rpc_buf[..0x10],
             );
             let s_3d = match r_3d {
@@ -3022,7 +2987,7 @@ impl HwExecManager {
                     client,
                     chan_h,
                     h_ce,
-                    class_copy(),
+                    classes.copy,
                     &mut self.rpc_buf[..0x08],
                 );
                 let s_ce = match r_ce {
@@ -3105,7 +3070,7 @@ impl HwExecManager {
                 client,
                 chan_h,
                 h_ce,
-                class_copy(),
+                classes.copy,
                 &mut self.rpc_buf[..0x08],
             );
             let s_ce = match r_ce {
@@ -3271,10 +3236,10 @@ impl HwExecManager {
                     nw += 2;
                 };
                 if self.channels[ch_idx].gr3d_handle != 0 {
-                    push_set_obj(0, class_3d());
+                    push_set_obj(0, classes.graphics);
                 }
                 if self.channels[ch_idx].compute_handle != 0 {
-                    push_set_obj(1, class_compute());
+                    push_set_obj(1, classes.compute);
                 }
                 if self.channels[ch_idx].i2m_handle != 0 {
                     push_set_obj(2, CLASS_KEPLER_INLINE_TO_MEMORY_B);
@@ -3284,7 +3249,7 @@ impl HwExecManager {
                 }
                 if self.channels[ch_idx].copy_handle != 0 {
                     // Video streams address their engine through the same subchannel.
-                    push_set_obj(4, video.map_or_else(class_copy, |engine| engine.class));
+                    push_set_obj(4, video.map_or(classes.copy, |engine| engine.class));
                 }
                 if nw > 0 {
                     fence(Ordering::SeqCst);
@@ -3301,7 +3266,7 @@ impl HwExecManager {
                 }
             }
             flush_tlb_gb202(bar0);
-            crate::ga10x::os::CHANNEL_ERRORS.clear(engine_type, work_submit_token);
+            self.shared().errors.clear(engine_type, work_submit_token);
             let (mut sv, gg, mut el) = unsafe {
                 self.submit_and_wait(bar0, ch_idx, &init_gp[..init_cnt], 0x55aa, 100_000)
             };
@@ -3487,7 +3452,7 @@ impl HwExecManager {
                     break;
                 }
                 gsp.drain_events_to_klog(bar0);
-                dead = ch.failure().is_some();
+                dead = ch.failure(&self.shared().errors).is_some();
                 if !dead {
                     sleep_100us();
                 }
@@ -4117,7 +4082,7 @@ impl HwExecManager {
             }
             if woken <= rounds {
                 woken = rounds + 1;
-                crate::dxgk::wake_poller();
+                self.shared().wake.wake();
             }
             if waited < 200 {
                 core::hint::spin_loop();

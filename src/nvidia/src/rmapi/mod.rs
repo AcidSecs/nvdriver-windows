@@ -29,7 +29,7 @@ use crate::gpu::gsp_rpc::{func as gsp_func, GspAbiVersion, MSG_PAGE_BYTES, RPC_H
 use crate::gpu::gsp_transport::{
     recv_rpc_reassembled_620, send_rpc_fragmented_620, GspBootHost, RingIndices, PRIMARY_QUEUE_ID,
 };
-use crate::gpu::ProbedIdentity;
+use crate::gpu::{card_of, ProbedIdentity};
 use board::board;
 use nv_win_abi::wddm::{
     esc_id, CommonProcessAdapterInfo, EscapeCategory, EscapeHeader, KmdAdapterInfo, KmdCudaP2pCaps,
@@ -286,8 +286,13 @@ impl RmServer {
     }
 
     /// Writes what GSP-RM says about the memory and the bus into the private data, with the link of this moment.
-    pub fn fill_info(&self, link: Option<bus_info::Link>, out: &mut [u8]) {
-        board().write_lists(out);
+    pub fn fill_info(
+        &self,
+        identity: Option<ProbedIdentity>,
+        link: Option<bus_info::Link>,
+        out: &mut [u8],
+    ) {
+        board(identity).write_lists(out);
         info_tables::write_link(out, self.gpu_id, link);
     }
 
@@ -1428,7 +1433,7 @@ impl RmServer {
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
         let card = stock_answers::Card {
             gpu_id: self.gpu_id,
-            professional: controls::is_professional(),
+            professional: controls::is_professional(identity),
         };
         if let Some(answer) = stock_answers::answer(hdr.escape_id, card, payload) {
             let code = answer?;
@@ -1889,7 +1894,7 @@ pub fn fill_umdriver_private_with_vram(
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(&controls::board_subsystem(pci_dev_id).to_le_bytes());
+        .copy_from_slice(&controls::board_subsystem(board(identity), pci_dev_id).to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -1928,21 +1933,23 @@ pub fn fill_umdriver_private_with_vram(
             }
             _ => (2_407_000u32, 14_001_000u32, 1_950_000u32), // GB202 RTX 5090
         };
-        let (gr_khz, mem_khz) = match board().rated() {
+        let (gr_khz, mem_khz) = match board(identity).rated() {
             Some([_, boost, memory]) => (boost, memory),
             None => (gr_khz, mem_khz),
         };
-        let c = clk_pmumon::reported(ReportedClocks {
+        let card = card_of(identity);
+        let rated = ReportedClocks {
             gr_khz,
             mem_khz,
             video_khz: vid_khz,
-        });
+        };
+        let c = clk_pmumon::reported(card, rated);
         out[0x00a8..0x00ac].copy_from_slice(&c.gr_khz.to_le_bytes());
         out[0x00ac..0x00b0].copy_from_slice(&c.mem_khz.to_le_bytes());
         out[0x00b0..0x00b4].copy_from_slice(&c.video_khz.to_le_bytes());
         // The same three domains' highest clocks, as nvmlDeviceGetMaxClockInfo (621.47) reads them.
         if out.len() >= 0x00c0 {
-            let m = clk_pmumon::reported_max();
+            let m = clk_pmumon::reported_max(card);
             out[0x00b4..0x00b8].copy_from_slice(&m.gr_khz.to_le_bytes());
             out[0x00b8..0x00bc].copy_from_slice(&m.mem_khz.to_le_bytes());
             out[0x00bc..0x00c0].copy_from_slice(&m.video_khz.to_le_bytes());
@@ -2048,8 +2055,9 @@ pub fn fill_umdriver_private_with_vram(
                 (0x6feb, 16),    // subregionWidthAlignPixels
                 (0x6fef, 16),    // subregionHeightAlignPixels
             ];
-            if board().known() {
-                for (field, val) in zcull_fields.iter_mut().zip(board().depth()) {
+            let board = board(identity);
+            if board.known() {
+                for (field, val) in zcull_fields.iter_mut().zip(board.depth()) {
                     field.1 = val;
                 }
             }
@@ -3064,6 +3072,7 @@ mod tests {
     fn fills_umdriver_private_for_gb202() {
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let id = ProbedIdentity {
+            card: 0,
             boot0: 0,
             boot42,
             boot_id: BootId::decode(0, boot42),
@@ -3127,6 +3136,7 @@ mod tests {
         let mut srv = RmServer::new();
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
+            card: 0,
             boot0: 0,
             boot42,
             boot_id: BootId::decode(0, boot42),
@@ -3362,6 +3372,7 @@ mod tests {
         let mut srv = RmServer::new();
         let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
+            card: 0,
             boot0: 0,
             boot42: gb202_boot42,
             boot_id: BootId::decode(0, gb202_boot42),
@@ -3372,6 +3383,7 @@ mod tests {
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
         let gv100 = ProbedIdentity {
+            card: 0,
             boot0: gv100_boot0,
             boot42: gv100_boot42,
             boot_id: BootId::decode(gv100_boot0, gv100_boot42),
@@ -3704,6 +3716,7 @@ mod tests {
         let mut srv = RmServer::new();
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
+            card: 0,
             boot0: 0,
             boot42,
             boot_id: BootId::decode(0, boot42),
@@ -3829,6 +3842,7 @@ mod tests {
         let mut srv = RmServer::new();
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
+            card: 0,
             boot0: 0,
             boot42,
             boot_id: BootId::decode(0, boot42),
@@ -3963,6 +3977,7 @@ mod tests {
     fn wave12_umd_handshakes_d3d12_vulkan_cuda_nvenc_dual_r620_and_r580() {
         let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
+            card: 0,
             boot0: 0,
             boot42: gb202_boot42,
             boot_id: BootId::decode(0, gb202_boot42),
@@ -3973,6 +3988,7 @@ mod tests {
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
         let gv100 = ProbedIdentity {
+            card: 0,
             boot0: gv100_boot0,
             boot42: gv100_boot42,
             boot_id: BootId::decode(gv100_boot0, gv100_boot42),
@@ -4098,6 +4114,7 @@ mod tests {
         let srv = RmServer::new();
         let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
+            card: 0,
             boot0: 0,
             boot42: gb202_boot42,
             boot_id: BootId::decode(0, gb202_boot42),
@@ -4283,6 +4300,7 @@ mod tests {
         srv.set_gpu_id(0x0600);
         let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
+            card: 0,
             boot0: 0,
             boot42: gb202_boot42,
             boot_id: BootId::decode(0, gb202_boot42),
@@ -4675,6 +4693,7 @@ mod tests {
     fn ad102_umdriver_private_has_the_classes_of_its_generation() {
         let (boot0, boot42) = (0x1920_00a1u32, (0x192 << 20) | (0xa1 << 12));
         let id = ProbedIdentity {
+            card: 0,
             boot0,
             boot42,
             boot_id: BootId::decode(boot0, boot42),
@@ -4699,18 +4718,23 @@ mod tests {
 
     #[test]
     fn board_subsystem_is_the_boards_own_only_for_its_device() {
-        assert_eq!(controls::board_subsystem(0x2b85), 0x1761_19da);
-        controls::set_board_pci_ids(0x2882_10de, 0x4107_1458);
-        assert_eq!(controls::board_subsystem(0x2882), 0x4107_1458);
-        assert_eq!(controls::board_subsystem(0x2b85), 0x1761_19da);
-        controls::set_board_pci_ids(u32::MAX, u32::MAX);
-        assert_eq!(controls::board_subsystem(0x2882), 0x1761_19da);
+        let of = |device| controls::board_subsystem(board(None), device);
+        assert_eq!(of(0x2b85), 0x1761_19da);
+        controls::set_board_pci_ids(0, 0x2882_10de, 0x4107_1458);
+        assert_eq!(of(0x2882), 0x4107_1458);
+        assert_eq!(of(0x2b85), 0x1761_19da);
+        // The next card is another one.
+        let next = controls::board_subsystem(board::board_of(1), 0x2882);
+        assert_eq!(next, 0x1761_19da);
+        controls::set_board_pci_ids(0, u32::MAX, u32::MAX);
+        assert_eq!(of(0x2882), 0x1761_19da);
     }
 
     #[test]
     fn ga106_rtx3060_umdriver_private_is_not_gb202() {
         let (boot0, boot42) = (0x1760_00a1u32, (0x176 << 20) | (0xa << 16) | (0x1 << 12));
         let ga106 = ProbedIdentity {
+            card: 0,
             boot0,
             boot42,
             boot_id: BootId::decode(boot0, boot42),
@@ -4738,6 +4762,7 @@ mod tests {
         let tu104_boot0 = 0x1640_00a1u32;
         let tu104_boot42 = (0x164 << 20) | (0xa << 16) | (0x1 << 12);
         let tu104 = ProbedIdentity {
+            card: 0,
             boot0: tu104_boot0,
             boot42: tu104_boot42,
             boot_id: BootId::decode(tu104_boot0, tu104_boot42),

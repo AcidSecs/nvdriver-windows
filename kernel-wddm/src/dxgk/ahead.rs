@@ -21,7 +21,10 @@ pub(super) unsafe fn prepare(ctx: &mut WddmAdapterContext, moved_us: u64) {
     }) else {
         return;
     };
-    if gsp.ready && hw.spare.order(now_us) && unsafe { ended::spawn(work, adapter.cast()) } < 0 {
+    if gsp.ready
+        && hw.spare.order(now_us)
+        && unsafe { ended::spawn(adapter, work, adapter.cast()) } < 0
+    {
         hw.spare.give_up();
     }
 }
@@ -36,5 +39,5 @@ unsafe extern "system" fn work(adapter: Pvoid) {
         hw.spare
             .make(gsp, unsafe { &mut (*adapter).bar0_map }, handle);
     }
-    ended::leave();
+    unsafe { ended::leave(adapter) };
 }

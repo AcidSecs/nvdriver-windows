@@ -20,24 +20,41 @@ use crate::nt::{
 use crate::process_exit;
 use crate::sync::SpinLock;
 use core::mem::size_of;
+use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use nv_win_abi::wddm::{
     esc_id, NvAdminIoctlHeader, NvlEscapeHeader, IOCTL_NV_ADMIN_ENUM_ADAPTERS,
     IOCTL_NV_ADMIN_ESCAPE, NVL_ESC_HEADER_BYTES, NVL_ESC_STATUS_SUCCESS,
 };
 use nv_win_abi::{NtStatus, NvStatus, RmControl, Wire};
+use nv_win_core::gpu::MAX_CARDS;
 use nv_win_core::rmapi::{rm_class, Caller, RmServer};
 
 /// Verified `DeviceType` passed to `IoCreateDeviceSecure` in `nvlddmkm.sys` (`0x141996a55`).
 pub const NV_ADMIN_DEVICE_TYPE: u32 = 0x90DE;
 pub const FILE_DEVICE_SECURE_OPEN: u32 = 0x0000_0100;
 
-static ADMIN_DEVICE_OBJ: AtomicPtr<DeviceObject> = AtomicPtr::new(core::ptr::null_mut());
-static ADMIN_RM_SERVER: AtomicPtr<RmServer> = AtomicPtr::new(core::ptr::null_mut());
-static ADMIN_DRIVER_OBJ: AtomicPtr<DriverObject> = AtomicPtr::new(core::ptr::null_mut());
-/// Which of [`NAMES`] the control device has.
-static ADMIN_NAME: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
+/// The control device of a card. Each card has one, also when several of them share this driver file: like this, the cards
+/// find each other in one way only (`peers.rs`).
+struct Door {
+    device: AtomicPtr<DeviceObject>,
+    /// Answers while the card does not run.
+    server: AtomicPtr<RmServer>,
+    /// The card, while it runs.
+    card: AtomicPtr<WddmAdapterContext>,
+}
+
+/// Door number `i` has name number `i` of [`NAMES`], and that is also the number of its card (`GpuAdapter::card`).
+static DOORS: [Door; MAX_CARDS] = [const {
+    Door {
+        device: AtomicPtr::new(null_mut()),
+        server: AtomicPtr::new(null_mut()),
+        card: AtomicPtr::new(null_mut()),
+    }
+}; MAX_CARDS];
+
+static ADMIN_DRIVER_OBJ: AtomicPtr<DriverObject> = AtomicPtr::new(null_mut());
+/// Guards the servers of all doors.
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
     [const { AtomicUsize::new(0) }; IRP_MJ_COUNT];
@@ -47,21 +64,24 @@ pub fn driver_object() -> *mut DriverObject {
     ADMIN_DRIVER_OBJ.load(Ordering::Acquire)
 }
 
-/// Publishes the active started `WddmAdapterContext` so `\\.\NvAdminDevice` reports live silicon identity.
-pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+/// The card has started: from now on it answers at its control device itself.
+///
+/// # Safety
+/// `ctx` lives, and `card_stops` runs before it goes.
+pub unsafe fn card_runs(ctx: *mut WddmAdapterContext) {
     process_exit::add_adapter(ctx);
-    ACTIVE_ADAPTER_CTX.store(ctx, Ordering::Release);
+    let door = &DOORS[usize::from(unsafe { (*ctx).adapter.card }) % MAX_CARDS];
+    door.card.store(ctx, Ordering::Release);
 }
 
-/// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
-pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+/// The card stops (`StopDevice` and `RemoveDevice`).
+pub fn card_stops(ctx: *mut WddmAdapterContext) {
     process_exit::remove_adapter(ctx);
-    let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
-        ctx,
-        core::ptr::null_mut(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+    for door in &DOORS {
+        let _ = door
+            .card
+            .compare_exchange(ctx, null_mut(), Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 /// `text` as a UTF-16 string that ends with a NUL.
@@ -76,9 +96,9 @@ pub(crate) const fn utf16z<const N: usize>(text: &[u8]) -> [u16; N] {
     out
 }
 
-/// Names of the control device and its link, in the order they are tried: another image of this driver may hold the first ones.
-/// The device never has NVIDIA's name, see `neighbour.rs`.
-pub(crate) static NAMES: [([u16; 28], [u16; 32]); 4] = [
+/// Names of the control devices and their links, in the order they are tried: another image of this driver may hold the first ones.
+/// A device never has NVIDIA's name, see `neighbour.rs`.
+pub(crate) static NAMES: [([u16; 28], [u16; 32]); MAX_CARDS] = [
     (
         utf16z(br"\Device\NvDriverAdmin0"),
         utf16z(br"\DosDevices\NvAdminDeviceDiag0"),
@@ -97,17 +117,8 @@ pub(crate) static NAMES: [([u16; 28], [u16; 32]); 4] = [
     ),
 ];
 
-/// Which of [`NAMES`] our control device has. Every image of this driver has another one.
-pub(crate) fn name_index() -> usize {
-    if ADMIN_DEVICE_OBJ.load(Ordering::Acquire).is_null() {
-        usize::MAX
-    } else {
-        ADMIN_NAME.load(Ordering::Acquire)
-    }
-}
-
-/// A question of another image, see `peers.rs`.
-unsafe fn handle_peer(irp: *mut Irp) -> NtStatusRaw {
+/// A question of another card, see `peers.rs`.
+unsafe fn handle_peer(door: &Door, irp: *mut Irp) -> NtStatusRaw {
     let (stack, buf) = unsafe { ((*irp).current_stack_location, (*irp).system_buffer) };
     let (code, len) = unsafe {
         (
@@ -122,7 +133,7 @@ unsafe fn handle_peer(irp: *mut Irp) -> NtStatusRaw {
     }
     let status = unsafe {
         crate::peers::serve(
-            ACTIVE_ADAPTER_CTX.load(Ordering::Acquire),
+            door.card.load(Ordering::Acquire),
             core::slice::from_raw_parts_mut(buf.cast::<u8>(), len),
         )
     };
@@ -144,6 +155,7 @@ unsafe fn complete_irp(irp: *mut Irp, status: NtStatus, info: usize) -> NtStatus
 /// any spinlock so `nvml.dll` / `nvidia-smi` controls execute without IRQL or SEH hazards.
 #[inline(never)]
 unsafe fn handle_admin_rm_control_nvos54(
+    door: &Door,
     ctx_ptr: *mut WddmAdapterContext,
     buf: &mut [u8],
 ) -> Result<usize, NvStatus> {
@@ -317,6 +329,7 @@ unsafe fn handle_admin_rm_control_nvos54(
             });
             if s == NvStatus::OK {
                 nv_win_core::rmapi::controls::finish_bus_info(
+                    identity,
                     vslice,
                     ctx.rm_server.gpu_id(),
                     ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
@@ -343,6 +356,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                         Ok(gsp_st) => {
                             if req.cmd == 0x2080_1823 && gsp_st == NvStatus::OK {
                                 nv_win_core::rmapi::controls::finish_bus_info(
+                                    identity,
                                     params_slice,
                                     ctx.rm_server.gpu_id(),
                                     ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
@@ -382,7 +396,7 @@ unsafe fn handle_admin_rm_control_nvos54(
             }
         }
     } else {
-        let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+        let srv_ptr = door.server.load(Ordering::Acquire);
         if srv_ptr.is_null() {
             NvStatus::INVALID_CLIENT
         } else {
@@ -481,7 +495,7 @@ unsafe fn handle_admin_rm_control_nvos54(
     Ok(total)
 }
 
-unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
+unsafe fn handle_admin_device_control(door: &Door, irp: *mut Irp) -> NtStatusRaw {
     let stack = unsafe { (*irp).current_stack_location };
     if stack.is_null() {
         return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
@@ -509,7 +523,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
         }
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
-        crate::dxgk::log_status_summary();
+        if let Some(ctx) = unsafe { door.card.load(Ordering::Acquire).as_ref() } {
+            crate::dxgk::log_status_summary(ctx);
+        }
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
     }
@@ -526,7 +542,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 
     let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), buf_len) };
-    let ctx_ptr = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
+    let ctx_ptr = door.card.load(Ordering::Acquire);
     let (esc_id, esc_sub) = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 0x3c {
         // NvAdminIoctlHeader is 12 bytes (0x00..0x0c); NvlEscapeHeader starts at +0x0c:
         // +0x0c: sig, +0x10: ver, +0x14: size, +0x18: client_sig, +0x1c: escape_id, +0x3c: payload
@@ -552,7 +568,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         }
     }
     let res = if ioctl == IOCTL_NV_ADMIN_ESCAPE && esc_id == esc_id::RM_CONTROL {
-        unsafe { handle_admin_rm_control_nvos54(ctx_ptr, buf) }
+        unsafe { handle_admin_rm_control_nvos54(door, ctx_ptr, buf) }
     } else if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
@@ -567,7 +583,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
                 })
         }
     } else {
-        let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+        let srv_ptr = door.server.load(Ordering::Acquire);
         if srv_ptr.is_null() {
             return unsafe { complete_irp(irp, NtStatus::NO_SUCH_DEVICE, 0) };
         }
@@ -622,7 +638,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 }
 
-/// Who has the control device open: file object and process.
+/// Who has a control device open: file object and process.
 static OPEN: [(AtomicUsize, AtomicU64); 32] =
     [const { (AtomicUsize::new(0), AtomicU64::new(0)) }; 32];
 
@@ -643,7 +659,7 @@ fn note_open(file: usize, major: u8) {
     }
 }
 
-/// Writes the programs that have the control device open into the log (`AdmOpen`). Windows cannot unload this driver file before
+/// Writes the programs that have a control device open into the log (`AdmOpen`). Windows cannot unload this driver file before
 /// they are gone, and until then the card does not start with it again (`STATUS_DRIVER_FAILED_PRIOR_UNLOAD`).
 pub fn log_open() {
     for (place, process) in &OPEN {
@@ -671,13 +687,22 @@ unsafe extern "system" fn nvwin_major_dispatch(
     let dev_type = unsafe { (*device_object).device_type };
 
     if dev_type == NV_ADMIN_DEVICE_TYPE {
-        return match mj as u8 {
-            IRP_MJ_CREATE | IRP_MJ_CLOSE => {
+        let door = DOORS
+            .iter()
+            .find(|door| door.device.load(Ordering::Acquire) == device_object);
+        return match (mj as u8, door) {
+            (IRP_MJ_CREATE | IRP_MJ_CLOSE, _) => {
                 note_open(unsafe { (*stack).file_object } as usize, mj as u8);
                 unsafe { complete_irp(irp, NtStatus::SUCCESS, 0) }
             }
-            IRP_MJ_DEVICE_CONTROL => unsafe { handle_admin_device_control(irp) },
-            IRP_MJ_INTERNAL_DEVICE_CONTROL => unsafe { handle_peer(irp) },
+            (IRP_MJ_DEVICE_CONTROL, Some(door)) => unsafe {
+                handle_admin_device_control(door, irp)
+            },
+            (IRP_MJ_INTERNAL_DEVICE_CONTROL, Some(door)) => unsafe { handle_peer(door, irp) },
+            // The card of this device has gone, and somebody still has it open.
+            (IRP_MJ_DEVICE_CONTROL | IRP_MJ_INTERNAL_DEVICE_CONTROL, None) => unsafe {
+                complete_irp(irp, NtStatus::NO_SUCH_DEVICE, 0)
+            },
             _ => unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) },
         };
     }
@@ -712,25 +737,25 @@ pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus
     NtStatus::SUCCESS
 }
 
-/// Ensures `\Device\NvAdminDevice` (or the next free one of [`NAMES`] on a name collision)
-/// and its NonPagedPool `RmServer` exist for active adapters.
-pub unsafe fn ensure_admin_device_created() -> NtStatus {
+/// Makes the control device of a new card, with the next free one of [`NAMES`], and an [`RmServer`] that answers there until
+/// the card runs. The number of the name is the number of the card.
+///
+/// # Safety
+/// PASSIVE_LEVEL, and `close_door` has to run when the card goes.
+pub unsafe fn open_door() -> Result<u8, NtStatus> {
     let listening = unsafe { process_exit::register() };
     if !listening.is_success() {
         klog::record(b"ProcExit", u64::from(listening.raw() as u32), 0, 0, 0);
     }
-    if !ADMIN_DEVICE_OBJ.load(Ordering::Acquire).is_null() {
-        return NtStatus::SUCCESS;
-    }
-    let driver_object = ADMIN_DRIVER_OBJ.load(Ordering::Acquire);
+    let driver_object = driver_object();
     if driver_object.is_null() {
-        return NtStatus::INVALID_PARAMETER;
+        return Err(NtStatus::INVALID_PARAMETER);
     }
 
     let srv_raw =
         unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size_of::<RmServer>(), NVWIN_POOL_TAG) };
     if srv_raw.is_null() {
-        return NtStatus::INSUFFICIENT_RESOURCES;
+        return Err(NtStatus::INSUFFICIENT_RESOURCES);
     }
     let srv_ptr = srv_raw.cast::<RmServer>();
     unsafe {
@@ -740,11 +765,11 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
 
     let mut dev_name = UnicodeString::empty();
     let mut link_name = UnicodeString::empty();
-    let mut dev_obj: *mut DeviceObject = core::ptr::null_mut();
+    let mut dev_obj: *mut DeviceObject = null_mut();
     let mut st = NtStatus::UNSUCCESSFUL.raw();
     let mut name = 0;
     while name < NAMES.len() {
-        dev_obj = core::ptr::null_mut();
+        dev_obj = null_mut();
         st = unsafe {
             RtlInitUnicodeString(&mut dev_name, NAMES[name].0.as_ptr());
             RtlInitUnicodeString(&mut link_name, NAMES[name].1.as_ptr());
@@ -765,7 +790,7 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
     }
     if name == NAMES.len() {
         unsafe { ExFreePoolWithTag(srv_raw, NVWIN_POOL_TAG) };
-        return NtStatus(st);
+        return Err(NtStatus(st));
     }
 
     let link_st = unsafe { IoCreateSymbolicLink(&link_name, &dev_name) };
@@ -774,51 +799,79 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
             IoDeleteDevice(dev_obj);
             ExFreePoolWithTag(srv_raw, NVWIN_POOL_TAG);
         }
-        return NtStatus(link_st);
+        return Err(NtStatus(link_st));
     }
-    unsafe { crate::neighbour::enter(&dev_name) };
+    unsafe { crate::neighbour::enter(name) };
 
-    ADMIN_NAME.store(name, Ordering::Release);
-    ADMIN_RM_SERVER.store(srv_ptr, Ordering::Release);
-    ADMIN_DEVICE_OBJ.store(dev_obj, Ordering::Release);
+    let door = &DOORS[name];
+    door.server.store(srv_ptr, Ordering::Release);
+    door.device.store(dev_obj, Ordering::Release);
     // Devices created outside `DriverEntry` (inside `DxgkDdiAddDevice`) MUST clear
     // `DO_DEVICE_INITIALIZING` (`0x80`) or `CreateFileW(\\.\NvAdminDevice)` fails with
     // `STATUS_NO_SUCH_DEVICE` (`ERROR_NO_SUCH_DEVICE = 433`).
     unsafe {
         (*dev_obj).flags &= !DO_DEVICE_INITIALIZING;
     }
-    NtStatus::SUCCESS
+    Ok(name as u8)
 }
 
-/// Frees the clients that process `pid` has left in the server used while no adapter is active.
+/// Frees the clients that process `pid` has left in the servers used while a card does not run.
 pub(crate) fn release_process_clients(pid: u64) {
-    // The server is freed only after the process callback, which calls this, has been removed.
+    // A server is freed under this lock.
     let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
-    if let Some(srv) = unsafe { ADMIN_RM_SERVER.load(Ordering::Acquire).as_mut() } {
-        srv.release_process_clients(pid);
+    for door in &DOORS {
+        if let Some(srv) = unsafe { door.server.load(Ordering::Acquire).as_mut() } {
+            srv.release_process_clients(pid);
+        }
     }
 }
 
-/// Tears down `\DosDevices\NvAdminDevice`, `\Device\NvAdminDevice`, and the global `RmServer`.
-/// Calling this when the last adapter is removed allows Windows to unload the `.sys` cleanly without reboot.
-pub unsafe fn destroy_admin_device() {
-    // Waits for a running callback, which may be using the server freed below.
-    unsafe { process_exit::unregister() };
-    unsafe { crate::neighbour::leave() };
-    let dev_obj = ADMIN_DEVICE_OBJ.swap(core::ptr::null_mut(), Ordering::AcqRel);
+/// Takes the control device of card number `card` away, its link and its server. With the last one the driver stops listening
+/// to Windows, which then can unload the `.sys` cleanly without reboot.
+///
+/// # Safety
+/// PASSIVE_LEVEL, with none of our locks held. The card has stopped.
+pub unsafe fn close_door(card: u8) {
+    let place = usize::from(card) % MAX_CARDS;
+    let other =
+        (0..MAX_CARDS).find(|&i| i != place && !DOORS[i].device.load(Ordering::Acquire).is_null());
+    if other.is_none() {
+        unsafe { process_exit::unregister() };
+    }
+    // Another card of this file takes over the link with NVIDIA's name.
+    if unsafe { crate::neighbour::leave(place) } {
+        if let Some(other) = other {
+            unsafe { crate::neighbour::enter(other) };
+        }
+    }
+    let door = &DOORS[place];
+    let dev_obj = door.device.swap(null_mut(), Ordering::AcqRel);
     if !dev_obj.is_null() {
         let mut link_name = UnicodeString::empty();
-        let ptr = NAMES[ADMIN_NAME.load(Ordering::Acquire) % NAMES.len()]
-            .1
-            .as_ptr();
         unsafe {
-            RtlInitUnicodeString(&mut link_name, ptr);
+            RtlInitUnicodeString(&mut link_name, NAMES[place].1.as_ptr());
             IoDeleteSymbolicLink(&link_name);
             IoDeleteDevice(dev_obj);
         }
     }
-    let srv_ptr = ADMIN_RM_SERVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    let srv_ptr = {
+        let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+        door.server.swap(null_mut(), Ordering::AcqRel)
+    };
     if !srv_ptr.is_null() {
         unsafe { ExFreePoolWithTag(srv_ptr.cast(), NVWIN_POOL_TAG) };
     }
+}
+
+/// Before the image unloads: whatever is still there goes.
+///
+/// # Safety
+/// As [`close_door`].
+pub unsafe fn close_all_doors() {
+    for (card, door) in DOORS.iter().enumerate() {
+        if !door.device.load(Ordering::Acquire).is_null() {
+            unsafe { close_door(card as u8) };
+        }
+    }
+    unsafe { process_exit::unregister() };
 }

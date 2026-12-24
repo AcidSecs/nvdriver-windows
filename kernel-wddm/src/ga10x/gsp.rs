@@ -1141,7 +1141,7 @@ impl Ga10xGsp {
         }
         let rom: &[u8] = rom;
         if let Some(v) = nv_win_core::gpu::board_info::vbios_version(rom) {
-            nv_win_core::gpu::board_info::publish_vbios(v);
+            nv_win_core::gpu::board_info::publish_vbios(super::os::card_number(self.pci), v);
         }
         let (vb, is_v2) = fw::find_fwsec_for_family(rom, self.fw_family).map_err(|e| {
             self.error(

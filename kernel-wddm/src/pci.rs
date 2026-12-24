@@ -12,6 +12,7 @@ use crate::nt::{
     SL_INVOKE_ON_SUCCESS, STATUS_MORE_PROCESSING_REQUIRED, STATUS_NOT_SUPPORTED_RAW,
     STATUS_PENDING,
 };
+use core::sync::atomic::{AtomicBool, Ordering};
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_core::gpu::pci_cfg;
 use nv_win_core::gpu::MmioAccess;
@@ -20,6 +21,8 @@ use nv_win_core::gpu::MmioAccess;
 pub struct MappedBar0 {
     base: *mut u8,
     size: usize,
+    /// A page table of the card may have changed since the last flush: every paging operation sets this.
+    pages_changed: AtomicBool,
 }
 
 impl MappedBar0 {
@@ -37,7 +40,22 @@ impl MappedBar0 {
         Self {
             base: core::ptr::null_mut(),
             size: 0,
+            pages_changed: AtomicBool::new(true),
         }
+    }
+
+    /// Call after a change to a page table or an address space, before any work that needs it is submitted.
+    pub fn note_changed_pages(&self) {
+        self.pages_changed.store(true, Ordering::Release);
+    }
+
+    pub fn has_changed_pages(&self) -> bool {
+        self.pages_changed.load(Ordering::Acquire)
+    }
+
+    /// Before the flush: a change during it may have come too late for it.
+    pub fn begin_flush(&self) {
+        self.pages_changed.store(false, Ordering::Release);
     }
 
     /// Maps a PCI memory BAR uncached via `MmMapIoSpaceEx`.
@@ -55,6 +73,7 @@ impl MappedBar0 {
         Some(Self {
             base: va.cast::<u8>(),
             size: map_len,
+            pages_changed: AtomicBool::new(true),
         })
     }
 

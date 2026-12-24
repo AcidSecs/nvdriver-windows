@@ -10,12 +10,14 @@ use crate::nt::{Handle, PsGetCurrentProcessId, PsSetCreateProcessNotifyRoutineEx
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use nv_win_abi::NtStatus;
+use nv_win_core::gpu::MAX_CARDS;
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
-/// Held while the callback uses `ADAPTER`, and taken before its `gsp_lock`.
+/// Held while the callback uses one of `ADAPTERS`, and taken before its `gsp_lock`.
 static GATE: AtomicU32 = AtomicU32::new(0);
-/// The started adapter of this image.
-static ADAPTER: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(null_mut());
+/// The started adapters of this image.
+static ADAPTERS: [AtomicPtr<WddmAdapterContext>; MAX_CARDS] =
+    [const { AtomicPtr::new(null_mut()) }; MAX_CARDS];
 
 /// The process of the calling thread, the owner of the clients it makes.
 pub fn current_process() -> u64 {
@@ -50,13 +52,20 @@ pub unsafe fn unregister() {
 /// `ctx` has started.
 pub fn add_adapter(ctx: *mut WddmAdapterContext) {
     let _gate = GspLockGuard::acquire(&GATE);
-    ADAPTER.store(ctx, Ordering::Release);
+    let holds = |card| ADAPTERS.iter().find(|a| a.load(Ordering::Acquire) == card);
+    if holds(ctx).is_none() {
+        if let Some(free) = holds(null_mut()) {
+            free.store(ctx, Ordering::Release);
+        }
+    }
 }
 
 /// `ctx` stops. On return the callback no longer uses it.
 pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
     let _gate = GspLockGuard::acquire(&GATE);
-    let _ = ADAPTER.compare_exchange(ctx, null_mut(), Ordering::AcqRel, Ordering::Acquire);
+    for adapter in &ADAPTERS {
+        let _ = adapter.compare_exchange(ctx, null_mut(), Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 /// Runs in the last thread of the process that ends (`create_info` is null then), which can ask for nothing more.
@@ -65,10 +74,10 @@ unsafe extern "system" fn on_process_notify(_process: Pvoid, pid: Handle, create
         return;
     }
     let pid = pid as usize as u64;
-    {
+    for adapter in &ADAPTERS {
         let _gate = GspLockGuard::acquire(&GATE);
         // It stays valid while the gate is held.
-        if let Some(ctx) = unsafe { ADAPTER.load(Ordering::Acquire).as_mut() } {
+        if let Some(ctx) = unsafe { adapter.load(Ordering::Acquire).as_mut() } {
             let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
             ctx.rm_server.release_process_clients(pid);
         }

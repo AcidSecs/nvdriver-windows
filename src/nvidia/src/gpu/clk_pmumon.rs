@@ -19,6 +19,7 @@
 //! `0xffff_ffff`. The DRAM value follows the nvidia-smi convention (14 001 000 kHz is reported by
 //! nvidia-smi as 14001 MHz on an RTX 5090).
 
+use super::MAX_CARDS;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Size of the fixed sample-buffer header (`super`).
@@ -94,14 +95,34 @@ pub fn latest_sample(params: &[u8]) -> Option<ClkSample> {
     })
 }
 
-/// Latest clocks published by the kernel driver (see [`publish`]), in kHz; 0 = not known.
+/// Graphics, memory and video clock of one card in kHz; 0 = not known.
+struct Published([AtomicU32; 3]);
+
+impl Published {
+    const fn unknown() -> Self {
+        Self([const { AtomicU32::new(0) }; 3])
+    }
+
+    fn set(&self, clocks: [u32; 3]) {
+        for (to, khz) in self.0.iter().zip(clocks) {
+            to.store(khz, Ordering::Relaxed);
+        }
+    }
+
+    fn get(&self) -> [u32; 3] {
+        [0, 1, 2].map(|domain| self.0[domain].load(Ordering::Relaxed))
+    }
+}
+
+fn of(cards: &'static [Published; MAX_CARDS], card: u8) -> &'static Published {
+    &cards[usize::from(card) % MAX_CARDS]
+}
+
+/// Latest clocks of each card of this driver file, published by the kernel driver (see [`publish`]).
 ///
 /// The clocks reported to NVML / nvidia-smi (`KMTQAITYPE_UMDRIVERPRIVATE` +0xa8) are read from here
-/// instead of a fixed rated value. There is one set per driver instance (the last adapter that
-/// published wins), which is enough for a single NVIDIA GPU.
-static LIVE_GR_KHZ: AtomicU32 = AtomicU32::new(0);
-static LIVE_MEM_KHZ: AtomicU32 = AtomicU32::new(0);
-static LIVE_VIDEO_KHZ: AtomicU32 = AtomicU32::new(0);
+/// instead of a fixed rated value.
+static LIVE: [Published; MAX_CARDS] = [const { Published::unknown() }; MAX_CARDS];
 
 /// Graphics, memory and video clock in kHz.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,26 +132,22 @@ pub struct ReportedClocks {
     pub video_khz: u32,
 }
 
-/// Stores `s` as the latest live clocks. A domain the firmware does not sample (or reports as 0)
-/// is cleared, so readers fall back to their rated value for it.
-pub fn publish(s: &ClkSample) {
+/// Stores `s` as the latest live clocks of card `card`. A domain the firmware does not sample (or reports
+/// as 0) is cleared, so readers fall back to their rated value for it.
+pub fn publish(card: u8, s: &ClkSample) {
     let v = |khz: u32| if khz == NOT_SAMPLED { 0 } else { khz };
-    LIVE_GR_KHZ.store(v(s.gpc_khz), Ordering::Relaxed);
-    LIVE_MEM_KHZ.store(v(s.dram_khz), Ordering::Relaxed);
-    LIVE_VIDEO_KHZ.store(v(s.nvd_khz), Ordering::Relaxed);
+    of(&LIVE, card).set([v(s.gpc_khz), v(s.dram_khz), v(s.nvd_khz)]);
 }
 
 /// Returns the clocks to report: the live value per domain when one has been published,
 /// otherwise the caller's `rated` value.
-pub fn reported(rated: ReportedClocks) -> ReportedClocks {
-    let pick = |live: &AtomicU32, rated: u32| match live.load(Ordering::Relaxed) {
-        0 => rated,
-        v => v,
-    };
+pub fn reported(card: u8, rated: ReportedClocks) -> ReportedClocks {
+    let [gr, mem, video] = of(&LIVE, card).get();
+    let pick = |live, rated| if live == 0 { rated } else { live };
     ReportedClocks {
-        gr_khz: pick(&LIVE_GR_KHZ, rated.gr_khz),
-        mem_khz: pick(&LIVE_MEM_KHZ, rated.mem_khz),
-        video_khz: pick(&LIVE_VIDEO_KHZ, rated.video_khz),
+        gr_khz: pick(gr, rated.gr_khz),
+        mem_khz: pick(mem, rated.mem_khz),
+        video_khz: pick(video, rated.video_khz),
     }
 }
 
@@ -165,23 +182,20 @@ pub fn pstates_max_clocks(params: &[u8]) -> Option<ReportedClocks> {
     (ok(c.gr_khz) && ok(c.mem_khz) && ok(c.video_khz)).then_some(c)
 }
 
-static MAX_GR_KHZ: AtomicU32 = AtomicU32::new(0);
-static MAX_MEM_KHZ: AtomicU32 = AtomicU32::new(0);
-static MAX_VIDEO_KHZ: AtomicU32 = AtomicU32::new(0);
+static HIGHEST: [Published; MAX_CARDS] = [const { Published::unknown() }; MAX_CARDS];
 
-/// Stores the board's highest clocks (see [`reported_max`]).
-pub fn publish_max(c: ReportedClocks) {
-    MAX_GR_KHZ.store(c.gr_khz, Ordering::Relaxed);
-    MAX_MEM_KHZ.store(c.mem_khz, Ordering::Relaxed);
-    MAX_VIDEO_KHZ.store(c.video_khz, Ordering::Relaxed);
+/// Stores the highest clocks of card `card` (see [`reported_max`]).
+pub fn publish_max(card: u8, c: ReportedClocks) {
+    of(&HIGHEST, card).set([c.gr_khz, c.mem_khz, c.video_khz]);
 }
 
 /// The highest clocks published with [`publish_max`], 0 when not known.
-pub fn reported_max() -> ReportedClocks {
+pub fn reported_max(card: u8) -> ReportedClocks {
+    let [gr_khz, mem_khz, video_khz] = of(&HIGHEST, card).get();
     ReportedClocks {
-        gr_khz: MAX_GR_KHZ.load(Ordering::Relaxed),
-        mem_khz: MAX_MEM_KHZ.load(Ordering::Relaxed),
-        video_khz: MAX_VIDEO_KHZ.load(Ordering::Relaxed),
+        gr_khz,
+        mem_khz,
+        video_khz,
     }
 }
 
@@ -316,21 +330,29 @@ mod tests {
             mem_khz: 14_001_000,
             video_khz: 1_950_000,
         };
-        assert_eq!(reported(rated), rated);
-        publish(&ClkSample {
+        // Not the cards that other tests ask about.
+        let (card, next) = (2, 3);
+        assert_eq!(reported(card, rated), rated);
+        let sample = ClkSample {
             timestamp: 1,
             gpc_khz: 2_940_000,
             dram_khz: 13_801_000,
             nvd_khz: NOT_SAMPLED,
             active_gpc_khz: 2_970_000,
-        });
+        };
+        publish(card, &sample);
         assert_eq!(
-            reported(rated),
+            reported(card, rated),
             ReportedClocks {
                 gr_khz: 2_940_000,
                 mem_khz: 13_801_000,
                 video_khz: 1_950_000,
             }
         );
+        // Another card of the same driver file keeps its own.
+        assert_eq!(reported(next, rated), rated);
+        publish_max(next, rated);
+        assert_eq!(reported_max(next), rated);
+        assert_eq!(reported_max(card), ReportedClocks::default());
     }
 }

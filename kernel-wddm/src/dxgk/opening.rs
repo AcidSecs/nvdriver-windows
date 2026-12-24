@@ -118,7 +118,7 @@ unsafe fn start(ctx: &mut WddmAdapterContext, context: u32) {
     if !raw.is_null() {
         let adapter: *mut WddmAdapterContext = ctx;
         unsafe { raw.cast::<Order>().write(Order { adapter, context }) };
-        status = unsafe { ended::spawn(open, raw) };
+        status = unsafe { ended::spawn(adapter, open, raw) };
         if status < 0 {
             unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         }
@@ -157,7 +157,7 @@ unsafe extern "system" fn open(order: Pvoid) {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             ctx.roots.opened(context, open);
         }
-        wake_poller();
+        ctx.shared.wake.wake();
     }
-    ended::leave();
+    unsafe { ended::leave(adapter) };
 }

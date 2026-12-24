@@ -14,11 +14,13 @@ pub mod gsp;
 pub mod os;
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use nv_win_abi::wddm::PciResourceBar;
 
 use crate::klog;
 use crate::pci::MappedBar0;
+pub use os::Card;
 use os::{DeviceSpaceFn, Ga10xOs};
 
 fn cfg32(o: &Ga10xOs, off: u32) -> u32 {
@@ -38,6 +40,7 @@ fn cfg32(o: &Ga10xOs, off: u32) -> u32 {
 /// # Safety
 /// `bar0` must be the adapter's mapped BAR0; called at PASSIVE_LEVEL from StartDevice.
 pub unsafe fn boot_live(
+    card: Card,
     bar0: &MappedBar0,
     bar1: PciResourceBar,
     bar2: PciResourceBar,
@@ -46,9 +49,13 @@ pub unsafe fn boot_live(
     read_space: Option<DeviceSpaceFn>,
     write_space: Option<DeviceSpaceFn>,
 ) -> Result<Ga10xLive, i32> {
+    // One card after the other: the profile below is that of the whole driver file.
+    static BOOTING: AtomicU32 = AtomicU32::new(0);
+    let _alone = crate::dxgk::GspLockGuard::acquire(&BOOTING);
     log_temp(bar0, 2);
     let o = os::nv_rs_clock_store_alloc_typed::<Ga10xOs>();
     let Some(o) = o else { return Err(gsp::ENOMEM) };
+    o.card = card;
     o.bar0 = bar0.base_ptr();
     o.bar0_len = bar0.mapped_len();
     o.device_handle = device_handle;
@@ -77,7 +84,7 @@ pub unsafe fn boot_live(
     let guest = in_hypervisor_guest();
     i.hypervisor_type = if guest { 2 } else { 4 };
     i.is_passthru = u8::from(guest);
-    nv_win_core::rmapi::controls::set_board_pci_ids(id, sub);
+    nv_win_core::rmapi::controls::set_board_pci_ids(card.number, id, sub);
     klog::record(
         b"G10start",
         u64::from(id),
@@ -143,6 +150,7 @@ pub unsafe fn boot_live(
 /// # Safety
 /// As [`boot_live`].
 pub unsafe fn boot_probe(
+    card: Card,
     bar0: &MappedBar0,
     bar1: PciResourceBar,
     bar2: PciResourceBar,
@@ -153,6 +161,7 @@ pub unsafe fn boot_probe(
 ) -> i32 {
     match unsafe {
         boot_live(
+            card,
             bar0,
             bar1,
             bar2,
@@ -258,7 +267,9 @@ impl Ga10xLive {
     /// # Safety
     /// Called once, at PASSIVE_LEVEL, with no RPC in flight.
     pub unsafe fn shutdown(&mut self) {
-        unsafe { monitor_stop() };
+        if let Some(os) = unsafe { self.os.as_ref() } {
+            unsafe { os.monitor.stop(os.card.pci_bus) };
+        }
         let this = core::mem::replace(self, Self::NONE);
         let Some(mut g) = (unsafe { gsp::Heap::from_raw(this.gsp) }) else {
             return;
@@ -471,15 +482,11 @@ pub(crate) fn in_hypervisor_guest() -> bool {
     nv_win_core::gpu::ga10x_admit::is_guest(present, vendor, partition_flags)
 }
 
-/// PCI bus of the card whose lock file this image made last. Another image can be starting another card right now, so each
-/// card has a file of its own.
-static ADMIT_BUS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// `\SystemRoot\Temp\nvwin_ga10x_admit_<bus>.lock`, the bus in two hex digits.
-fn admit_lock_path() -> [u16; 48] {
+/// `\SystemRoot\Temp\nvwin_ga10x_admit_<bus>.lock`, the PCI bus of the card in two hex digits. Another card can be starting right
+/// now, so each one has a file of its own.
+fn admit_lock_path(bus: u32) -> [u16; 48] {
     const PATH: [u16; 48] = utf16z(b"\\SystemRoot\\Temp\\nvwin_ga10x_admit_00.lock");
     const DIGITS: usize = b"\\SystemRoot\\Temp\\nvwin_ga10x_admit_".len();
-    let bus = ADMIT_BUS.load(core::sync::atomic::Ordering::Acquire);
     let mut path = PATH;
     for (slot, shift) in path[DIGITS..DIGITS + 2].iter_mut().zip([4, 0]) {
         *slot = u16::from(b"0123456789abcdef"[(bus >> shift & 15) as usize]);
@@ -489,7 +496,7 @@ fn admit_lock_path() -> [u16; 48] {
 
 /// Deletes the crash guard's lock file (PASSIVE_LEVEL). No-op in `ga10x-admit` test builds, where the test
 /// harness does that.
-fn admit_marker_clear() {
+fn admit_marker_clear(bus: u32) {
     use crate::nt::{
         ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwDeleteFile, OBJ_CASE_INSENSITIVE,
         OBJ_KERNEL_HANDLE,
@@ -497,7 +504,7 @@ fn admit_marker_clear() {
     if cfg!(feature = "ga10x-admit") {
         return;
     }
-    let path = admit_lock_path();
+    let path = admit_lock_path(bus);
     let mut ustr = UnicodeString::empty();
     unsafe { RtlInitUnicodeString(&mut ustr, path.as_ptr()) };
     let mut oa = ObjectAttributes {
@@ -525,8 +532,7 @@ pub fn admit_marker_claim(bus: u32) -> bool {
     };
     const FILE_CREATE: u32 = 2;
     const FILE_WRITE_THROUGH: u32 = 2;
-    ADMIT_BUS.store(bus, core::sync::atomic::Ordering::Release);
-    let path = admit_lock_path();
+    let path = admit_lock_path(bus);
     let mut ustr = UnicodeString::empty();
     unsafe { RtlInitUnicodeString(&mut ustr, path.as_ptr()) };
     let mut oa = ObjectAttributes {
@@ -556,7 +562,7 @@ pub fn admit_marker_claim(bus: u32) -> bool {
     };
     klog::record(b"G10lock", st as u32 as u64, 0, 0, 0);
     if st == nv_win_abi::NtStatus::OBJECT_NAME_COLLISION.raw() {
-        admit_marker_clear();
+        admit_marker_clear(bus);
         return false;
     }
     if st >= 0 {
@@ -575,11 +581,12 @@ pub fn admit_marker_claim(bus: u32) -> bool {
 /// (Linux nvdriver `thermal_power.rs` `decode_tsense_turing`, from 580.178.04 `_nv059300rm`).
 const THERM_TSENSE0: usize = 0x2_0460;
 
-static MON_BAR0: core::sync::atomic::AtomicPtr<u8> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static MON_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static MON_THREAD: core::sync::atomic::AtomicPtr<c_void> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// The monitor of one card. Zero-valid: it does not run.
+pub(crate) struct Monitor {
+    bar0: AtomicPtr<u8>,
+    stop: AtomicBool,
+    thread: AtomicPtr<c_void>,
+}
 
 /// Decodes a raw TSENSE word to hundredths of a degree C, `None` when the sensor is not valid.
 pub const fn tsense_centi_c(raw: u32) -> Option<i64> {
@@ -616,12 +623,13 @@ pub fn log_temp(bar0: &MappedBar0, tag: u64) {
     );
 }
 
-unsafe extern "system" fn monitor_thread(_ctx: *mut c_void) {
-    use core::sync::atomic::Ordering;
+unsafe extern "system" fn monitor_thread(os: *mut c_void) {
+    // SAFETY: `Monitor::stop` waits for this thread before the block goes.
+    let Ga10xOs { monitor, card, .. } = unsafe { &*os.cast::<Ga10xOs>() };
     let mut tick: u32 = 0;
-    while !MON_STOP.load(Ordering::Acquire) {
+    while !monitor.stop.load(Ordering::Acquire) {
         if tick % 20 == 0 {
-            let base = MON_BAR0.load(Ordering::Acquire);
+            let base = monitor.bar0.load(Ordering::Acquire);
             if !base.is_null() {
                 let raw =
                     unsafe { core::ptr::read_volatile(base.add(THERM_TSENSE0).cast::<u32>()) };
@@ -637,7 +645,7 @@ unsafe extern "system" fn monitor_thread(_ctx: *mut c_void) {
             }
         }
         if tick == 120 {
-            admit_marker_clear(); // 60 s up: this start did not crash
+            admit_marker_clear(card.pci_bus); // 60 s up: this start did not crash
         }
         tick = tick.wrapping_add(1);
         let interval: i64 = -5_000_000; // 500 ms
@@ -646,65 +654,74 @@ unsafe extern "system" fn monitor_thread(_ctx: *mut c_void) {
     unsafe { crate::nt::PsTerminateSystemThread(0) };
 }
 
-/// Starts the monitor (temperature + log flush every 10 s) on `bar0`. Idempotent.
-pub unsafe fn monitor_start(bar0: &MappedBar0) {
-    use crate::nt::{Handle, ObReferenceObjectByHandle, PsCreateSystemThread, ZwClose};
-    use core::sync::atomic::Ordering;
-    if !MON_THREAD.load(Ordering::Acquire).is_null() || bar0.base_ptr().is_null() {
-        return;
+impl Ga10xLive {
+    /// Starts the monitor (temperature + log flush every 10 s) of the card on `bar0`. Idempotent.
+    ///
+    /// # Safety
+    /// PASSIVE_LEVEL. The session is up.
+    pub unsafe fn start_monitor(&self, bar0: &MappedBar0) {
+        use crate::nt::{Handle, ObReferenceObjectByHandle, PsCreateSystemThread, ZwClose};
+        let Some(os) = (unsafe { self.os.as_ref() }) else {
+            return;
+        };
+        let monitor = &os.monitor;
+        if !monitor.thread.load(Ordering::Acquire).is_null() || bar0.base_ptr().is_null() {
+            return;
+        }
+        monitor.stop.store(false, Ordering::Release);
+        monitor.bar0.store(bar0.base_ptr(), Ordering::Release);
+        let mut th: Handle = core::ptr::null_mut();
+        let st = unsafe {
+            PsCreateSystemThread(
+                &mut th,
+                0x001F_03FF,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                monitor_thread,
+                self.os.cast(),
+            )
+        };
+        if st < 0 || th.is_null() {
+            monitor.bar0.store(core::ptr::null_mut(), Ordering::Release);
+            klog::record(b"G10mon", 0, st as u32 as u64, 0, 0);
+            return;
+        }
+        let mut obj: *mut c_void = core::ptr::null_mut();
+        let rst = unsafe {
+            ObReferenceObjectByHandle(
+                th,
+                0x0010_0000,
+                core::ptr::null_mut(),
+                0,
+                &mut obj,
+                core::ptr::null_mut(),
+            )
+        };
+        let _ = unsafe { ZwClose(th) };
+        if rst >= 0 && !obj.is_null() {
+            monitor.thread.store(obj, Ordering::Release);
+        } else {
+            // Cannot wait for it later: stop it now and give it time to leave.
+            monitor.stop.store(true, Ordering::Release);
+            monitor.bar0.store(core::ptr::null_mut(), Ordering::Release);
+            let wait: i64 = -20_000_000;
+            unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait) };
+        }
+        klog::record(b"G10mon", 1, rst as u32 as u64, 0, 0);
     }
-    MON_STOP.store(false, Ordering::Release);
-    MON_BAR0.store(bar0.base_ptr(), Ordering::Release);
-    let mut th: Handle = core::ptr::null_mut();
-    let st = unsafe {
-        PsCreateSystemThread(
-            &mut th,
-            0x001F_03FF,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            monitor_thread,
-            core::ptr::null_mut(),
-        )
-    };
-    if st < 0 || th.is_null() {
-        MON_BAR0.store(core::ptr::null_mut(), Ordering::Release);
-        klog::record(b"G10mon", 0, st as u32 as u64, 0, 0);
-        return;
-    }
-    let mut obj: *mut c_void = core::ptr::null_mut();
-    let rst = unsafe {
-        ObReferenceObjectByHandle(
-            th,
-            0x0010_0000,
-            core::ptr::null_mut(),
-            0,
-            &mut obj,
-            core::ptr::null_mut(),
-        )
-    };
-    let _ = unsafe { ZwClose(th) };
-    if rst >= 0 && !obj.is_null() {
-        MON_THREAD.store(obj, Ordering::Release);
-    } else {
-        // Cannot wait for it later: stop it now and give it time to leave.
-        MON_STOP.store(true, Ordering::Release);
-        MON_BAR0.store(core::ptr::null_mut(), Ordering::Release);
-        let wait: i64 = -20_000_000;
-        unsafe { crate::nt::KeDelayExecutionThread(0, 0, &wait) };
-    }
-    klog::record(b"G10mon", 1, rst as u32 as u64, 0, 0);
 }
 
-/// Stops the monitor and waits for its thread. Must run before BAR0 is unmapped (PASSIVE_LEVEL).
-pub unsafe fn monitor_stop() {
-    use core::sync::atomic::Ordering;
-    let t = MON_THREAD.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    MON_STOP.store(true, Ordering::Release);
-    if !t.is_null() {
-        admit_marker_clear();
-        let _ = unsafe { crate::nt::KeWaitForSingleObject(t, 0, 0, 0, core::ptr::null()) };
-        unsafe { crate::nt::ObfDereferenceObject(t) };
+impl Monitor {
+    /// Stops the monitor and waits for its thread. Must run before BAR0 is unmapped (PASSIVE_LEVEL).
+    unsafe fn stop(&self, pci_bus: u32) {
+        let t = self.thread.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        self.stop.store(true, Ordering::Release);
+        if !t.is_null() {
+            admit_marker_clear(pci_bus);
+            let _ = unsafe { crate::nt::KeWaitForSingleObject(t, 0, 0, 0, core::ptr::null()) };
+            unsafe { crate::nt::ObfDereferenceObject(t) };
+        }
+        self.bar0.store(core::ptr::null_mut(), Ordering::Release);
     }
-    MON_BAR0.store(core::ptr::null_mut(), Ordering::Release);
 }

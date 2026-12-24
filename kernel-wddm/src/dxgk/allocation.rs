@@ -94,9 +94,6 @@ impl Handles {
     }
 }
 
-/// Bytes of the allocations that are in video memory now. One image of this driver serves one card.
-static RESIDENT: AtomicU64 = AtomicU64::new(0);
-
 /// What an allocation asks for.
 struct Wanted {
     size: u64,
@@ -180,7 +177,7 @@ unsafe fn wanted(info: &DxgkAllocationInfo, memory: &Memory) -> Wanted {
 }
 
 /// Writes the memory, the pages and the access into what Windows reads.
-fn publish(info: &mut DxgkAllocationInfo, w: &Wanted, cross_adapter: bool) {
+fn publish(info: &mut DxgkAllocationInfo, w: &Wanted, cross_adapter: bool, rest: bool) {
     const APERTURE: u32 = 0b10;
     info.alignment = w.alignment as u32;
     info.size = w.size as usize;
@@ -189,8 +186,7 @@ fn publish(info: &mut DxgkAllocationInfo, w: &Wanted, cross_adapter: bool) {
     info.eviction_segment_set = 0;
     info.physical_adapter_index = 0;
     info.allocation_priority = w.priority;
-    // Segment 3 is the video memory past the BAR1 window, which the processor cannot reach.
-    let rest = VRAM_SEG3_BASE.load(Ordering::Relaxed) != 0;
+    // Segment 3 (`rest`) is the video memory past the BAR1 window, which the processor cannot reach.
     let (preferred, read, write, flags) = if cross_adapter {
         // System memory, 64 KiB alignment and size granularity.
         info.alignment = 0x1_0000;
@@ -229,7 +225,7 @@ fn publish(info: &mut DxgkAllocationInfo, w: &Wanted, cross_adapter: bool) {
 /// # Safety
 /// `arg` as `dxgkrnl` gives it, at PASSIVE_LEVEL.
 pub(super) unsafe fn create(
-    memory: &Memory,
+    ctx: &WddmAdapterContext,
     arg: &mut DxgkArgCreateAllocation,
 ) -> Result<(), NtStatus> {
     static NUMBER: AtomicU32 = AtomicU32::new(1);
@@ -237,17 +233,17 @@ pub(super) unsafe fn create(
     let infos = unsafe { core::slice::from_raw_parts_mut(arg.p_allocation_info, count) };
     for i in 0..count {
         let info = &mut infos[i];
-        let w = unsafe { wanted(info, memory) };
+        let w = unsafe { wanted(info, &ctx.surface_memory) };
         let raw = unsafe {
             ExAllocatePool2(POOL_FLAG_NON_PAGED, size_of::<Allocation>(), NVWIN_POOL_TAG)
         };
         if raw.is_null() {
             for info in &mut infos[..i] {
-                unsafe { release(core::mem::replace(&mut info.h_allocation, null())) };
+                unsafe { release(ctx, core::mem::replace(&mut info.h_allocation, null())) };
             }
             return Err(NtStatus::INSUFFICIENT_RESOURCES);
         }
-        publish(info, &w, arg.flags & 0x04 != 0);
+        publish(info, &w, arg.flags & 0x04 != 0, ctx.segments.has_rest());
         unsafe {
             raw.cast::<Allocation>().write(Allocation {
                 magic: MAGIC,
@@ -312,12 +308,12 @@ fn note(info: &DxgkAllocationInfo, w: &Wanted) {
 ///
 /// # Safety
 /// `h` is null or comes from `create`, and is not used again.
-pub(super) unsafe fn release(h: Pvoid) {
+pub(super) unsafe fn release(ctx: &WddmAdapterContext, h: Pvoid) {
     if unsafe { get(h) }.is_none() {
         return;
     }
     unsafe {
-        moved(h, 0, false);
+        moved(&ctx.resident, h, 0, false);
         (*h.cast::<Allocation>()).magic = 0;
         ExFreePoolWithTag(h, NVWIN_POOL_TAG);
     }
@@ -428,11 +424,12 @@ pub(super) unsafe fn kinds(h: Pvoid) -> PteKinds {
     unsafe { get(h) }.map_or(PteKinds::PLAIN, |a| a.kinds)
 }
 
-/// VidMm brings an allocation into video memory or takes it away. Only the call for its first byte counts.
+/// VidMm brings an allocation into video memory or takes it away. Only the call for its first byte counts. `resident`: the bytes
+/// in the video memory of the card.
 ///
 /// # Safety
 /// As `kinds`.
-pub(super) unsafe fn moved(h: Pvoid, offset: u64, in_video_memory: bool) {
+pub(super) unsafe fn moved(resident: &AtomicU64, h: Pvoid, offset: u64, in_video_memory: bool) {
     let Some(a) = (unsafe { get(h) }) else {
         return;
     };
@@ -440,12 +437,8 @@ pub(super) unsafe fn moved(h: Pvoid, offset: u64, in_video_memory: bool) {
         return;
     }
     if in_video_memory {
-        RESIDENT.fetch_add(a.size, Ordering::Relaxed);
+        resident.fetch_add(a.size, Ordering::Relaxed);
     } else {
-        RESIDENT.fetch_sub(a.size, Ordering::Relaxed);
+        resident.fetch_sub(a.size, Ordering::Relaxed);
     }
-}
-
-pub(super) fn resident_bytes() -> u64 {
-    RESIDENT.load(Ordering::Relaxed)
 }
