@@ -55,7 +55,7 @@ Olifff ran `11c28fc` on an RTX 4090 and wrote about it in [pull request #87](htt
 
 We had not seen it, because the watchdog of this PC waits 15 minutes. Our 12 programs above say nothing about it.
 
-The fix is public now (`1821623`, `6baac97`). When Windows asks for a node, the driver waits up to 8 ms, then takes the long kernels off the card, and Windows brings them back later. On the way off the card GSP-RM needs 0.24 ms, and 0.20 ms on the way back. This PC has the usual watchdog since this morning, and ten programs with kernels of 5 seconds ran on each of the three cards at the same time. All 30 came to their end with the right sums. It was not run on an RTX 4090 yet.
+The fix is public now (`1821623`, `6baac97`). When Windows asks for a node, the driver waits up to 8 ms, then takes the long kernels off the card, and Windows brings them back later. On the way off the card GSP-RM needs 0.24 ms, and 0.20 ms on the way back. This PC has the usual watchdog since this morning, and ten programs with kernels of 5 seconds ran on each of the three cards at the same time. All 30 came to their end, and none failed. It was not run on an RTX 4090 yet.
 
 ## Numbers
 
