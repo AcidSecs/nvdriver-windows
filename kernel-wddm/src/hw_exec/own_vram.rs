@@ -10,7 +10,7 @@ pub struct OwnMemory {
     pub window: AtomicU64,
     base: AtomicU64,
     size: AtomicU64,
-    /// Bytes of one part: 2 MiB, or more, so that the bits of `used` are enough.
+    /// Bytes of one part: 1 MiB, or more, so that the bits of `used` are enough.
     part: AtomicU64,
     /// Number of parts, and a bit for each one in use.
     parts: AtomicU32,
@@ -20,7 +20,7 @@ pub struct OwnMemory {
 impl OwnMemory {
     /// Before the first channel of a start: base and size in bytes. Nobody uses it yet.
     pub fn set(&self, (base, size): (u64, u64)) {
-        let part = M2 * size.div_ceil(64 * M2).next_power_of_two();
+        let part = (1 << 20) * size.div_ceil(64 << 20).next_power_of_two();
         self.used.store(0, Ordering::Relaxed);
         self.base.store(base, Ordering::Relaxed);
         self.size.store(size, Ordering::Relaxed);
@@ -44,19 +44,27 @@ pub struct OwnVram {
 }
 
 impl OwnVram {
-    /// Zeroed. `None` when so much is not free, or the CPU cannot reach it. PASSIVE_LEVEL.
+    /// Zeroed. From 2 MiB on it has whole large pages. `None` when so much is not free, or the CPU cannot reach it.
+    /// PASSIVE_LEVEL.
     pub(super) fn alloc(memory: &OwnMemory, size: usize) -> Option<Self> {
         let bar1 = memory.window.load(Ordering::Relaxed);
         let all = memory.parts.load(Ordering::Acquire);
         if bar1 == 0 || all == 0 || size == 0 {
             return None;
         }
-        let parts = (size as u64).div_ceil(memory.part.load(Ordering::Relaxed)) as u32;
+        let part = memory.part.load(Ordering::Relaxed);
+        let step = if size as u64 >= M2 {
+            M2.div_ceil(part)
+        } else {
+            1
+        };
+        let parts = (size as u64).div_ceil(part).next_multiple_of(step) as u32;
         if parts > all {
             return None;
         }
         let block = (1u64 << parts) - 1;
-        let first = (0..=all - parts).find(|first| {
+        // It starts on 2 MiB, so every place for a large page does, too.
+        let first = (0..=all - parts).step_by(step as usize).find(|first| {
             let mask = block << first;
             memory
                 .used

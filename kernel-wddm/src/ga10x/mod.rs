@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use nv_win_abi::wddm::PciResourceBar;
 
+use crate::dxgk::{GspLock, GspLockGuard};
 use crate::klog;
 use crate::pci::MappedBar0;
 pub use os::Card;
@@ -50,8 +51,8 @@ pub unsafe fn boot_live(
     write_space: Option<DeviceSpaceFn>,
 ) -> Result<Ga10xLive, i32> {
     // One card after the other: the profile below is that of the whole driver file.
-    static BOOTING: AtomicU32 = AtomicU32::new(0);
-    let _alone = crate::dxgk::GspLockGuard::acquire(&BOOTING);
+    static BOOTING: GspLock = GspLock::new();
+    let _alone = GspLockGuard::acquire(&BOOTING);
     log_temp(bar0, 2);
     let o = os::nv_rs_clock_store_alloc_typed::<Ga10xOs>();
     let Some(o) = o else { return Err(gsp::ENOMEM) };
@@ -344,8 +345,14 @@ impl Ga10xLive {
             return (0, 0);
         }
         // Without Resizable BAR the CPU sees 256 MiB of VRAM, and Windows needs most of them.
-        let small = if bar1_size >= 1 << 30 { 128 } else { 32 } << 20;
-        let size = if processors > 64 { 2 * small } else { small };
+        let (small, large) = if bar1_size >= 1 << 30 {
+            // 1/128 of the memory of the card: room for the images of 40 contexts and more.
+            let share = unsafe { &*self.gsp }.static_gmc.fb_length / 128;
+            (share.clamp(48 << 20, 128 << 20) & !0x1f_ffff, 256 << 20)
+        } else {
+            (32 << 20, 64 << 20)
+        };
+        let size = if processors > 64 { large } else { small };
         ((heap + 0x1f_ffff) & !0x1f_ffff, size)
     }
 

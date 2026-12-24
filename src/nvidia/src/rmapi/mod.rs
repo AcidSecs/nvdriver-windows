@@ -7,6 +7,7 @@ pub mod bus_info;
 pub mod controls;
 pub mod cpu;
 pub mod cuda;
+pub mod cuda_limit;
 mod escape_table;
 pub mod gpu_list;
 pub mod info_tables;
@@ -18,6 +19,7 @@ pub mod programs;
 pub mod pstates;
 pub mod stock_answers;
 mod stock_tables;
+pub mod stop_channels;
 #[cfg(test)]
 mod test_cards;
 pub mod time_pairs;

@@ -23,7 +23,8 @@ use core::ptr;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 use nv_win_core::channels::{
-    ChannelWish, GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse, JOB_LISTS,
+    ChannelAnswer, ChannelWish, GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse,
+    JOB_LISTS,
 };
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::channel_errors::ChannelErrors;
@@ -156,10 +157,27 @@ const GB202_SUBCTX_HEADER_BYTES: usize = 64 * 0x1000;
 
 /// Per-channel GPFIFO ring size: `64 KiB` (`8,192` x `8 B` entries = `16` x `4 KiB` pages).
 const GPFIFO_RING_BYTES: usize = 0x1_0000;
-const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
+pub(crate) const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
 const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 /// What the driver adds to a job: the entry that reports its end.
 const JOB_ENDS: u32 = 1;
+/// Places of a ring that the entries in the lists of a job leave free: for [`JOB_ENDS`], for up to 32 entries that release the
+/// fences of a queue, and one that is never given away.
+const PLACES_LEFT: u32 = 0x100;
+
+/// What the libraries of games hear about the channel of a context on this node. No job may be longer than the ring it goes to.
+pub fn channel_answer(node_ordinal: u32) -> ChannelAnswer {
+    // The jobs of a graphics queue on node 3 have a second list, for the compute child.
+    let child = is_ampere() && node_ordinal == 3;
+    let places = if child {
+        SIB_GPFIFO_ENTRIES
+    } else {
+        GPFIFO_ENTRIES
+    };
+    ChannelAnswer {
+        entries: places - PLACES_LEFT,
+    }
+}
 
 /// RM class IDs verified against `NVIDIA/open-gpu-kernel-modules` `621.73.03` for `GB202` (RTX 5090).
 const CLASS_FERMI_VASPACE_A: u32 = 0x90f1;
@@ -830,6 +848,8 @@ pub struct HwChannel {
     pub process: u64,
     /// `STOP_NONE`, `STOP_ASKED` or `STOP_DONE`: see `dxgk::ended`.
     pub stopping: AtomicU32,
+    /// A `taken_back::Place`: where the program is while others have its node. See `dxgk::switch`.
+    pub place: AtomicU32,
     pub vaspace_idx: usize,
     /// Index of this channel's KMD GPU VA windows, unique among the channels of its address space.
     pub win: usize,
@@ -931,6 +951,50 @@ impl HwChannel {
                 gsp.forward_rm_control_obj_live(bar, client, member, cmd, immediate)
                     == Ok(nv_win_abi::NvStatus::OK)
             })
+    }
+
+    /// Takes the whole group off the card, wherever it is, or lets it go on there. The caller owns the GSP session.
+    #[inline(never)]
+    pub(crate) fn switch(
+        &self,
+        gsp: &mut GspRuntimeSession,
+        bar: &mut MappedBar0,
+        run: bool,
+    ) -> bool {
+        #[cfg(test)]
+        if let Some(answer) = crate::host::switched(self.context_handle, run) {
+            return answer;
+        }
+        let client = gsp.static_info.internal_client;
+        let subdevice = gsp.static_info.internal_subdevice;
+        let others = self.siblings.iter().map(|s| s.chan_handle);
+        let members = core::iter::once(self.chan_handle).chain(others);
+        if run {
+            // Windows may have moved its memory meanwhile.
+            flush_before_job(bar);
+        }
+        if !run_or_stop(gsp, bar, client, subdevice, members, run) {
+            return false;
+        }
+        if run {
+            // The host does not look at a channel that is off when somebody rings for it.
+            let others = self.siblings.iter().filter(|s| s.ready);
+            for token in core::iter::once(self.work_submit_token)
+                .chain(others.map(|s| s.work_submit_token))
+                .filter(|&token| token != 0)
+            {
+                bar.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, token);
+            }
+        }
+        true
+    }
+
+    /// Something has been put into one of its rings. A group that is off the card has to come back for it: the completion
+    /// poller sees to that.
+    pub(crate) fn wake_when_off(&self, wake: &crate::dxgk::Wake) {
+        if self.place.load(Ordering::Acquire) != 0 {
+            wake.wake();
+        }
     }
 
     /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
@@ -1036,6 +1100,23 @@ fn write_mem_desc(buf: &mut [u8], off: usize, base: u64, size: u64) {
     buf[off + 20..off + 24].copy_from_slice(&NV_MEMORY_CACHED.to_le_bytes());
 }
 
+/// Takes all `channels` off the card with one question to GSP-RM, or with `run` lets them go on.
+#[inline(never)]
+fn run_or_stop(
+    gsp: &mut GspRuntimeSession,
+    bar0: &mut MappedBar0,
+    client: u32,
+    subdevice: u32,
+    channels: impl Iterator<Item = u32>,
+    run: bool,
+) -> bool {
+    use nv_win_core::rmapi::stop_channels::{write, BYTES, CONTROL};
+    let mut question = [0; BYTES];
+    write(client, channels, run, &mut question).is_some()
+        && gsp.forward_rm_control_obj_live(bar0, client, subdevice, CONTROL, &mut question)
+            == Ok(NvStatus::OK)
+}
+
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
     let mut i = 0usize;
@@ -1054,6 +1135,32 @@ fn now_us() -> u64 {
 const SELF_TEST_MAX_US: u64 = 2_000_000;
 /// Hardware channel id in a GA10x work submit token (the runlist id is above it).
 const GA10X_TOKEN_CHID_MASK: u32 = 0xfff;
+
+/// A page of the driver's own VRAM.
+fn own_page(address: u64) -> Pte {
+    Pte {
+        address,
+        aperture: Aperture::Video,
+        protection: Protection::ReadWriteAtomic,
+        cached: true,
+        access_counters_disabled: false,
+    }
+}
+
+/// The table entry for 4 KiB of a context buffer, in the driver's own VRAM or in system memory.
+fn context_page(address: u64, video: bool) -> Option<u64> {
+    if video {
+        return encode_pte(Architecture::Ampere, own_page(address), K4).ok();
+    }
+    let page = Pte {
+        address,
+        aperture: Aperture::SystemCoherent,
+        protection: Protection::ReadWriteAtomic,
+        cached: !is_ampere(),
+        access_counters_disabled: true,
+    };
+    mmu_pte_kind(page, 6).ok()
+}
 
 #[inline(never)]
 fn sleep_100us() {
@@ -1236,7 +1343,7 @@ impl HwExecManager {
     #[inline(never)]
     fn map_kmd_pages(&mut self, va_idx: usize, gpu_va: u64, phys_base: u64, num_pages: usize) {
         if gpu_va < KMD_EXT_VA_END {
-            let _ = unsafe { self.map_ext_pages(va_idx, gpu_va, phys_base, num_pages) };
+            let _ = unsafe { self.map_ext_pages(va_idx, gpu_va, phys_base, num_pages, false) };
             return;
         }
         let Some(ref mut pt) = self.vaspaces[va_idx].kmd_pt_dma else {
@@ -1304,7 +1411,7 @@ impl HwExecManager {
         ))
     }
 
-    /// Maps system memory at an address of the windows from the 17th on.
+    /// Maps 4 KiB pages at an address of the windows from the 17th on.
     #[inline(never)]
     unsafe fn map_ext_pages(
         &mut self,
@@ -1312,6 +1419,7 @@ impl HwExecManager {
         va_start: u64,
         phys_base: u64,
         pages: usize,
+        video: bool,
     ) -> Option<u64> {
         let end = va_start.checked_add(pages as u64 * K4)?;
         if va_start < KMD_EXT_VA_BASE || end > KMD_EXT_VA_END {
@@ -1325,17 +1433,7 @@ impl HwExecManager {
         let ext = self.vaspaces[va_idx].kmd_ext_dma.as_mut()?;
         let first = 512 + ((va_start - KMD_EXT_VA_BASE) >> 12) as usize;
         for i in 0..pages {
-            let pte = mmu_pte_kind(
-                Pte {
-                    address: phys_base + i as u64 * K4,
-                    aperture: Aperture::SystemCoherent,
-                    protection: Protection::ReadWriteAtomic,
-                    cached: !is_ampere(),
-                    access_counters_disabled: true,
-                },
-                6,
-            )
-            .ok()?;
+            let pte = context_page(phys_base + i as u64 * K4, video)?;
             unsafe { ptr::write_volatile(ext.as_mut_ptr().cast::<u64>().add(first + i), pte) };
         }
         fence(Ordering::SeqCst);
@@ -1344,7 +1442,6 @@ impl HwExecManager {
 
     /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
     /// inside `vaspaces[va_idx]`'s KMD GR context window (`PD0[0..255]`).
-    #[inline(never)]
     unsafe fn map_gr_va_at(
         &mut self,
         va_idx: usize,
@@ -1352,10 +1449,37 @@ impl HwExecManager {
         phys_base: u64,
         size: usize,
     ) -> Option<u64> {
+        unsafe { self.map_small(va_idx, va_start, phys_base, size, false) }
+    }
+
+    /// Maps a part of the driver's own VRAM into the window of the graphics context buffers. The caller flushes the TLB.
+    unsafe fn map_own(
+        &mut self,
+        va_idx: usize,
+        va_start: u64,
+        address: u64,
+        size: usize,
+    ) -> Option<u64> {
+        if (va_start | address | size as u64).is_multiple_of(M2) {
+            unsafe { self.map_large(va_idx, va_start, address, size) }
+        } else {
+            unsafe { self.map_small(va_idx, va_start, address, size, true) }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn map_small(
+        &mut self,
+        va_idx: usize,
+        va_start: u64,
+        phys_base: u64,
+        size: usize,
+        video: bool,
+    ) -> Option<u64> {
         let aligned = (size + 0xfff) & !0xfff;
         let pages = aligned / 0x1000;
         if va_start < KMD_EXT_VA_END {
-            return unsafe { self.map_ext_pages(va_idx, va_start, phys_base, pages) };
+            return unsafe { self.map_ext_pages(va_idx, va_start, phys_base, pages, video) };
         }
         if va_start < KMD_GR_VA_BASE || va_start.checked_add(aligned as u64)? > KMD_VA_BASE {
             return None;
@@ -1379,16 +1503,7 @@ impl HwExecManager {
             }
             let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
             if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {
-                if let Ok(pte) = mmu_pte_kind(
-                    Pte {
-                        address: phys_base + (p as u64) * K4,
-                        aperture: Aperture::SystemCoherent,
-                        protection: Protection::ReadWriteAtomic,
-                        cached: !is_ampere(),
-                        access_counters_disabled: true,
-                    },
-                    6,
-                ) {
+                if let Some(pte) = context_page(phys_base + (p as u64) * K4, video) {
                     unsafe { ptr::write_volatile(pt.as_mut_ptr().cast::<u64>().add(pt_idx), pte) };
                 }
             }
@@ -1398,8 +1513,7 @@ impl HwExecManager {
         Some(va_start)
     }
 
-    /// Maps 2 MiB pages of the driver's own VRAM into the window of the graphics context buffers. The caller flushes
-    /// the TLB.
+    /// [`Self::map_own`] with pages of 2 MiB.
     #[inline(never)]
     unsafe fn map_large(
         &mut self,
@@ -1408,11 +1522,7 @@ impl HwExecManager {
         address: u64,
         size: usize,
     ) -> Option<u64> {
-        let pages = (size as u64).div_ceil(M2);
-        if va_start % M2 != 0 {
-            return None;
-        }
-        for i in 0..pages {
+        for i in 0..size as u64 / M2 {
             let va = va_start + i * M2;
             let entry = if va < KMD_EXT_VA_END {
                 unsafe { self.ext_entry(va_idx, va)?.0 }
@@ -1424,14 +1534,7 @@ impl HwExecManager {
                 let pd0 = self.vaspaces[va_idx].kmd_pd0_dma.as_mut()?;
                 unsafe { pd0.as_mut_ptr().cast::<u64>().add(index * 2) }
             };
-            let page = Pte {
-                address: address + i * M2,
-                aperture: Aperture::Video,
-                protection: Protection::ReadWriteAtomic,
-                cached: true,
-                access_counters_disabled: false,
-            };
-            let pte = encode_pte(Architecture::Ampere, page, M2).ok()?;
+            let pte = encode_pte(Architecture::Ampere, own_page(address + i * M2), M2).ok()?;
             unsafe {
                 ptr::write_volatile(entry, pte);
                 ptr::write_volatile(entry.add(1), 0);
@@ -1461,7 +1564,7 @@ impl HwExecManager {
             return None;
         }
         let mapped = if video {
-            unsafe { self.map_large(va_idx, va_start, phys_base, aligned)? }
+            unsafe { self.map_own(va_idx, va_start, phys_base, aligned)? }
         } else {
             unsafe { self.map_gr_va_at(va_idx, va_start, phys_base, aligned)? }
         };
@@ -1932,7 +2035,7 @@ impl HwExecManager {
         let ch_gr_base = window_vas(win).context;
         let main_pa = main_dma.address();
         let mapped = if video {
-            unsafe { self.map_large(va_idx, ch_gr_base, main_pa, main_dma.size()) }
+            unsafe { self.map_own(va_idx, ch_gr_base, main_pa, main_dma.size()) }
         } else {
             unsafe { self.map_gr_va_at(va_idx, ch_gr_base, main_pa, main_size) }
         };
@@ -2810,7 +2913,7 @@ impl HwExecManager {
         let buffer = unsafe { ContextBuffer::alloc(&self.shared().own, bytes) }?;
         let (address, size) = (buffer.address(), buffer.size());
         let mapped = if buffer.is_video() {
-            unsafe { self.map_large(va_idx, va, address, size) }
+            unsafe { self.map_own(va_idx, va, address, size) }
         } else {
             unsafe { self.map_gr_va_at(va_idx, va, address, size) }
         };
@@ -3314,6 +3417,7 @@ impl HwExecManager {
         ch.context_handle = context_handle;
         ch.process = 0;
         ch.stopping.store(STOP_NONE, Ordering::Release);
+        ch.place.store(0, Ordering::Release);
         ch.node_ordinal = node_ordinal;
         ch.engine_type = engine_type;
         ch.vaspace_idx = va_idx;
@@ -3802,6 +3906,11 @@ impl HwExecManager {
     }
 
     /// The slots that may have a channel: the ones behind them were never in use.
+    #[cfg(test)]
+    pub fn test_channels(&mut self, count: u32) {
+        self.peak.store(count, Ordering::Release);
+    }
+
     pub fn slots(&self) -> &[HwChannel] {
         &self.channels[..self.peak.load(Ordering::Acquire) as usize]
     }
@@ -4125,6 +4234,7 @@ impl HwExecManager {
         let start = now_us();
         let spin_dl = start.saturating_add(fast_spin_us);
         let ch = &self.channels[ch_idx];
+        ch.wake_when_off(&self.shared().wake);
         let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
         if sem_va == 0 {
             return true;
@@ -4329,28 +4439,29 @@ impl HwExecManager {
                         let device = g.static_info.internal_device;
                         let subdev = g.static_info.internal_subdevice;
                         // 1. Preempt/idle/unbind sibling channels + primary channel cleanly!
-                        for s in 0..GR0_SIBLING_COUNT {
-                            let sh = self.channels[i].siblings[s].chan_handle;
-                            if sh != 0 {
-                                self.rpc_buf[0] = 0;
+                        let main = self.channels[i].chan_handle;
+                        let others = self.channels[i].siblings.iter().map(|s| s.chan_handle);
+                        let others = others.filter(|&channel| channel != 0);
+                        let together = others.clone().next().is_some()
+                            && run_or_stop(
+                                g,
+                                bar0,
+                                client,
+                                subdev,
+                                core::iter::once(main).chain(others.clone()),
+                                false,
+                            );
+                        if !together {
+                            for channel in others.chain([main]).filter(|&channel| channel != 0) {
+                                // bImmediate = 0
                                 let _ = g.forward_rm_control_obj_live(
                                     bar0,
                                     client,
-                                    sh,
+                                    channel,
                                     CTRL_CHAN_STOP_CHANNEL,
-                                    &mut self.rpc_buf[..1],
+                                    &mut [0],
                                 );
                             }
-                        }
-                        if self.channels[i].chan_handle != 0 {
-                            self.rpc_buf[0] = 0; // bImmediate = 0
-                            let _ = g.forward_rm_control_obj_live(
-                                bar0,
-                                client,
-                                self.channels[i].chan_handle,
-                                CTRL_CHAN_STOP_CHANNEL,
-                                &mut self.rpc_buf[..1],
-                            );
                         }
                         // 2. Evict GR0 context buffers from FECS before freeing main_ctx_dma!
                         if is_graphics(self.channels[i].node_ordinal)

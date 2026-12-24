@@ -2,9 +2,11 @@
 //!
 //! Ported from `nvdriver/src/nvidia/src/channels.rs` (Maxwell -> Hopper/Blackwell).
 
+mod answer;
 mod in_memory;
 mod ring;
 
+pub use answer::ChannelAnswer;
 pub use in_memory::{JobInMemory, MemoryList};
 pub use ring::RingUse;
 
