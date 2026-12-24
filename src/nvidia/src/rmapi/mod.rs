@@ -1224,6 +1224,10 @@ impl RmServer {
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
         }
+        if let (stock_answers::ATOMICS, Some(link), 4) = (cmd, self.pcie_link, params.len()) {
+            params.copy_from_slice(&link.atomics().to_le_bytes());
+            return NvStatus::OK;
+        }
         if cmd == controls::cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2
             && capabilities::gb202(identity)
             && self.registration.attached()

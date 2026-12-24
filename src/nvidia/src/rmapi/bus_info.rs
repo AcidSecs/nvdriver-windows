@@ -8,6 +8,8 @@ pub struct Link {
     pub capabilities: u32,
     /// Control in the low half, status in the high one: the speed and the width right now.
     pub status: u32,
+    /// Device Capabilities 2.
+    pub device: u32,
     /// The same two of the port above the card, from [`Self::below`].
     pub(super) port: Option<(u32, u32)>,
 }
@@ -28,12 +30,22 @@ impl Link {
                 return Some(Self {
                     capabilities: word(at + 0x0c)?,
                     status: word(at + 0x10)?,
+                    device: word(at + 0x24).unwrap_or(0),
                     port: None,
                 });
             }
             at = head >> 8 & 0xfc;
         }
         None
+    }
+
+    /// Which atomic operations the card carries out for others on the bus: `NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS` has bits
+    /// for FETCHADD, SWAP and CAS with 32 and with 64 bits, and for CAS with 128 bits.
+    pub fn atomics(self) -> u32 {
+        [(7, 0x15), (8, 0x2a), (9, 0x40)]
+            .into_iter()
+            .filter(|(bit, _)| self.device >> bit & 1 != 0)
+            .fold(0, |bits, (_, operations)| bits | operations)
     }
 
     /// With the port above, when it is known.
@@ -109,6 +121,7 @@ mod tests {
             0x78 => 0x0012_0010,
             0x84 => 0x0045_6884,
             0x88 => 0x1084_0140,
+            0x9c => 0x0007_0993,
             _ => 0,
         })
     }
@@ -121,6 +134,9 @@ mod tests {
             (link.capabilities >> 4 & 0x3f, link.status >> 20 & 0x3f),
             (8, 8)
         );
+        assert_eq!(link.atomics(), 0x3f);
+        let with = |device: u32| Link { device, ..link }.atomics();
+        assert_eq!([with(0x80), with(0x100), with(0x200)], [0x15, 0x2a, 0x40]);
         assert_eq!(Link::read(|_| Some(0)), None);
         assert_eq!(Link::read(|_| Some(u32::MAX)), None);
         assert_eq!(Link::read(|_| None), None);
@@ -164,6 +180,7 @@ mod tests {
             let port = Link {
                 capabilities,
                 status,
+                device: 0,
                 port: None,
             };
             card.below(Some(port))

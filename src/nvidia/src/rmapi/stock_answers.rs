@@ -7,6 +7,7 @@
 use super::gpu_list;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::ProbedIdentity;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_win_abi::wddm::{esc_id, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE};
 use nv_win_abi::NvStatus;
 
@@ -35,6 +36,20 @@ const PEER_CAPS: u32 = 0x0000_012b;
 const PEER_CAPS_BYTES: usize = 0x209c;
 /// `NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO`: how many encoder sessions there are, and an address for the list of them.
 const ENCODER_SESSIONS: u32 = 0x2080_016e;
+/// `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID` tells one run of the driver from the next: the microseconds since 1970 at which it was
+/// loaded.
+const INSTANCE_ID: u32 = 0x0000_0139;
+/// `NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS`, from the config space of the card: see [`super::bus_info::Link::atomics`].
+pub const ATOMICS: u32 = 0x2080_1830;
+
+static LOADED_US: AtomicU64 = AtomicU64::new(0);
+
+/// The driver was loaded at this time of Windows: 100 ns since 1601.
+pub fn note_load(now: i64) {
+    const YEAR_1970: i64 = 116_444_736_000_000_000;
+    let us = now.saturating_sub(YEAR_1970).max(0) / 10;
+    LOADED_US.store(us.cast_unsigned(), Ordering::Relaxed);
+}
 
 /// Whether [`control`] answers this control. The firmware must not be asked then.
 pub fn is_control(cmd: u32) -> bool {
@@ -50,6 +65,8 @@ pub fn is_control(cmd: u32) -> bool {
             | ACCOUNTING_STATE
             | PEER_CAPS
             | ENCODER_SESSIONS
+            | INSTANCE_ID
+            | ATOMICS
     )
 }
 
@@ -104,6 +121,7 @@ pub fn control(identity: Option<ProbedIdentity>, cmd: u32, p: &mut [u8]) -> Opti
         (PEER_CAPS, PEER_CAPS_BYTES) => peer_caps(p),
         // None, as the stock driver says without statistics of the encoder.
         (ENCODER_SESSIONS, 16) => put(p, 0, 0),
+        (INSTANCE_ID, 8) => p.copy_from_slice(&LOADED_US.load(Ordering::Relaxed).to_le_bytes()),
         (BINARY_0108, _) => p.fill(0),
         _ => return None,
     }
@@ -460,6 +478,21 @@ mod tests {
         assert_eq!(control(None, ENCODER_SESSIONS, &mut p), Some(NvStatus::OK));
         assert_eq!((word(&p, 0), word(&p, 2)), (0, 0x1010_1010));
         assert_eq!(control(None, ENCODER_SESSIONS, &mut p[..8]), None);
+    }
+
+    #[test]
+    fn a_run_of_the_driver_has_a_number() {
+        // 621.47 had this number after its start at 02:45:14.496804 UTC on 2026-12-24.
+        note_load(116_444_736_000_000_000 + 1_798_080_314_496_804 * 10 + 3);
+        let mut p = [0u8; 8];
+        assert_eq!(control(None, INSTANCE_ID, &mut p), Some(NvStatus::OK));
+        assert_eq!(u64::from_le_bytes(p), 0x6_6358_326c_5724);
+        note_load(0);
+        assert_eq!(control(None, INSTANCE_ID, &mut p), Some(NvStatus::OK));
+        assert_eq!(p, [0; 8]);
+        // This one needs the card.
+        assert!(is_control(INSTANCE_ID) && is_control(ATOMICS));
+        assert_eq!(control(None, ATOMICS, &mut p[..4]), None);
     }
 
     #[test]

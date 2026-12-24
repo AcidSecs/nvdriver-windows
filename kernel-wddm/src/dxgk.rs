@@ -2058,6 +2058,9 @@ pub unsafe fn initialize_miniport_driver(
         return NtStatus::INSUFFICIENT_RESOURCES;
     }
 
+    let mut now = 0;
+    unsafe { crate::nt::KeQuerySystemTimePrecise(&mut now) };
+    stock_answers::note_load(now);
     let init_data = raw.cast::<DriverInitializationData>();
     unsafe { DriverInitializationData::init_in_place(init_data) };
     let ddi_ver = unsafe { (*init_data).version };
