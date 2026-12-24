@@ -2,6 +2,8 @@
 
 Reported by Soroosh Hedayat (GitHub: AcidSecs), VectorNine Systems Inc. and Acid Secs Productions Inc. The code and this report were written with Claude. Work is still in progress. The report before this one is from [21 December](acidsecs-bare-metal-ad107-ga107-gb203-2026-12-21.md).
 
+**There is a newer report from [24 December](acidsecs-bare-metal-2026-12-24.md).**
+
 ## In short
 
 All three cards run nvdriver-windows in one PC at the same time. Round 2735 (16:15 to 16:29, Toronto time) ran exactly these commits: 135 tests, 134 of them good.

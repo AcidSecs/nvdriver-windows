@@ -1,0 +1,120 @@
+# Bare-metal report: RTX 4060, RTX 3050 6 GB and RTX PRO 4000 Blackwell in one PC (24 December 2026)
+
+Reported by Soroosh Hedayat (GitHub: AcidSecs), VectorNine Systems Inc. and Acid Secs Productions Inc. The code and this report were written with Claude. Work is still in progress. The report before this one is from [23 December](acidsecs-bare-metal-2026-12-23.md). It describes the PC, and how to build and install.
+
+## In short
+
+All three cards run nvdriver-windows in one PC at the same time. Round 2752 (01:54 to 02:08, Toronto time) ran these commits, together with some code that is not public yet, most of it for sleep: 149 tests, all of them good.
+
+| Card | Branch | Tested commit |
+|---|---|---|
+| RTX PRO 4000 Blackwell (GB203) | `gb203-merge-main` | `db0aa0f` |
+| RTX 4060 (AD107) and RTX 3050 6 GB (GA107), on one driver file | `ga107-ad107-experiment` | `63c04f6` |
+
+- **The capability sweep of the author** (`tools/capsweep`, 148 checks): on each of the three cards one check differs from the stock driver, hardware scheduling.
+- **Long run:** 75 minutes of CUDA and Direct3D 12 programs on all three cards at once. 67,995 programs ran, and none failed. The memory of the driver was the same at the end as at the start (13.3 MB).
+- **Many programs:** 96 CUDA programs at the same time work on each card, as with stock. Before it was 41 on the RTX 4060 and the RTX 3050 and 42 on the RTX PRO 4000 Blackwell.
+- **One driver file runs several cards.** The RTX 4060 and the RTX 3050 share one now. While Windows took the RTX 4060 off that file, 105 CUDA programs in a row ran on the RTX 3050, and none failed.
+- **Every RTX 30, 40 and 50 card gets its own values.** The driver asks the firmware for them. Before, it had a table for each board.
+- **A reset of a whole card** in the middle of the work, twice on each card: the programs end with an error after 0.1 to 0.3 s, and new ones work at once.
+- **Still open:** no picture on a monitor that is plugged into one of these cards, no sleep in the public commits, and no hardware scheduling. No game was tested. The full list is [below](#still-open).
+
+Thank you to everybody who tests, reads and writes with us: Olifff (RTX 4090), FrcJules (Turing), matiasblancor (RTX 3050 8 GB), onepercentlows (RTX 3060 Ti), Dibiscus, whose pull request #87 is the base of our second branch, and ehartford, the author.
+
+## Long kernels, and kernels that go wrong
+
+By hand in rounds 2751 and 2752. The RTX 3050 ran a test build in round 2751, with buffers as large as on an RTX 4090 (32 MiB for the stopped shaders of each CUDA program), because Olifff had found that there was no room for them on such a card.
+
+| | RTX 4060 | RTX 3050 6 GB with the sizes of an RTX 4090 | RTX PRO 4000 Blackwell |
+|---|---|---|---|
+| One CUDA kernel of 30 s | 30.00 s | 30.01 s | 29.99 s |
+| A program killed one second into it, three times | gone after 22 to 23 ms | gone after 25 to 32 ms | gone after 30 to 32 ms |
+| Short CUDA programs beside a kernel of 30 s | 148, none failed, 0.26 s at most | 133, none failed, 0.33 s at most | 142, none failed, 0.27 s at most |
+| 12 CUDA programs at once with kernels that fill the whole card, Direct3D 12 programs beside them | every result right | every result right | every result right |
+
+The last row was made in round 2751. Its programs keep 44 numbers for each of 37,000 to 143,000 threads in registers and shared memory, and the card stops them again and again for the others.
+In the evening before, a kernel of 90 s ran for 90 s on all three cards.
+
+| A CUDA kernel that | gives error | after |
+|---|---|---|
+| fails an `assert` | 710 | 200 ms |
+| runs into `trap` | 719 | 200 ms |
+| reads or writes a bad address, address 0 included | 700 | 200 ms |
+
+The errors are those of the stock driver. A program that lost its work in a reset gets an error, too. Before, some of these programs waited for ever.
+
+## Numbers
+
+Round 2752 next to the stock driver on the same PC (measured on 23 December, 06:36 to 06:37, `[O]`). One run each, so differences of a few percent mean nothing.
+
+| | RTX 4060 | stock | RTX 3050 6 GB | stock | RTX PRO 4000 Blackwell | stock |
+|---|---|---|---|---|---|---|
+| CUDA, FP32 multiply-add, TFLOP/s | 16.15 | 15.67 | 8.73 | 8.74 | 41.74 | 41.82 |
+| the same after 2 s of load | 15.46 | 15.43 | 8.73 | 8.64 | 41.55 | 41.49 |
+| CUDA, copy inside video memory, GB/s | 125.43 | 125.38 | 76.48 | 76.51 | 275.54 | 275.63 |
+| CUDA, copy to the card, pinned memory, GB/s | 12.60 | 12.67 | 6.62 | 6.64 | 25.60 | 26.94 |
+| CUDA, copy to the card, ordinary memory, GB/s | 8.75 | 8.63 | 5.22 | 5.23 | 12.39 | 11.90 |
+| CUDA, one small job until it is done, us | 15.0 | 25.6 | 17.4 | 35.0 | 18.1 | 28.8 |
+| CUDA, make a context, ms | 43 | 81 | 63 | 75 | 88 | 63 to 108 |
+| CUDA, end a context, ms | 27 | 27 | 29 | 24 | 38 | 23 to 30 |
+| CUDA, random reads in 4 GiB, billions per second (round 2748) | 2.45 | the same | 1.89 | the same | 7.24 | the same |
+| Vulkan, empty graphics job until the program sees it done, median, us | 28.5 | 51.2 | 41.9 | 68.4 | 31.0 | 48.8 |
+| Vulkan, empty compute job, median, us | 36.2 | 52.6 | 53.3 | 76.1 | 36.8 | 48.8 |
+| Vulkan, empty transfer job, median, us | 28.1 | 38.0 | 39.9 | 57.5 | 25.2 | 41.6 |
+| Vulkan, chain over three queues, median, us | 83.6 | 120.7 | 101.3 | 171.6 | 80.3 | 118.7 |
+| Direct3D 12, UPLOAD heap to video memory, GB/s | 12.7 | 12.7 | 6.6 | 6.6 | 27.2 | 27.3 |
+| Longest wait of small CUDA jobs beside a CUDA kernel of about 1 s, ms | 1.6 | 27.6 | 1.4 | 27.8 | 1.3 | 25.9 |
+| the same with Direct3D 11 jobs, ms | 1.3 | 2.3 | 1.4 | 1.2 | 1.3 | 0.8 |
+
+## New since round 2735
+
+- **Several cards on one driver file.** Everything that the driver kept once is kept for each card now, and every card has its own control device. The cards of one file have to be of one kind: Turing, Ampere and Ada, or Blackwell (`d4a189e`, `caac2d7`).
+- **The firmware describes the card:** units, clocks, memory, temperature and power limits, and the engines for video (`f911283`, `2a69dd9`, `62d6b6e`, `27a9405`).
+- **NVAPI and NVML.** All 111 answers of NVAPI that we compare are those of the stock driver now, performance states included. An administrator can set clocks, the power limit and the fans in tests, but this part is not public yet. `nvidia-smi` shows the reserved memory of the card, and Windows knows the highest speed of the fan.
+- **DLSS (NGX) starts** on all three cards. No picture was calculated with it yet (`d201c64`, `1687968`).
+- **The clocks rise with the first small CUDA kernel** (`a1ee7b0`, `080ccc7`). A card without work rests in P8, on a PCIe link of generation 1. The RTX PRO 4000 Blackwell then takes 4.8 to 4.9 W (stock 3.6 to 3.7 W).
+- **Programs start faster.** The driver makes the address space of the next program ahead (`5d7a7a6`, `aff7c1c`).
+- **The author's `main` of 24 December** (#163 to #174) is in `gb203-merge-main` (`db0aa0f`). Most of the new channel code was in our branch in another form, and there we kept ours.
+
+## Still open
+
+- No picture on a monitor that is plugged into one of these cards.
+- No sleep and no hibernation in the public commits. The code is written: all three cards sleep and wake up again while Windows runs. It becomes public when this PC has really slept with it.
+- No hardware-accelerated GPU scheduling. The author works on that.
+- A long shader on the 3D node still makes the jobs of other programs on that node wait. CUDA kernels no longer do.
+- Programs get a little less video memory than with stock: 7828 MiB (stock 7956) on the RTX 4060, 5792 (6002) on the RTX 3050 and 23808 (24015) on the RTX PRO 4000 Blackwell.
+- The watchdog of Windows waits 15 minutes on this PC (`TdrDelay` 900). The resets of a whole card were asked for on purpose. The reset of one engine alone was not tested with the usual values yet.
+- With the stock driver on some cards and ours on others, `nvidia-smi` lists only the stock cards.
+- Not tested: games, OBS itself, and a picture with DLSS.
+
+## Test rounds
+
+A round installs one package for all three cards, starts them, runs a fixed list of tests and puts the stock driver back. The builds of these rounds also had some code that is not public yet, most of it for sleep.
+
+| Round | `gb203-merge-main` | `ga107-ad107-experiment` | Result |
+|---|---|---|---|
+| 2736 to 2739 | earlier commits | earlier commits | Sleep: each card on its own, first during its start and then while Windows runs. |
+| 2740 and 2741 | `59985e5` | `50b6df0` | Everything passes (135 and 136 tests), except the comparison with the answers of NVAPI: 6 of 111 differ. |
+| 2742 to 2745 | up to `7664d58` | up to `2a69dd9` | New tests: the capability sweep, NVAPI and the private data next to stock, long CUDA kernels. In the end everything passes. |
+| 2746 | later commits | later commits | A reset of each card in the middle of the work, twice. |
+| 2747 | later commits | later commits | Clocks, power and fans can be set as with stock. After this round Windows started with our driver on all three cards. |
+| 2748 | `a5d348e` | `b88197c` | 149 tests, all good, then the long run. |
+| 2749 | `3783852` | between the two | 146 tests. The new case "write to address 0" never ends on the RTX 4060 and the RTX 3050. |
+| 2750 | `3e35020` | `11c28fc` | 148 tests, all good. The first round with one driver file for two cards. |
+| 2751 | `3e35020` | `11c28fc` with the sizes of an RTX 4090 | 149 tests, all good. |
+| 2752 | `db0aa0f` | `63c04f6` | 149 tests, all good. |
+
+## What was wrong
+
+| Seen | Cause | Commits |
+|---|---|---|
+| On an RTX 4090 a CUDA kernel of 30 s never came back when another program used the card. Olifff found it (pull request #87) | With 128 shader processors the buffer for stopped shaders takes 32 MiB. The window for such buffers was too small, so the kernel could not be stopped, and Windows reset the engine | `059cdda` |
+| CUDA waited for ever after the reset of an engine, and after a kernel had written to address 0 | For an error number that it does not know, `nvcuda64.dll` asks the shader units, and it waits for ever when they know nothing | `441f991`, `2e82d3e`, `36c8204`, `73820a3` |
+| On an RTX 4090 a CUDA kernel of 30 s ended with an error after 7 s. Olifff found it | CUDA has a node of its own, but `nvcuda64.dll` uses it only when a word of the private data is 1. The driver wrote that word only for boards that it had a table for | `f911283` |
+| CUDA kernels of more than a minute were ended | The driver gave a channel up when it stood still for 60 s. That was for a PC whose watchdog is off | `451417c`, `7664d58` |
+| From the 42nd or 43rd CUDA program on, a new one got an error | Tables that were too small: 64 address spaces for the whole card, and a CUDA program needs more of everything than others | `d39fa40`, `2158b30`, `d840454`, `3e35020` |
+| A second card did not start with the same driver file | Its state was kept once per file | `d4a189e`, `caac2d7` |
+| `cuvidGetDecoderCaps` said that the RTX PRO 4000 Blackwell cannot decode VP9 and VP8, and only one of its two decoders was used | The private data did not name the decoders and what they can do | `27a9405`, `7a39e48` |
+| UPLOAD heaps of Direct3D 12 were in video memory on the RTX PRO 4000 Blackwell, where the processor writes only half as fast | `nvwgf2umx.dll` decides that by the chipset of the PC, and the driver did not tell it which one it is | `78f95ed`, `32bc1c0` |
+| `nvidia-smi` always showed 420 MiB of reserved memory | A fixed number | `6c65a6f`, `cd1057b`, `11c28fc` |
+| After a reset with more than 64 busy channels the others would have kept their stuck work | A list with 64 places. Found by reading | `63c04f6`, `db0aa0f` |
