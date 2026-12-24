@@ -2496,8 +2496,6 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     first_end >> 20,
                     ctx.adapter.bar1.size >> 20,
                 );
-                let (base, end) = unsafe { video_segment(ctx) };
-                ctx.rm_server.set_segment_bytes(end.saturating_sub(base));
             }
             // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
             // (D3DKMTLock2 on Segment 1) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
@@ -2674,6 +2672,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     }
 
+    // Known now that GSP-RM runs.
+    ctx.rm_server
+        .set_segment_bytes(unsafe { memory_for_windows(ctx) });
     unsafe { card_runs(ctx) };
     unsafe { start_hw_completion_poller(ctx) };
 
@@ -3256,6 +3257,23 @@ unsafe fn video_segment(ctx: &WddmAdapterContext) -> (u64, u64) {
     (base, end)
 }
 
+/// Base and size of the segment behind [`video_segment`]: the video memory that the processor does not see, on a PC without
+/// Resizable BAR.
+unsafe fn hidden_segment(ctx: &WddmAdapterContext) -> Option<(u64, u64)> {
+    let g = unsafe { ctx.gsp_session.as_ref() }.filter(|g| g.ga10x.is_up())?;
+    ga10x_seg3_range(
+        ctx.shared.own.end(),
+        g.ga10x.vram_heap_limit(),
+        ctx.adapter.bar1.size,
+    )
+}
+
+/// Bytes of the video memory that Windows hands out.
+unsafe fn memory_for_windows(ctx: &WddmAdapterContext) -> u64 {
+    let (base, end) = unsafe { video_segment(ctx) };
+    end.saturating_sub(base) + unsafe { hidden_segment(ctx) }.map_or(0, |(_, size)| size)
+}
+
 /// Puts the version of Windows into the private data of an adapter ([`private_facts::os_version`]).
 #[inline(never)]
 unsafe fn fill_os_version(out: &mut [u8]) {
@@ -3325,15 +3343,15 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         unsafe { fill_os_version(out) };
                         private_facts::display_formats(out);
                         ctx.cuda.name(out);
-                        let (base, end) = unsafe { video_segment(ctx) };
+                        let video = unsafe { memory_for_windows(ctx) };
                         private_facts::memory_segments(
                             ctx.rm_server.coherent_aperture(),
-                            end.saturating_sub(base),
+                            video,
                             out,
                         );
                         private_facts::memory_sizes(
                             ctx.rm_server.vram_total_override(),
-                            end.saturating_sub(base),
+                            video,
                             ctx.rm_server.coherent_aperture() / 2,
                             out,
                         );
@@ -3414,15 +3432,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 let in_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
                 klog::record_u64x2(b"Seg4Arg", desc_ptr as u64, in_stride);
                 // GA10x: VRAM past the BAR1 window becomes segment 3 (not CPU-visible), so the whole heap is usable.
-                let seg3 = unsafe { ctx.gsp_session.as_ref() }
-                    .filter(|g| g.ga10x.is_up())
-                    .and_then(|g| {
-                        ga10x_seg3_range(
-                            ctx.shared.own.end(),
-                            g.ga10x.vram_heap_limit(),
-                            ctx.adapter.bar1.size,
-                        )
-                    });
+                let seg3 = unsafe { hidden_segment(ctx) };
                 match fill_query_segment4_header(out) {
                     Ok(()) => {
                         if seg3.is_some() {
@@ -6815,14 +6825,11 @@ pub(crate) unsafe fn run_escape(
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
     {
         gpu_time::fill_pairs(&ctx.bar0_map, packet);
-        stock_answers::memory_info(packet, || {
-            let (start, end) = unsafe { video_segment(ctx) };
-            stock_answers::Memory {
-                board: ctx.rm_server.vram_total(),
-                usable: end.saturating_sub(start),
-                used: ctx.resident.load(Ordering::Relaxed),
-                system: ctx.rm_server.system_memory(),
-            }
+        stock_answers::memory_info(packet, || stock_answers::Memory {
+            board: ctx.rm_server.vram_total(),
+            usable: unsafe { memory_for_windows(ctx) },
+            used: ctx.resident.load(Ordering::Relaxed),
+            system: ctx.rm_server.system_memory(),
         });
     }
     status
