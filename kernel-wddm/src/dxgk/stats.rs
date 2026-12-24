@@ -16,6 +16,12 @@ pub(super) struct Stats {
     pub channel: AtomicU32,
     pub queued: AtomicU32,
     pub reported: AtomicU32,
+    /// Programs that left the card because Windows wanted their node, and that came back: how many, longest time in us.
+    off: [AtomicU32; 2],
+    back: [AtomicU32; 2],
+    /// Packets that Windows took back, and those of them that came again while the GPU had them, or after their end.
+    given: AtomicU32,
+    again: [AtomicU32; 2],
 }
 
 pub(super) fn count(counter: &AtomicU32) {
@@ -32,6 +38,24 @@ impl Stats {
         self.ddi_us_max.fetch_max(dt, Ordering::Relaxed);
     }
 
+    pub fn taken_off(&self, us: u64, programs: u32) {
+        self.off[0].fetch_add(programs, Ordering::Relaxed);
+        self.off[1].fetch_max(us as u32, Ordering::Relaxed);
+    }
+
+    pub fn brought_back(&self, us: u64) {
+        count(&self.back[0]);
+        self.back[1].fetch_max(us as u32, Ordering::Relaxed);
+    }
+
+    pub fn given_back(&self, packets: u32) {
+        self.given.fetch_add(packets, Ordering::Relaxed);
+    }
+
+    pub fn came_again(&self, open: bool) {
+        count(&self.again[usize::from(!open)]);
+    }
+
     /// Logs and resets the counters if any packet was submitted since the last call.
     pub fn flush(&self, nodes: &Nodes, elapsed_ms: u64) {
         let take = |counter: &AtomicU32| counter.swap(0, Ordering::Relaxed);
@@ -43,6 +67,16 @@ impl Stats {
         let n_ch = take(&self.channel);
         let n_d3d = take(&self.queued);
         let n_def = take(&self.reported);
+        let pair = |counters: &[AtomicU32; 2]| {
+            u64::from(take(&counters[0])) << 32 | u64::from(take(&counters[1]))
+        };
+        let (off, back, again) = (pair(&self.off), pair(&self.back), pair(&self.again));
+        let given = take(&self.given);
+        if off | back | again != 0 {
+            // `StatP`: programs that left the card << 32 | longest time in us, the same for those that came back, packets that
+            // Windows took back, those that came again while the GPU had them << 32 | after their end.
+            klog::record(b"StatP", off, back, u64::from(given), again);
+        }
         if submits == 0 && notifies == 0 {
             return;
         }

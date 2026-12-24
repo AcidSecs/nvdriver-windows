@@ -813,6 +813,8 @@ pub struct HwChannel {
     pub process: u64,
     /// `STOP_NONE`, `STOP_ASKED` or `STOP_DONE`: see `dxgk::ended`.
     pub stopping: AtomicU32,
+    /// A `taken_back::Place`: where the program is while others have its node. See `dxgk::switch`.
+    pub place: AtomicU32,
     pub vaspace_idx: usize,
     /// Index of this channel's KMD GPU VA windows, unique among the channels of its address space.
     pub win: usize,
@@ -914,6 +916,46 @@ impl HwChannel {
                 gsp.forward_rm_control_obj_live(bar, client, member, cmd, immediate)
                     == Ok(nv_win_abi::NvStatus::OK)
             })
+    }
+
+    /// Takes the whole group off the card, wherever it is, or lets it go on there. The caller owns the GSP session.
+    #[inline(never)]
+    pub(crate) fn switch(
+        &self,
+        gsp: &mut GspRuntimeSession,
+        bar: &mut MappedBar0,
+        run: bool,
+    ) -> bool {
+        let client = gsp.static_info.internal_client;
+        let subdevice = gsp.static_info.internal_subdevice;
+        let others = self.siblings.iter().map(|s| s.chan_handle);
+        let members = core::iter::once(self.chan_handle).chain(others);
+        if run {
+            // Windows may have moved its memory meanwhile.
+            flush_before_job(bar);
+        }
+        if !run_or_stop(gsp, bar, client, subdevice, members, run) {
+            return false;
+        }
+        if run {
+            // The host does not look at a channel that is off when somebody rings for it.
+            let others = self.siblings.iter().filter(|s| s.ready);
+            for token in core::iter::once(self.work_submit_token)
+                .chain(others.map(|s| s.work_submit_token))
+                .filter(|&token| token != 0)
+            {
+                bar.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, token);
+            }
+        }
+        true
+    }
+
+    /// Something has been put into one of its rings. A group that is off the card has to come back for it: the completion
+    /// poller sees to that.
+    pub(crate) fn wake_when_off(&self, wake: &crate::dxgk::Wake) {
+        if self.place.load(Ordering::Acquire) != 0 {
+            wake.wake();
+        }
     }
 
     /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
@@ -1019,18 +1061,19 @@ fn write_mem_desc(buf: &mut [u8], off: usize, base: u64, size: u64) {
     buf[off + 20..off + 24].copy_from_slice(&NV_MEMORY_CACHED.to_le_bytes());
 }
 
-/// Takes all `channels` off the card with one question to GSP-RM.
+/// Takes all `channels` off the card with one question to GSP-RM, or with `run` lets them go on.
 #[inline(never)]
-fn stop_all(
+fn run_or_stop(
     gsp: &mut GspRuntimeSession,
     bar0: &mut MappedBar0,
     client: u32,
     subdevice: u32,
     channels: impl Iterator<Item = u32>,
+    run: bool,
 ) -> bool {
     use nv_win_core::rmapi::stop_channels::{write, BYTES, CONTROL};
     let mut question = [0; BYTES];
-    write(client, channels, &mut question).is_some()
+    write(client, channels, run, &mut question).is_some()
         && gsp.forward_rm_control_obj_live(bar0, client, subdevice, CONTROL, &mut question)
             == Ok(NvStatus::OK)
 }
@@ -3223,6 +3266,7 @@ impl HwExecManager {
         ch.context_handle = context_handle;
         ch.process = 0;
         ch.stopping.store(STOP_NONE, Ordering::Release);
+        ch.place.store(0, Ordering::Release);
         ch.node_ordinal = node_ordinal;
         ch.engine_type = engine_type;
         ch.vaspace_idx = va_idx;
@@ -4034,6 +4078,7 @@ impl HwExecManager {
         let start = now_us();
         let spin_dl = start.saturating_add(fast_spin_us);
         let ch = &self.channels[ch_idx];
+        ch.wake_when_off(&self.shared().wake);
         let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
         if sem_va == 0 {
             return true;
@@ -4242,12 +4287,13 @@ impl HwExecManager {
                         let others = self.channels[i].siblings.iter().map(|s| s.chan_handle);
                         let others = others.filter(|&channel| channel != 0);
                         let together = others.clone().next().is_some()
-                            && stop_all(
+                            && run_or_stop(
                                 g,
                                 bar0,
                                 client,
                                 subdev,
                                 core::iter::once(main).chain(others.clone()),
+                                false,
                             );
                         if !together {
                             for channel in others.chain([main]).filter(|&channel| channel != 0) {

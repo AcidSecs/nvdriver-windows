@@ -10,6 +10,7 @@
 //!
 //! Fence ids are 32-bit and wrap: `a` is "after" `b` when `a - b` (mod 2^32) is in `1..2^31`.
 
+use super::taken_back::{State, TakenBack};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Largest granted clock tick (100 ns units, 1 ms) at which the completion poller sleeps one tick
@@ -69,14 +70,27 @@ const SLOT_FAILED: u32 = 3;
 
 struct FifoSlot {
     fence: AtomicU32,
+    /// The number that the GPU writes when the job ends: the fence, or the first one of a packet that comes again.
+    job: AtomicU32,
     context: AtomicU32,
     engine: AtomicU32,
     state: AtomicU32,
     /// [`Fault`] of a failed packet.
     fault_address: AtomicU64,
     fault_code: AtomicU32,
+    /// What Windows knows the packet by.
+    mark: AtomicU64,
     /// When the packet came in, went to its channel and was seen done (us).
     times: [AtomicU64; 3],
+}
+
+/// A packet that comes again after Windows had taken it back, see [`NodeFifo::push_again`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Again {
+    /// The GPU has it, but its program may be off the card.
+    Open,
+    /// It ended meanwhile, well or not.
+    Ended,
 }
 
 /// Bit 31 of `FifoSlot::fault_code`: [`Fault::write`].
@@ -91,6 +105,24 @@ pub struct Fault {
     pub write: bool,
     /// Error number of GSP-RM (its "Xid"), 0 when it reported none.
     pub code: u32,
+}
+
+impl FifoSlot {
+    fn note(&self, fault: Fault) {
+        let write = if fault.write { FAULT_WRITE } else { 0 };
+        self.fault_address.store(fault.address, Ordering::Relaxed);
+        self.fault_code
+            .store((fault.code & !FAULT_WRITE) | write, Ordering::Relaxed);
+    }
+
+    fn fault(&self) -> Fault {
+        let code = self.fault_code.load(Ordering::Relaxed);
+        Fault {
+            address: self.fault_address.load(Ordering::Relaxed),
+            write: code & FAULT_WRITE != 0,
+            code: code & !FAULT_WRITE,
+        }
+    }
 }
 
 /// What [`NodeFifo::drain`] takes from the front of a queue.
@@ -115,6 +147,7 @@ pub struct NodeFifo {
     head: AtomicU32,
     tail: AtomicU32,
     slots: [FifoSlot; NODE_FIFO_LEN],
+    back: TakenBack,
     /// See [`NodeFifo::take_times`].
     sums: [AtomicU64; 4],
     longest: [AtomicU64; 4],
@@ -134,14 +167,17 @@ impl NodeFifo {
             slots: [const {
                 FifoSlot {
                     fence: AtomicU32::new(0),
+                    job: AtomicU32::new(0),
                     context: AtomicU32::new(0),
                     engine: AtomicU32::new(0),
                     state: AtomicU32::new(SLOT_WAITING),
                     fault_address: AtomicU64::new(0),
                     fault_code: AtomicU32::new(0),
+                    mark: AtomicU64::new(0),
                     times: [const { AtomicU64::new(0) }; 3],
                 }
             }; NODE_FIFO_LEN],
+            back: TakenBack::new(),
             sums: [const { AtomicU64::new(0) }; 4],
             longest: [const { AtomicU64::new(0) }; 4],
         }
@@ -150,6 +186,7 @@ impl NodeFifo {
     pub fn reset(&self) {
         self.head.store(0, Ordering::Release);
         self.tail.store(0, Ordering::Release);
+        self.back.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -157,16 +194,108 @@ impl NodeFifo {
     }
 
     /// Adds a packet that is not on the GPU yet. False when the queue is full (the packet is not tracked).
-    pub fn push(&self, fence: u32, context: u32, engine: u32, now_us: u64) -> bool {
+    pub fn push(&self, fence: u32, context: u32, engine: u32, mark: u64, now_us: u64) -> bool {
+        self.add([fence, fence, context, engine], mark, SLOT_WAITING, now_us)
+    }
+
+    /// Adds a packet that Windows had taken back. `None`: the GPU does not have it, and it is like a new one. Otherwise
+    /// nobody may hand it to a channel.
+    pub fn push_again(
+        &self,
+        fence: u32,
+        context: u32,
+        engine: u32,
+        mark: u64,
+        now_us: u64,
+    ) -> Option<Again> {
+        let (place, job) = self.back.find(context, mark)?;
+        // First into the queue, then out of the list: the poller looks the other way round, and does not miss it in between.
+        self.add([fence, job, context, engine], mark, SLOT_ON_GPU, now_us);
+        let end = |state, fault: Fault| {
+            self.for_each(|s| {
+                if s.fence.load(Ordering::Relaxed) == fence {
+                    s.note(fault);
+                    s.state.store(state, Ordering::Release);
+                }
+            });
+            Some(Again::Ended)
+        };
+        match self.back.take(place)? {
+            State::Open => Some(Again::Open),
+            State::Done => end(SLOT_DONE, Fault::default()),
+            State::Failed(fault) => end(SLOT_FAILED, fault),
+        }
+    }
+
+    /// Windows takes back every packet that has not been reported. The ones that the GPU has are remembered, the others come
+    /// again as new ones. The completion poller only, while Windows sends nothing to this node, and only with
+    /// [`Self::can_take_back`]. Returns how many there were.
+    pub fn take_back(&self) -> u32 {
+        let mut n = 0;
+        self.for_each(|s| {
+            n += 1;
+            let state = match s.state.load(Ordering::Acquire) {
+                SLOT_ON_GPU => State::Open,
+                SLOT_DONE => State::Done,
+                SLOT_FAILED => State::Failed(s.fault()),
+                _ => return,
+            };
+            let [context, job] = [&s.context, &s.job].map(|v| v.load(Ordering::Relaxed));
+            self.back
+                .put(context, job, s.mark.load(Ordering::Relaxed), state);
+        });
+        self.head
+            .store(self.tail.load(Ordering::Acquire), Ordering::Release);
+        n
+    }
+
+    /// Whether there is a place for each packet of the queue in the list of [`Self::take_back`].
+    pub fn can_take_back(&self) -> bool {
+        let mut n = 0;
+        self.for_each(|_| n += 1);
+        n <= self.back.room()
+    }
+
+    /// The channel of `context` is gone, and what Windows has taken back of its jobs will not run.
+    pub fn lose_taken_back(&self, context: u32) {
+        self.back.lose(|c| c == context);
+    }
+
+    /// The card was reset.
+    pub fn lose_all_taken_back(&self) {
+        self.back.lose(|_| true);
+    }
+
+    /// Whether the GPU works on a packet of `context` that Windows waits for, or shall do so.
+    pub fn works_for(&self, context: u32) -> bool {
+        let mut found = false;
+        self.for_each(|s| {
+            found |= s.context.load(Ordering::Relaxed) == context
+                && s.state.load(Ordering::Acquire) == SLOT_ON_GPU;
+        });
+        found
+    }
+
+    /// Whether Windows waits for a packet of `context`.
+    pub fn has(&self, context: u32) -> bool {
+        let mut found = false;
+        self.for_each(|s| found |= s.context.load(Ordering::Relaxed) == context);
+        found
+    }
+
+    fn add(&self, words: [u32; 4], mark: u64, state: u32, now_us: u64) -> bool {
+        let [fence, job, context, engine] = words;
         let tail = self.tail.load(Ordering::Acquire);
         if tail.wrapping_sub(self.head.load(Ordering::Acquire)) as usize >= NODE_FIFO_LEN {
             return false;
         }
         let slot = &self.slots[tail as usize % NODE_FIFO_LEN];
         slot.fence.store(fence, Ordering::Relaxed);
+        slot.job.store(job, Ordering::Relaxed);
         slot.context.store(context, Ordering::Relaxed);
         slot.engine.store(engine, Ordering::Relaxed);
-        slot.state.store(SLOT_WAITING, Ordering::Relaxed);
+        slot.mark.store(mark, Ordering::Relaxed);
+        slot.state.store(state, Ordering::Relaxed);
         slot.times[0].store(now_us, Ordering::Relaxed);
         slot.times[1].store(now_us, Ordering::Relaxed);
         slot.times[2].store(0, Ordering::Relaxed);
@@ -202,13 +331,15 @@ impl NodeFifo {
         });
     }
 
-    /// The channel of `context` has finished everything it was given up to `fence`. Packets still waiting to
+    /// The channel of `context` has finished everything it was given up to number `job`. Packets still waiting to
     /// be handed to it are not touched.
-    pub fn mark_context_done_to(&self, context: u32, fence: u32, now_us: u64) {
+    pub fn mark_context_done_to(&self, context: u32, job: u32, now_us: u64) {
+        // The list first, see `push_again`.
+        self.back.done_to(context, job);
         self.for_each(|s| {
             if s.context.load(Ordering::Relaxed) == context
                 && s.state.load(Ordering::Acquire) == SLOT_ON_GPU
-                && !fence_after(s.fence.load(Ordering::Relaxed), fence)
+                && !fence_after(s.job.load(Ordering::Relaxed), job)
             {
                 s.times[2].store(now_us, Ordering::Relaxed);
                 s.state.store(SLOT_DONE, Ordering::Release);
@@ -219,21 +350,24 @@ impl NodeFifo {
     /// The channel of `context` is dead: its oldest packet on the GPU failed with `fault`. Returns the fence of that
     /// packet. The later ones never run; the caller marks them done, for `dxgkrnl` stops the device anyway.
     pub fn fail_context(&self, context: u32, fault: Fault) -> Option<u32> {
-        let mut failed = None;
-        self.for_each(|s| {
-            if failed.is_none()
-                && s.context.load(Ordering::Relaxed) == context
-                && s.state.load(Ordering::Acquire) == SLOT_ON_GPU
-            {
-                let write = if fault.write { FAULT_WRITE } else { 0 };
-                s.fault_address.store(fault.address, Ordering::Relaxed);
-                s.fault_code
-                    .store((fault.code & !FAULT_WRITE) | write, Ordering::Relaxed);
-                s.state.store(SLOT_FAILED, Ordering::Release);
-                failed = Some(s.fence.load(Ordering::Relaxed));
-            }
-        });
-        failed
+        let in_hand = || {
+            let mut failed = None;
+            self.for_each(|s| {
+                if failed.is_none()
+                    && s.context.load(Ordering::Relaxed) == context
+                    && s.state.load(Ordering::Acquire) == SLOT_ON_GPU
+                {
+                    s.note(fault);
+                    s.state.store(SLOT_FAILED, Ordering::Release);
+                    failed = Some(s.fence.load(Ordering::Relaxed));
+                }
+            });
+            failed
+        };
+        // What Windows has sent again is older than what it has not, and it may send a packet again just now (`push_again`).
+        in_hand()
+            .or_else(|| self.back.fail(context, fault))
+            .or_else(in_hand)
     }
 
     /// This packet never reaches the GPU: no channel, or no room. It is reported as failed, so that its program notices.
@@ -242,10 +376,7 @@ impl NodeFifo {
             if s.fence.load(Ordering::Relaxed) == fence
                 && s.state.load(Ordering::Acquire) == SLOT_WAITING
             {
-                let write = if fault.write { FAULT_WRITE } else { 0 };
-                s.fault_address.store(fault.address, Ordering::Relaxed);
-                s.fault_code
-                    .store((fault.code & !FAULT_WRITE) | write, Ordering::Relaxed);
+                s.note(fault);
                 s.state.store(SLOT_FAILED, Ordering::Release);
             }
         });
@@ -253,6 +384,7 @@ impl NodeFifo {
 
     /// The context is gone: none of its packets will run any more.
     pub fn mark_context_gone(&self, context: u32) {
+        self.back.forget(context);
         self.for_each(|s| {
             if s.context.load(Ordering::Relaxed) == context {
                 s.state.store(SLOT_DONE, Ordering::Release);
@@ -263,7 +395,16 @@ impl NodeFifo {
     /// Removes the finished packets at the front and returns what to report, if anything. A failed packet comes alone,
     /// after the ones before it. Packets at or before `last_notified` (already reported, or aborted by a reset) are
     /// dropped silently; nothing after `limit`, the last submitted packet, is removed.
-    pub fn drain(&self, last_notified: u32, limit: u32, now_us: u64) -> Option<Finished> {
+    ///
+    /// The end of a job is not reported while the GPU works on a later one of its context that Windows has taken back:
+    /// Windows would take the program for idle, and could move its memory. `on_card` says whether the GPU has this context.
+    pub fn drain(
+        &self,
+        last_notified: u32,
+        limit: u32,
+        now_us: u64,
+        on_card: impl Fn(u32) -> bool,
+    ) -> Option<Finished> {
         let mut report = None;
         let tail = self.tail.load(Ordering::Acquire);
         let mut head = self.head.load(Ordering::Acquire);
@@ -281,17 +422,16 @@ impl NodeFifo {
                     if report.is_some() {
                         break;
                     }
-                    let code = s.fault_code.load(Ordering::Relaxed);
                     self.head.store(head.wrapping_add(1), Ordering::Release);
                     return Some(Finished {
                         fence,
                         engine,
-                        fault: Some(Fault {
-                            address: s.fault_address.load(Ordering::Relaxed),
-                            write: code & FAULT_WRITE != 0,
-                            code: code & !FAULT_WRITE,
-                        }),
+                        fault: Some(s.fault()),
                     });
+                }
+                let context = s.context.load(Ordering::Relaxed);
+                if self.back.is_open(context) && on_card(context) {
+                    break;
                 }
                 report = Some(Finished {
                     fence,
@@ -360,43 +500,93 @@ impl NodeFifo {
     }
 }
 
-/// Whether a preemption request that `DxgkDdiPreemptCommand` left pending may be reported now (`preempt_fence` 0 = no
-/// request): only once the node has no work in flight, however long that takes.
+/// How far the driver is with a request of Windows for a node (`DxgkDdiPreemptCommand`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Stage {
+    /// The running jobs may end by themselves.
+    Open = 0,
+    /// A thread takes the programs off the card.
+    Asked = 1,
+    /// None of them runs any more.
+    Off = 2,
+    /// GSP-RM did not take one of them off. All of them run.
+    Refused = 3,
+}
+
+impl Stage {
+    pub fn from_word(word: u32) -> Self {
+        match word {
+            1 => Self::Asked,
+            2 => Self::Off,
+            3 => Self::Refused,
+            _ => Self::Open,
+        }
+    }
+}
+
+/// What the completion poller does next about such a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Wait,
+    /// Start the thread that takes the programs off the card.
+    TakeOff,
+    /// Note what has ended, report it, let Windows take back the rest, and report the preemption.
+    Report,
+}
+
+/// The running jobs get this long to end by themselves. To take a program off the card and to bring it back costs half a
+/// millisecond, and the card works meanwhile.
+pub const PATIENCE_US: u64 = 8_000;
+
+/// `busy`: the node has packets that were not reported. `can_leave`: the programs on it can be stopped at any instruction.
 ///
 /// `DMA_PREEMPTED` makes `dxgkrnl` take back every packet after the last completed one and submit it again, but a job on
 /// the GPU does not stop for that. When the request was answered after 500 ms with a job still running, that job ran
 /// twice, and the next preemption named a last completed fence `dxgkrnl` had taken back: `BUGCHECK 0x119`, Arg1 = 1 (two
-/// CUDA programs on an RTX 4060, one with a kernel of 1.3 s). A job that never ends is a matter for the GPU watchdog.
-pub fn preemption_done(preempt_fence: u32, in_flight: bool) -> bool {
-    preempt_fence != 0 && !in_flight
+/// CUDA programs on an RTX 4060, one with a kernel of 1.3 s). So the request waits until the node has no work in flight,
+/// or until its programs are off the card. A job that never ends is a matter for the GPU watchdog.
+pub fn preemption_step(stage: Stage, busy: bool, waited_us: u64, can_leave: bool) -> Step {
+    match stage {
+        // Also when the last job has just ended: the thread may still take the program of the next one off the card.
+        Stage::Asked => Step::Wait,
+        Stage::Off => Step::Report,
+        _ if !busy => Step::Report,
+        Stage::Open if can_leave && waited_us >= PATIENCE_US => Step::TakeOff,
+        _ => Step::Wait,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn drain(q: &NodeFifo, last: u32, limit: u32, now_us: u64) -> Option<Finished> {
+        q.drain(last, limit, now_us, |_| true)
+    }
+
     /// Work without a channel is reported, as failed, and in its turn; a packet that is already on the GPU is left alone.
     #[test]
     fn lost_work_is_an_error_for_its_program() {
         let q = NodeFifo::new();
         for fence in 1..=3 {
-            assert!(q.push(fence, 7, 0, 0));
+            assert!(q.push(fence, 7, 0, 0, 0));
         }
         q.mark_on_gpu(1, 0);
         q.fail_packet(1, Fault::default());
         q.fail_packet(2, Fault::default());
         q.mark_done(3);
-        assert_eq!(q.drain(0, 3, 0), None);
+        assert_eq!(drain(&q, 0, 3, 0), None);
         q.mark_done(1);
         let fine = |fence| Finished {
             fence,
             engine: 0,
             fault: None,
         };
-        assert_eq!(q.drain(0, 3, 0), Some(fine(1)));
-        let failed = q.drain(1, 3, 0).unwrap();
+        assert_eq!(drain(&q, 0, 3, 0), Some(fine(1)));
+        let failed = drain(&q, 1, 3, 0).unwrap();
         assert_eq!((failed.fence, failed.fault), (2, Some(Fault::default())));
-        assert_eq!(q.drain(2, 3, 0), Some(fine(3)));
+        assert_eq!(drain(&q, 2, 3, 0), Some(fine(3)));
     }
 
     /// The poller sleeps one tick instead of spinning, but only when the granted tick is fine.
@@ -468,9 +658,22 @@ mod tests {
 
     #[test]
     fn preemption_waits_for_in_flight_work() {
-        assert!(!preemption_done(0, false));
-        assert!(!preemption_done(7, true));
-        assert!(preemption_done(7, false));
+        use Stage::*;
+        let step = preemption_step;
+        for can_leave in [false, true] {
+            assert_eq!(step(Open, false, 0, can_leave), Step::Report);
+            assert_eq!(step(Open, true, PATIENCE_US - 1, can_leave), Step::Wait);
+            assert_eq!(step(Refused, true, u64::MAX, can_leave), Step::Wait);
+            assert_eq!(step(Refused, false, 0, can_leave), Step::Report);
+            // The thread that takes programs off the card is at work, whether jobs run or not.
+            assert_eq!(step(Asked, false, u64::MAX, can_leave), Step::Wait);
+            assert_eq!(step(Off, true, 0, can_leave), Step::Report);
+        }
+        assert_eq!(step(Open, true, u64::MAX, false), Step::Wait);
+        assert_eq!(step(Open, true, PATIENCE_US, true), Step::TakeOff);
+        for stage in [Open, Asked, Off, Refused] {
+            assert_eq!(Stage::from_word(stage as u32), stage);
+        }
     }
 
     fn done(fence: u32, engine: u32) -> Option<Finished> {
@@ -486,7 +689,7 @@ mod tests {
     fn fifo_reports_a_failed_packet_alone() {
         let q = NodeFifo::new();
         for (fence, context) in [(1, 0xB), (2, 0xA), (3, 0xA), (4, 0xB)] {
-            assert!(q.push(fence, context, 0, 0));
+            assert!(q.push(fence, context, 0, 0, 0));
             q.mark_on_gpu(fence, 0);
         }
         let fault = Fault {
@@ -498,18 +701,18 @@ mod tests {
         assert_eq!(q.fail_context(0xA, fault), Some(2));
         q.mark_context_done_to(0xA, 3, 0);
         // Another context's older packet is still running.
-        assert_eq!(q.drain(0, 4, 0), None);
+        assert_eq!(drain(&q, 0, 4, 0), None);
         q.mark_context_done_to(0xB, 4, 0);
-        assert_eq!(q.drain(0, 4, 0), done(1, 0));
+        assert_eq!(drain(&q, 0, 4, 0), done(1, 0));
         assert_eq!(
-            q.drain(1, 4, 0),
+            drain(&q, 1, 4, 0),
             Some(Finished {
                 fence: 2,
                 engine: 0,
                 fault: Some(fault),
             })
         );
-        assert_eq!(q.drain(2, 4, 0), done(4, 0));
+        assert_eq!(drain(&q, 2, 4, 0), done(4, 0));
         assert!(q.is_empty());
     }
 
@@ -517,15 +720,15 @@ mod tests {
     #[test]
     fn fifo_holds_back_out_of_order_completions() {
         let q = NodeFifo::new();
-        assert!(q.push(10, 0xA, 0, 0) && q.push(11, 0xB, 1, 0));
+        assert!(q.push(10, 0xA, 0, 0, 0) && q.push(11, 0xB, 1, 0, 0));
         q.mark_on_gpu(10, 0);
         q.mark_on_gpu(11, 0);
         q.mark_context_done_to(0xB, 11, 0);
-        assert_eq!(q.drain(9, 11, 0), None);
+        assert_eq!(drain(&q, 9, 11, 0), None);
         assert_eq!(q.held_back(), Some((10, 11)));
         q.mark_context_done_to(0xA, 10, 0);
         assert_eq!(q.held_back(), None);
-        assert_eq!(q.drain(9, 11, 0), done(11, 1));
+        assert_eq!(drain(&q, 9, 11, 0), done(11, 1));
         assert!(q.is_empty());
     }
 
@@ -534,14 +737,14 @@ mod tests {
     fn fifo_keeps_waiting_packets() {
         let q = NodeFifo::new();
         assert_eq!(q.front(), None);
-        assert!(q.push(1, 0xA, 0, 0) && q.push(2, 0xA, 0, 0));
+        assert!(q.push(1, 0xA, 0, 0, 0) && q.push(2, 0xA, 0, 0, 0));
         q.mark_on_gpu(1, 0);
         assert_eq!(q.front(), Some((1, 0xA, 1)));
         q.mark_context_done_to(0xA, 2, 0);
-        assert_eq!(q.drain(0, 2, 0), done(1, 0));
-        assert_eq!(q.drain(1, 2, 0), None);
+        assert_eq!(drain(&q, 0, 2, 0), done(1, 0));
+        assert_eq!(drain(&q, 1, 2, 0), None);
         q.mark_context_gone(0xA);
-        assert_eq!(q.drain(1, 2, 0), done(2, 0));
+        assert_eq!(drain(&q, 1, 2, 0), done(2, 0));
     }
 
     /// Nothing above the returned-DDI limit is reported; fences a reset already covered are dropped silently.
@@ -549,12 +752,12 @@ mod tests {
     fn fifo_respects_limit_and_resets() {
         let q = NodeFifo::new();
         for f in 5..9 {
-            assert!(q.push(f, 0xA, 0, 0));
+            assert!(q.push(f, 0xA, 0, 0, 0));
             q.mark_done(f);
         }
-        assert_eq!(q.drain(4, 0, 0), None);
-        assert_eq!(q.drain(4, 6, 0), done(6, 0));
-        assert_eq!(q.drain(8, 8, 0), None);
+        assert_eq!(drain(&q, 4, 0, 0), None);
+        assert_eq!(drain(&q, 4, 6, 0), done(6, 0));
+        assert_eq!(drain(&q, 8, 8, 0), None);
         assert!(q.is_empty());
     }
 
@@ -563,11 +766,11 @@ mod tests {
     #[test]
     fn fifo_reports_fence_zero() {
         let q = NodeFifo::new();
-        assert!(q.push(0, 0xA, 0, 0));
-        assert_eq!(q.drain(u32::MAX, 0, 0), None);
+        assert!(q.push(0, 0xA, 0, 0, 0));
+        assert_eq!(drain(&q, u32::MAX, 0, 0), None);
         q.mark_done(0);
-        assert_eq!(q.drain(u32::MAX, u32::MAX, 0), None);
-        assert_eq!(q.drain(u32::MAX, 0, 0), done(0, 0));
+        assert_eq!(drain(&q, u32::MAX, u32::MAX, 0), None);
+        assert_eq!(drain(&q, u32::MAX, 0, 0), done(0, 0));
     }
 
     #[test]
@@ -577,15 +780,15 @@ mod tests {
         for round in 0..3u32 {
             let base = start.wrapping_add(round * NODE_FIFO_LEN as u32);
             for i in 0..NODE_FIFO_LEN as u32 {
-                assert!(q.push(base.wrapping_add(i), 1, 0, 0));
+                assert!(q.push(base.wrapping_add(i), 1, 0, 0, 0));
             }
-            assert!(!q.push(7, 1, 0, 0));
+            assert!(!q.push(7, 1, 0, 0, 0));
             for i in 0..NODE_FIFO_LEN as u32 {
                 q.mark_done(base.wrapping_add(i));
             }
             let mut last = base.wrapping_sub(1);
             let end = base.wrapping_add(NODE_FIFO_LEN as u32 - 1);
-            while let Some(f) = q.drain(last, end, 0) {
+            while let Some(f) = drain(&q, last, end, 0) {
                 last = f.fence;
             }
             assert_eq!(last, end);
