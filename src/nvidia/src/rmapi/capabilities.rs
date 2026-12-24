@@ -223,6 +223,12 @@ pub(super) fn describe_board(
             );
         }
     }
+    if compact && board.known() {
+        // `nvcuvid.dll` and `nvEncodeAPI64.dll` ask for this one.
+        put(out, 0x18, &board.clocks().compute[2].to_le_bytes());
+        put(out, 0x40, board.caps());
+        describe_video(id, engines, &mut out[0x57..]);
+    }
     if out.len() != UMDRIVERPRIVATE_SIZE_621 || !board.known() {
         return;
     }
@@ -243,16 +249,10 @@ pub(super) fn describe_board(
     if let Some(chip) = board.chip() {
         put(out, 0xcd78, &chip[..16]);
     }
-    // The video engines as 621.47 has them on a GB203: caps of the encoders (one byte), eight bytes for each decoder that is there,
-    // and a byte that the video libraries read.
-    if id.boot_id.chip_id == 0x1b3 {
-        const FIRST_DECODER: u32 = 19;
+    describe_video(id, engines, &mut out[0x0144..]);
+    if id.boot_id.chip_id == GB203 {
+        // One byte before the engines and one behind them.
         put(out, 0x0143, &[0x14]);
-        for (decoder, caps) in [(0, 0x16), (2, 0x36)] {
-            if engines.registered(internal_id(FIRST_DECODER + decoder)) {
-                put(out, 0x0144 + decoder as usize * 8, &[1, 0, 0, 0, caps]);
-            }
-        }
         put(out, 0x01d2, &[0x26]);
     }
     // No PCI address for another copy of the card (only with bit 27 of +189fh).
@@ -260,6 +260,30 @@ pub(super) fn describe_board(
     // The information 20h of `NV2080_CTRL_CMD_GPU_GET_INFO`, which nvoglv64.dll answers from this bit (0x180a79eb0).
     if board.is_professional() {
         out[0x189f] |= 0x20;
+    }
+}
+
+const GB203: u32 = 0x1b3;
+
+/// The video engines that are there, as 621.47 has them on a GB203: the caps of the eight decoders (`NV0080_CTRL_CMD_BSP_GET_CAPS_V2`,
+/// eight bytes each), six bytes, and those of the JPEG units (`NV0080_CTRL_CMD_NVJPG_GET_CAPS_V2`, nine bytes each). Without them
+/// `nvcuvid.dll` says that the card has no engine for VP8 and VP9.
+fn describe_video(id: ProbedIdentity, engines: &EngineInventory, out: &mut [u8]) {
+    const FIRST_DECODER: u32 = 19;
+    const FIRST_JPEG: u32 = 43;
+    if id.boot_id.chip_id != GB203 {
+        return;
+    }
+    let is_there = |engine| engines.registered(internal_id(engine));
+    for (decoder, caps) in [(0, 0x16), (2, 0x36)] {
+        if is_there(FIRST_DECODER + decoder) {
+            let at = decoder as usize * 8;
+            out[at..at + 8].copy_from_slice(&[1, 0, 0, 0, caps, 0, 0, 0]);
+        }
+    }
+    if is_there(FIRST_JPEG + 1) {
+        let at = 8 * 8 + 6 + 9;
+        out[at..at + 9].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 1]);
     }
 }
 

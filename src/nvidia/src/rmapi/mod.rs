@@ -5878,11 +5878,18 @@ mod tests {
             // A card for workstations.
             assert_eq!(word(&ours, 0x189f) & 0x20, 0x20);
             assert_eq!(
-                [0x144, 0x148, 0x14c, 0x154, 0x158].map(|at| word(&ours, at)),
-                [1, 0x16, 0, 1, 0x36]
+                [0x144, 0x148, 0x14c, 0x154, 0x158, 0x193, 0x19b].map(|at| word(&ours, at)),
+                [1, 0x16, 0, 1, 0x36, 1, 1]
             );
             let compact = private(&rm, UMDRIVERPRIVATE_COMPACT_SIZE);
             assert_eq!(word(&compact, 0x34), device >> 16);
+            assert_eq!(word(&compact, 0x18), card.clocks.compute[2]);
+            assert_eq!(compact[0x40..0x57], card.caps);
+            assert_eq!(compact[0x57..0xe5], ours[0x144..0x1d2]);
+            assert_eq!(
+                [0x57, 0x5b, 0x67, 0x6b, 0xa6, 0xae].map(|at| word(&compact, at)),
+                [1, 0x16, 1, 0x36, 1, 1]
+            );
             // Without the answers of GSP-RM the values of the GB202 stay, but the number is that of the card.
             rm.board.forget();
             let base = private(&rm, UMDRIVERPRIVATE_SIZE_621);

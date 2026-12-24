@@ -282,6 +282,11 @@ impl Board {
             .unwrap_or_default()
     }
 
+    /// `NV2080_CTRL_CMD_GR_GET_CAPS_V2`.
+    pub fn caps(&self) -> &[u8; CAPS] {
+        &self.caps
+    }
+
     /// A bit for each cluster that is there.
     pub fn clusters(&self) -> u32 {
         self.clusters
