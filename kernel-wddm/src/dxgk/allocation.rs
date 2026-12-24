@@ -195,7 +195,7 @@ pub(super) unsafe fn register(
                     extended_mask: false,
                     // 1418db5f0 keeps an explicit request when the
                     // framebuffer capability byte 0 has bit 3.
-                    preserve_cache: crate::hw_exec::exp(crate::hw_exec::EXP_STOCK_CACHE),
+                    preserve_cache: true,
                     align_pitch: false,
                     granularity: 0,
                 };
