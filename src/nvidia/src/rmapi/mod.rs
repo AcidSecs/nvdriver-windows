@@ -47,6 +47,7 @@ pub const WDDM_VERSION: u32 = 0x2600;
 pub mod controls;
 pub mod cpu;
 pub mod cuda;
+pub mod cuda_limit;
 pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;

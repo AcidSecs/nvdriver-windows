@@ -11,6 +11,8 @@ mod allocation;
 mod board;
 #[path = "dxgk/clock.rs"]
 mod clock;
+#[path = "dxgk/cuda_limit.rs"]
+mod cuda_limit;
 #[path = "dxgk/cuda_nodes.rs"]
 mod cuda_nodes;
 #[path = "dxgk/ended.rs"]
@@ -401,6 +403,8 @@ pub struct WddmAdapterContext {
     /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
     boosted_us: AtomicU64,
     boosts: AtomicU32,
+    /// Whether CUDA programs want its limit of the clocks. The owner of `gsp_lock` counts.
+    cuda_limit: nv_win_core::rmapi::cuda_limit::CudaLimit,
     /// The channels of `hw_exec`: their rings, and that they stay. Apart from the threads that make or free channels,
     /// which own `gsp_lock` too and take it first, nobody keeps it for long. So jobs start and end while another program
     /// asks GSP-RM something.
@@ -4361,6 +4365,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_device(h_device: Pvoid) -> NtStatusRa
         if (*d).opens.asked_rm.load(Ordering::Acquire) != 0 {
             let _gsp = GspLockGuard::acquire(&(*adapter).gsp_lock);
             (*adapter).rm_server.device_gone(h_device as u64);
+            cuda_limit::device_gone(adapter, &(*d).opens.cuda_limit);
         }
         let _guard = (*adapter).state_lock.lock_raise_to_dpc();
         let _ = (*adapter).wddm_state.destroy_device((*d).handle);
@@ -8695,6 +8700,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
             || answer_caps_table(buf)
             || answer_list(ctx, buf)
             || pstates::answer(ctx, buf)
+            || cuda_limit::answer(ctx, esc, buf)
     } {
         return NtStatus::SUCCESS.raw();
     }

@@ -94,6 +94,7 @@ pub(super) struct Device {
     next: *mut WddmDeviceWrapper,
     /// 1 when an RM question came through it: a client may have been made with it.
     pub asked_rm: core::sync::atomic::AtomicU32,
+    pub cuda_limit: nv_win_core::rmapi::cuda_limit::Wishes,
 }
 
 impl Device {
@@ -107,6 +108,7 @@ impl Device {
             reject_shared: flags & 2 != 0,
             next: null_mut(),
             asked_rm: core::sync::atomic::AtomicU32::new(0),
+            cuda_limit: nv_win_core::rmapi::cuda_limit::Wishes::new(),
         }
     }
 }
