@@ -151,7 +151,7 @@ const GB202_SUBCTX_HEADER_BYTES: usize = 64 * 0x1000;
 
 /// Per-channel GPFIFO ring size: `64 KiB` (`8,192` x `8 B` entries = `16` x `4 KiB` pages).
 const GPFIFO_RING_BYTES: usize = 0x1_0000;
-const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
+pub(crate) const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
 const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 /// What the driver adds to a job: the entry that reports its end.
 const JOB_ENDS: u32 = 1;
@@ -926,6 +926,10 @@ impl HwChannel {
         bar: &mut MappedBar0,
         run: bool,
     ) -> bool {
+        #[cfg(test)]
+        if let Some(answer) = crate::host::switched(self.context_handle, run) {
+            return answer;
+        }
         let client = gsp.static_info.internal_client;
         let subdevice = gsp.static_info.internal_subdevice;
         let others = self.siblings.iter().map(|s| s.chan_handle);
@@ -3755,6 +3759,11 @@ impl HwExecManager {
     }
 
     /// The slots that may have a channel: the ones behind them were never in use.
+    #[cfg(test)]
+    pub fn test_channels(&mut self, count: u32) {
+        self.peak.store(count, Ordering::Release);
+    }
+
     pub fn slots(&self) -> &[HwChannel] {
         &self.channels[..self.peak.load(Ordering::Acquire) as usize]
     }

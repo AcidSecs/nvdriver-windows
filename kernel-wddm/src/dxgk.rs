@@ -7529,3 +7529,7 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
 }
 
 unsafe extern "system" fn dxgk_ddi_set_stable_power_state(_adapter: Pvoid, _args: Pvoid) {}
+
+#[cfg(test)]
+#[path = "../../tests/miniport/turns.rs"]
+mod turns;
