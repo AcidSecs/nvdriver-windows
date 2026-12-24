@@ -6763,7 +6763,7 @@ fn the_long_job_of_an_ended_program_is_stopped() {
 }
 
 #[test]
-fn a_page_fault_carries_its_address_and_any_other_error_its_number() {
+fn a_failed_job_says_what_a_program_can_do_something_with() {
     let at = |fault| page_fault_data(48, 5, 1, fault);
     let fault = at(Fault {
         address: 0x7_0000_0000,
@@ -6771,11 +6771,13 @@ fn a_page_fault_carries_its_address_and_any_other_error_its_number() {
     });
     assert_eq!((fault.interrupt_type, fault.submission_fence_id), (9, 48));
     assert_eq!(fault.payload_tail, [0, 0, 0x7_0000_0000, 1 << 32 | 5, 0, 0]);
-    let other = at(Fault {
-        address: 0,
-        code: 13,
-    });
-    assert_eq!(other.payload_tail[4], (13 << 1 | 1) << 32);
+    let code = |code| at(Fault { address: 0, code }).payload_tail[4] >> 32;
+    // A pointer that is null.
+    assert_eq!(code(31), 0);
+    // The shader units know more about this one.
+    assert_eq!(code(13), 13 << 1 | 1);
+    // The engine was reset, or nobody knows why the work is gone.
+    assert_eq!((code(0x6d), code(0)), (2 << 1, 2 << 1));
 }
 
 #[test]

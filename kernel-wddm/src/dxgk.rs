@@ -210,9 +210,13 @@ const _: () = {
 /// device it came from and hands `D3DKMTGetDeviceState` what follows here; the other devices go on.
 const INTERRUPT_DMA_PAGE_FAULTED: u32 = 9;
 
-/// `DXGK_FAULT_ERROR_CODE` of work that was lost without a report of GSP-RM: a general error, but none that has a name.
-/// With a code of this driver `nvcuda64.dll` asks the shader units what went wrong, and waits on when they know nothing.
+/// `DXGK_FAULT_ERROR_CODE` of work that was lost: a general error, but none that has a name. With a code of this driver
+/// `nvcuda64.dll` asks the shader units what went wrong, and waits on for ever when they know nothing.
 const LOST_WORK: u32 = 2 << 1;
+/// `ROBUST_CHANNEL_GR_EXCEPTION`, the one report of GSP-RM that the shader units can explain.
+const SHADER_EXCEPTION: u32 = 13;
+/// `ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT`: a page fault, also when the address is 0.
+const MEMORY_FAULT: u32 = 31;
 
 /// `DmaPageFaulted` of `DXGKARGCB_NOTIFY_INTERRUPT_DATA` (d3dkmddi.h of the WDK, WDDM 2.0 and later).
 fn page_fault_data(
@@ -222,10 +226,10 @@ fn page_fault_data(
     fault: Fault,
 ) -> DxgkArgCbNotifyInterruptData {
     // `DXGK_FAULT_ERROR_CODE`: 0 = page fault; with bit 0 the code above it is one of this driver.
-    let code = if fault.address != 0 {
+    let code = if fault.address != 0 || fault.code == MEMORY_FAULT {
         0
-    } else if fault.code != 0 {
-        fault.code << 1 | 1
+    } else if fault.code == SHADER_EXCEPTION {
+        SHADER_EXCEPTION << 1 | 1
     } else {
         LOST_WORK
     };
