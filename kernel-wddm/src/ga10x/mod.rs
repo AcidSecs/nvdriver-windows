@@ -345,8 +345,14 @@ impl Ga10xLive {
             return (0, 0);
         }
         // Without Resizable BAR the CPU sees 256 MiB of VRAM, and Windows needs most of them.
-        let small = if bar1_size >= 1 << 30 { 128 } else { 32 } << 20;
-        let size = if processors > 64 { 2 * small } else { small };
+        let (small, large) = if bar1_size >= 1 << 30 {
+            // 1/128 of the memory of the card: room for the images of 40 contexts and more.
+            let share = unsafe { &*self.gsp }.static_gmc.fb_length / 128;
+            (share.clamp(48 << 20, 128 << 20) & !0x1f_ffff, 256 << 20)
+        } else {
+            (32 << 20, 64 << 20)
+        };
+        let size = if processors > 64 { large } else { small };
         ((heap + 0x1f_ffff) & !0x1f_ffff, size)
     }
 
