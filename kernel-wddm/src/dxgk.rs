@@ -4474,6 +4474,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut load = clock_boost::Load::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
+        let mut cuda = false;
         let mut marks = 0u64;
         if !ctx.hw_exec.is_null() {
             let hw = unsafe { &*ctx.hw_exec };
@@ -4502,6 +4503,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     ctx.stuck[ch_idx].since_us.store(0, Ordering::Relaxed);
                 } else {
                     any_pending = true;
+                    cuda |= cuda_nodes::may_take_hours(ch.node_ordinal);
                     let still_us = if watch {
                         standing_still_us(&ctx.stuck[ch_idx], ch, sem_va, now_us)
                     } else {
@@ -4678,7 +4680,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         if !boost_done {
             boost_done = unsafe { boost_clocks_once(ctx) };
         }
-        unsafe { boost_under_load(ctx, any_pending, &mut load) };
+        unsafe { boost_under_load(ctx, any_pending, cuda, &mut load) };
         unsafe { clk_tick(ctx, any_pending, &mut clk) };
         // With interrupts the poller only spins for a moment, as a job that small ends before a sleeping thread is
         // awake again. It runs before ordinary threads then: they would hold up every program that waits for the GPU.
@@ -5942,17 +5944,20 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
 }
 
 /// Asks GSP-RM for its highest clocks when work goes on after a pause (`clock_boost`). `working`: there is work on the card
-/// now.
+/// now, `cuda`: some of it is for CUDA.
 ///
 /// # Safety
 /// PASSIVE_LEVEL, from the poller only.
 unsafe fn boost_under_load(
     ctx: &mut WddmAdapterContext,
     working: bool,
+    cuda: bool,
     load: &mut clock_boost::Load,
 ) {
     let now = crate::nt::qpc_us();
-    if !load.note(now, working) || !clock_boost::due(now, ctx.boosted_us.load(Ordering::Relaxed)) {
+    if !load.note(now, working, cuda)
+        || !clock_boost::due(now, ctx.boosted_us.load(Ordering::Relaxed))
+    {
         return;
     }
     // While somebody else has the session, the load is looked at again soon.

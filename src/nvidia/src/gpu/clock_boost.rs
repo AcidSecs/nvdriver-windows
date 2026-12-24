@@ -2,8 +2,10 @@
 //! its lowest clocks for the first 0.3 to 1 second (RTX 4060: 750 us for a small copy, and 100 us afterwards). When it is
 //! asked, the clocks are up after 4 to 7 ms.
 //!
-//! The stock driver asks for one second when a program's context gets its first work. This one asks then too, and when
-//! work goes on after a pause.
+//! The stock driver asks for one second when a program's context gets its first work, and it holds the clocks up as long as
+//! there is a CUDA context. This one asks when a context gets its first work, when work goes on after a pause, and for every
+//! kernel of CUDA: a program with a small one now and then does not wait longer for it than with the stock driver, and one that
+//! does nothing leaves the card at rest.
 
 /// `NV2080_CTRL_PERF_BOOST_FLAGS`: `_CMD_BOOST_TO_MAX` and `_ASYNC_YES` (the answer does not wait for the clocks).
 pub const FLAGS: u8 = 1 << 5 | 2;
@@ -27,11 +29,14 @@ pub struct Load {
     last_us: u64,
     work_us: u64,
     working: bool,
+    cuda: bool,
 }
 
 impl Load {
-    /// `working`: there is work on the card now. True after a while with work for at least half of the time.
-    pub fn note(&mut self, now_us: u64, working: bool) -> bool {
+    /// `working`: there is work on the card now, `cuda`: some of it is for CUDA. True after a while with work for at least half
+    /// of the time, or with any for CUDA.
+    pub fn note(&mut self, now_us: u64, working: bool, cuda: bool) -> bool {
+        self.cuda |= cuda;
         if self.working {
             self.work_us += now_us.saturating_sub(self.last_us);
         }
@@ -41,10 +46,11 @@ impl Load {
         if window_us < WINDOW_US {
             return false;
         }
-        let heavy = self.work_us >= window_us / 2;
+        let wanted = self.cuda || self.work_us >= window_us / 2;
         self.since_us = now_us;
         self.work_us = 0;
-        heavy
+        self.cuda = false;
+        wanted
     }
 }
 
@@ -58,7 +64,7 @@ mod tests {
     fn asks(load: &mut Load, asked: &mut u64, from_us: u64, to_us: u64, job_us: u64) -> Vec<u64> {
         let mut when = Vec::new();
         for now in (from_us..to_us).step_by(50) {
-            if load.note(now, (now - from_us) % 1_000 < job_us) && due(now, *asked) {
+            if load.note(now, (now - from_us) % 1_000 < job_us, false) && due(now, *asked) {
                 *asked = now;
                 when.push(now - from_us);
             }
@@ -90,13 +96,25 @@ mod tests {
     #[test]
     fn one_long_job_is_work_too() {
         let mut load = Load::default();
-        assert!(!load.note(1_000_000, false));
-        assert!(!load.note(1_000_100, true));
-        assert!(!load.note(1_005_000, true));
-        assert!(load.note(1_010_200, true));
-        assert!(!load.note(1_015_000, true));
-        assert!(load.note(1_020_300, true));
-        assert!(!load.note(1_020_400, false));
-        assert!(!load.note(1_040_000, false));
+        assert!(!load.note(1_000_000, false, false));
+        assert!(!load.note(1_000_100, true, false));
+        assert!(!load.note(1_005_000, true, false));
+        assert!(load.note(1_010_200, true, false));
+        assert!(!load.note(1_015_000, true, false));
+        assert!(load.note(1_020_300, true, false));
+        assert!(!load.note(1_020_400, false, false));
+        assert!(!load.note(1_040_000, false, false));
+    }
+
+    #[test]
+    fn a_small_kernel_of_cuda_is_enough() {
+        let mut load = Load::default();
+        assert!(!load.note(1_000_000, false, false));
+        // After a pause at once, and when another one has come a moment later.
+        assert!(load.note(1_500_000, true, true));
+        assert!(!load.note(1_500_050, false, false));
+        assert!(!load.note(1_505_000, true, true));
+        assert!(load.note(1_510_100, false, false));
+        assert!(!load.note(1_530_000, false, false));
     }
 }
