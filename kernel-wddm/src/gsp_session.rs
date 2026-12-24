@@ -2384,7 +2384,7 @@ impl GspRuntimeSession {
             bar0,
             b::CMD_FAN_INFO,
             b::FAN_INFO_SIZE,
-            |_| {},
+            b::fan_info_request,
             b::fan_max_rpm,
         );
         (power.unwrap_or(0), fan.unwrap_or(0))
