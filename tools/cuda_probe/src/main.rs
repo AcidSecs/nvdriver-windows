@@ -134,6 +134,35 @@ LOOP:
     st.global.f32 [%t1+16], %f1;
     ret;
 }
+.visible .entry spin(.param .u64 out, .param .u32 iters, .param .u32 rounds)
+{
+    .reg .b32 %i<5>;
+    .reg .b64 %t<6>;
+    .reg .f32 %f<3>;
+    .reg .pred %q;
+    ld.param.u64 %t1, [out];
+    ld.param.u32 %i1, [iters];
+    ld.param.u32 %i3, [rounds];
+    cvta.to.global.u64 %t1, %t1;
+    mov.u64 %t2, %globaltimer;
+    mov.f32 %f1, 0f3F800000;
+    mov.u32 %i4, 0;
+OUTER:
+    mov.u32 %i2, 0;
+INNER:
+    fma.rn.f32 %f1, %f1, 0f3F7FFFFF, 0f3A000000;
+    add.u32 %i2, %i2, 1;
+    setp.lt.u32 %q, %i2, %i1;
+    @%q bra INNER;
+    add.u32 %i4, %i4, 1;
+    setp.lt.u32 %q, %i4, %i3;
+    @%q bra OUTER;
+    mov.u64 %t3, %globaltimer;
+    sub.u64 %t4, %t3, %t2;
+    st.global.u64 [%t1], %t4;
+    st.global.f32 [%t1+8], %f1;
+    ret;
+}
 ";
     let mut module: *mut c_void = core::ptr::null_mut();
     // CU_JIT_ERROR_LOG_BUFFER (5) and its size (6), CU_JIT_INFO_LOG_BUFFER (3) and its size (4).
@@ -198,6 +227,13 @@ LOOP:
         cq!(dll, c"cuCtxSynchronize", (), ());
         cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (o.as_mut_ptr().cast(), p, 24));
         println!("sm clock warm: {} cycles in {} ns = {:.0} MHz", o[1], o[0], o[1] as f64 * 1e3 / o[0].max(1) as f64);
+    }
+    if bad + kbad == 0 {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(i) = args.iter().position(|a| a == "long") {
+            let secs = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(30.0);
+            long(dll, module, p, secs);
+        }
     }
     let ebad = if bad + kbad == 0 && std::env::args().any(|a| a == "evict") { evict(dll) } else { 0 };
     let ebad = ebad + if bad + kbad == 0 && std::env::args().any(|a| a == "hold") { hold(dll, false) } else { 0 };
@@ -406,4 +442,47 @@ fn hold(dll: *mut c_void, hog: bool) -> usize {
     }
     println!("hold: {wrong} wrong words");
     wrong
+}
+
+/// `long <seconds>`: one compute kernel of about that many seconds, so that a test can see whether the driver leaves long work
+/// alone, or can kill this process in the middle of it. One thread runs `rounds` x 1,000,000 turns of the dependent loop of the
+/// `clk` kernel. The number of rounds comes from a 200 M turn calibration with `clk` right before. Prints `long: launched` once
+/// cuLaunchKernel has returned, then waits in cuCtxSynchronize.
+fn long(dll: *mut c_void, module: *mut c_void, p: u64, secs: f64) {
+    let (mut clk, mut spin): (*mut c_void, *mut c_void) = (core::ptr::null_mut(), core::ptr::null_mut());
+    check(cu!(dll, c"cuModuleGetFunction", (*mut *mut c_void, *mut c_void, *const c_char), (&mut clk, module, c"clk".as_ptr())));
+    check(cu!(dll, c"cuModuleGetFunction", (*mut *mut c_void, *mut c_void, *const c_char), (&mut spin, module, c"spin".as_ptr())));
+    let mut o = [0u64; 3];
+    let mut ns_turn = 0f64;
+    // Twice: the first run may be at idle clocks.
+    for _ in 0..2 {
+        let (mut out_p, mut iters) = (p, 200_000_000u32);
+        let mut cp: [*mut c_void; 2] = [(&mut out_p as *mut u64).cast(), (&mut iters as *mut u32).cast()];
+        cq!(
+            dll,
+            c"cuLaunchKernel",
+            (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void),
+            (clk, 1, 1, 1, 1, 1, 1, 0, core::ptr::null_mut(), cp.as_mut_ptr(), core::ptr::null_mut())
+        );
+        cq!(dll, c"cuCtxSynchronize", (), ());
+        cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (o.as_mut_ptr().cast(), p, 24));
+        ns_turn = o[0] as f64 / 200e6;
+        println!("long: calibration {} ns for 200 M turns = {:.3} ns a turn, {:.0} MHz", o[0], ns_turn, o[1] as f64 * 1e3 / o[0].max(1) as f64);
+    }
+    let rounds = ((secs * 1e9 / (ns_turn.max(0.01) * 1e6)).round() as u64).clamp(1, u64::from(u32::MAX)) as u32;
+    let (mut out_p, mut iters, mut rd) = (p, 1_000_000u32, rounds);
+    let mut sp: [*mut c_void; 3] = [(&mut out_p as *mut u64).cast(), (&mut iters as *mut u32).cast(), (&mut rd as *mut u32).cast()];
+    println!("long: launching one kernel of about {secs} s ({rounds} rounds of 1 M turns), pid {}", std::process::id());
+    let t = std::time::Instant::now();
+    cq!(
+        dll,
+        c"cuLaunchKernel",
+        (*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void),
+        (spin, 1, 1, 1, 1, 1, 1, 0, core::ptr::null_mut(), sp.as_mut_ptr(), core::ptr::null_mut())
+    );
+    println!("long: launched after {:.3} s", t.elapsed().as_secs_f64());
+    cq!(dll, c"cuCtxSynchronize", (), ());
+    let wall = t.elapsed().as_secs_f64();
+    cq!(dll, c"cuMemcpyDtoH_v2", (*mut c_void, u64, usize), (o.as_mut_ptr().cast(), p, 16));
+    println!("long: kernel done, wall {wall:.2} s, GPU timer {:.2} s", o[0] as f64 / 1e9);
 }
