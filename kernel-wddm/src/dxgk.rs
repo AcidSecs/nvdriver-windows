@@ -5454,6 +5454,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 .fills
                 .as_ref()
                 .is_some_and(|f| f.is_system_process(upd.h_process as usize));
+            let l2 = unsafe { allocation::l2_cached(upd.h_allocation, windows) };
             // The kind of the page of entry `i`.
             let kind = |i: usize, bytes: u64, local: bool| {
                 let entry = if repeat { 0 } else { i };
@@ -5474,10 +5475,15 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 while i < count {
                     let src = unsafe { *upd.p_page_table_entries.add(if repeat { 0 } else { i }) };
                     let valid = (src.flags & 1) != 0 && (src.flags & 2) == 0;
-                    // GA10x: system memory is never cached in the GPU L2 (VOL), as nouveau maps host memory: CPU writes
-                    // do not reach L2 lines, so a reused push buffer ran stale bytes and the copy engines hung (13 Dec).
+                    // GA10x: what the processor writes does not reach the L2 cache of the card. So system memory is only
+                    // cached there when the library asked for it. With all of it cached, a reused push buffer ran old
+                    // bytes, and the copy engines hung (13 Dec).
                     let cached = ctx.segments.is_vram(((src.flags >> 5) & 0x1f) as u32)
-                        || ((src.flags & 4) != 0 && !crate::hw_exec::is_ampere());
+                        || if crate::hw_exec::is_ampere() {
+                            l2
+                        } else {
+                            src.flags & 4 != 0
+                        };
                     let ro = (src.flags & 8) != 0;
                     let seg = ((src.flags >> 5) & 0x1f) as u32;
                     let ap = if ctx.segments.is_vram(seg) {

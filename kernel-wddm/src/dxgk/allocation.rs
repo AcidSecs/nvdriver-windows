@@ -13,6 +13,8 @@ use nv_win_core::present::Shape;
 #[repr(C)]
 struct Allocation {
     magic: u32,
+    /// The card may keep system memory of it in its L2 cache.
+    l2: bool,
     kinds: PteKinds,
     pages: PoolPages,
     /// It counts as video memory in use.
@@ -103,6 +105,7 @@ struct Wanted {
     /// A view for the processor, with its caches on, of memory that the program brings.
     host: bool,
     cached: bool,
+    l2: bool,
     existing: bool,
     /// Selector bits: 1 video memory, 6ah system memory.
     read: u8,
@@ -126,6 +129,7 @@ unsafe fn wanted(info: &DxgkAllocationInfo, memory: &Memory) -> Wanted {
         kinds: PteKinds::PLAIN,
         host: false,
         cached: false,
+        l2: false,
         existing: false,
         read: 1,
         write: 1,
@@ -146,6 +150,8 @@ unsafe fn wanted(info: &DxgkAllocationInfo, memory: &Memory) -> Wanted {
                 kinds: d.kinds,
                 host: a.host,
                 cached: a.cached,
+                // The answer has it at the place of B+1ec: 1 in bits 2 and 3 is yes, 2 is no.
+                l2: word(p, 0x10a) & 0xc == 4,
                 existing: a.existing,
                 read: a.selectors.read,
                 write: a.selectors.write,
@@ -248,6 +254,7 @@ pub(super) unsafe fn create(
         unsafe {
             raw.cast::<Allocation>().write(Allocation {
                 magic: MAGIC,
+                l2: w.l2,
                 kinds: w.kinds,
                 pages: PoolPages::default(),
                 resident: AtomicBool::new(false),
@@ -438,6 +445,15 @@ pub(super) unsafe fn page_kind(
     }
     a.kinds
         .of_pages(&a.pages, pages.0, pages.1, protection, local)
+}
+
+/// 621.47 1419a816b: whether the card may keep system memory of this allocation in its L2 cache. The library decides it, and
+/// the mappings in which Windows moves memory never do.
+///
+/// # Safety
+/// As for [`page_kind`].
+pub(super) unsafe fn l2_cached(h: Pvoid, windows: bool) -> bool {
+    !windows && unsafe { get(h) }.is_some_and(|a| a.l2)
 }
 
 /// VidMm brings an allocation into video memory or takes it away. Only the call for its first byte counts. `resident`: the bytes
