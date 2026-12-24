@@ -8,6 +8,8 @@
 mod ahead;
 #[path = "dxgk/allocation.rs"]
 mod allocation;
+#[path = "dxgk/cuda_limit.rs"]
+mod cuda_limit;
 #[path = "dxgk/cuda_nodes.rs"]
 mod cuda_nodes;
 #[path = "dxgk/ended.rs"]
@@ -388,6 +390,8 @@ pub struct WddmAdapterContext {
     /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
     boosted_us: AtomicU64,
     boosts: AtomicU32,
+    /// Whether CUDA programs want its limit of the clocks. The owner of `gsp_lock` counts.
+    cuda_limit: nv_win_core::rmapi::cuda_limit::CudaLimit,
     /// When the clocks were read last ([`read_clocks`]).
     clocks_us: AtomicU64,
     pub last_completed_fence: [AtomicU32; NODES],
@@ -438,6 +442,7 @@ struct WddmDeviceWrapper {
     handle: u32,
     /// 1 when an RM question came through it: a client may have been made with it.
     asked_rm: AtomicU32,
+    cuda_limit: nv_win_core::rmapi::cuda_limit::Wishes,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hContext` from `DxgkDdiCreateContext`.
@@ -3738,6 +3743,7 @@ unsafe extern "system" fn dxgk_ddi_create_device(
         (*w).adapter = adapter_ptr;
         (*w).handle = handle;
         (*w).asked_rm = AtomicU32::new(0);
+        (*w).cuda_limit = nv_win_core::rmapi::cuda_limit::Wishes::new();
         arg.h_device = raw;
     }
     klog::record(b"CreateDev", u64::from(handle), u64::from(arg.flags), 0, 0);
@@ -3754,6 +3760,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_device(h_device: Pvoid) -> NtStatusRa
         if w.asked_rm.load(Ordering::Acquire) != 0 {
             let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
             ctx.rm_server.device_gone(h_device as u64);
+            unsafe { cuda_limit::device_gone(w.adapter, &w.cuda_limit) };
         }
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_device(w.handle);
@@ -6732,6 +6739,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
             || answer_caps_table(buf)
             || answer_list(ctx, buf)
             || pstates::answer(ctx, buf)
+            || cuda_limit::answer(ctx, esc, buf)
     } {
         return NtStatus::SUCCESS.raw();
     }

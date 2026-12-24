@@ -7,6 +7,7 @@ pub mod bus_info;
 pub mod controls;
 pub mod cpu;
 pub mod cuda;
+pub mod cuda_limit;
 mod escape_table;
 pub mod gpu_list;
 pub mod info_tables;
