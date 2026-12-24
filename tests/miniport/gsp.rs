@@ -3557,7 +3557,7 @@ fn refuse_private_group(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture,
 // a free channel.
 #[test]
 fn private_directory_churn_with_a_peer() {
-    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS, VA_SLOTS};
+    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS, MAX_VA_CHANNELS};
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
     s.static_info.internal_client = 123;
@@ -3576,7 +3576,7 @@ fn private_directory_churn_with_a_peer() {
     hw.channels[peer].vaspace_idx = 0;
     hw.channels[peer].context_handle = 12;
     // More of them than one address space has places.
-    for _ in 0..VA_SLOTS + 8 {
+    for _ in 0..MAX_VA_CHANNELS + 8 {
         refuse_private_group(hw, &mut f, 0);
         assert_eq!(queue_pages(hw), 0);
         // PD0 and the two leaf tables of the first place.
@@ -3596,6 +3596,27 @@ fn private_directory_churn_with_a_peer() {
     assert_eq!(crate::host::pool_balance(), empty + 3);
     assert_eq!(hw.next_rm_handle, handle);
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+    // The report names every slot and the address space.
+    use crate::hw_exec::{SLOT_RECORD_BYTES, SLOT_REPORT_MAX, VA_RECORD_BYTES};
+    hw.channels[peer].va_slot = 1;
+    hw.channels[peer].process = 77;
+    let mut report = std::vec![0u8; SLOT_REPORT_MAX];
+    let n = hw.slot_report(&mut report).unwrap();
+    let word = |at: usize| u32::from_le_bytes(report[at..at + 4].try_into().unwrap());
+    let all = MAX_HW_CHANNELS as u32;
+    assert_eq!([word(0), word(4), word(8), word(12)], [1, all, all, 1]);
+    let slots = 16 + MAX_HW_CHANNELS * SLOT_RECORD_BYTES;
+    assert_eq!(n, slots + VA_RECORD_BYTES);
+    let last = slots - SLOT_RECORD_BYTES;
+    assert_eq!(
+        [word(last), word(last + 4), word(last + 8)],
+        [peer as u32, 12, 77]
+    );
+    // Node 0, address space 0, slot 1 in it, its image in system memory.
+    assert_eq!(report[last + 16..last + 20], [0, 0, 1, 0]);
+    assert_eq!(report[16 + 19], 1);
+    assert_eq!(word(slots + 4), 345);
+    assert!(hw.slot_report(&mut report[..n - 1]).is_none());
     hw.channels.iter_mut().for_each(|c| c.in_use = false);
     retire_private_directory(hw, &mut f, 0);
     assert_eq!(crate::host::pool_balance(), empty);

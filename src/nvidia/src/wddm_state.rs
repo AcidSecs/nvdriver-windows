@@ -1391,6 +1391,9 @@ pub struct WddmContextEntry {
     standalone: u32,
     /// The members in `standalone` are compute children, not listed auxiliaries.
     children: bool,
+    /// Bit 2 of context `+234h` in 621.47: the context's root page table
+    /// could not be set. Never cleared while the context lives.
+    failed: bool,
     pub in_use: bool,
     pub handle: u32,
     pub device_handle: u32,
@@ -1424,6 +1427,7 @@ impl WddmContextEntry {
             gp_valid: false,
             standalone: 0,
             children: false,
+            failed: false,
             in_use: false,
             handle: 0,
             device_handle: 0,
@@ -1789,6 +1793,8 @@ pub struct WddmState {
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
     /// The entries from here on are free, so a search ends here.
     contexts_end: usize,
+    /// A context has failed at some time, so `context_failed` has to look.
+    any_failed: bool,
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
     /// Bytes programmed into the CPU host aperture, adapter `+D018h`.
@@ -1826,6 +1832,7 @@ impl WddmState {
             devices: [WddmDeviceEntry::empty(); MAX_WDDM_DEVICES],
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
             contexts_end: 0,
+            any_failed: false,
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
             host_aperture_bytes: 0,
@@ -1990,6 +1997,7 @@ impl WddmState {
             gp_valid: false,
             standalone: 0,
             children: false,
+            failed: false,
             in_use: true,
             handle,
             device_handle,
@@ -2286,6 +2294,30 @@ impl WddmState {
             c.directory = None;
             c.private_pde = 0;
         }
+    }
+
+    /// 621.47 `DxgkDdiSetRootPageTable` (141895f10): when the inner call
+    /// fails, the context is told (vtable `+98h`) and bit 2 of its `+234h`
+    /// is set (141896065). The context keeps no root and no channel.
+    pub fn fail_context(&mut self, context: u32) {
+        self.withdraw_context_root(context);
+        if let Some(c) = self.contexts[..self.contexts_end]
+            .iter_mut()
+            .find(|c| c.in_use && c.handle == context)
+        {
+            c.failed = true;
+            self.any_failed = true;
+        }
+    }
+
+    /// The test the 621.47 submit worker makes before it takes any work
+    /// (140e6239a, and 140e656c3 for a hardware queue): a set bit ends the
+    /// call with `STATUS_INVALID_PARAMETER` (140e6210a).
+    pub fn context_failed(&self, context: u32) -> bool {
+        self.any_failed
+            && self.contexts[..self.contexts_end]
+                .iter()
+                .any(|c| c.in_use && c.handle == context && c.failed)
     }
 
     #[inline(never)]
@@ -3274,6 +3306,20 @@ mod tests {
         assert_eq!(scheduler_node(0, 1), None);
         assert_eq!(scheduler_node(SCHEDULER_NODES, 0), None);
         assert_eq!(scheduler_node(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn a_context_that_failed_takes_no_work_until_it_is_gone() {
+        let mut st = WddmState::new();
+        let device = st.create_device(0).unwrap();
+        let good = st.create_context(device, 0, 1).unwrap();
+        let bad = st.create_context(device, 0, 1).unwrap();
+        assert!(!st.context_failed(bad));
+        st.fail_context(bad);
+        assert!(st.context_failed(bad) && !st.context_failed(good));
+        assert_eq!(st.destroy_context(bad), NvStatus::OK);
+        let next = st.create_context(device, 0, 1).unwrap();
+        assert!(!st.context_failed(next));
     }
 
     #[test]

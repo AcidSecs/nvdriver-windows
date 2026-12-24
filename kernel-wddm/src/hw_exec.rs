@@ -52,7 +52,14 @@ const _: () = assert!(MAX_HW_VASPACES <= Directories::BITS as usize);
 pub const MAX_HW_CHANNELS: usize = 6 * MAX_HW_VASPACES;
 /// Channels of one address space: each has its own place in the private GPU
 /// address windows below.
-pub const VA_SLOTS: usize = 64;
+pub const MAX_VA_CHANNELS: usize = 64;
+/// Channels whose `MAIN` image has a place in video memory: the first ones.
+const MAX_FB_SLOTS: usize = 64;
+pub const SLOT_RECORD_BYTES: usize = 24;
+pub const VA_RECORD_BYTES: usize = 8;
+/// Largest reply of `HwExecManager::slot_report`.
+pub const SLOT_REPORT_MAX: usize =
+    16 + MAX_HW_CHANNELS * SLOT_RECORD_BYTES + MAX_HW_VASPACES * VA_RECORD_BYTES;
 
 /// Private 512 MiB KMD GPU VA window inside 40-bit GPFIFO segment (`PD2[3] -> PD1[511] -> PD0[0..256]`):
 /// - `0x0000_00ff_e000_0000..0x0000_00ff_e400_0000` (64 MiB): GPU-global GR context buffers
@@ -101,7 +108,7 @@ const _: () = assert!(
 /// reports and inside BAR1.
 const KMD_MAIN_FB_OFFSET: u64 = KMD_ZCULL_FB_OFFSET + KMD_ZCULL_FB_BYTES;
 /// For the first 64 channels. The images of the others are in system memory.
-const KMD_MAIN_FB_BYTES: u64 = 64 * KMD_CH_GR_STRIDE;
+const KMD_MAIN_FB_BYTES: u64 = MAX_FB_SLOTS as u64 * KMD_CH_GR_STRIDE;
 /// The directories and tables of BAR1 (`bar1::Bar1`): 4.4 MiB for a BAR1 of 32 GiB.
 const KMD_BAR1_FB_OFFSET: u64 = KMD_MAIN_FB_OFFSET + KMD_MAIN_FB_BYTES;
 const KMD_BAR1_FB_BYTES: u64 = 8 << 20;
@@ -170,6 +177,54 @@ const CLASS_KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
 
 /// `Trial\Timeslice` at device start; 0 when absent.
 pub static TIMESLICE_TRIAL: AtomicU32 = AtomicU32::new(0);
+/// `Trial\Hang` at device start; 1 admits `IOCTL_NV_ADMIN_FORCE_HANG`.
+pub static HANG_TRIAL: AtomicU32 = AtomicU32::new(0);
+/// Fault injection: scheduler node + 1 whose next submission is withheld
+/// from the GPU; 0 when not armed. Set by `IOCTL_NV_ADMIN_FORCE_HANG`.
+pub static HANG_ARMED: AtomicU32 = AtomicU32::new(0);
+
+/// Fault injection: process id whose next `DxgkDdiSetRootPageTable` is
+/// dropped; 0 when not armed. Set by `IOCTL_NV_ADMIN_FORCE_NO_ROOT`.
+pub static ROOT_DROP_ARMED: AtomicU32 = AtomicU32::new(0);
+
+/// Fault injection for work that is accepted and cannot be dispatched.
+/// True when this root bind of process `pid` must be dropped: the context
+/// gets no channel and is not marked, so its first submission is accepted
+/// and the deferred dispatch finds no channel for it.
+#[inline(never)]
+pub fn trial_drop_root(pid: u32) -> bool {
+    pid != 0
+        && ROOT_DROP_ARMED
+            .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Fault injection for the timeout reset. True when the doorbell of this
+/// channel must not be rung: the channel was muted before, or a forced
+/// hang is armed for its node and this submission consumes it. The work
+/// stays in the GPFIFO with GP_PUT ahead of GP_GET, as a channel that the
+/// GPU never fetches. klog `TrialHang` (node, channel, GP_PUT).
+#[inline(never)]
+fn trial_mute(muted: &AtomicU32, node: u32, channel: u32, put: u32) -> bool {
+    if muted.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    if HANG_ARMED
+        .compare_exchange(node + 1, 0, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    muted.store(1, Ordering::Relaxed);
+    klog::record(
+        b"TrialHang",
+        u64::from(node),
+        u64::from(channel),
+        u64::from(put),
+        0,
+    );
+    true
+}
 const CLASS_BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
 const CLASS_BLACKWELL_COMPUTE_B: u32 = 0xcec0;
 const CLASS_BLACKWELL_B: u32 = 0xce97;
@@ -557,7 +612,7 @@ pub struct HwVaSpace {
     /// Dedicated 64 KiB UMD provider scratch backing mapped at `KMD_UMD_PROVIDER_VA_BASE`.
     pub umd_provider_dma: Option<DmaAllocation>,
     // Fixed private aliases remain reserved for the directory lifetime.
-    private: [Option<private::Reservation>; VA_SLOTS],
+    private: [Option<private::Reservation>; MAX_VA_CHANNELS],
     auxiliary: [u64; AUX_VA_COUNT / 64],
     /// Lazy 4 KiB leaf tables covering the private 512 MiB window.
     pub kmd_gr_pts: [Option<DmaAllocation>; KMD_GR_PT_SLOTS],
@@ -755,8 +810,11 @@ pub struct HwChannel {
     /// `STOP_NONE`, `STOP_ASKED` or `STOP_DONE`: see `dxgk::ended`.
     pub stopping: AtomicU32,
     pub vaspace_idx: usize,
-    /// Its place in the private address windows of that address space.
-    slot: usize,
+    /// Slot of the channel in its address space: it fixes the channel's
+    /// private addresses and indexes `HwVaSpace::private`.
+    pub va_slot: usize,
+    /// Submissions the channel has taken (`IOCTL_NV_ADMIN_CHANNELS`).
+    pub submissions: AtomicU32,
     pub tsg_handle: u32,
     pub(crate) rm_client: u32,
     pub chan_handle: u32,
@@ -797,6 +855,8 @@ pub struct HwChannel {
     pub sem_cpu_va: AtomicU64,
     pub pending_since_us: AtomicU64,
     pub hung_logged: AtomicU32,
+    /// Forced hang (`Trial\Hang`): the doorbell of this channel is withheld.
+    pub trial_muted: AtomicU32,
     pub instance_dma: Option<DmaAllocation>,
     pub userd_dma: Option<DmaAllocation>,
     pub mthdbuf_dma: Option<DmaAllocation>,
@@ -839,7 +899,7 @@ pub struct HwExecManager {
     pub fb_cpu: (u64, u64),
     /// A bit for each channel with a live `sem_cpu_va`, so `scan_channel_fences`
     /// only touches active channel cache lines instead of streaming all of them.
-    pub active_channels: [AtomicU64; MAX_HW_CHANNELS / 64],
+    pub active_channel_mask: [AtomicU64; MAX_HW_CHANNELS / 64],
 }
 
 #[inline(never)]
@@ -1258,7 +1318,7 @@ impl HwExecManager {
         start: u64,
         size: usize,
     ) -> Option<()> {
-        if channel >= VA_SLOTS
+        if channel >= MAX_VA_CHANNELS
             || start != primary_gp_base(channel)
             || size == 0
             || !size.is_multiple_of(4096)
@@ -1571,7 +1631,7 @@ impl HwExecManager {
         packet.add(2, patch_dma.as_ref().map(init), None)?;
         let globals = &self.gr_global;
         let pending = packet.initialize_globals(globals.initialized, |i| globals.backing(i))?;
-        let main_va = KMD_CH_GR_VA_BASE + self.channels[ch_idx].slot as u64 * KMD_CH_GR_STRIDE;
+        let main_va = KMD_CH_GR_VA_BASE + self.channels[ch_idx].va_slot as u64 * KMD_CH_GR_STRIDE;
         let main = match (main_fb, &main_dma) {
             (Some(pa), _) => Span::vram(main_va, pa, main_len)?,
             (None, dma) => Span::dma(main_va, dma.as_ref()?)?,
@@ -1838,7 +1898,7 @@ impl HwExecManager {
             use nv_win_core::wddm_state::zcull_slot;
             let window = own_fb(gsp) + KMD_ZCULL_FB_OFFSET;
             let fb_end = (window + KMD_ZCULL_FB_BYTES).min(gsp.static_info.fb_length);
-            let slot = self.channels[ch_idx].slot;
+            let slot = self.channels[ch_idx].va_slot;
             match (
                 zcull_slot(KMD_ZCULL_VA_BASE, KMD_ZCULL_VA_END, spec, slot),
                 zcull_slot(window, fb_end, spec, ch_idx),
@@ -2014,7 +2074,7 @@ impl HwExecManager {
         }
         let pages = (bytes as usize).next_multiple_of(0x1000);
         let dma = unsafe { DmaAllocation::alloc_coherent(pages, DEFAULT_DMA_MAX_PHYS)? };
-        let va = KMD_CH_GR_VA_BASE + self.channels[ch_idx].slot as u64 * KMD_CH_GR_STRIDE;
+        let va = KMD_CH_GR_VA_BASE + self.channels[ch_idx].va_slot as u64 * KMD_CH_GR_STRIDE;
         let phys = dma.phys_addr();
         unsafe { self.vaspaces[va_idx].map_private(&[Span::falcon_context(va, &dma)?])? };
         let ch = &mut self.channels[ch_idx];
@@ -2623,7 +2683,7 @@ impl HwExecManager {
             || !ch.ready
             || ch.work_submit_token == 0
             || !va.attached()
-            || !ch.tracking_backed(va, ch.slot)
+            || !ch.tracking_backed(va, ch.va_slot)
         {
             return None;
         }
@@ -2879,7 +2939,7 @@ impl HwExecManager {
             return None;
         };
         self.peak.fetch_max(ch_idx as u32 + 1, Ordering::AcqRel);
-        let slot = (0..VA_SLOTS)
+        let slot = (0..MAX_VA_CHANNELS)
             .find(|&i| va.private[i].is_none() && va.paging_backing.slot() != Some(i))?;
 
         let instance_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
@@ -2931,11 +2991,13 @@ impl HwExecManager {
         // confirmed reply, neither scheduling nor destruction is allowed.
         let ch = &mut self.channels[ch_idx];
         ch.in_use = true;
-        ch.slot = slot;
+        ch.va_slot = slot;
         ch.owner = release::Owner::Unresolved;
         ch.ready = false;
         ch.process = 0;
         ch.stopping.store(STOP_NONE, Ordering::Release);
+        ch.trial_muted.store(0, Ordering::Relaxed);
+        ch.submissions.store(0, Ordering::Relaxed);
         ch.context_handle = context_handle;
         ch.node_ordinal = node_ordinal;
         ch.engine_type = engine_type;
@@ -3299,7 +3361,7 @@ impl HwExecManager {
                 self.channels[ch_idx]
                     .sem_cpu_va
                     .store(p as u64, Ordering::Release);
-                self.active_channels[ch_idx / 64]
+                self.active_channel_mask[ch_idx / 64]
                     .fetch_or(1u64 << (ch_idx % 64), Ordering::Release);
             }
             if init_cnt > 0 {
@@ -3364,6 +3426,95 @@ impl HwExecManager {
             self.peak.load(Ordering::Acquire) as usize
         };
         &self.channels[..peak]
+    }
+
+    /// Channel slots in use, for `IOCTL_NV_ADMIN_CHANNELS`. Little endian:
+    /// - `u32` version (1), `u32` slots of the adapter, `u32` slots in
+    ///   use, `u32` address spaces in use;
+    /// - per slot in use, `SLOT_RECORD_BYTES`: `u32` slot, `u32` context,
+    ///   `u32` creating process, `u32` submissions taken, `u8` node,
+    ///   `u8` address space, `u8` slot in it, `u8` video-memory slot plus
+    ///   one, `u8` ready, `u8` sibling channels, `u16` zero;
+    /// - per address space in use, `VA_RECORD_BYTES`: `u8` index, `u8`
+    ///   live channels, `u8` reserved private slots, `u8` zero, `u32`
+    ///   RM handle.
+    ///
+    /// `None` when `out` cannot hold the report. The caller holds
+    /// `exec_lock`, as every writer of the table does.
+    pub fn slot_report(&self, out: &mut [u8]) -> Option<usize> {
+        let live = self.channels.iter().filter(|c| c.in_use).count();
+        let spaces = self.vaspaces.iter().filter(|v| v.in_use).count();
+        let total = 16 + live * SLOT_RECORD_BYTES + spaces * VA_RECORD_BYTES;
+        let out = out.get_mut(..total)?;
+        let (head, body) = out.split_at_mut(16);
+        for (dst, value) in
+            head.chunks_exact_mut(4)
+                .zip([1u32, MAX_HW_CHANNELS as u32, live as u32, spaces as u32])
+        {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+        let (slots, vas) = body.split_at_mut(live * SLOT_RECORD_BYTES);
+        let in_use = self.channels.iter().enumerate().filter(|(_, c)| c.in_use);
+        for (dst, (i, c)) in slots.chunks_exact_mut(SLOT_RECORD_BYTES).zip(in_use) {
+            let words = [
+                i as u32,
+                c.context_handle,
+                c.process as u32,
+                c.submissions.load(Ordering::Relaxed),
+            ];
+            for (d, w) in dst.chunks_exact_mut(4).zip(words) {
+                d.copy_from_slice(&w.to_le_bytes());
+            }
+            dst[16..].copy_from_slice(&[
+                c.node_ordinal as u8,
+                c.vaspace_idx as u8,
+                c.va_slot as u8,
+                if i < MAX_FB_SLOTS { i as u8 + 1 } else { 0 },
+                u8::from(c.ready),
+                c.num_siblings,
+                0,
+                0,
+            ]);
+        }
+        let in_use = self.vaspaces.iter().enumerate().filter(|(_, v)| v.in_use);
+        for (dst, (i, v)) in vas.chunks_exact_mut(VA_RECORD_BYTES).zip(in_use) {
+            let channels = self
+                .channels
+                .iter()
+                .filter(|c| c.in_use && c.vaspace_idx == i)
+                .count();
+            let reserved = v.private.iter().filter(|p| p.is_some()).count();
+            dst[..4].copy_from_slice(&[i as u8, channels.min(255) as u8, reserved as u8, 0]);
+            dst[4..].copy_from_slice(&v.gsp_vaspace_handle.to_le_bytes());
+        }
+        Some(total)
+    }
+
+    /// Indices of the channels with a live semaphore, for the fence scan.
+    /// Without any active bit every slot is visited.
+    pub fn active_channels(&self) -> impl Iterator<Item = usize> + '_ {
+        let any = self
+            .active_channel_mask
+            .iter()
+            .any(|w| w.load(Ordering::Acquire) != 0);
+        self.active_channel_mask
+            .iter()
+            .enumerate()
+            .flat_map(move |(word, bits)| {
+                let mut rem = if any {
+                    bits.load(Ordering::Acquire)
+                } else {
+                    u64::MAX
+                };
+                core::iter::from_fn(move || {
+                    if rem == 0 {
+                        return None;
+                    }
+                    let bit = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    Some(word * 64 + bit)
+                })
+            })
     }
 
     #[inline(never)]
@@ -3607,7 +3758,9 @@ impl HwExecManager {
                 );
             }
             fence(Ordering::SeqCst);
-            bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+            if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
+                bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+            }
         }
 
         // 2. Enqueue sibling subcontext entries (slot 1..=num_sibs) onto their dedicated TSG sibling channels.
@@ -3733,7 +3886,7 @@ impl HwExecManager {
     #[inline(never)]
     unsafe fn give_back_slot(&mut self, bar0: &mut MappedBar0, i: usize) {
         let ch = &mut self.channels[i];
-        let slot = ch.slot;
+        let slot = ch.va_slot;
         let storage = self
             .vaspaces
             .get_mut(ch.vaspace_idx)
@@ -3779,7 +3932,7 @@ impl HwExecManager {
                 self.channels[i].ready = false;
                 self.channels[i].primary = primary::Queue::Empty;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
-                self.active_channels[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Release);
+                self.active_channel_mask[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Release);
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
                 self.channels[i].submitted_fence.clear();
                 self.channels[i].notified_fence.clear();
@@ -4525,7 +4678,9 @@ impl HwExecManager {
                     );
                 }
                 fence(Ordering::SeqCst);
-                bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
+                    bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                }
                 if ch
                     .stall_fence
                     .compare_exchange(0, fence_id, Ordering::AcqRel, Ordering::Acquire)
