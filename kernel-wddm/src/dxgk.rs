@@ -2822,6 +2822,8 @@ unsafe fn start_runtime(
         let gsp = unsafe { &mut *ctx.gsp_session };
         if gsp.ready && gsp.static_info.fb_length != 0 {
             ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+            let span = segments::local_span(ctx.adapter.bar1.size, gsp.static_info.fb_length);
+            ctx.rm_server.set_segment_bytes(segments::local_bytes(span));
         }
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.

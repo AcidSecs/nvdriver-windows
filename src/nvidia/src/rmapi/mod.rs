@@ -195,6 +195,8 @@ pub struct RmServer {
     clients_made: u32,
     next_gpu_va: u64,
     vram_total: u64,
+    /// Bytes of the video memory that Windows hands out, 0 while unknown.
+    segment_bytes: u64,
     vram_used: u64,
     /// Bytes of WDDM allocations now in video memory, `+0x4928` in 621.47.
     resident_bytes: u64,
@@ -238,6 +240,7 @@ impl RmServer {
             clients_made: 0,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
+            segment_bytes: 0,
             vram_used: 0,
             resident_bytes: 0,
             pcie_link: None,
@@ -267,6 +270,7 @@ impl RmServer {
         self.caller = Caller::NOBODY;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
+        self.segment_bytes = 0;
         self.vram_used = 0;
         self.resident_bytes = 0;
         self.pcie_link = None;
@@ -409,6 +413,17 @@ impl RmServer {
             out,
         )?;
         capabilities::describe_board(identity, &self.board, &self.engines, out);
+        if self.board.known() {
+            let kib = self.board.memory_kib();
+            MemorySizes {
+                local_total: u64::from(info_tables::usable(kib)) << 10,
+                local_base: self.segment_bytes,
+                local_reserved: 0,
+                aperture_budget: system_aperture_budget(self.system_memory_bytes).unwrap_or(0),
+                limit_minus_one: (u64::from(kib) << 10).checked_sub(1),
+            }
+            .write(out);
+        }
         self.host_bridge.write_private(out);
         self.mainboard.write(out);
         policy.publish(out);
@@ -476,6 +491,11 @@ impl RmServer {
 
     pub const fn gpu_id(&self) -> u32 {
         self.registration.id
+    }
+
+    /// The rest of the video memory is what `nvidia-smi` shows as reserved.
+    pub fn set_segment_bytes(&mut self, bytes: u64) {
+        self.segment_bytes = bytes;
     }
 
     /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length`.
@@ -1384,8 +1404,10 @@ impl RmServer {
                 }
                 // Live-verified [O] on RTX 5090 stock 621.01 (KiB counters):
                 let total_kb = (self.vram_total >> 10) as u32;
-                let reserved_kb = 420u32 * 1024;
-                let usable_kb = total_kb.saturating_sub(reserved_kb);
+                let usable_kb = match self.segment_bytes {
+                    0 => total_kb.saturating_sub(420 * 1024),
+                    bytes => (bytes >> 10) as u32,
+                };
                 // 621.47 1418cb608..1418cb62a: usable minus the resident WDDM allocations.
                 // RM heap objects are not part of it.
                 let used_kb = u32::try_from(self.resident_bytes >> 10).unwrap_or(u32::MAX);
@@ -1395,7 +1417,8 @@ impl RmServer {
                     usable_vram_kb: usable_kb,
                     free_vram_kb: free_kb,
                     reserved0: 0,
-                    shared_sysmem_kb: 8 * 1024 * 1024, // 8 GiB baseline shared sysmem
+                    shared_sysmem_kb: system_aperture_budget(self.system_memory_bytes)
+                        .map_or(8 * 1024 * 1024, |bytes| (bytes >> 10) as u32),
                     reserved1: [0; 4],
                 };
                 mem.encode(&mut payload[..KmdVramMemoryInfo::SIZE])
@@ -5201,6 +5224,19 @@ mod tests {
         srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
         let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
         assert_eq!(mem.usable_vram_kb - mem.free_vram_kb, 0xf_94d4);
+        assert_eq!(mem.shared_sysmem_kb, 8 << 20);
+        // An RTX PRO 4000 Blackwell in a PC with 128 GiB: 452 MiB are not for Windows.
+        let mut real = RmServer::new();
+        real.set_vram_total(24467 << 20);
+        real.set_segment_bytes(24015 << 20);
+        real.system_memory_bytes = 133_893_924 << 10;
+        real.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
+        let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
+        assert_eq!(
+            [mem.total_vram_kb, mem.usable_vram_kb, mem.free_vram_kb],
+            [24467 << 10, 24015 << 10, 24015 << 10]
+        );
+        assert_eq!(mem.shared_sysmem_kb, 66_946_960);
 
         let mut tel_pkt = [0u8; 0x78];
         make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
@@ -5874,7 +5910,10 @@ mod tests {
             assert_eq!(units * 2, word(&ours, 0x01eb + 8 * 8 + 4));
             assert_eq!(word(&ours, 0x24), word(&ours, 0x11ab + 0x0b * 8 + 4));
             let bytes = u64::from(card.memory[0]) << 10;
-            assert_eq!(ours[0xb968..0xb970], bytes.to_le_bytes());
+            let usable = bytes - (0x6d00 << 10);
+            assert_eq!(ours[0xb968..0xb970], usable.to_le_bytes());
+            assert_eq!(ours[0xb980..0xb988], bytes.to_le_bytes());
+            assert_eq!(word(&ours, 0xbcc4), usable as u32);
             // A card for workstations.
             assert_eq!(word(&ours, 0x189f) & 0x20, 0x20);
             assert_eq!(

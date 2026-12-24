@@ -491,7 +491,13 @@ unsafe fn handle_admin_rm_control_nvos54(
                                 params_slice,
                             )
                         }
-                        Ok(st) => st,
+                        Ok(st) => {
+                            if req.cmd == 0x2080_1303 && st == NvStatus::OK {
+                                let kib = (ctx.rm_server.vram_total() >> 10) as u32;
+                                nv_win_core::rmapi::info_tables::finish_memory(params_slice, kib);
+                            }
+                            st
+                        }
                         Err(st)
                             if matches!(req.cmd, 0x2080_1823 | 0x2080_1303)
                                 && st != NvStatus::NOT_SUPPORTED =>

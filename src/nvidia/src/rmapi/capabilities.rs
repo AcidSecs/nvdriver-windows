@@ -50,8 +50,8 @@ pub(super) fn fb_entry(idx: u32, vram_kb: u32) -> u32 {
         0x1b => L2_BYTES, // L2_CACHE_SIZE (96 MiB = 0x0600_0000)
         0x1c => 1,
         0x1d | 0x1f => 0x0200_0000,
-        0x20 => vram_kb.saturating_sub(0x6d00), // 0x01fd_0f00
-        0x22 => 16,                             // LTC_COUNT
+        0x20 => super::info_tables::usable(vram_kb), // 0x01fd_0f00
+        0x22 => 16,                                  // LTC_COUNT
         0x23 => 0x30,
         0x29 => 0x2000_0000,
         0x2a => 1,
@@ -233,14 +233,6 @@ pub(super) fn describe_board(
         return;
     }
     board.write(out);
-    // The size of the memory in bytes, and its low half.
-    let memory = u64::from(board.memory_kib()) << 10;
-    for at in [0xb968, 0xb970] {
-        put(out, at, &memory.to_le_bytes());
-    }
-    for at in [0xbcc4, 0xbcc8] {
-        put(out, at, &(memory as u32).to_le_bytes());
-    }
     if let Some(name) = board.name() {
         for (i, &letter) in name.iter().enumerate() {
             put(out, 0xccf8 + i * 2, &[letter, 0]);

@@ -31,6 +31,29 @@ pub fn answer(p: &[u8]) -> impl Iterator<Item = u32> + '_ {
     entries.iter().map(value)
 }
 
+/// The number of the memory that can be used in `NV2080_CTRL_FB_INFO`, and the KiB that cannot.
+const USABLE: usize = 0x20;
+const UNUSABLE_KIB: u32 = 0x6d00;
+
+/// How much of a memory of `kib` KiB can be used, in KiB. CUDA and NVAPI call this the memory of the card.
+pub fn usable(kib: u32) -> u32 {
+    kib.saturating_sub(UNUSABLE_KIB)
+}
+
+/// Finishes an answer of GSP-RM to `NV2080_CTRL_CMD_FB_GET_INFO_V2` for a program. GSP-RM names only the part that it leaves to
+/// Windows as usable, and `NvAPI_GPU_GetPhysicalFrameBufferSize` showed that.
+pub fn finish_memory(params: &mut [u8], kib: u32) {
+    let Some((count, entries)) = params.split_first_chunk_mut::<4>() else {
+        return;
+    };
+    let count = u32::from_le_bytes(*count) as usize;
+    for entry in entries.as_chunks_mut::<8>().0.iter_mut().take(count) {
+        if entry[..4] == (USABLE as u32).to_le_bytes() && kib != 0 {
+            entry[4..].copy_from_slice(&usable(kib).to_le_bytes());
+        }
+    }
+}
+
 /// Entry `index` of the list about the memory as the stock driver has it on three boards with the same answers of GSP-RM: the memory
 /// Windows hands out is all free, and the window to the processor too. All but 27.25 MiB of the memory can be used (20h). The last
 /// three are the mailboxes of one card for another: their size, their alignment, and how far into the window they may be.
@@ -40,7 +63,7 @@ fn fb_entry(said: &[u32; FB_COUNT], index: usize) -> u32 {
         0x13 => 0,
         0x15 => 0x400,
         0x1d | 0x1f => said[0x05],
-        0x20 => said[0x07].saturating_sub(0x6d00),
+        USABLE => usable(said[0x07]),
         0x30 => 0x8_0000,
         0x31 => 0x1_0000,
         0x32 => 0x80_0000,
@@ -98,6 +121,32 @@ mod tests {
         p[4 + 51 * 8 + 4] = 9;
         assert_eq!(answer(&p).skip(50).take(2).collect::<Vec<_>>(), [0, 9]);
         assert_eq!(answer(&[]).count(), 0);
+    }
+
+    #[test]
+    fn a_program_learns_how_much_memory_can_be_used() {
+        let mut p = vec![0u8; FB_QUESTION];
+        for (at, value) in [
+            (0, 2u32),
+            (4, 0x20),
+            (8, 0x017c_c5c0),
+            (12, 0x08),
+            (16, 0x017e_4c00),
+        ] {
+            put(&mut p, at, value);
+        }
+        // Not among the two that were asked for.
+        put(&mut p, 20, 0x20);
+        finish_memory(&mut p, 0x017e_4c00);
+        assert_eq!(
+            answer(&p).take(3).collect::<Vec<_>>(),
+            [0x017d_df00, 0x017e_4c00, 0]
+        );
+        // Without the size of the memory the answer of GSP-RM stays.
+        put(&mut p, 8, 0x017c_c5c0);
+        finish_memory(&mut p, 0);
+        assert_eq!(answer(&p).next(), Some(0x017c_c5c0));
+        finish_memory(&mut [], 1);
     }
 
     #[test]
