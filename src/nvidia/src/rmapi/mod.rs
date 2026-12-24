@@ -19,6 +19,7 @@ pub mod programs;
 pub mod pstates;
 pub mod stock_answers;
 mod stock_tables;
+pub mod stop_channels;
 #[cfg(test)]
 mod test_cards;
 pub mod time_pairs;
