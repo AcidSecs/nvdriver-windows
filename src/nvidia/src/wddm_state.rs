@@ -2193,9 +2193,19 @@ impl WddmState {
         if !ctx.gp.indexed() {
             return ctx.standalone;
         }
+        // A compute queue (mode 2) brings its own jobs, and they name only its own list. So the
+        // other queues of its owner need no channels in its group, nor it in the owner's.
+        if ctx.gp.mode == 2 {
+            return 1 | 1 << ctx.gp.index;
+        }
         let mut mask = 1;
         for c in &self.contexts[..self.contexts_end] {
-            if c.in_use && c.gp_valid && c.gp_owner == ctx.gp_owner && c.handle != ctx.gp_owner {
+            if c.in_use
+                && c.gp_valid
+                && c.gp_owner == ctx.gp_owner
+                && c.handle != ctx.gp_owner
+                && c.gp.mode != 2
+            {
                 mask |= 1 << c.gp.index;
             }
         }
@@ -3382,6 +3392,33 @@ mod tests {
         let dup = st.create_context(d, 3, 1).unwrap();
         assert!(st.bind_gp(dup, parent));
         assert_eq!(st.effective_gp(two, Some(4)), None);
+    }
+
+    /// Vulkan with one graphics and eight compute queues, as `nvoglv64.dll` makes it.
+    #[test]
+    fn a_compute_queue_gets_channels_for_its_own_list_only() {
+        let mut st = WddmState::new();
+        let d = st.create_device(0).unwrap();
+        let mut make = |mode, index, name, parent| {
+            let c = st.create_context(d, 3, 1).unwrap();
+            assert!(st.bind_gp(
+                c,
+                GpContext {
+                    mode,
+                    index,
+                    name,
+                    parent
+                }
+            ));
+            (c, st.gp_members(c))
+        };
+        let (owner, _) = make(0, 0, 5, 0);
+        make(3, 1, 6, 5);
+        for queue in 0..8 {
+            let (_, members) = make(2, 2 + queue, 8 + 2 * u32::from(queue), 5);
+            assert_eq!(members, 1 | 4 << queue);
+        }
+        assert_eq!(st.gp_members(owner), 3);
     }
 
     #[test]
