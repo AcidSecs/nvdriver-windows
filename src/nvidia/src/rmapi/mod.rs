@@ -90,7 +90,8 @@ const MAX_CLIENTS: usize = 1024;
 /// The first client handle, and how many each image of the driver has: four images fill c1d00000 to c1dfffff.
 const CLIENT_BASE: u32 = 0xC1D0_0000;
 const CLIENT_RANGE: u32 = 0x4_0000;
-const MAX_OBJECTS: usize = 1024;
+/// A CUDA program has about 24.
+const MAX_OBJECTS: usize = 4096;
 /// Cursor for the separate legacy KMD query paths. Never a mapping authority.
 const GPU_VA_BASE: u64 = 0x0000_0001_0000_0000;
 /// Default reported VRAM size when identity is GB202 (RTX 5090 = 32 GiB).
@@ -211,6 +212,8 @@ pub struct RmServer {
     process_policy: Option<ProcessPolicy>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
+    /// See [`Self::live_objects`].
+    objects_end: usize,
     heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
     spaces: va::Spaces,
 }
@@ -253,6 +256,7 @@ impl RmServer {
             process_policy: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
+            objects_end: 0,
             heap_owners: [const { None }; MAX_OBJECTS],
             spaces: va::Spaces::new(),
         }
@@ -658,7 +662,7 @@ impl RmServer {
             } else if client.adopted
                 && client.device == 0
                 && !self
-                    .objects
+                    .live_objects()
                     .iter()
                     .any(|o| o.in_use && o.h_client == client.handle)
             {
@@ -873,7 +877,13 @@ impl RmServer {
             class_id: class,
             ..RmObjectEntry::empty()
         };
+        self.objects_end = self.objects_end.max(index + 1);
         Ok(index)
+    }
+
+    /// The part of the table that a search has to look at: all entries behind it are free.
+    fn live_objects(&self) -> &[RmObjectEntry] {
+        &self.objects[..self.objects_end]
     }
 
     // The stock check occurs after construction. Unwind the new object's
@@ -893,6 +903,11 @@ impl RmServer {
             self.spaces.release(r);
         }
         self.objects[index] = RmObjectEntry::empty();
+        self.objects_end = self
+            .live_objects()
+            .iter()
+            .rposition(|o| o.in_use)
+            .map_or(0, |last| last + 1);
     }
 
     #[inline(never)]
@@ -909,7 +924,7 @@ impl RmServer {
         let mut handle = h_object;
         loop {
             if let Some(child) = self
-                .objects
+                .live_objects()
                 .iter()
                 .find(|o| o.in_use && o.h_client == h_root && o.h_parent == handle)
             {
@@ -986,7 +1001,7 @@ impl RmServer {
     fn has_object(&self, h_client: u32, h_object: u32) -> bool {
         h_object == h_client
             || self
-                .objects
+                .live_objects()
                 .iter()
                 .any(|o| o.in_use && o.h_client == h_client && o.h_object == h_object)
     }
@@ -1100,7 +1115,7 @@ impl RmServer {
         ordinal: u32,
         constructing: Option<usize>,
     ) -> Option<&RmObjectEntry> {
-        self.objects.iter().enumerate().find_map(|(i, o)| {
+        self.live_objects().iter().enumerate().find_map(|(i, o)| {
             (Some(i) != constructing
                 && o.in_use
                 && o.h_client == client
@@ -1114,7 +1129,7 @@ impl RmServer {
     // 140428F40 and 1402D87F0, single physical member. Only a child
     // of this particular Device can be borrowed for the control.
     fn get_subdevice(&self, client: u32, device: u32, data: &mut [u8]) -> NvStatus {
-        if !self.objects.iter().any(|o| {
+        if !self.live_objects().iter().any(|o| {
             o.in_use
                 && o.h_client == client
                 && o.h_object == device

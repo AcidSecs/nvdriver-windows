@@ -3536,7 +3536,7 @@ fn pending_channel_dma(hw: Option<&HwExecManager>, pair: Option<(u32, u32)>) -> 
     let Some(hw) = hw else {
         return false;
     };
-    hw.channels.iter().any(|ch| {
+    hw.slots().iter().any(|ch| {
         if !ch.in_use
             || pair.is_some_and(|(node, engine)| {
                 ch.node_ordinal != node || ch.engine_ordinal.load(Ordering::Acquire) != engine
@@ -5271,7 +5271,9 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> Scan {
             }
             let idx = (word - 1) * 64 + rem.trailing_zeros() as usize;
             rem &= rem - 1;
-            let ch = &hw.channels[idx];
+            let Some(ch) = hw.slots().get(idx) else {
+                break;
+            };
             let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
             if sem_va == 0 {
                 continue;
@@ -5420,7 +5422,7 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> Scan {
                             u64::from(bar.read32(0x0040_0704)),
                             u64::from(bar.read32(0x0040_0708)),
                         );
-                        for (oci, och) in hw.channels.iter().enumerate() {
+                        for (oci, och) in hw.slots().iter().enumerate() {
                             if och.in_use {
                                 let osub = och.submitted_fence.load(Ordering::Acquire);
                                 let onot = och.notified_fence.load(Ordering::Acquire);
@@ -8558,7 +8560,7 @@ unsafe fn answer_who_uses_the_card(ctx: &WddmAdapterContext, packet: &mut [u8]) 
     let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
         return false;
     };
-    let owners = hw.channels.iter().filter(|c| c.in_use).map(|c| c.process);
+    let owners = hw.slots().iter().filter(|c| c.in_use).map(|c| c.process);
     let status = programs::answer(&mut packet[PARAMS..PARAMS + programs::BYTES], owners);
     packet[0x40..0x44].copy_from_slice(&status.0.to_le_bytes());
     packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
@@ -9103,7 +9105,7 @@ unsafe fn recover_hung_channels(
     let mut n = 0usize;
     let mut paging_stuck = false;
     if let Some(hw) = unsafe { hw_exec.as_ref() } {
-        for ch in hw.channels.iter() {
+        for ch in hw.slots() {
             if !ch.in_use
                 || ch.submitted_fence.load(Ordering::Acquire)
                     == ch.notified_fence.load(Ordering::Acquire)

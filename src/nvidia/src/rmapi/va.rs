@@ -262,7 +262,7 @@ impl RmServer {
         if client == handle {
             return Err(NvStatus::INVALID_OBJECT_HANDLE);
         }
-        self.objects
+        self.live_objects()
             .iter()
             .position(|o| o.in_use && o.h_client == client && o.h_object == handle)
             .ok_or(NvStatus::OBJECT_NOT_FOUND)
@@ -293,7 +293,7 @@ impl RmServer {
                 return Err(NvStatus::INVALID_OBJECT_HANDLE);
             }
             let j = self
-                .objects
+                .live_objects()
                 .iter()
                 .position(|p| {
                     p.in_use

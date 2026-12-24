@@ -157,7 +157,7 @@ impl RmServer {
         let Some(key) = self.objects[index].memory.take() else {
             return;
         };
-        if self.objects.iter().any(|o| o.memory == Some(key)) {
+        if self.live_objects().iter().any(|o| o.memory == Some(key)) {
             return;
         }
         if let Some(owner) = self.heap_owners[usize::from(key.0.get()) - 1].take() {

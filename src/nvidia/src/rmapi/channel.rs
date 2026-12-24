@@ -227,7 +227,7 @@ impl RmServer {
         let binding = route.registration(child.class_id, &self.engines)?;
         let mut cursor = self.objects[parent].channel_cursor;
         let object = cursor.assign(binding, |id| {
-            self.objects.iter().any(|o| {
+            self.live_objects().iter().any(|o| {
                 o.in_use
                     && o.h_client == child.h_client
                     && o.h_parent == child.h_parent

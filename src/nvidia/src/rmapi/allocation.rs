@@ -197,7 +197,7 @@ impl RmServer {
             self.objects[self.object_index(client, parent)?].class_id
         };
         if !rule.multiple
-            && self.objects.iter().any(|o| {
+            && self.live_objects().iter().any(|o| {
                 o.in_use
                     && o.h_client == client
                     && o.h_parent == parent

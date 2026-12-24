@@ -46,8 +46,8 @@ use private::Span;
 pub const MAX_HW_VASPACES: usize = 64;
 const _: () = assert!(MAX_HW_VASPACES <= u64::BITS as usize);
 /// Channels of all address spaces together. ffmpeg opens every Vulkan queue
-/// of the board, 60 channels in one program.
-pub const MAX_HW_CHANNELS: usize = 256;
+/// of the board, 60 channels in one program. A CUDA program has six.
+pub const MAX_HW_CHANNELS: usize = 512;
 /// Channels of one address space: each has its own place in the private GPU
 /// address windows below.
 pub const VA_SLOTS: usize = 64;
@@ -821,6 +821,8 @@ pub struct HwExecManager {
     pub gr_global: GrGlobalCtx,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
     pub channels: [HwChannel; MAX_HW_CHANNELS],
+    /// So many of them were in use at some time, see [`Self::slots`].
+    peak: AtomicU32,
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (`0x700` B >= `0x680` KGR_GET_CTX_BUFS).
     pub rpc_buf: [u8; 0x700],
     last_copy_failure: u64,
@@ -2824,7 +2826,7 @@ impl HwExecManager {
         if !va.attached() {
             return None;
         }
-        for (i, ch) in self.channels.iter().enumerate() {
+        for (i, ch) in self.slots().iter().enumerate() {
             if ch.in_use && ch.context_handle == context_handle {
                 let registered = matches!(ch.owner, release::Owner::Registered { .. });
                 return (ch.ready
@@ -2863,7 +2865,18 @@ impl HwExecManager {
         } else {
             None
         };
-        let ch_idx = (0..MAX_HW_CHANNELS).find(|&i| !self.channels[i].in_use)?;
+        let Some(ch_idx) = self.channels.iter().position(|c| !c.in_use) else {
+            // `HwNoSlot`: context, node. It gets no channel, and its work is lost.
+            klog::record(
+                b"HwNoSlot",
+                u64::from(context_handle),
+                u64::from(node_ordinal),
+                0,
+                0,
+            );
+            return None;
+        };
+        self.peak.fetch_max(ch_idx as u32 + 1, Ordering::AcqRel);
         let slot = (0..VA_SLOTS)
             .find(|&i| va.private[i].is_none() && va.paging_backing.slot() != Some(i))?;
 
@@ -3335,21 +3348,27 @@ impl HwExecManager {
     /// Finds the active `HwChannel` index for `context_handle`.
     /// There is a channel for this context, working or not.
     pub fn has_channel(&self, context_handle: u32) -> bool {
-        self.channels
+        self.slots()
             .iter()
             .any(|c| c.in_use && c.context_handle == context_handle)
     }
 
+    /// The slots that may have a channel: the ones behind them were never in use.
+    pub fn slots(&self) -> &[HwChannel] {
+        // The tests put their channels into the slots themselves.
+        let peak = if cfg!(test) {
+            MAX_HW_CHANNELS
+        } else {
+            self.peak.load(Ordering::Acquire) as usize
+        };
+        &self.channels[..peak]
+    }
+
+    #[inline(never)]
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
-        for i in 0..MAX_HW_CHANNELS {
-            if self.channels[i].in_use
-                && self.channels[i].ready
-                && self.channels[i].context_handle == context_handle
-            {
-                return Some(i);
-            }
-        }
-        None
+        self.slots()
+            .iter()
+            .position(|c| c.in_use && c.ready && c.context_handle == context_handle)
     }
 
     /// Enqueues pre-encoded 64-bit Blackwell GPFIFO entries onto channel `ch_idx`, appends a
@@ -3749,7 +3768,7 @@ impl HwExecManager {
         retained: u64,
         context_handle: u32,
     ) {
-        for i in 0..MAX_HW_CHANNELS {
+        for i in 0..self.slots().len() {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
                 let began = now_us();
                 let node = self.channels[i].node_ordinal;
@@ -4561,7 +4580,7 @@ impl HwExecManager {
             return true;
         }
         let mgr = unsafe { &mut *ptr };
-        for i in 0..MAX_HW_CHANNELS {
+        for i in 0..mgr.slots().len() {
             if mgr.channels[i].in_use {
                 let h = mgr.channels[i].context_handle;
                 unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, u64::MAX, h) };
