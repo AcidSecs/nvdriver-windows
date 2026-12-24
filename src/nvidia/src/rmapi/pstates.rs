@@ -1,5 +1,5 @@
-//! The clocks of every P-state, as `NvAPI_GPU_GetPstates20` of `nvapi64.dll` 621.47 asks for them: tuning tools show them. GSP-RM
-//! knows the ranges, and the two controls of NVAPI want them in another form. Pure logic; the kernel driver asks GSP-RM and
+//! The clocks of every P-state, as `NvAPI_GPU_GetPstates20` and `NvAPI_GPU_GetPstatesInfoEx` of `nvapi64.dll` 621.47 ask for them:
+//! tuning tools show them. GSP-RM knows the ranges, and the three controls of NVAPI want them in another form. Pure logic; the kernel driver asks GSP-RM and
 //! copies the lists. The answers are those of 621.47 on an RTX 4060, an RTX 3050 6GB and an RTX PRO 4000 Blackwell.
 
 use super::lists::List;
@@ -11,6 +11,11 @@ const INFO_BYTES: usize = 0x1c;
 /// The clocks of up to 16 P-states. Each of them has its list in the memory of the program.
 pub const CLOCKS: u32 = 0x2080_a06a;
 const CLOCKS_BYTES: usize = 0x1a0;
+/// The clocks of one P-state: its bit, flags and how many clocks, then from +10h on the addresses of two lists.
+pub const STATE_CLOCKS: u32 = 0x2080_a067;
+const STATE_CLOCKS_BYTES: usize = 0x30;
+/// An entry of these lists: the clock, its kind and two numbers.
+const PAIR: usize = 0x10;
 
 /// The question for GSP-RM, `NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`. The answer has an entry of 228h bytes for each P-state from
 /// +0ch on: its version, its bit (1 is P0), its kind, and from +14h on a record of 1ch bytes for each clock. That is its kind,
@@ -123,9 +128,12 @@ fn added(state: &[u8]) -> u32 {
     word(state, RECORDS + 0x10).wrapping_sub(word(state, RECORDS + 0x0c))
 }
 
-/// Whether the control is one of the two.
+/// Whether the control is one of the three.
 pub fn known(cmd: u32, bytes: usize) -> bool {
-    matches!((cmd, bytes), (INFO, INFO_BYTES) | (CLOCKS, CLOCKS_BYTES))
+    matches!(
+        (cmd, bytes),
+        (INFO, INFO_BYTES) | (CLOCKS, CLOCKS_BYTES) | (STATE_CLOCKS, STATE_CLOCKS_BYTES)
+    )
 }
 
 /// The answer to [`INFO`].
@@ -211,6 +219,50 @@ pub fn clocks(params: &mut [u8], n: usize, entries: &mut [u8], ranges: &[u8]) ->
     };
     put(params, at + 4, flags);
     put(params, 0, 1);
+    NvStatus::OK
+}
+
+/// The two lists of [`STATE_CLOCKS`]: what the clocks usually are (0), and how far they go (1).
+pub fn state_list(params: &[u8], which: usize) -> Option<List> {
+    let at = 0x10 + which * 8;
+    let clocks = word(params, 8) as usize;
+    ((1..=MOST_CLOCKS).contains(&clocks) && which < 2).then(|| List {
+        address: u64::from(word(params, at + 4)) << 32 | u64::from(word(params, at)),
+        bytes: clocks * PAIR,
+    })
+}
+
+/// Fills in one of the two lists, and the flags of the state.
+pub fn state_clocks(
+    params: &mut [u8],
+    which: usize,
+    entries: &mut [u8],
+    ranges: &[u8],
+) -> NvStatus {
+    let bit = word(params, 0);
+    let Some((family, state)) = states(ranges).find(|(_, state)| word(state, 4) == bit) else {
+        return NvStatus::INVALID_ARGUMENT;
+    };
+    for entry in entries.as_chunks_mut::<PAIR>().0 {
+        let clock = word(entry, 0);
+        let Some(&(_, record)) = family.records.iter().find(|r| r.0 == clock) else {
+            return NvStatus::INVALID_ARGUMENT;
+        };
+        // Each number without and with what the maker of the board added.
+        let khz = |i: usize| word(state, RECORDS + record * RECORD + i);
+        let values = if which == 0 {
+            let follows = matches!(clock, 0x4 | 0x10_0000) && khz(0x14) == khz(0x18);
+            let more = if follows { added(state) } else { 0 };
+            [0, khz(0x18).wrapping_add(more), 0]
+        } else {
+            let kind = if khz(0) == FIXED { 0 } else { 2 };
+            [kind, khz(8), khz(0x10)]
+        };
+        for (i, value) in values.into_iter().enumerate() {
+            put(entry, 4 + i * 4, value);
+        }
+    }
+    put(params, 4, u32::from(word(state, 8) == HIGHEST) << 2);
     NvStatus::OK
 }
 
@@ -454,5 +506,78 @@ mod tests {
             put(&mut other, at, value);
             assert_eq!(asked(&other), None);
         }
+    }
+
+    /// P0 of the RTX 3050, whose graphics clock has 15 MHz more than NVIDIA gave it, with the lists of 621.47.
+    #[test]
+    fn the_clocks_of_one_state() {
+        // The clock, its kind for GSP-RM, and the lowest, the highest and the usual kHz, all without the addition.
+        const CLOCKS: [(u32, u32, [u32; 3]); 10] = [
+            (0x1, 0xb, [210_000, 2_100_000, 420_000]),
+            (0x2, 0xb, [600_000, 2_100_000, 975_000]),
+            (0x10, 0xb, [7_001_000, 7_001_000, 7_001_000]),
+            (0x4, 0xb, [525_000, 1_860_000, 855_000]),
+            (0x8, 0xb, [450_000, 810_000, 450_000]),
+            (0x10_0000, 0xb, [555_000, 1_950_000, 900_000]),
+            (0x8_0000, FIXED, [540_000, 540_000, 540_000]),
+            (0x40, 0xb, [675_000, 1_350_000, 1_067_000]),
+            (0x20_0000, 0xb, [4, 4, 4]),
+            (0x20, 0xb, [585_000, 1_350_000, 960_000]),
+        ];
+        let more = |clock: u32| if clock < 4 { 15_000 } else { 0 };
+        let mut ranges = vec![0u8; RANGES_BYTES];
+        for (i, value) in [4, 1, HIGHEST].into_iter().enumerate() {
+            put(&mut ranges, FIRST + i * 4, value);
+        }
+        for (i, (clock, kind, khz)) in CLOCKS.into_iter().enumerate() {
+            let at = FIRST + RECORDS + i * RECORD;
+            put(&mut ranges, at, kind);
+            for (k, khz) in khz.into_iter().enumerate() {
+                put(&mut ranges, at + 4 + k * 8, khz);
+                put(&mut ranges, at + 8 + k * 8, khz + more(clock));
+            }
+        }
+        let mut params = [0u8; STATE_CLOCKS_BYTES];
+        let words = [1, 0, 10, 0, 0x4c65_fc10, 0x218, 0x4c65_fe10, 0x219];
+        for (i, value) in words.into_iter().enumerate() {
+            put(&mut params, i * 4, value);
+        }
+        let lists = [0, 1].map(|which| state_list(&params, which).unwrap());
+        assert_eq!(lists.map(|list| list.bytes), [160, 160]);
+        assert_eq!(
+            lists.map(|list| list.address),
+            [0x218_4c65_fc10, 0x219_4c65_fe10]
+        );
+        assert_eq!(state_list(&params, 2), None);
+        for which in [0, 1] {
+            let mut entries = vec![0u8; 160];
+            for (i, (clock, ..)) in CLOCKS.into_iter().enumerate() {
+                put(&mut entries, i * PAIR, clock);
+            }
+            let status = state_clocks(&mut params, which, &mut entries, &ranges);
+            assert_eq!((status, word(&params, 4)), (NvStatus::OK, 4));
+            for (i, (clock, kind, [low, high, usual])) in CLOCKS.into_iter().enumerate() {
+                let entry: [u32; 4] = core::array::from_fn(|k| word(&entries, i * PAIR + k * 4));
+                // The usual clocks 4 and 100000h go with the graphics clock, their ranges do not.
+                let goes = matches!(clock, 0x4 | 0x10_0000);
+                let expected = if which == 0 {
+                    [clock, 0, usual + if goes { 15_000 } else { more(clock) }, 0]
+                } else {
+                    let kind = if kind == FIXED { 0 } else { 2 };
+                    [clock, kind, low + more(clock), high + more(clock)]
+                };
+                assert_eq!(entry, expected);
+            }
+        }
+        put(&mut params, 0, 2);
+        let mut entries = [0u8; PAIR];
+        for bit in [2, 1] {
+            // Neither a state that the card does not have, nor a clock without a number.
+            put(&mut params, 0, bit);
+            let status = state_clocks(&mut params, 0, &mut entries, &ranges);
+            assert_eq!(status, NvStatus::INVALID_ARGUMENT);
+        }
+        put(&mut params, 8, 11);
+        assert_eq!(state_list(&params, 0), None);
     }
 }
