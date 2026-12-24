@@ -3043,7 +3043,7 @@ fn gr_release(
     {
         use nv_win_core::rmapi::stop_channels;
         let mut question = [0; stop_channels::BYTES];
-        stop_channels::write(123, [a, c, b].into_iter(), &mut question).unwrap();
+        stop_channels::write(123, [a, c, b].into_iter(), false, &mut question).unwrap();
         let mut buf = [0; 1024];
         let n = RmControlHeader::request(
             123,

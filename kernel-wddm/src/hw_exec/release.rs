@@ -3,8 +3,9 @@
 //! facts. Keep ambiguous results attached to the original owner.
 use super::{
     GspRuntimeSession, HwChannel, HwVaSpace, MappedBar0, NvStatus, CTRL_CHAN_STOP_CHANNEL,
-    CTRL_GPU_EVICT_CTX, ENGINE_GR0,
+    CTRL_GPU_EVICT_CTX, ENGINE_GR0, NV_VIRTUAL_FUNCTION_DOORBELL_BAR0,
 };
+use nv_win_core::gpu::MmioAccess;
 use nv_win_core::rmapi::stop_channels;
 
 #[repr(u8)]
@@ -77,12 +78,12 @@ impl Session<'_> {
         )
     }
 
-    /// Takes all `channels` off the card with one question.
+    /// Takes all `channels` off the card with one question, or lets them `run` where they were.
     #[inline(never)]
-    fn stop_all(&mut self, subdevice: u32, channels: impl Iterator<Item = u32>) -> bool {
+    fn stop_all(&mut self, subdevice: u32, channels: impl Iterator<Item = u32>, run: bool) -> bool {
         let mut question = [0; stop_channels::BYTES];
         subdevice != 0
-            && stop_channels::write(self.client, channels, &mut question).is_some()
+            && stop_channels::write(self.client, channels, run, &mut question).is_some()
             && self.control(subdevice, stop_channels::CONTROL, &mut question)
     }
 
@@ -106,6 +107,42 @@ impl Session<'_> {
 }
 
 impl HwChannel {
+    /// Takes the whole group off the card, wherever it is, or lets it go on there. The caller owns the GSP session.
+    #[inline(never)]
+    pub(crate) fn switch(
+        &self,
+        gsp: &mut GspRuntimeSession,
+        bar: &mut MappedBar0,
+        run: bool,
+    ) -> bool {
+        let subdevice = gsp.static_info.internal_subdevice;
+        let others = self.siblings.iter().map(|s| s.chan_handle);
+        let members = core::iter::once(self.chan_handle).chain(others);
+        if run {
+            // Windows may have moved its memory meanwhile.
+            super::flush_pages(bar);
+        }
+        let mut session = Session {
+            gsp,
+            bar,
+            client: self.rm_client,
+        };
+        if !session.stop_all(subdevice, members, run) {
+            return false;
+        }
+        if run {
+            // The host does not look at a channel that is off when somebody rings for it.
+            let others = self.siblings.iter().filter(|s| s.ready);
+            for token in core::iter::once(self.work_submit_token)
+                .chain(others.map(|s| s.work_submit_token))
+                .filter(|&token| token != 0)
+            {
+                bar.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, token);
+            }
+        }
+        true
+    }
+
     /// A channel cache hit and its eventual release must name the
     /// same RM allocation domain, even when the WDDM handle is unchanged.
     pub(super) fn matches_session(&self, va: &HwVaSpace, g: &GspRuntimeSession) -> bool {
@@ -247,7 +284,11 @@ impl HwChannel {
         let siblings = self.siblings.iter().map(|s| s.chan_handle);
         let siblings = siblings.filter(|&channel| channel != 0);
         let stopped = siblings.clone().next().is_some()
-            && session.stop_all(subdevice, core::iter::once(parent).chain(siblings.clone()));
+            && session.stop_all(
+                subdevice,
+                core::iter::once(parent).chain(siblings.clone()),
+                false,
+            );
         if !stopped {
             for channel in siblings.chain([parent]) {
                 if !session.control(channel, CTRL_CHAN_STOP_CHANNEL, &mut [0]) {

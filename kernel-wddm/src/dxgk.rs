@@ -31,6 +31,8 @@ mod poller;
 mod present;
 #[path = "dxgk/pstates.rs"]
 mod pstates;
+#[path = "dxgk/switch.rs"]
+mod switch;
 
 #[path = "cpu_sample.rs"]
 mod cpu_sample;
@@ -90,6 +92,7 @@ use nv_win_core::rmapi::{
     fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, lists, load,
     private_facts, stock_answers, Caller, RmServer,
 };
+use nv_win_core::scheduler::taken_back::{Place, TakenBack};
 use nv_win_core::scheduler::{self, Observation, Preemption};
 use nv_win_core::segments;
 use nv_win_core::wddm_state::publication::{Access, Publication};
@@ -409,8 +412,13 @@ pub struct WddmAdapterContext {
     /// which own `gsp_lock` too and take it first, nobody keeps it for long. So jobs start and end while another program
     /// asks GSP-RM something.
     pub(crate) exec_lock: GspLock,
-    /// Threads of `ended` that are at work.
+    /// Threads of `ended`, of `ahead` and of `switch` that are at work.
     stops: AtomicU32,
+    /// 1 while a thread brings programs back to the card (`switch`).
+    returning: AtomicU32,
+    switches: switch::Counts,
+    /// Guarded by `state_lock`.
+    taken: switch::Lists,
     /// Contexts without a channel so far. Guarded by `state_lock`.
     unopened: [ContextRoot; nv_win_core::wddm_state::MAX_WDDM_CONTEXTS],
     /// The last answer of `clocks_now` and its time. Guarded by `gsp_lock`.
@@ -2367,6 +2375,11 @@ unsafe fn admit_start(
         ctx.exec_lock.init();
     }
     ctx.stops.store(0, Ordering::Release);
+    ctx.returning.store(0, Ordering::Release);
+    ctx.switches = switch::Counts::default();
+    for list in &mut ctx.taken {
+        list.clear();
+    }
     ctx.unopened.fill(ContextRoot::NONE);
     ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
@@ -4852,6 +4865,8 @@ struct SchedulerLane {
     completed: AtomicU32,
     queued: AtomicU32,
     preemption: Preemption,
+    /// How far the driver is with the request of `preemption`.
+    leave: scheduler::leave::Leave,
 }
 
 impl SchedulerLane {
@@ -4862,6 +4877,7 @@ impl SchedulerLane {
             completed: AtomicU32::new(0),
             queued: AtomicU32::new(0),
             preemption: Preemption::new(0),
+            leave: scheduler::leave::Leave::new(),
         }
     }
 
@@ -5008,12 +5024,16 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = was_pending != 0;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
+        if scan.off {
+            unsafe { switch::bring_back(ptr) };
+        }
         let cuda = (scan.pending | scan.ended) & cuda_nodes::MASK != 0;
         unsafe { boost_under_load(ctx, any_pending, cuda, &mut load) };
         // The poller spins while short jobs come and go, so that a D3D12 frame of many passes never waits for a
         // 15.6 ms clock tick. It rests during a long job, whose end may be seen half a millisecond late, and when
         // there is nothing to do. New work ends a rest at once (`WakeAfter`), so no processor core is kept busy.
         let now_us = crate::nt::qpc_us();
+        ctx.switches.log(cur_us);
         if called || fences_advanced {
             moved_us = now_us;
         }
@@ -5138,6 +5158,8 @@ struct Scan {
     pending: u64,
     /// Jobs have ended on it since the last look.
     ended: u64,
+    /// Programs are off the card.
+    off: bool,
 }
 
 /// While a channel stands still, the messages of GSP-RM are read this often: nothing interrupts the driver for them.
@@ -5185,7 +5207,10 @@ unsafe fn fail_channel(ptr: *mut WddmAdapterContext, ch: &HwChannel, sub: u32, f
     let failed = lane.and_then(|lane| {
         let _guard = unsafe { (*ptr).state_lock.lock_raise_to_dpc() };
         let records = unsafe { &mut (*ptr).tracking[lane] };
-        records.fail_context(ch.context_handle, fault)
+        let taken = switch::list(unsafe { &mut (*ptr).taken }, lane);
+        records
+            .fail_context(ch.context_handle, fault)
+            .or_else(|| taken?.fail(ch.context_handle, fault))
     });
     ch.release_dead(sub);
     // `DmaFault`: node << 32 | fence, GPU address, error number of GSP-RM. `HwRel`: node, last fence, context.
@@ -5228,9 +5253,13 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> Scan {
             };
             let not_raw = ch.notified_fence.load_raw(Ordering::Acquire);
             let not = not_raw as u32;
+            let on_card = switch::place(ch) == Place::OnCard;
+            scan.off |= !on_card;
             if sub != not && sub.wrapping_sub(not) < 0x8000_0000 {
                 let node = 1u64 << (ch.node_ordinal & 63);
-                scan.pending |= node;
+                if on_card {
+                    scan.pending |= node;
+                }
                 let cur = unsafe { core::ptr::read_volatile(sem_va as *const u64) } as u32;
                 let mut done = if cur.wrapping_sub(sub) < 0x8000_0000 {
                     sub
@@ -5282,7 +5311,7 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> Scan {
                             ch.stall_fence.store(0, Ordering::Release);
                         }
                     }
-                } else {
+                } else if on_card {
                     let since = ch.pending_since_us.load(Ordering::Acquire);
                     let still_us = now_us.saturating_sub(since);
                     unsafe { ended::look_after(ptr, idx, ch, still_us) };
@@ -6439,11 +6468,15 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                             },
                             records,
                             Some(hw),
+                            switch::list(&mut ctx.taken, i),
                             &mut ctx.paging_batches.progress,
                             &ctx.paging_events,
                         );
                         records.withdraw(w.handle);
                     }
+                }
+                for list in &mut ctx.taken {
+                    list.forget(w.handle);
                 }
                 retained_directories(&ctx.paging_batches, &ctx.tracking)
             };
@@ -6908,6 +6941,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         },
         present: !arg.dma_buffer_private_data.is_null(),
         contextless: arg.flags & 0x40 != 0,
+        mark: 0,
     };
     let owner = GspLockGuard::try_acquire(&ctx.exec_lock);
     let hw = ctx.hw_exec;
@@ -7007,6 +7041,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             },
             records,
             Some(hw),
+            switch::list(&mut ctx.taken, i),
             &mut ctx.paging_batches.progress,
             &ctx.paging_events,
         );
@@ -7125,6 +7160,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     };
     let submitter = ch;
     let fence_id = arg.submission_fence_id;
+    let mark = arg.dma_buffer_private_data as u64;
+    if arg.flags & switch::RESUBMISSION != 0 && switch::comes_again(ctx, lane, ch, fence_id, mark) {
+        return NtStatus::SUCCESS.raw();
+    }
     let mut indexed = false;
     let eng_ord = arg.engine_ordinal;
     if arg.flags & 1 != 0 {
@@ -7391,6 +7430,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         kind,
         present: true,
         contextless: arg.flags & 0x40 != 0,
+        mark: if ch == submitter { mark } else { 0 },
     };
     let has_work = paging_dma || d3d_gp_count > 0 || d3d_has_extra || gp_count > 0;
     if !has_work && kind != 1 && arg.dma_buffer_size != 0 {
@@ -7518,6 +7558,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             },
             records,
             None,
+            None,
             &mut ctx.paging_batches.progress,
             &ctx.paging_events,
         );
@@ -7547,6 +7588,8 @@ struct RecordSource {
     kind: u32,
     present: bool,
     contextless: bool,
+    /// See [`scheduler::SubmissionRecord::mark`].
+    mark: u64,
 }
 
 impl RecordSource {
@@ -7567,6 +7610,7 @@ impl RecordSource {
             r.flags |= 0x40;
         }
         r.private_kind = self.kind;
+        r.mark = self.mark;
         r.paging = self.paging;
         r.context_mode = self.policy.class;
         r.channel_flags = self.policy.primary_flags;
@@ -7754,6 +7798,7 @@ fn retire_submissions(
     target: CompletionTarget<'_>,
     records: &mut scheduler::Tracking,
     hw: Option<&HwExecManager>,
+    taken: Option<&mut TakenBack>,
     progress: &mut paging::completion::Progress,
     events: &paging_sync::Events,
 ) {
@@ -7782,6 +7827,22 @@ fn retire_submissions(
                 && rec.private_kind == 0
         });
     }
+    // What Windows has taken back can end as well.
+    let taken = taken.filter(|taken| !taken.is_empty());
+    let taken = match (taken, hw) {
+        (Some(taken), Some(hw)) => {
+            for ch in hw.slots() {
+                if ch.in_use
+                    && ch.node_ordinal == node
+                    && let Some(done) = ch.notified_fence.load(Ordering::Acquire)
+                {
+                    taken.done_to(ch.context_handle, done);
+                }
+            }
+            Some(&*taken)
+        }
+        _ => None,
+    };
     records.observe(|r| {
         let Some(hw) = hw else {
             return false;
@@ -7798,7 +7859,8 @@ fn retire_submissions(
             && ch
                 .notified_fence
                 .load(Ordering::Acquire)
-                .is_some_and(|done| (done.wrapping_sub(r.fence) as i32) >= 0)
+                .is_some_and(|done| (done.wrapping_sub(r.job) as i32) >= 0)
+            && taken.is_none_or(|taken| taken.may_report(r.context, switch::place(ch)))
     });
     let iface = target.interface;
     let lane = target.lane;
@@ -8184,6 +8246,7 @@ unsafe fn service_deferred_submissions_ex(
                             },
                             records,
                             hw,
+                            switch::list(&mut ctx.taken, index),
                             &mut ctx.paging_batches.progress,
                             &ctx.paging_events,
                         );
@@ -8199,10 +8262,11 @@ unsafe fn service_deferred_submissions_ex(
                     any_pending = true;
                 }
             }
-            if lane.preemption.ready(Observation::Synchronized).is_some() {
+            if let Some(request) = lane.preemption.ready(Observation::Synchronized) {
                 lane_busy = true;
                 any_pending = true;
                 unsafe {
+                    switch::go_on(ptr, index, request);
                     service_preemption(ctx, index);
                 }
             }
@@ -8272,13 +8336,19 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
     let fence = arg.preemption_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
-    klog::record(
-        b"Preempt",
-        u64::from(fence),
-        u64::from(node_ord),
-        u64::from(eng_ord),
-        u64::from(arg.flags),
-    );
+    // Two programs with long kernels on one node take turns many times a second: only the first requests are logged, and
+    // `StatP` counts what comes of them.
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.load(Ordering::Relaxed) < 64 {
+        LOGGED.fetch_add(1, Ordering::Relaxed);
+        klog::record(
+            b"Preempt",
+            u64::from(fence),
+            u64::from(node_ord),
+            u64::from(eng_ord),
+            u64::from(arg.flags),
+        );
+    }
     let Some(index) = gp_lane(node_ord, eng_ord) else {
         // 140de17d5 suppresses internal dispatch failures.
         return NtStatus::SUCCESS.raw();
@@ -9284,6 +9354,9 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         lane.submitted
             .store(records.cursors().issued_fence, Ordering::Release);
         lane.preemption.reset_engine();
+    }
+    for list in &mut ctx.taken {
+        list.clear();
     }
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
 }

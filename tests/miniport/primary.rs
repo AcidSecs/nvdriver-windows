@@ -537,6 +537,7 @@ fn unmappable_node_zero_submission_does_not_block_paging_fifo() {
             kind: 0,
             present: true,
             contextless: false,
+            mark: 0,
         }
         .queue(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 77, true);
         let slot0 = &mut ctx.d3d_q[0];
@@ -906,6 +907,7 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
             kind: 0,
             present: true,
             contextless: false,
+            mark: 0,
         };
         let slot = &mut ctx.d3d_q[0];
         *slot = unsafe { core::mem::zeroed() };

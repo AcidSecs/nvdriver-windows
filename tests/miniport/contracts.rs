@@ -1861,6 +1861,85 @@ fn failed_synchronization_preserves_request_and_resamples_completion() {
     });
 }
 
+/// Windows wants the node of a long kernel for another program. The kernel stands still, and its packet comes again.
+#[test]
+fn a_long_kernel_comes_again_and_is_not_handed_over_twice() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let node = nv_win_core::rmapi::cuda::FIRST;
+        let lane = gp_lane(node, 0).unwrap();
+        let mut c = context(ctx);
+        c.node_ordinal = node;
+        let mut sem = 10u64;
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.context_handle = c.handle;
+        ch.node_ordinal = node;
+        ch.chan_handle = 0x71;
+        ch.in_use = true;
+        ch.ready = true;
+        ch.interruptible = true;
+        ch.submitted_fence.store(12, Ordering::Release);
+        ch.notified_fence.store(10, Ordering::Release);
+        ch.sem_cpu_va
+            .store(from_mut(&mut sem) as u64, Ordering::Release);
+        let mut private = [[0u8; 0x40]; 2];
+        ctx.lanes[lane].completed.store(10, Ordering::Release);
+        for (n, data) in private.iter_mut().enumerate() {
+            let records = &mut ctx.tracking[lane];
+            let (sequence, fence) = (1 + n as u32, 11 + n as u32);
+            let ticket =
+                accept_submission(&ctx.lanes[lane], records, sequence, fence, c.handle, true);
+            let record = records.record(ticket).unwrap();
+            record.channel = 0x71;
+            record.issued = true;
+            record.mark = data.as_mut_ptr() as u64;
+        }
+        ctx.gp_sequences[lane] = 2;
+        submit_preempt(ctx, node, 6);
+        unsafe { service_deferred_submissions(ctx) };
+        assert!(trace.packets.is_empty());
+        // The first job ends before GSP-RM has taken the program off the card.
+        ctx.lanes[lane].leave.ask(6);
+        ch.notified_fence.store(11, Ordering::Release);
+        ch.place.store(Place::Off as u32, Ordering::Release);
+        ctx.lanes[lane].leave.end(6, scheduler::leave::Stage::Off);
+        unsafe { switch::bring_back(ctx) };
+        assert_eq!(switch::place(ch), Place::Off);
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(
+            trace.packets,
+            [[1, 11, node, 0, 0, 0], [2, 6, 11, node, 0, 0]]
+        );
+        assert_eq!(ctx.tracking[lane].outstanding(), 0);
+        unsafe { switch::bring_back(ctx) };
+        assert_eq!(switch::place(ch), Place::Off);
+        let mut again: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+        again.h_context = from_mut(&mut c).cast();
+        again.node_ordinal = node;
+        again.submission_fence_id = 13;
+        again.flags = switch::RESUBMISSION;
+        again.dma_buffer_private_data = private[1].as_mut_ptr().cast();
+        again.dma_buffer_private_data_size = 0x40;
+        let status = unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &again) };
+        assert_eq!((status, ctx.d3d_q_tail.load(Ordering::Acquire)), (0, 0));
+        assert_eq!(ctx.gp_sequences[lane], 3);
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(trace.packets.len(), 2);
+        unsafe { switch::bring_back(ctx) };
+        assert_eq!(switch::place(ch), Place::ComesBack);
+        ch.place.store(Place::OnCard as u32, Ordering::Release);
+        ch.notified_fence.store(12, Ordering::Release);
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(trace.packets[2..], [[1, 13, node, 0, 0, 0]]);
+        assert!(ctx.lanes[lane].drained(13));
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
 #[test]
 fn queued_preemption_does_not_cross_lane_or_adapter_boundaries() {
     with_adapter(|ctx| {
@@ -5219,6 +5298,7 @@ fn paging_retirement_uses_both_private_snapshots_before_coalescing_dpc_requests(
             },
             records,
             Some(hw),
+            None,
             &mut ctx.paging_batches.progress,
             &ctx.paging_events,
         );
@@ -5235,6 +5315,7 @@ fn paging_retirement_uses_both_private_snapshots_before_coalescing_dpc_requests(
             },
             records,
             Some(hw),
+            None,
             &mut ctx.paging_batches.progress,
             &ctx.paging_events,
         );
@@ -5291,6 +5372,7 @@ fn run_completion(ctx: &mut WddmAdapterContext, index: usize) {
         },
         &mut ctx.tracking[index],
         unsafe { ctx.hw_exec.as_ref() },
+        None,
         &mut ctx.paging_batches.progress,
         &ctx.paging_events,
     );

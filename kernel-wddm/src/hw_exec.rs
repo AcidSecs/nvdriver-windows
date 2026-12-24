@@ -786,6 +786,10 @@ pub struct HwChannel {
     pub process: u64,
     /// `STOP_NONE`, `STOP_ASKED` or `STOP_DONE`: see `dxgk::ended`.
     pub stopping: AtomicU32,
+    /// A `taken_back::Place`: where the program is while others have its node. See `dxgk::switch`.
+    pub place: AtomicU32,
+    /// A job of it can be stopped at any instruction.
+    pub interruptible: bool,
     pub vaspace_idx: usize,
     /// Slot of the channel in its address space: it fixes the channel's
     /// private addresses and indexes `HwVaSpace::private`.
@@ -1047,7 +1051,7 @@ fn zero_slice(buf: &mut [u8]) {
 }
 
 #[inline]
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     unsafe { KeQueryUnbiasedInterruptTime() / 10 }
 }
 
@@ -1933,7 +1937,7 @@ impl HwExecManager {
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
         tsg_h: u32,
-    ) {
+    ) -> bool {
         const FLAGS_CILP_SET: u32 = 1;
         const MODE_INSTRUCTION: u32 = 2;
         let bytes = self.gr_global.compute_preempt;
@@ -1964,6 +1968,7 @@ impl HwExecManager {
             bytes as u64,
             0,
         );
+        status == 0
     }
 
     /// The KMD owns these mappings. Bind the channel after creating
@@ -2981,6 +2986,8 @@ impl HwExecManager {
         ch.ready = false;
         ch.process = 0;
         ch.stopping.store(STOP_NONE, Ordering::Release);
+        ch.place.store(0, Ordering::Release);
+        ch.interruptible = false;
         ch.trial_muted.store(0, Ordering::Relaxed);
         ch.submissions.store(0, Ordering::Relaxed);
         ch.context_handle = context_handle;
@@ -3127,7 +3134,8 @@ impl HwExecManager {
             self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)?;
             if interruptible {
                 // A program of CUDA, which draws nothing.
-                self.make_interruptible(gsp, bar0, tsg_h);
+                let interruptible = self.make_interruptible(gsp, bar0, tsg_h);
+                self.channels[ch_idx].interruptible = interruptible;
             } else {
                 unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
             }

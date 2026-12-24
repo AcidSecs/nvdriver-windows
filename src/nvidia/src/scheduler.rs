@@ -9,6 +9,7 @@ pub mod dpc;
 pub mod geometry;
 pub mod indexed;
 pub mod indices;
+pub mod leave;
 pub mod matrix;
 pub mod monitored_fence;
 pub mod prepare;
@@ -21,6 +22,7 @@ pub mod schedule;
 pub mod semaphore;
 pub mod service;
 pub mod staging;
+pub mod taken_back;
 pub mod topology;
 
 use crate::gpu::channel_errors::Fault;
@@ -299,6 +301,10 @@ pub struct SubmissionRecord {
     pub work: copy::primary::Cursors,
     pub sequence: u32,
     pub fence: u32,
+    /// The number that the GPU writes when the job ends: the fence that the packet had when it came for the first time.
+    pub job: u32,
+    /// What Windows knows the packet by when it sends it again: the address of its private data. 0: it is not known.
+    pub mark: u64,
     pub context: u32,
     pub flags: u32,
     pub status: u32,
@@ -334,6 +340,8 @@ impl SubmissionRecord {
             },
             sequence,
             fence,
+            job: fence,
+            mark: 0,
             context,
             flags: 0,
             status: 0,
@@ -377,6 +385,11 @@ impl SubmissionRecord {
 
     pub fn eligible(&self) -> bool {
         self.issued && self.flags & (REJECTED | ABORTED | HOLD) == 0
+    }
+
+    /// The card has it, and nobody has seen its end.
+    pub fn is_running(&self) -> bool {
+        self.eligible() && !self.finished && !self.withdrawn
     }
 }
 
@@ -616,6 +629,37 @@ impl Tracking {
         self.state.outstanding = 0;
     }
 
+    /// Windows gives the node to another program. It takes back everything that was not reported, and sends it again later
+    /// with new fences. None of it runs any more; what was handed over goes to `keep`. False, and nothing happens: something
+    /// that was reported has to be cleaned up first.
+    pub fn take_back(&mut self, mut keep: impl FnMut(&SubmissionRecord)) -> bool {
+        if self.pending_cleanup() != 0 {
+            return false;
+        }
+        for offset in 0..self.outstanding() {
+            let slot = self.slot(self.start.wrapping_add(offset));
+            if self.records[slot].issued {
+                keep(&self.records[slot]);
+            }
+            self.records[slot] = SubmissionRecord::new(0, 0, 0, false);
+        }
+        self.start = self.end;
+        self.processed = self.end;
+        let state = &mut self.state;
+        state.processed = state.submitted;
+        state.cleaned = state.submitted;
+        state.last_sequence = state.submitted;
+        state.issued_fence = state.fence;
+        state.outstanding = 0;
+        true
+    }
+
+    /// Everything that was not reported, the oldest first.
+    pub fn open(&self) -> impl Iterator<Item = &SubmissionRecord> {
+        let count = self.end.wrapping_sub(self.processed);
+        (0..count).map(|n| &self.records[self.slot(self.processed.wrapping_add(n))])
+    }
+
     /// Include accepted work waiting for dispatch and processed work
     /// awaiting cleanup. Neither phase alone releases the dependency.
     pub fn directories(&self) -> crate::paging::completion::Directories {
@@ -673,6 +717,11 @@ impl Tracking {
         self.records[slot] = record;
         self.state.submitted = record.sequence;
         self.end = self.end.wrapping_add(1);
+        if record.issued {
+            // It comes again, and the GPU has had it all the time.
+            self.state.issued_fence = record.fence;
+            self.state.outstanding = self.state.outstanding.wrapping_add(1);
+        }
         // 140E3A359 is a signed diagnostic after publication, never
         // a rejection. Count it without taking another lock at DPC.
         if self.depth.is_some() && self.state.outstanding as i32 >= self.in_flight as i32 {
