@@ -2,7 +2,11 @@
 //! The model covers the single GB202, default route observed on Windows 621.01.
 //! See analysis/closed-driver-621/wddm-submission-audit.md for provenance.
 
-use super::{board::Board, controls::cmd};
+use super::{
+    board::Board,
+    controls::cmd,
+    engines::{internal_id, EngineInventory},
+};
 use crate::gpu::{gsp_rpc::GspAbiVersion, ProbedIdentity};
 use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_OFF_PCI_DEV_ID,
@@ -186,7 +190,12 @@ pub(super) fn write_private(out: &mut [u8]) {
 /// Replaces the values of the GB202 above in a finished reply by those of the started board: its numbers, its names, shader units,
 /// memory, bus and clocks. Until GSP-RM has named them, only the numbers are its own.
 #[inline(never)]
-pub(super) fn describe_board(identity: Option<ProbedIdentity>, board: &Board, out: &mut [u8]) {
+pub(super) fn describe_board(
+    identity: Option<ProbedIdentity>,
+    board: &Board,
+    engines: &EngineInventory,
+    out: &mut [u8],
+) {
     fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
         if let Some(slot) = out.get_mut(at..at + bytes.len()) {
             slot.copy_from_slice(bytes);
@@ -234,9 +243,17 @@ pub(super) fn describe_board(identity: Option<ProbedIdentity>, board: &Board, ou
     if let Some(chip) = board.chip() {
         put(out, 0xcd78, &chip[..16]);
     }
-    // Caps of NVENC (one byte) and of the first decoder as 621.47 has them on a GB203.
+    // The video engines as 621.47 has them on a GB203: caps of the encoders (one byte), eight bytes for each decoder that is there,
+    // and a byte that the video libraries read.
     if id.boot_id.chip_id == 0x1b3 {
-        put(out, 0x0143, &[0x14, 1, 0, 0, 0, 0x16]);
+        const FIRST_DECODER: u32 = 19;
+        put(out, 0x0143, &[0x14]);
+        for (decoder, caps) in [(0, 0x16), (2, 0x36)] {
+            if engines.registered(internal_id(FIRST_DECODER + decoder)) {
+                put(out, 0x0144 + decoder as usize * 8, &[1, 0, 0, 0, caps]);
+            }
+        }
+        put(out, 0x01d2, &[0x26]);
     }
     // No PCI address for another copy of the card (only with bit 27 of +189fh).
     put(out, 0x18a7, &[0; 4]);

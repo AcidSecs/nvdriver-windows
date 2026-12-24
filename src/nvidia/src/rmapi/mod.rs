@@ -408,7 +408,7 @@ impl RmServer {
             self.system_memory_bytes,
             out,
         )?;
-        capabilities::describe_board(identity, &self.board, out);
+        capabilities::describe_board(identity, &self.board, &self.engines, out);
         self.host_bridge.write_private(out);
         self.mainboard.write(out);
         policy.publish(out);
@@ -5838,6 +5838,9 @@ mod tests {
             let mut rm = RmServer::new();
             rm.set_gpu_id(0x0200);
             rm.board = card.board();
+            // Its first and its third decoder.
+            rm.engines =
+                engines::EngineInventory::from_compact_mask([0x0008_1044_3028_6202, 0]).unwrap();
             let private = |rm: &RmServer, size: usize| {
                 let mut out = std::vec![0u8; size];
                 rm.write_private(Some(card.identity()), 1, &mut out)
@@ -5870,6 +5873,10 @@ mod tests {
             assert_eq!(ours[0xb968..0xb970], bytes.to_le_bytes());
             // A card for workstations.
             assert_eq!(word(&ours, 0x189f) & 0x20, 0x20);
+            assert_eq!(
+                [0x144, 0x148, 0x14c, 0x154, 0x158].map(|at| word(&ours, at)),
+                [1, 0x16, 0, 1, 0x36]
+            );
             let compact = private(&rm, UMDRIVERPRIVATE_COMPACT_SIZE);
             assert_eq!(word(&compact, 0x34), device >> 16);
             // Without the answers of GSP-RM the values of the GB202 stay, but the number is that of the card.
