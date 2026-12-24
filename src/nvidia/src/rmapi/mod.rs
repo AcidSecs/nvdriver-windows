@@ -168,6 +168,8 @@ pub struct RmServer {
     vram_used: u64,
     /// Bytes of the WDDM allocations that are in video memory now.
     resident_bytes: u64,
+    /// Bytes of the video memory that Windows hands out, 0 while unknown.
+    segment_bytes: u64,
     gpu_id: u32,
     /// Handles, 0 for a free place.
     clients: [u32; MAX_CLIENTS],
@@ -194,6 +196,7 @@ impl RmServer {
             vram_probed: false,
             vram_used: 0,
             resident_bytes: 0,
+            segment_bytes: 0,
             gpu_id: 0x0100,
             clients: [0; MAX_CLIENTS],
             makers: [Maker::NONE; MAX_CLIENTS],
@@ -216,6 +219,7 @@ impl RmServer {
         self.vram_probed = false;
         self.vram_used = 0;
         self.resident_bytes = 0;
+        self.segment_bytes = 0;
         self.gpu_id = 0x0100;
         self.cpu = cpu::CpuInfo::EMPTY;
         self.system_memory = 0;
@@ -404,6 +408,11 @@ impl RmServer {
     /// author's repository).
     pub fn set_resident_bytes(&mut self, bytes: u64) {
         self.resident_bytes = bytes;
+    }
+
+    /// The rest of the video memory is what `nvidia-smi` shows as reserved.
+    pub fn set_segment_bytes(&mut self, bytes: u64) {
+        self.segment_bytes = bytes;
     }
 
     pub fn set_vram_total(&mut self, bytes: u64) {
@@ -1093,8 +1102,10 @@ impl RmServer {
                 }
                 // Live-verified [O] on RTX 5090 stock 621.01 (KiB counters):
                 let total_kb = (self.vram_total >> 10) as u32;
-                let reserved_kb = 420u32 * 1024;
-                let usable_kb = total_kb.saturating_sub(reserved_kb);
+                let usable_kb = match self.segment_bytes {
+                    0 => total_kb.saturating_sub(420 * 1024),
+                    bytes => (bytes >> 10) as u32,
+                };
                 let used_kb = u32::try_from(self.resident_bytes >> 10).unwrap_or(u32::MAX);
                 let free_kb = usable_kb.saturating_sub(used_kb);
                 let mem = KmdVramMemoryInfo {
@@ -1102,7 +1113,10 @@ impl RmServer {
                     usable_vram_kb: usable_kb,
                     free_vram_kb: free_kb,
                     reserved0: 0,
-                    shared_sysmem_kb: 8 * 1024 * 1024, // 8 GiB baseline shared sysmem
+                    shared_sysmem_kb: match self.coherent_aperture() {
+                        0 => 8 * 1024 * 1024,
+                        bytes => (bytes >> 11) as u32,
+                    },
                     reserved1: [0; 4],
                 };
                 mem.encode(&mut payload[..KmdVramMemoryInfo::SIZE])
@@ -3837,6 +3851,19 @@ mod tests {
         srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
         let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
         assert_eq!(mem.usable_vram_kb - mem.free_vram_kb, 6 << 20);
+        assert_eq!(mem.shared_sysmem_kb, 8 << 20);
+        // An RTX 4060 in a PC with 128 GiB: 232 MiB are not for Windows.
+        let mut real = RmServer::new();
+        real.set_vram_total(8188 << 20);
+        real.set_segment_bytes(7956 << 20);
+        real.set_host_info(cpu::CpuInfo::EMPTY, 133_893_924 << 10);
+        real.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
+        let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
+        assert_eq!(
+            [mem.total_vram_kb, mem.usable_vram_kb, mem.free_vram_kb],
+            [8188 << 10, 7956 << 10, 7956 << 10]
+        );
+        assert_eq!(mem.shared_sysmem_kb, 66_946_960);
 
         let mut tel_pkt = [0u8; 0x78];
         make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)

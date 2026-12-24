@@ -2398,6 +2398,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     first_end >> 20,
                     ctx.adapter.bar1.size >> 20,
                 );
+                let (base, end) = unsafe { video_segment(ctx) };
+                ctx.rm_server.set_segment_bytes(end.saturating_sub(base));
             }
             // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
             // (D3DKMTLock2 on Segment 1) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
@@ -3234,6 +3236,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         private_facts::memory_segments(
                             ctx.rm_server.coherent_aperture(),
                             end.saturating_sub(base),
+                            out,
+                        );
+                        private_facts::memory_sizes(
+                            ctx.rm_server.vram_total_override(),
+                            end.saturating_sub(base),
+                            ctx.rm_server.coherent_aperture() / 2,
                             out,
                         );
                         // The whole video memory is visible to the CPU (resizable BAR): Vulkan then offers memory that is

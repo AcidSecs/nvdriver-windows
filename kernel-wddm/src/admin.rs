@@ -348,6 +348,10 @@ unsafe fn handle_admin_rm_control_nvos54(
                                     ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
                                 );
                             }
+                            if req.cmd == 0x2080_1303 && gsp_st == NvStatus::OK {
+                                let kib = (ctx.rm_server.vram_total_override() >> 10) as u32;
+                                nv_win_core::rmapi::info_tables::finish_memory(params_slice, kib);
+                            }
                             gsp_st
                         }
                         Err(_) => ctx.rm_server.dispatch_control_params(

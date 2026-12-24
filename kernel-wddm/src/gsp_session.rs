@@ -2576,6 +2576,10 @@ impl GspRuntimeSession {
                                             rm_server.complete_link(crate::pci::link(bar0)),
                                         );
                                     }
+                                    if ch.cmd == 0x2080_1303 && st == NvStatus::OK {
+                                        let kib = (rm_server.vram_total_override() >> 10) as u32;
+                                        nv_win_core::rmapi::info_tables::finish_memory(params, kib);
+                                    }
                                     ch.status = st.0;
                                     let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                                     buf[0x2c..0x30]
