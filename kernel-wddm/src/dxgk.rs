@@ -4278,7 +4278,7 @@ unsafe fn notify_dma_finished_sync(
 
 /// How long a channel with pending work may stand still (no semaphore of its group moves) before the driver gives it up
 /// although GSP-RM reports no error. A job may take that long, so this is only here for a PC whose own GPU watchdog
-/// (TDR) is off: there a job that never ends would freeze the desktop.
+/// (TDR) is off: there a job that never ends would freeze the desktop. The nodes for CUDA have no such limit.
 const GIVE_UP_US: u64 = 60_000_000;
 /// While a channel stands still, the error reports of GSP-RM are read this often.
 const READ_ERRORS_US: u64 = 20_000;
@@ -4533,9 +4533,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     read_errors |= still_us >= READ_ERRORS_US;
                     unsafe { ended::look_after(start_ctx.cast(), ch_idx, ch, still_us) };
                     let fault = if watch { ch.failure() } else { None };
-                    if let Some(fault) =
-                        fault.or_else(|| (still_us > GIVE_UP_US).then(Default::default))
-                    {
+                    let too_long =
+                        still_us > GIVE_UP_US && !cuda_nodes::may_take_hours(ch.node_ordinal);
+                    if let Some(fault) = fault.or_else(|| too_long.then(Default::default)) {
                         if let Some(fifo) = NODE_FIFO.get(ch.node_ordinal as usize) {
                             fifo.fail_context(ch.context_handle, fault);
                         }
