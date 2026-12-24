@@ -42,7 +42,8 @@ use nv_win_core::wddm_state::{
     descriptor_route, gp_completion_offset, gp_fits, gp_progress, gp_slot_retired, gp_sync_offset,
     gr_page_entry, gr_vram_page_entry, kernel_channel_flags, split_gp_prefix, user_channel_flags,
     GpRoute, GpSync, GrBacking, GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole,
-    CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, GP_CHANNELS, GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT,
+    CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, GP_CHANNELS, GP_LANES, GP_PRODUCER, GP_RECORDS,
+    GR_GLOBAL_COUNT,
 };
 use private::Span;
 
@@ -806,6 +807,9 @@ pub struct HwChannel {
     /// channel list and must never be used as a completion signal.
     pub class_output: u32,
     pub gp_put: u32,
+    /// Which of the `GP_RECORDS` places in the pushbuffers of the group the next job gets for its end, see
+    /// [`Self::next_record`].
+    pub record: u32,
     pub gpfifo_va: u64,
     pub fence_pb_va: u64,
     pub sem_va: u64,
@@ -1109,6 +1113,15 @@ impl HwChannel {
             unsafe { ptr::write_volatile(va as *mut u64, u64::from(sub)) };
         }
         fence(Ordering::SeqCst);
+    }
+
+    /// The place of a new job. The places go round for each channel. The fence numbers count the jobs of all programs on a
+    /// node: a place that belongs to a number could still be that of a long job of this channel, and the new one had to wait
+    /// for it, with everything that came behind it for any node.
+    fn next_record(&mut self) -> u32 {
+        let record = self.record;
+        self.record = (record + 1) % GP_RECORDS as u32;
+        record
     }
 
     /// Seed the channel semaphore and unobserved baseline when transitioning
@@ -2542,6 +2555,7 @@ impl HwExecManager {
         s: usize,
         entries: &[u64],
         fence_id: u32,
+        record: u32,
         tsg_sync: Option<GpSync>,
         staged: u32,
     ) {
@@ -2556,7 +2570,7 @@ impl HwExecManager {
         let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
         let mut put = sib.gp_put;
         if let Some(gate) = tsg_sync {
-            let acq_off = gp_sync_offset(fence_id);
+            let acq_off = gp_sync_offset(record);
             let acq_ptr = unsafe { fence_pb.as_mut_ptr().add(acq_off).cast::<u32>() };
             for (i, v) in gate.words(true).into_iter().enumerate() {
                 unsafe { ptr::write_volatile(acq_ptr.add(i), v) };
@@ -2586,7 +2600,7 @@ impl HwExecManager {
                 put = (put + 1) & (sibling_capacity(s) - 1);
             }
         }
-        let slot_off = gp_completion_offset(fence_id);
+        let slot_off = gp_completion_offset(record);
         let pb_ptr =
             unsafe { progress_before_completion(fence_pb, slot_off, sib.fence_pb_va, put) };
         unsafe {
@@ -2637,7 +2651,8 @@ impl HwExecManager {
     ) {
         let arr = [entry];
         let slice = if entry != 0 { &arr[..] } else { &[][..] };
-        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id, None, 0) };
+        let record = self.channels[ch_idx].next_record();
+        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id, record, None, 0) };
     }
 
     /// Read the scheduled channel under gsp_lock. Slot identity and
@@ -2974,6 +2989,7 @@ impl HwExecManager {
         ch.vaspace_idx = va_idx;
         ch.rm_client = client;
         ch.gp_put = 0;
+        ch.record = 0;
         ch.gpfifo_va = gpfifo_va;
         ch.fence_pb_va = fence_pb_va;
         ch.sem_va = sem_va;
@@ -3511,6 +3527,7 @@ impl HwExecManager {
         if self.channels[ch_idx].primary_bound() {
             return (0, 0, 0);
         }
+        let record = self.channels[ch_idx].next_record();
         let ch = &mut self.channels[ch_idx];
         let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd), Some(ref sem)) = (
             ch.gpfifo_dma.as_mut(),
@@ -3531,7 +3548,7 @@ impl HwExecManager {
         }
 
         // GP progress release, OS fence release and non-stall interrupt.
-        let slot_off = gp_completion_offset(fence_id);
+        let slot_off = gp_completion_offset(record);
         let pb_ptr = unsafe { progress_before_completion(fence_pb, slot_off, ch.fence_pb_va, put) };
         unsafe {
             ptr::write_volatile(pb_ptr.add(0), 0x2005_0017);
@@ -3611,12 +3628,14 @@ impl HwExecManager {
         engine_ordinal: u32,
         fast_spin_us: u64,
     ) -> bool {
+        let record = self.channels[ch_idx].next_record();
         unsafe {
             self.submit_async_ex(
                 bar0,
                 ch_idx,
                 entries,
                 fence_id,
+                record,
                 engine_ordinal,
                 fast_spin_us,
                 true,
@@ -3631,6 +3650,7 @@ impl HwExecManager {
         ch_idx: usize,
         entries: &[u64],
         fence_id: u32,
+        record: u32,
         engine_ordinal: u32,
         fast_spin_us: u64,
         allow_subctx: bool,
@@ -3708,7 +3728,7 @@ impl HwExecManager {
                     put = (put + 1) & GPFIFO_MASK;
                 }
             }
-            let slot_off = gp_completion_offset(fence_id);
+            let slot_off = gp_completion_offset(record);
             let pb_ptr =
                 unsafe { progress_before_completion(fence_pb, slot_off, ch.fence_pb_va, put) };
             unsafe { write_completion(pb_ptr, ch.sem_va, fence_id, ch.node_ordinal) };
@@ -3762,6 +3782,7 @@ impl HwExecManager {
                                 s,
                                 &bucket[..bcnt],
                                 fence_id,
+                                record,
                                 None,
                                 0,
                             );
@@ -4273,7 +4294,6 @@ impl HwExecManager {
     pub unsafe fn group_readiness(
         &self,
         id: usize,
-        fence_id: u32,
         main: u32,
         pre: usize,
         indexed: bool,
@@ -4305,7 +4325,7 @@ impl HwExecManager {
                 &ch.fence_pb_dma,
                 ch.fence_pb_va,
                 &ch.sem_dma,
-                fence_id,
+                ch.record,
                 GPFIFO_ENTRIES,
                 ch.gp_put,
                 required,
@@ -4337,7 +4357,7 @@ impl HwExecManager {
                     &sib.fence_pb_dma,
                     sib.fence_pb_va,
                     &sib.sem_dma,
-                    fence_id,
+                    ch.record,
                     sibling_capacity(i),
                     sib.gp_put,
                     n.saturating_add(2),
@@ -4364,14 +4384,13 @@ impl HwExecManager {
     pub unsafe fn group_ready(
         &self,
         id: usize,
-        fence_id: u32,
         main: u32,
         pre: usize,
         indexed: bool,
         counts: &[u32],
     ) -> bool {
         matches!(
-            unsafe { self.group_readiness(id, fence_id, main, pre, indexed, counts) },
+            unsafe { self.group_readiness(id, main, pre, indexed, counts) },
             Readiness::Ready
         )
     }
@@ -4384,7 +4403,7 @@ impl HwExecManager {
         bar0: &mut MappedBar0,
         ch_idx: usize,
         sync: GpSync,
-        fence_id: u32,
+        record: u32,
         wait: bool,
     ) {
         let ch = &mut self.channels[ch_idx];
@@ -4413,7 +4432,7 @@ impl HwExecManager {
         let (Some(pb), Some(gp), Some(userd)) = (pb, gp, userd) else {
             return;
         };
-        let off = gp_sync_offset(fence_id);
+        let off = gp_sync_offset(record);
         let Ok(word) = GpEntry::encode(
             HostFormat::Hopper { segment_base: 0 },
             va + off as u64,
@@ -4550,9 +4569,10 @@ impl HwExecManager {
         if !begin_issue() {
             return None;
         }
+        let record = self.channels[ch_idx].next_record();
         if let Some(gate) = sync {
             self.channels[ch_idx].siblings[GP_PRODUCER].arm_fence(fence_id);
-            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false) };
+            unsafe { self.publish_group_sync(bar0, ch_idx, gate, record, false) };
         }
         let mut any_sib_rang = sync.is_some();
         for s in 1..lim {
@@ -4564,7 +4584,16 @@ impl HwExecManager {
                 any_sib_rang = true;
                 self.channels[ch_idx].siblings[sib_idx].arm_fence(fence_id);
                 unsafe {
-                    self.ring_sibling_slice(bar0, ch_idx, sib_idx, &[], fence_id, acquire, sc)
+                    self.ring_sibling_slice(
+                        bar0,
+                        ch_idx,
+                        sib_idx,
+                        &[],
+                        fence_id,
+                        record,
+                        acquire,
+                        sc,
+                    )
                 };
             }
         }
@@ -4578,14 +4607,23 @@ impl HwExecManager {
                     any_sib_rang = true;
                     self.channels[ch_idx].siblings[s - 1].arm_fence(fence_id);
                     unsafe {
-                        self.ring_sibling_slice(bar0, ch_idx, s - 1, mine, fence_id, None, 0)
+                        self.ring_sibling_slice(
+                            bar0,
+                            ch_idx,
+                            s - 1,
+                            mine,
+                            fence_id,
+                            record,
+                            None,
+                            0,
+                        )
                     };
                 }
             }
         }
         if let Some(gate) = acquire {
             if has_main {
-                unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true) };
+                unsafe { self.publish_group_sync(bar0, ch_idx, gate, record, true) };
             }
         }
 
@@ -4634,7 +4672,7 @@ impl HwExecManager {
                 else {
                     return Some(false);
                 };
-                let slot_off = gp_completion_offset(fence_id);
+                let slot_off = gp_completion_offset(record);
                 let pb_ptr =
                     unsafe { progress_before_completion(fence_pb, slot_off, ch.fence_pb_va, put) };
                 unsafe { write_completion(pb_ptr, ch.sem_va, fence_id, ch.node_ordinal) };
@@ -4682,13 +4720,33 @@ impl HwExecManager {
             {
                 return Some(true);
             }
-            unsafe { self.submit_async_ex(bar0, ch_idx, setup, fence_id, engine_ordinal, 0, false) }
+            unsafe {
+                self.submit_async_ex(
+                    bar0,
+                    ch_idx,
+                    setup,
+                    fence_id,
+                    record,
+                    engine_ordinal,
+                    0,
+                    false,
+                )
+            }
         };
         // The producer's waits depend on both preceding streams. Publish
         // its UMD list at final commit, then track its own WFI completion.
         if sync.is_some() {
             unsafe {
-                self.ring_sibling_slice(bar0, ch_idx, GP_PRODUCER, prefix, fence_id, None, 0)
+                self.ring_sibling_slice(
+                    bar0,
+                    ch_idx,
+                    GP_PRODUCER,
+                    prefix,
+                    fence_id,
+                    record,
+                    None,
+                    0,
+                )
             };
         }
         if any_sib_rang && prim_done {

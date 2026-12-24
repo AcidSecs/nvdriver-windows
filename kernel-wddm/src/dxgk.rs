@@ -6918,7 +6918,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         && unsafe {
             let hw = &*hw;
             hw.find_channel(ch)
-                .is_some_and(|id| !hw.group_ready(id, fence_id, 0, 1, false, &[]))
+                .is_some_and(|id| !hw.group_ready(id, 0, 1, false, &[]))
         };
     let ticket;
     {
@@ -8004,7 +8004,6 @@ unsafe fn service_deferred_submissions_ex(
                             match unsafe {
                                 hw.group_readiness(
                                     ch_idx,
-                                    item.fence_id,
                                     item.gp_count,
                                     inline.len(),
                                     item.indexed,
