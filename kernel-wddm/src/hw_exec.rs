@@ -43,6 +43,8 @@ pub const MAX_HW_VASPACES: usize = 128;
 /// Channel slots over all processes. A context without a slot gets no channel and its work is lost (`HwNoSlot`).
 /// Vulkan programs take one per queue: ffmpeg opens every queue of the board, 60 contexts in all. A CUDA program takes three.
 pub const MAX_HW_CHANNELS: usize = 4 * MAX_HW_VASPACES;
+/// A bit for every channel.
+pub type ChannelMask = [u64; MAX_HW_CHANNELS / 64];
 /// Channels in one address space (`HwChannel::win`): 16 have their addresses in the KMD window below, the others in
 /// the 256 MiB before it ([`KMD_EXT_VA_BASE`]).
 const KMD_CH_WINDOWS: usize = KMD_CH_BASE_WINDOWS + KMD_EXT_WINDOWS;
@@ -3586,12 +3588,10 @@ impl HwExecManager {
         done
     }
 
-    /// Lists channels (primary or GR0 sibling) whose GPU-written completion semaphore is behind
-    /// the last fence submitted to them: the work that is actually stuck on the GPU at TDR time.
-    /// Fills `out` with `(context_handle, node_ordinal, vaspace_idx)` and returns how many. The last two are
-    /// bytes to keep the caller's array off the 1 KiB stack-frame limit.
+    /// A bit for each channel (primary or GR0 sibling) whose GPU-written completion semaphore is behind
+    /// the last fence submitted to it: the work that is actually stuck on the GPU at TDR time.
     /// Must be called before anything overwrites the semaphores.
-    pub fn collect_hung_channels(&self, out: &mut [(u32, u8, u8)]) -> usize {
+    pub fn hung_channels(&self) -> ChannelMask {
         let lags = |sub: u32, sem_va: u64| -> bool {
             if sub == 0 || sem_va == 0 {
                 return false;
@@ -3599,11 +3599,8 @@ impl HwExecManager {
             let done = unsafe { ptr::read_volatile(sem_va as *const u32) };
             (sub.wrapping_sub(done) as i32) > 0
         };
-        let mut n = 0usize;
-        for ch in self.slots() {
-            if n >= out.len() {
-                break;
-            }
+        let mut mask = [0u64; MAX_HW_CHANNELS / 64];
+        for (i, ch) in self.slots().iter().enumerate() {
             if !ch.in_use || !ch.ready {
                 continue;
             }
@@ -3618,15 +3615,10 @@ impl HwExecManager {
                 );
             }
             if hung {
-                out[n] = (
-                    ch.context_handle,
-                    ch.node_ordinal as u8,
-                    ch.vaspace_idx as u8,
-                );
-                n += 1;
+                mask[i / 64] |= 1 << (i % 64);
             }
         }
-        n
+        mask
     }
 
     /// Real recovery for one hung context: stop, evict and free its GSP-RM channel(s) (the same

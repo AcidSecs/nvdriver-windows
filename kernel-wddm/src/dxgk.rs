@@ -3095,7 +3095,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     let node = unsafe { *w.add(0) };
     let eng = unsafe { *w.add(1) };
     let mut last_fence = 0u32;
-    let mut n_hung = 0;
+    let mut hung = crate::hw_exec::ChannelMask::default();
     let mut rebuilt = true;
     if !miniport_device_context.is_null() {
         let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
@@ -3104,12 +3104,11 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
         if let Some(pending) = ctx.nodes.preemptions.get(node as usize) {
             pending.fence.store(0, Ordering::Release);
         }
-        // Before the loop below overwrites their semaphores.
-        let mut hung = [(0u32, 0u8, 0u8); 64];
         if !ctx.hw_exec.is_null() {
             let hw = unsafe { &*ctx.hw_exec };
-            n_hung = hw.collect_hung_channels(&mut hung);
-            for ch in &hw.channels {
+            // Before the loop below overwrites their semaphores.
+            hung = hw.hung_channels();
+            for ch in hw.slots() {
                 if ch.in_use && ch.node_ordinal == node {
                     let sub = ch.submitted_fence.load(Ordering::Acquire);
                     let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
@@ -3133,7 +3132,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
                 }
             }
         }
-        rebuilt = unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], Some(node)) };
+        rebuilt = unsafe { rebuild_hung_channels(ctx, &hung, Some(node)) };
     }
     unsafe { *w.add(2) = last_fence };
     // `ResetEng`: node, engine, last fence that is taken back, channels << 1 | whether all of them are there again.
@@ -3142,7 +3141,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
         u64::from(node),
         u64::from(eng),
         u64::from(last_fence),
-        (n_hung as u64) << 1 | u64::from(rebuilt),
+        u64::from(ones(&hung)) << 1 | u64::from(rebuilt),
     );
     if rebuilt {
         NtStatus::SUCCESS.raw()
@@ -3151,17 +3150,21 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     }
 }
 
+fn ones(mask: &[u64]) -> u32 {
+    mask.iter().map(|word| word.count_ones()).sum()
+}
+
 /// Reporting the fences of hung work done is not enough: the GPU would keep running it (or stay stuck on it), so the
 /// next submission of that context hangs again or the system freezes. Tears the stuck channels down in GSP-RM and gives
-/// their contexts fresh ones; with `only_node`, those of that node. `hung` is from `collect_hung_channels`. True when every one
+/// their contexts fresh ones; with `only_node`, those of that node. `hung` is from `hung_channels`. True when every one
 /// of them has a channel again.
 #[inline(never)]
 unsafe fn rebuild_hung_channels(
     ctx: &mut WddmAdapterContext,
-    hung: &[(u32, u8, u8)],
+    hung: &crate::hw_exec::ChannelMask,
     only_node: Option<u32>,
 ) -> bool {
-    if hung.is_empty() {
+    if ones(hung) == 0 {
         return true;
     }
     // Both reset DDIs run at PASSIVE_LEVEL, which GSP RPCs require; check anyway.
@@ -3175,8 +3178,10 @@ unsafe fn rebuild_hung_channels(
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
-    for &(ctx_h, node, va_idx) in hung {
-        let (node, va_idx) = (u32::from(node), usize::from(va_idx));
+    // A fresh channel takes a free place, never one that is still to come here.
+    for i in (0..hw.channels.len()).filter(|i| hung[i / 64] >> (i % 64) & 1 != 0) {
+        let ch = &hw.channels[i];
+        let (ctx_h, node, va_idx) = (ch.context_handle, ch.node_ordinal, ch.vaspace_idx);
         if only_node.is_some_and(|n| n != node) {
             continue;
         }
@@ -7200,15 +7205,12 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     ctx.nodes.forget_preemptions();
     // Find the contexts whose work is really stuck on the GPU before the loop below overwrites
     // their completion semaphores.
-    // On the stack: a frame may have 1 KiB.
-    let mut hung = [(0u32, 0u8, 0u8); 64];
-    let n_hung = if ctx.hw_exec.is_null() {
-        0
-    } else {
-        unsafe { (*ctx.hw_exec).collect_hung_channels(&mut hung) }
-    };
+    let hung = unsafe { ctx.hw_exec.as_ref() }
+        .map(HwExecManager::hung_channels)
+        .unwrap_or_default();
+    let n_hung = ones(&hung);
     // Klog "TdrRst": a = number of channels with work stuck on the GPU.
-    klog::record(b"TdrRst", n_hung as u64, 0, 0, 0);
+    klog::record(b"TdrRst", u64::from(n_hung), 0, 0, 0);
     let tdr_no = ctx.resets.count.fetch_add(1, Ordering::AcqRel);
     // "TdrNode": node << 32 | state of its oldest packet (0 waiting, 1 on the GPU, 2 done), that packet's fence
     // and context, last fence reported << 32 | last submitted.
@@ -7225,7 +7227,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         }
     }
     let resets = &ctx.resets;
-    resets.last_hung.store(n_hung as u32, Ordering::Release);
+    resets.last_hung.store(n_hung, Ordering::Release);
     resets.last_rebuilt.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
         let hw = unsafe { &*ctx.hw_exec };
@@ -7250,7 +7252,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
             raise(notified, last);
         }
     }
-    unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], None) };
+    unsafe { rebuild_hung_channels(ctx, &hung, None) };
     unsafe { klog::save_reset_log(tdr_no) };
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
