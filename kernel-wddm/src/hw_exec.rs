@@ -23,7 +23,8 @@ use core::ptr;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 use nv_win_core::channels::{
-    ChannelWish, GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse, JOB_LISTS,
+    ChannelAnswer, ChannelWish, GpEntry, HostFormat, JobInMemory, JobLists, MemoryList, RingUse,
+    JOB_LISTS,
 };
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::channel_errors::ChannelErrors;
@@ -155,6 +156,23 @@ pub(crate) const GPFIFO_ENTRIES: u32 = (GPFIFO_RING_BYTES / 8) as u32;
 const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 /// What the driver adds to a job: the entry that reports its end.
 const JOB_ENDS: u32 = 1;
+/// Places of a ring that the entries in the lists of a job leave free: for [`JOB_ENDS`], for up to 32 entries that release the
+/// fences of a queue, and one that is never given away.
+const PLACES_LEFT: u32 = 0x100;
+
+/// What the libraries of games hear about the channel of a context on this node. No job may be longer than the ring it goes to.
+pub fn channel_answer(node_ordinal: u32) -> ChannelAnswer {
+    // The jobs of a graphics queue on node 3 have a second list, for the compute child.
+    let child = is_ampere() && node_ordinal == 3;
+    let places = if child {
+        SIB_GPFIFO_ENTRIES
+    } else {
+        GPFIFO_ENTRIES
+    };
+    ChannelAnswer {
+        entries: places - PLACES_LEFT,
+    }
+}
 
 /// RM class IDs verified against `NVIDIA/open-gpu-kernel-modules` `621.73.03` for `GB202` (RTX 5090).
 const CLASS_FERMI_VASPACE_A: u32 = 0x90f1;
