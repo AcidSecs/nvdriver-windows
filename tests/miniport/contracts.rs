@@ -1974,12 +1974,12 @@ fn rejected_channel_releases_head_without_advancing_reported_fences() {
         );
         assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
         assert_eq!(ctx.d3d_q[1].pre_gp[0], 0x400000 | (21u64 << 42));
-        ctx.exec_lock.store(1, Ordering::Release);
+        ctx.exec_lock.set_taken(true);
         unsafe {
             service_deferred_submissions(ctx);
         }
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
-        ctx.exec_lock.store(0, Ordering::Release);
+        ctx.exec_lock.set_taken(false);
         unsafe {
             service_deferred_submissions(ctx);
         }
@@ -2034,12 +2034,12 @@ fn rejection_preempt_respects_adapter_fifo_across_nodes() {
         let mut private = [0u8; paging::PRIVATE_SIZE];
         assert_eq!(enqueue_paging_fill(ctx, &mut first, &mut private, 1), 0);
         submit_preempt(ctx, 2, 7);
-        ctx.exec_lock.store(1, Ordering::Release);
+        ctx.exec_lock.set_taken(true);
         unsafe {
             service_deferred_submissions(ctx);
         }
         let premature = trace.packets.clone();
-        ctx.exec_lock.store(0, Ordering::Release);
+        ctx.exec_lock.set_taken(false);
         unsafe {
             service_deferred_submissions(ctx);
         }

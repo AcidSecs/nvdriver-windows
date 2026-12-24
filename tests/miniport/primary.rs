@@ -664,14 +664,14 @@ fn legacy_dispatch_replaces_indexed_identity_on_the_physical_lane_only() {
             a.dma_buffer_size = if work { 84 } else { 0 };
             a.dma_buffer_submission_end_offset = a.dma_buffer_size;
             a.submission_fence_id = 1;
-            ctx.exec_lock.store(u32::from(defer), Ordering::Release);
+            ctx.exec_lock.set_taken(defer);
             assert_eq!(
                 unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &a) },
                 0
             );
             if defer {
                 assert_eq!(unsafe { (*ctx.hw_exec).cached_pair(lane) }, prior);
-                ctx.exec_lock.store(0, Ordering::Release);
+                ctx.exec_lock.set_taken(false);
                 unsafe {
                     service_deferred_submissions(ctx);
                 }

@@ -12,9 +12,9 @@
 //! Stock keeps clients created through a WDDM process object on that object and frees them with it.
 //! Here both kinds are tagged with the process ID and released at process exit.
 
-use crate::dxgk::{GspLockGuard, WddmAdapterContext};
+use crate::dxgk::{GspLock, GspLockGuard, WddmAdapterContext};
 use crate::nt::{Handle, PsGetCurrentProcessId, PsSetCreateProcessNotifyRoutineEx, Pvoid};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use nv_win_abi::NtStatus;
 
 /// Adapters beyond this count work as usual, but their clients outlive the process.
@@ -22,7 +22,7 @@ const MAX_ADAPTERS: usize = 32;
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Held while an adapter from `ADAPTERS` is in use, and taken before its `gsp_lock`.
-static GATE: AtomicU32 = AtomicU32::new(0);
+static GATE: GspLock = GspLock::new();
 static ADAPTERS: [AtomicPtr<WddmAdapterContext>; MAX_ADAPTERS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_ADAPTERS];
 
@@ -37,6 +37,8 @@ pub unsafe fn register() -> NtStatus {
     if REGISTERED.swap(true, Ordering::AcqRel) {
         return NtStatus::SUCCESS;
     }
+    // SAFETY: only the callback and started adapters use the gate.
+    unsafe { GATE.init() };
     // SAFETY: the callback stays valid until `unregister`, which runs before the image unloads.
     let status = NtStatus(unsafe { PsSetCreateProcessNotifyRoutineEx(on_process_notify, 0) });
     if !status.is_success() {

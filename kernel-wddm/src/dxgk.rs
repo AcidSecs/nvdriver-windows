@@ -17,6 +17,8 @@ mod cuda_nodes;
 mod ended;
 #[path = "dxgk/gpu_time.rs"]
 mod gpu_time;
+#[path = "dxgk/gsp_lock.rs"]
+mod gsp_lock;
 #[path = "dxgk/page_table.rs"]
 mod page_table;
 #[path = "dxgk/paging_sync.rs"]
@@ -36,6 +38,7 @@ use crate::admin::{
     open_door,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+pub(crate) use gsp_lock::{GspLock, GspLockGuard};
 
 #[path = "boot_registry.rs"]
 pub mod boot_registry;
@@ -44,110 +47,6 @@ mod driver_settings;
 #[path = "rm_pool.rs"]
 pub(crate) mod rm_pool;
 
-/// A lock for work at PASSIVE_LEVEL. Its owner cannot be suspended: a debugger or a crash report that stops a program would
-/// stop the GPU for everybody.
-pub(crate) struct GspLockGuard<'a> {
-    lock: &'a AtomicU32,
-    /// Taken below DISPATCH_LEVEL, where threads can be suspended.
-    region: bool,
-}
-impl<'a> GspLockGuard<'a> {
-    fn enter() -> bool {
-        let passive = !SpinLock::at_or_above_dpc();
-        if passive {
-            unsafe { crate::nt::KeEnterCriticalRegion() };
-        }
-        passive
-    }
-
-    fn leave(region: bool) {
-        if region {
-            unsafe { crate::nt::KeLeaveCriticalRegion() };
-        }
-    }
-
-    /// The lock word holds the source line of the owner's acquisition, so
-    /// that a waiter can name the path it waits for; 0 when free.
-    #[track_caller]
-    fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
-        let site = core::panic::Location::caller().line();
-        let region = Self::enter();
-        if lock
-            .compare_exchange(0, site, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            Self::leave(region);
-            return None;
-        }
-        Some(Self { lock, region })
-    }
-
-    /// Waits on the processor for up to 2 ms, as nearly every call to GSP-RM is shorter than that, and then a clock tick
-    /// at a time.
-    #[inline(never)]
-    #[track_caller]
-    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
-        let site = core::panic::Location::caller().line();
-        let region = Self::enter();
-        let mut stalls = 0;
-        while lock
-            .compare_exchange_weak(0, site, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            if stalls < 400 || SpinLock::at_or_above_dpc() {
-                stalls += 1;
-                unsafe { crate::nt::KeStallExecutionProcessor(5) };
-            } else {
-                let interval = -10_000i64;
-                unsafe { KeDelayExecutionThread(0, 0, &interval) };
-            }
-        }
-        Self { lock, region }
-    }
-
-    /// The acquisition of the timeout reset paths. Stock takes its adapter
-    /// mutex with an unbounded `KeWaitForSingleObject` (140e5ed90, called
-    /// from the reset core 140e67b10 and the engine reset 140e7c0d0) and has no refusal: work in flight is
-    /// waited for, then reset. Waits in 1 ms sleeps and records the owner
-    /// (klog `GspWait`: owner line, ms waited) once the wait is long.
-    ///
-    /// # Safety
-    /// PASSIVE_LEVEL, holding no spinlock. No owner of this lock may wait
-    /// for a lock the caller holds.
-    #[inline(never)]
-    #[track_caller]
-    unsafe fn acquire_passive(lock: &'a AtomicU32) -> Self {
-        let site = core::panic::Location::caller().line();
-        let region = Self::enter();
-        let interval: i64 = -10_000;
-        let mut waited_ms = 0u32;
-        loop {
-            match lock.compare_exchange(0, site, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(owner) => {
-                    if waited_ms == 100 || (waited_ms != 0 && waited_ms % 1000 == 0) {
-                        klog::record(b"GspWait", u64::from(owner), u64::from(waited_ms), 0, 0);
-                        if waited_ms >= 1000 {
-                            unsafe { klog::flush_to_tdr_file() };
-                        }
-                    }
-                }
-            }
-            unsafe { KeDelayExecutionThread(0, 0, &interval) };
-            waited_ms = waited_ms.saturating_add(1);
-        }
-        if waited_ms >= 100 {
-            klog::record(b"GspWaitOk", u64::from(waited_ms), 0, 0, 0);
-        }
-        Self { lock, region }
-    }
-}
-impl Drop for GspLockGuard<'_> {
-    fn drop(&mut self) {
-        self.lock.store(0, Ordering::Release);
-        Self::leave(self.region);
-    }
-}
 use crate::gsp_session::GspRuntimeSession;
 use crate::hw_exec::{HwChannel, HwExecManager, STOP_ASKED, STOP_DONE, STOP_NONE};
 use crate::klog;
@@ -498,14 +397,14 @@ pub struct WddmAdapterContext {
     start_guard: crate::start_guard::StartGuard,
     /// `gsp_session` with every call to GSP-RM, and `rm_server`. A call takes 0.1 ms and more, so this lock is taken at
     /// PASSIVE_LEVEL, before `state_lock` and never inside of it.
-    pub gsp_lock: AtomicU32,
+    pub(crate) gsp_lock: GspLock,
     /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
     boosted_us: AtomicU64,
     boosts: AtomicU32,
     /// The channels of `hw_exec`: their rings, and that they stay. Apart from the threads that make or free channels,
     /// which own `gsp_lock` too and take it first, nobody keeps it for long. So jobs start and end while another program
     /// asks GSP-RM something.
-    pub exec_lock: AtomicU32,
+    pub(crate) exec_lock: GspLock,
     /// Threads of `ended` that are at work.
     stops: AtomicU32,
     /// Contexts without a channel so far. Guarded by `state_lock`.
@@ -2459,8 +2358,10 @@ unsafe fn admit_start(
     ctx.gp_sequences.fill(0);
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
-    ctx.gsp_lock.store(0, Ordering::Release);
-    ctx.exec_lock.store(0, Ordering::Release);
+    unsafe {
+        ctx.gsp_lock.init();
+        ctx.exec_lock.init();
+    }
     ctx.stops.store(0, Ordering::Release);
     ctx.unopened.fill(ContextRoot::NONE);
     ctx.memsys_state.store(0, Ordering::Release);
@@ -5089,8 +4990,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let scan = unsafe { scan_channel_fences_ex(ptr) };
         let fences_advanced = scan.ended != 0;
         // While somebody makes or frees a channel there is no answer, and the last one still holds.
-        let no_answer =
-            scan.pending == 0 && unsafe { (*ptr).exec_lock.load(Ordering::Relaxed) } != 0;
+        let no_answer = scan.pending == 0 && unsafe { (*ptr).exec_lock.is_taken() };
         if !no_answer {
             was_pending = scan.pending;
         }
