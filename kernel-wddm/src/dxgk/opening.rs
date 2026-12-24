@@ -78,7 +78,15 @@ pub(super) unsafe fn serve(ctx: &mut WddmAdapterContext) -> bool {
 /// Whether a job has to wait: for its channel, which somebody makes from now on, for room in the ring of it, or behind one of the
 /// first `before` jobs that wait.
 unsafe fn waits(ctx: &mut WddmAdapterContext, job: *const PendingD3dSub, before: usize) -> bool {
-    let (context, counted) = unsafe { ((*job).ch, (*job).waits) };
+    let (context, counted, node) = unsafe { ((*job).ch, (*job).waits, (*job).node_ord) };
+    if ctx.nodes.turn(node) != unsafe { (*job).turn } {
+        // Windows has taken it back. `run_queued_job` throws it away.
+        return false;
+    }
+    let held = |p: &nodes::Preemption| p.holds_programs();
+    if ctx.nodes.preemptions.get(node as usize).is_some_and(held) {
+        return true;
+    }
     let way = if counted {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.roots.way(context)

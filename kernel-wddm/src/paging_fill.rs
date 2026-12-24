@@ -97,7 +97,8 @@ impl Fills {
         }
     }
 
-    fn is_system_process(&self, h_process: usize) -> bool {
+    /// Whether it is a process in which Windows moves memory.
+    pub fn is_system_process(&self, h_process: usize) -> bool {
         h_process != 0
             && self
                 .table()

@@ -5,7 +5,7 @@ use super::*;
 use core::sync::atomic::AtomicBool;
 pub(super) use nv_win_core::allocation::kinds::Memory;
 use nv_win_core::allocation::{
-    self as model, describe::Description, kinds::PteKinds, Private, PRIVATE_BYTES,
+    self as model, describe::Description, kinds::PteKinds, pool::PoolPages, Private, PRIVATE_BYTES,
 };
 use nv_win_core::present::Shape;
 
@@ -13,7 +13,10 @@ use nv_win_core::present::Shape;
 #[repr(C)]
 struct Allocation {
     magic: u32,
+    /// The card may keep system memory of it in its L2 cache.
+    l2: bool,
     kinds: PteKinds,
+    pages: PoolPages,
     /// It counts as video memory in use.
     resident: AtomicBool,
     size: u64,
@@ -102,6 +105,7 @@ struct Wanted {
     /// A view for the processor, with its caches on, of memory that the program brings.
     host: bool,
     cached: bool,
+    l2: bool,
     existing: bool,
     /// Selector bits: 1 video memory, 6ah system memory.
     read: u8,
@@ -125,6 +129,7 @@ unsafe fn wanted(info: &DxgkAllocationInfo, memory: &Memory) -> Wanted {
         kinds: PteKinds::PLAIN,
         host: false,
         cached: false,
+        l2: false,
         existing: false,
         read: 1,
         write: 1,
@@ -145,6 +150,8 @@ unsafe fn wanted(info: &DxgkAllocationInfo, memory: &Memory) -> Wanted {
                 kinds: d.kinds,
                 host: a.host,
                 cached: a.cached,
+                // The answer has it at the place of B+1ec: 1 in bits 2 and 3 is yes, 2 is no.
+                l2: word(p, 0x10a) & 0xc == 4,
                 existing: a.existing,
                 read: a.selectors.read,
                 write: a.selectors.write,
@@ -247,7 +254,9 @@ pub(super) unsafe fn create(
         unsafe {
             raw.cast::<Allocation>().write(Allocation {
                 magic: MAGIC,
+                l2: w.l2,
                 kinds: w.kinds,
+                pages: PoolPages::default(),
                 resident: AtomicBool::new(false),
                 size: info.size as u64,
                 surface: w.surface,
@@ -361,7 +370,7 @@ pub(super) unsafe fn open(handles: &Handles, memory: &Memory, arg: &DxgkArgOpenA
 /// `DxgkDdiDescribeAllocation`. Windows asks before it takes a surface to another card or into a window.
 ///
 /// # Safety
-/// As `kinds`.
+/// As `page_kind`.
 pub(super) unsafe fn describe(arg: &mut DxgkArgDescribeAllocation) {
     let surface = unsafe { get(arg.h_allocation) }.and_then(|a| a.surface);
     let Some((d, _)) = surface else {
@@ -375,7 +384,7 @@ pub(super) unsafe fn describe(arg: &mut DxgkArgDescribeAllocation) {
 /// How the surface behind an `hDeviceSpecificAllocation` is in memory.
 ///
 /// # Safety
-/// As `kinds`.
+/// As `page_kind`.
 pub(super) unsafe fn shape(h: Pvoid) -> Option<Shape> {
     unsafe { get(h) }?.surface.map(|(_, shape)| shape)
 }
@@ -416,19 +425,42 @@ pub(super) unsafe fn standard(arg: &mut DxgkArgGetStandardAllocationDriverData) 
     status
 }
 
-/// The page kinds of the allocation that a paging call is about.
+/// The kind of pages of the allocation that a paging call is about: `pages` from [`PoolPages::of_entry`]. `windows`: it is a mapping
+/// in which Windows moves memory, and not one of a program.
 ///
 /// # Safety
 /// `h` is null or an allocation that lives, as in the calls of VidMm.
-pub(super) unsafe fn kinds(h: Pvoid) -> PteKinds {
-    unsafe { get(h) }.map_or(PteKinds::PLAIN, |a| a.kinds)
+pub(super) unsafe fn page_kind(
+    h: Pvoid,
+    windows: bool,
+    pages: (usize, usize),
+    protection: u64,
+    local: bool,
+) -> u8 {
+    let Some(a) = (unsafe { get(h) }) else {
+        return PteKinds::PLAIN.of_mapping(protection, local);
+    };
+    if windows {
+        return a.kinds.for_windows(local);
+    }
+    a.kinds
+        .of_pages(&a.pages, pages.0, pages.1, protection, local)
+}
+
+/// 621.47 1419a816b: whether the card may keep system memory of this allocation in its L2 cache. The library decides it, and
+/// the mappings in which Windows moves memory never do.
+///
+/// # Safety
+/// As for [`page_kind`].
+pub(super) unsafe fn l2_cached(h: Pvoid, windows: bool) -> bool {
+    !windows && unsafe { get(h) }.is_some_and(|a| a.l2)
 }
 
 /// VidMm brings an allocation into video memory or takes it away. Only the call for its first byte counts. `resident`: the bytes
 /// in the video memory of the card.
 ///
 /// # Safety
-/// As `kinds`.
+/// As `page_kind`.
 pub(super) unsafe fn moved(resident: &AtomicU64, h: Pvoid, offset: u64, in_video_memory: bool) {
     let Some(a) = (unsafe { get(h) }) else {
         return;

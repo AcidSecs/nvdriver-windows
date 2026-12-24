@@ -3,7 +3,7 @@
 
 use super::{AtomicU32, AtomicU64, Ordering};
 use crate::klog;
-use nv_win_core::gpu::submit_fence::{self, raise_watermark, NodeFifo};
+use nv_win_core::gpu::submit_fence::{self, raise_watermark, Again, NodeFifo, Stage};
 
 /// Entries of the per-node arrays.
 pub(super) const NODES: usize = nv_win_core::rmapi::video::MAX_NODES as usize;
@@ -24,6 +24,9 @@ pub(super) struct Nodes {
     /// 0x2/0x3 and 0x32/0x33 were an older fence after a newer one, not a report that came too early.
     pub fifo: [NodeFifo; NODES],
     pub preemptions: [Preemption; NODES],
+    /// How often Windows has taken packets back. A job that waits in the driver since before is not handed over any more: it
+    /// comes again.
+    pub turns: [AtomicU32; NODES],
 }
 
 /// A preemption request that waits for the running jobs of its node.
@@ -32,12 +35,46 @@ pub(super) struct Preemption {
     pub fence: AtomicU32,
     pub engine: AtomicU32,
     pub since_us: AtomicU64,
+    /// The number of the request in the upper half, a [`Stage`] in the lower one: a thread that comes late changes nothing for
+    /// the next request.
+    stage: AtomicU64,
+}
+
+const fn stage_word(fence: u32, stage: Stage) -> u64 {
+    (fence as u64) << 32 | stage as u64
 }
 
 impl Preemption {
+    pub fn begin(&self, fence: u32, engine: u32, now_us: u64) {
+        self.engine.store(engine, Ordering::Release);
+        self.since_us.store(now_us, Ordering::Release);
+        self.stage
+            .store(stage_word(fence, Stage::Open), Ordering::Release);
+        self.fence.store(fence, Ordering::Release);
+    }
+
     pub fn forget(&self) {
         self.fence.store(0, Ordering::Release);
         self.since_us.store(0, Ordering::Release);
+    }
+
+    pub fn stage(&self) -> Stage {
+        Stage::from_word(self.stage.load(Ordering::Acquire) as u32)
+    }
+
+    /// Nothing changes when the request is not in stage `from` any more, or another one is there.
+    pub fn go_on(&self, fence: u32, from: Stage, to: Stage) {
+        let _ = self.stage.compare_exchange(
+            stage_word(fence, from),
+            stage_word(fence, to),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The programs of the node leave the card, or have left it: none of them may begin to run now.
+    pub fn holds_programs(&self) -> bool {
+        self.fence.load(Ordering::Acquire) != 0 && matches!(self.stage(), Stage::Asked | Stage::Off)
     }
 }
 
@@ -59,14 +96,23 @@ impl Nodes {
         }
     }
 
-    /// First step of a submit DDI: the packet joins its node's queue, not on the GPU yet.
-    pub fn take(&self, fence_id: u32, context: u32, node_ordinal: u32, engine_ordinal: u32) {
+    /// First step of a submit DDI: the packet joins its node's queue, not on the GPU yet. `mark` is the address of its private
+    /// data: Windows knows the packet by it.
+    pub fn take(
+        &self,
+        fence_id: u32,
+        context: u32,
+        node_ordinal: u32,
+        engine_ordinal: u32,
+        mark: u64,
+    ) {
         let node = node_ordinal as usize;
         let (Some(submitted), Some(fifo)) = (self.submitted.get(node), self.fifo.get(node)) else {
             return;
         };
         raise(submitted, fence_id);
-        if fence_id != 0 && !fifo.push(fence_id, context, engine_ordinal, crate::nt::qpc_us()) {
+        let now_us = crate::nt::qpc_us();
+        if !fifo.push(fence_id, context, engine_ordinal, mark, now_us) {
             // Untracked: the next reported fence covers it, finished or not.
             klog::record(
                 b"FenFull",
@@ -75,6 +121,55 @@ impl Nodes {
                 u64::from(context),
                 0,
             );
+        }
+    }
+
+    /// The same for a packet that Windows had taken back. `None`: the GPU does not have it, and it is like a new one.
+    pub fn take_again(
+        &self,
+        fence_id: u32,
+        context: u32,
+        node_ordinal: u32,
+        engine_ordinal: u32,
+        mark: u64,
+    ) -> Option<Again> {
+        let node = node_ordinal as usize;
+        let now_us = crate::nt::qpc_us();
+        let again =
+            self.fifo
+                .get(node)?
+                .push_again(fence_id, context, engine_ordinal, mark, now_us)?;
+        raise(&self.submitted[node], fence_id);
+        Some(again)
+    }
+
+    /// Windows takes back what has not been reported. The completion poller only, with none of the programs of the node on the
+    /// card.
+    pub fn give_back(&self, node: usize) -> u32 {
+        let n = self.fifo[node].take_back();
+        self.turns[node].fetch_add(1, Ordering::AcqRel);
+        let last = self.notified[node].load(Ordering::Acquire);
+        self.submitted[node].store(last, Ordering::Release);
+        n
+    }
+
+    pub fn turn(&self, node_ordinal: u32) -> u32 {
+        self.turns
+            .get(node_ordinal as usize)
+            .map_or(0, |turn| turn.load(Ordering::Acquire))
+    }
+
+    /// The channel of `context` is gone, and what Windows has taken back of its jobs will not run.
+    pub fn lose(&self, context: u32) {
+        for fifo in &self.fifo {
+            fifo.lose_taken_back(context);
+        }
+    }
+
+    /// The same for all contexts.
+    pub fn lose_all(&self) {
+        for fifo in &self.fifo {
+            fifo.lose_all_taken_back();
         }
     }
 

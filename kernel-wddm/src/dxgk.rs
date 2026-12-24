@@ -30,6 +30,8 @@ mod pstates;
 mod segments;
 #[path = "dxgk/stats.rs"]
 mod stats;
+#[path = "dxgk/switch.rs"]
+mod switch;
 #[path = "dxgk/wake.rs"]
 mod wake;
 
@@ -40,6 +42,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 pub(crate) use gsp_lock::{GspLock, GspLockGuard};
 use nodes::{raise, NODES};
 use nv_win_core::gpu::submit_fence::{self, fence_after, raise_watermark};
+use nv_win_core::gpu::taken_back::Place;
 use stats::count;
 pub(crate) use wake::Wake;
 
@@ -74,6 +77,7 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::{NtStatus, NvStatus};
+use nv_win_core::allocation::pool::PoolPages;
 use nv_win_core::channels::{ChannelWish, JobInMemory, JobLists, JOB_LISTS};
 use nv_win_core::gpu::board_info;
 use nv_win_core::gpu::chip_arch::ArchFamily;
@@ -312,6 +316,8 @@ pub struct PendingD3dSub {
     pub job: JobInMemory,
     /// The context had no channel yet, or jobs that waited for it (`opening`).
     pub waits: bool,
+    /// `Nodes::turn` of its node when it came.
+    pub turn: u32,
     /// GPFIFO entries that came with the submission itself (CUDA), for a job that waits for its channel, and how many of them
     /// each channel of the group gets (`JobLists::counts`, all 0 when the job does not say it).
     pub inline_n: u32,
@@ -329,6 +335,7 @@ impl PendingD3dSub {
             in_memory: false,
             job: JobInMemory::NONE,
             waits: false,
+            turn: 0,
             inline_n: 0,
             inline_lists: [0; JOB_LISTS],
             inline_gp: [0; 64],
@@ -422,8 +429,10 @@ pub struct WddmAdapterContext {
     resets: Resets,
     /// Status of the startup clock boost, reported by "BoostSum": 1 once requested, and the NV status.
     boost: [AtomicU32; 2],
-    /// Threads of `ended`, of `opening` and of `ahead` that are at work for this card.
+    /// Threads of `ended`, of `opening`, of `ahead` and of `switch` that are at work for this card.
     threads: AtomicU32,
+    /// 1 while a thread brings programs back to the card (`switch`).
+    returning: AtomicU32,
 }
 
 /// Adapter resets (`DxgkDdiResetFromTimeout`) since the card was added, and what the last one did.
@@ -2984,8 +2993,16 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
             let hw = unsafe { &*ctx.hw_exec };
             // Before the loop below overwrites their semaphores.
             hung = hw.hung_channels();
-            for ch in hw.slots() {
-                if ch.in_use && ch.node_ordinal == node {
+            let in_hand = |ch: &crate::hw_exec::HwChannel| {
+                let fifo = ctx.nodes.fifo.get(node as usize);
+                switch::place(ch) == Place::OnCard
+                    || fifo.is_some_and(|fifo| fifo.has(ch.context_handle))
+            };
+            for (i, ch) in hw.slots().iter().enumerate() {
+                if ch.in_use && ch.node_ordinal == node && !in_hand(ch) {
+                    // Windows has taken its jobs back before, and it is not on the card.
+                    hung[i / 64] &= !(1 << (i % 64));
+                } else if ch.in_use && ch.node_ordinal == node {
                     let sub = ch.submitted_fence.load(Ordering::Acquire);
                     let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                     if sub == 0 {
@@ -3000,12 +3017,8 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
             }
             if (node as usize) < NODES {
                 let sub_max = ctx.nodes.submitted[node as usize].load(Ordering::Acquire);
-                if sub_max != 0 {
-                    last_fence = raise_watermark(last_fence, sub_max).unwrap_or(last_fence);
-                }
-                if last_fence != 0 {
-                    raise(&ctx.nodes.notified[node as usize], last_fence);
-                }
+                last_fence = raise_watermark(last_fence, sub_max).unwrap_or(last_fence);
+                raise(&ctx.nodes.notified[node as usize], last_fence);
             }
         }
         rebuilt = unsafe { rebuild_hung_channels(ctx, &hung, Some(node)) };
@@ -3062,6 +3075,7 @@ unsafe fn rebuild_hung_channels(
             continue;
         }
         let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
+        ctx.nodes.lose(ctx_h);
         all &= ok;
         if ok {
             count(&ctx.resets.last_rebuilt);
@@ -3996,8 +4010,8 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         // +0x10 engine_ordinal      = NodeOrdinal
         let node = s.data.engine_ordinal as usize;
         if node < NODES {
-            // Only real completions raise this: naming a fence `dxgkrnl` took back at an earlier preemption is
-            // BUGCHECK 0x119. The node is idle here (`preemption_done`), so it takes nothing back now.
+            // Only real completions raise this: naming a fence `dxgkrnl` took back is BUGCHECK 0x119. What is behind it
+            // does not run now (`preemption_step`) and comes again.
             s.data.node_ordinal = nodes.notified[node].load(Ordering::Acquire);
         }
     }
@@ -4011,6 +4025,29 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
     1
 }
 
+/// Poller side: reports the finished packets at the front of a node's queue, or the failed one there. True when there were some.
+unsafe fn report_next(ctx: &WddmAdapterContext, node: usize) -> bool {
+    let prev = ctx.nodes.notified[node].load(Ordering::Acquire);
+    let limit = ctx.nodes.submitted[node].load(Ordering::Acquire);
+    let on_card = |context| switch::on_card(ctx, context);
+    let Some(f) = ctx.nodes.fifo[node].drain(prev, limit, crate::nt::qpc_us(), on_card) else {
+        return false;
+    };
+    count(&ctx.stats.reported);
+    if let Some(fault) = f.fault {
+        // `DmaFault`: node << 32 | fence, GPU address, error number of GSP-RM.
+        klog::record(
+            b"DmaFault",
+            (node as u64) << 32 | u64::from(f.fence),
+            fault.address,
+            u64::from(fault.code),
+            0,
+        );
+    }
+    unsafe { notify_dma_finished_sync(ctx, f.fence, node as u32, f.engine, f.fault) };
+    true
+}
+
 /// Poller side: reports each node's finished packets in submission order.
 /// Returns true while any packet is still waiting to be reported.
 unsafe fn report_finished_packets(ctx: &WddmAdapterContext) -> bool {
@@ -4019,22 +4056,7 @@ unsafe fn report_finished_packets(ctx: &WddmAdapterContext) -> bool {
         if fifo.is_empty() {
             continue;
         }
-        let prev = ctx.nodes.notified[node].load(Ordering::Acquire);
-        let limit = ctx.nodes.submitted[node].load(Ordering::Acquire);
-        if let Some(f) = fifo.drain(prev, limit, crate::nt::qpc_us()) {
-            count(&ctx.stats.reported);
-            if let Some(fault) = f.fault {
-                // `DmaFault`: node << 32 | fence, GPU address, error number of GSP-RM.
-                klog::record(
-                    b"DmaFault",
-                    (node as u64) << 32 | u64::from(f.fence),
-                    fault.address,
-                    u64::from(fault.code),
-                    0,
-                );
-            }
-            unsafe { notify_dma_finished_sync(ctx, f.fence, node as u32, f.engine, f.fault) };
-        }
+        unsafe { report_next(ctx, node) };
         // `FenHeld` (first 32): node, oldest unfinished fence, younger fence that is already done.
         static HELD_LOGGED: AtomicU32 = AtomicU32::new(0);
         static HELD_LAST: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
@@ -4057,26 +4079,48 @@ unsafe fn report_finished_packets(ctx: &WddmAdapterContext) -> bool {
     pending
 }
 
-/// Reports deferred preemptions whose node has drained. Returns true while any is still pending.
-unsafe fn flush_pending_preemptions(ctx: &WddmAdapterContext, now_us: u64) -> bool {
+/// Goes on with the requests of Windows for a node, and answers those whose node has drained or has no program on the card
+/// any more. Returns true while any is still pending.
+unsafe fn flush_pending_preemptions(ctx: &mut WddmAdapterContext, now_us: u64) -> bool {
+    use submit_fence::{Stage, Step, PATIENCE_US};
     let mut pending = false;
-    for (node, waiting) in ctx.nodes.preemptions.iter().enumerate() {
+    for node in 0..NODES {
+        let waiting = &ctx.nodes.preemptions[node];
         let fence = waiting.fence.load(Ordering::Acquire);
         if fence == 0 {
             continue;
         }
-        if !submit_fence::preemption_done(fence, ctx.nodes.busy(node))
-            || waiting
-                .fence
-                .compare_exchange(fence, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
+        let stage = waiting.stage();
+        let waited = now_us.saturating_sub(waiting.since_us.load(Ordering::Acquire));
+        let can_leave =
+            stage == Stage::Open && waited >= PATIENCE_US && switch::can_leave(ctx, node);
+        match submit_fence::preemption_step(stage, ctx.nodes.busy(node), waited, can_leave) {
+            Step::Report => {}
+            Step::Wait => {
+                pending = true;
+                continue;
+            }
+            Step::TakeOff => {
+                unsafe { switch::take_off(ctx, node, fence) };
+                pending = true;
+                continue;
+            }
+        }
+        // A reset of the node answers for Windows itself.
+        if waiting
+            .fence
+            .compare_exchange(fence, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
             pending = true;
             continue;
         }
+        if stage == Stage::Off {
+            unsafe { switch::give_back(ctx, node) };
+        }
+        let waiting = &ctx.nodes.preemptions[node];
         let eng = waiting.engine.load(Ordering::Acquire);
         let last_done = ctx.nodes.notified[node].load(Ordering::Acquire);
-        let waited = now_us.saturating_sub(waiting.since_us.load(Ordering::Acquire));
         if waited > 100_000 {
             // `PreWait`: preemption fence, node, last fence completed, time it waited for the running jobs in us.
             klog::record(
@@ -4198,6 +4242,36 @@ fn standing_still_us(
     now_us.saturating_sub(since)
 }
 
+/// The last job of a channel that has ended, with all that its group did for it, when that is news.
+fn newly_ended(ch: &crate::hw_exec::HwChannel, sem_va: u64) -> Option<u32> {
+    let read = |va: u64| unsafe { core::ptr::read_volatile(va as *const u64) } as u32;
+    let sub = ch.submitted_fence.load(Ordering::Acquire);
+    let not = ch.notified_fence.load(Ordering::Acquire);
+    let cur = read(sem_va);
+    let group_done = ch.siblings.iter().all(|sibling| {
+        let target = sibling.submitted_fence.load(Ordering::Acquire);
+        let va = sibling.sem_cpu_va.load(Ordering::Acquire);
+        target == 0 || va == 0 || read(va).wrapping_sub(target) < 0x8000_0000
+    });
+    let done = if cur.wrapping_sub(sub) < 0x8000_0000 {
+        sub
+    } else {
+        cur
+    };
+    let news = cur != not
+        && cur.wrapping_sub(not) < 0x8000_0000
+        && group_done
+        && fence_after(done, not)
+        && ch
+            .notified_fence
+            .compare_exchange(not, done, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+    if news && done == sub {
+        ch.stall_fence.store(0, Ordering::Release);
+    }
+    news.then_some(done)
+}
+
 /// Publishes the fences of a dead channel from the CPU, so that the driver does not wait for them any more. The work was
 /// not executed: the packet it stopped at is reported as failed (`NodeFifo::fail_context`), which stops the device.
 fn release_dead_channel(ch: &crate::hw_exec::HwChannel, sem_va: u64, sub: u32) {
@@ -4251,6 +4325,10 @@ fn log_video_done(
 #[inline(never)]
 unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSub) {
     let item = unsafe { &*item };
+    if item.turn != ctx.nodes.turn(item.node_ord) {
+        // Windows has taken it back and sends it again.
+        return;
+    }
     let fifo = ctx.nodes.fifo.get(item.node_ord as usize);
     if fifo.is_some() {
         let prev = ctx.nodes.notified[item.node_ord as usize].load(Ordering::Acquire);
@@ -4327,6 +4405,10 @@ unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSu
     };
     if done_now {
         count(&ctx.stats.queued);
+        if let Some(fifo) = ctx.nodes.fifo.get(item.node_ord as usize) {
+            // The ones before it in the ring have ended as well, and nobody else looks at a channel without open jobs.
+            fifo.mark_context_done_to(item.ch, item.fence_id, crate::nt::qpc_us());
+        }
         ctx.nodes.done(item.fence_id, item.node_ord);
     }
 }
@@ -4367,6 +4449,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut load = clock_boost::Load::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
+        let mut some_off = false;
         let mut cuda = false;
         let mut marks = 0u64;
         if !ctx.hw_exec.is_null() {
@@ -4387,6 +4470,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             for (ch_idx, ch) in hw.slots().iter().enumerate() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                 if sem_va == 0 {
+                    ctx.stuck[ch_idx].since_us.store(0, Ordering::Relaxed);
+                    continue;
+                }
+                if switch::place(ch) != Place::OnCard {
+                    // It stands still, and that is not its fault.
+                    some_off = true;
                     ctx.stuck[ch_idx].since_us.store(0, Ordering::Relaxed);
                     continue;
                 }
@@ -4429,51 +4518,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     marks = marks
                         .rotate_left(7)
                         .wrapping_add(u64::from(sub) << 32 | u64::from(cur));
-                    let mut all_sibs_done = true;
-                    let mut s = 0usize;
-                    while s < ch.siblings.len() {
-                        let target_s = ch.siblings[s].submitted_fence.load(Ordering::Acquire);
-                        if target_s != 0 {
-                            let sv = ch.siblings[s].sem_cpu_va.load(Ordering::Acquire);
-                            if sv != 0 {
-                                let cs =
-                                    unsafe { core::ptr::read_volatile(sv as *const u64) } as u32;
-                                if cs.wrapping_sub(target_s) >= 0x8000_0000 {
-                                    all_sibs_done = false;
-                                    break;
-                                }
-                            }
-                        }
-                        s += 1;
-                    }
-                    let done = if cur.wrapping_sub(sub) < 0x8000_0000 {
-                        sub
-                    } else {
-                        cur
-                    };
-                    if cur != not
-                        && cur.wrapping_sub(not) < 0x8000_0000
-                        && all_sibs_done
-                        && fence_after(done, not)
-                    {
-                        if ch
-                            .notified_fence
-                            .compare_exchange(not, done, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            if done == sub {
-                                ch.stall_fence.store(0, Ordering::Release);
-                            }
-                            count(&ctx.stats.channel);
-                            log_video_done(&mut ctx.bar0_map, hw.identity, ch, done, now_us);
-                            // Reported by `report_finished_packets`, in the node's submission order.
-                            if let Some(fifo) = ctx.nodes.fifo.get(ch.node_ordinal as usize) {
-                                fifo.mark_context_done_to(
-                                    ch.context_handle,
-                                    done,
-                                    crate::nt::qpc_us(),
-                                );
-                            }
+                    if let Some(done) = newly_ended(ch, sem_va) {
+                        count(&ctx.stats.channel);
+                        log_video_done(&mut ctx.bar0_map, hw.identity, ch, done, now_us);
+                        // Reported by `report_finished_packets`, in the node's submission order.
+                        if let Some(fifo) = ctx.nodes.fifo.get(ch.node_ordinal as usize) {
+                            fifo.mark_context_done_to(ch.context_handle, done, crate::nt::qpc_us());
                         }
                     } else {
                         let since = ch.pending_since_us.load(Ordering::Acquire);
@@ -4538,6 +4588,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     }
                 }
             }
+        }
+        if some_off {
+            unsafe { switch::bring_back(ctx) };
         }
         any_pending |= unsafe { report_finished_packets(ctx) };
         // Jobs that waited for their channel go first, then the queue.
@@ -5121,12 +5174,15 @@ unsafe extern "system" fn dxgk_ddi_create_context(
                 pdata[0x0d90..0x0d98]
                     .copy_from_slice(&nv_win_core::mmu::RAY_TRACING_PAGE.to_le_bytes());
             }
+            // Direct3D ("NVDX"), Vulkan and OpenGL ("NVGL"). CUDA brings its entries in the data of its jobs.
+            if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE
+                && matches!(sub_magic, 0x4e56_4458 | 0x4e56_474c)
+            {
+                crate::hw_exec::channel_answer(arg.node_ordinal).write(pdata);
+            }
             if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE && sub_magic == 0x4e56_4458 {
                 pdata[0x0d70..0x0d74].copy_from_slice(&handle.to_le_bytes());
                 pdata[0x0d74..0x0d78].copy_from_slice(&1u32.to_le_bytes());
-                pdata[0x0d80..0x0d84].copy_from_slice(&1u32.to_le_bytes());
-                pdata[0x0dac..0x0db0].copy_from_slice(&0x10000u32.to_le_bytes());
-                pdata[0x0db0..0x0db4].copy_from_slice(&0x4000u32.to_le_bytes());
             }
         }
         // A program that presents by copy has the kernel write the copy (`DxgkDdiPresent`), and that needs a DMA buffer. Windows
@@ -5394,11 +5450,24 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             let repeat = (upd.flags & 1) != 0;
             // Use64KBPages (bit 3): a level-0 update of a 64 KiB page table (GA10x only, see GpuMmuCaps).
             let use_64k = (upd.flags & 8) != 0;
-            let kinds = unsafe { allocation::kinds(upd.h_allocation) };
-            let kind = |local: bool| kinds.of_mapping(upd.driver_protection, local);
-            if kind(true) != 6 {
-                note_kind(kind(true), upd);
-            }
+            let windows = ctx
+                .fills
+                .as_ref()
+                .is_some_and(|f| f.is_system_process(upd.h_process as usize));
+            let l2 = unsafe { allocation::l2_cached(upd.h_allocation, windows) };
+            // The kind of the page of entry `i`.
+            let kind = |i: usize, bytes: u64, local: bool| {
+                let entry = if repeat { 0 } else { i };
+                let pages = PoolPages::of_entry(upd.allocation_offset_in_bytes, entry, bytes);
+                let protection = upd.driver_protection;
+                let kind = unsafe {
+                    allocation::page_kind(upd.h_allocation, windows, pages, protection, local)
+                };
+                if kind != 6 {
+                    note_kind(kind, upd);
+                }
+                kind
+            };
             if upd.update_mode == 0 && !pt_cpu.is_null() && !upd.p_page_table_entries.is_null() {
                 let count = upd.num_page_table_entries as usize;
                 let start = upd.start_index as usize;
@@ -5406,10 +5475,15 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 while i < count {
                     let src = unsafe { *upd.p_page_table_entries.add(if repeat { 0 } else { i }) };
                     let valid = (src.flags & 1) != 0 && (src.flags & 2) == 0;
-                    // GA10x: system memory is never cached in the GPU L2 (VOL), as nouveau maps host memory: CPU writes
-                    // do not reach L2 lines, so a reused push buffer ran stale bytes and the copy engines hung (13 Dec).
+                    // GA10x: what the processor writes does not reach the L2 cache of the card. So system memory is only
+                    // cached there when the library asked for it. With all of it cached, a reused push buffer ran old
+                    // bytes, and the copy engines hung (13 Dec).
                     let cached = ctx.segments.is_vram(((src.flags >> 5) & 0x1f) as u32)
-                        || ((src.flags & 4) != 0 && !crate::hw_exec::is_ampere());
+                        || if crate::hw_exec::is_ampere() {
+                            l2
+                        } else {
+                            src.flags & 4 != 0
+                        };
                     let ro = (src.flags & 8) != 0;
                     let seg = ((src.flags >> 5) & 0x1f) as u32;
                     let ap = if ctx.segments.is_vram(seg) {
@@ -5439,6 +5513,11 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                             if valid && use_64k {
                                 note_64k_pte(upd.first_pte_virtual_address, pa, idx);
                             }
+                            let page = if use_64k {
+                                nv_win_core::mmu::K64
+                            } else {
+                                nv_win_core::mmu::K4
+                            };
                             let val = if valid && !(use_64k && pa & 0xffff != 0) {
                                 crate::hw_exec::mmu_page(
                                     Pte {
@@ -5452,12 +5531,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                         cached,
                                         access_counters_disabled: true,
                                     },
-                                    if use_64k {
-                                        nv_win_core::mmu::K64
-                                    } else {
-                                        nv_win_core::mmu::K4
-                                    },
-                                    kind(ap == Aperture::Video),
+                                    page,
+                                    kind(i, page, ap == Aperture::Video),
                                 )
                                 .unwrap_or(0)
                             } else {
@@ -5515,7 +5590,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 let pte = nv_win_core::mmu::encode_page_v2(
                                     page,
                                     nv_win_core::mmu::M2,
-                                    kind(aperture == Aperture::Video),
+                                    kind(i, nv_win_core::mmu::M2, aperture == Aperture::Video),
                                 );
                                 let va = upd
                                     .first_pte_virtual_address
@@ -5740,7 +5815,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
-    ctx.nodes.take(fence_id, 0, node_ord, eng_ord);
+    ctx.nodes.take(fence_id, 0, node_ord, eng_ord, 0);
     klog::record(
         b"Submit",
         u64::from(fence_id),
@@ -5754,13 +5829,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer.
     // Report it after this DDI returns (see `Nodes::done`), never from inside it.
-    if fence_id != 0 {
-        ctx.nodes.done(fence_id, node_ord);
-    }
+    ctx.nodes.done(fence_id, node_ord);
     ctx.stats.submitted(stat_t0_us);
-    if fence_id != 0 {
-        ctx.shared.wake.wake();
-    }
+    ctx.shared.wake.wake();
     NtStatus::SUCCESS.raw()
 }
 
@@ -6048,6 +6119,9 @@ const LEAF_PAGE_TABLES_IN_VRAM: bool = true;
 /// (see `Nodes::done`), so the spin bought nothing but latency.
 const SUBMIT_FAST_SPIN_US: u64 = 0;
 
+/// `DXGK_SUBMITCOMMANDFLAGS::Resubmission`: Windows had taken this packet back.
+const RESUBMISSION: u32 = 1 << 7;
+
 unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSubmitCommandVirtual,
@@ -6066,7 +6140,20 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
-    ctx.nodes.take(fence_id, ch, node_ord, eng_ord);
+    let mark = arg.dma_buffer_private_data as u64;
+    if arg.flags & RESUBMISSION != 0 {
+        if let Some(again) = ctx.nodes.take_again(fence_id, ch, node_ord, eng_ord, mark) {
+            // The GPU has it, or had it. Nothing is handed over a second time.
+            {
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
+            }
+            switch::came_again(ctx, again);
+            ctx.stats.submitted(stat_t0_us);
+            return NtStatus::SUCCESS.raw();
+        }
+    }
+    ctx.nodes.take(fence_id, ch, node_ord, eng_ord, mark);
     // The paging context: its DMA buffer holds the copy-engine methods BuildPagingBuffer wrote for TRANSFER/FILL
     // (page table updates were already done by the CPU there). Run it on the paging channel and wait.
     let ga10x_paging =
@@ -6134,9 +6221,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         if !ctx.hw_exec.is_null() {
             unsafe { (*ctx.hw_exec).paging_fence_done(ch, fence_id) };
         }
-        if fence_id != 0 {
-            ctx.nodes.done(fence_id, node_ord);
-        }
+        ctx.nodes.done(fence_id, node_ord);
         ctx.shared.wake.wake();
         return NtStatus::SUCCESS.raw();
     }
@@ -6281,6 +6366,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.in_memory = in_memory;
             slot.job = job;
             slot.waits = waits;
+            slot.turn = ctx.nodes.turn(node_ord);
             let inline = if in_memory { ends } else { gp_count };
             slot.inline_n = inline as u32;
             slot.inline_lists = gp_lists.counts;
@@ -6412,32 +6498,37 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
     let fence = arg.preemption_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
-    klog::record(
-        b"Preempt",
-        u64::from(fence),
-        u64::from(node_ord),
-        u64::from(eng_ord),
-        u64::from(arg.flags),
-    );
+    // Two programs with long kernels on one node take turns many times a second: only the first requests are logged. `StatP`
+    // counts all of them, and `PreWait` names each one that waited for long.
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    let log = LOGGED.load(Ordering::Relaxed) < 64;
+    if log {
+        LOGGED.fetch_add(1, Ordering::Relaxed);
+        klog::record(
+            b"Preempt",
+            u64::from(fence),
+            u64::from(node_ord),
+            u64::from(eng_ord),
+            u64::from(arg.flags),
+        );
+    }
     let st = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.preempt_command(fence)
     };
-    // The GPU work already handed to the hardware cannot actually be preempted. Reporting
-    // DMA_PREEMPTED while it is still running makes dxgkrnl drop and resubmit those packets
+    // Reporting DMA_PREEMPTED while work is still running makes dxgkrnl drop and resubmit those packets
     // under new fence IDs; the old fence then completes later and BUGCHECK 0x119 Arg1=1 follows
     // (reported fence Arg2 below dxgkrnl's queue head Arg3: seen as 0x2/0x3 and 0x33/0x36).
     // So when work is in flight, `hw_completion_poller` reports the preemption only once every
-    // submitted fence on the node has been reported complete.
+    // submitted fence on the node has been reported complete, or its programs are off the card (`switch`).
     let node = node_ord as usize;
     let poller_live = !ctx.hw_exec.is_null() && !ctx.poller_thread.is_null();
     if node < NODES && poller_live && ctx.nodes.busy(node) {
-        let now_us = crate::nt::qpc_us();
-        let waiting = &ctx.nodes.preemptions[node];
-        waiting.engine.store(eng_ord, Ordering::Release);
-        waiting.since_us.store(now_us, Ordering::Release);
-        waiting.fence.store(fence, Ordering::Release);
-        klog::record(b"PreDefer", u64::from(fence), u64::from(node_ord), 0, 0);
+        ctx.nodes.preemptions[node].begin(fence, eng_ord, crate::nt::qpc_us());
+        ctx.shared.wake.wake();
+        if log {
+            klog::record(b"PreDefer", u64::from(fence), u64::from(node_ord), 0, 0);
+        }
     } else {
         let last_done = if node < NODES {
             ctx.nodes.notified[node].load(Ordering::Acquire)
@@ -7082,6 +7173,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.nodes.forget_preemptions();
+    ctx.nodes.lose_all();
     // Find the contexts whose work is really stuck on the GPU before the loop below overwrites
     // their completion semaphores.
     let hung = unsafe { ctx.hw_exec.as_ref() }
@@ -7126,10 +7218,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     // Windows takes back everything that is still open. Jobs that wait for their channel must not run any more, and their fences
     // must not be reported: they would come after newer ones, which is bug check 0x119.
     for (notified, submitted) in ctx.nodes.notified.iter().zip(&ctx.nodes.submitted) {
-        let last = submitted.load(Ordering::Acquire);
-        if last != 0 {
-            raise(notified, last);
-        }
+        raise(notified, submitted.load(Ordering::Acquire));
     }
     unsafe { rebuild_hung_channels(ctx, &hung, None) };
     unsafe { klog::save_reset_log(tdr_no) };
@@ -7463,3 +7552,7 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
 }
 
 unsafe extern "system" fn dxgk_ddi_set_stable_power_state(_adapter: Pvoid, _args: Pvoid) {}
+
+#[cfg(test)]
+#[path = "../../tests/miniport/turns.rs"]
+mod turns;
