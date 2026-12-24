@@ -394,6 +394,12 @@ pub unsafe fn after(ctx: &mut WddmAdapterContext, buf: &mut [u8]) {
         (gpu_list::LOGICAL_ID, size) if size == 0x30 + gpu_list::LOGICAL_BYTES => {
             Some(gpu_list::write_logical)
         }
+        (gpu_list::GROUP_ID, size) if size == 0x30 + gpu_list::GROUP_BYTES => {
+            Some(gpu_list::write_group)
+        }
+        (gpu_list::MEMBERS_ID, size) if size == 0x30 + gpu_list::MEMBERS_BYTES => {
+            Some(gpu_list::write_members)
+        }
         _ => None,
     };
     if let Some(write) = write {
