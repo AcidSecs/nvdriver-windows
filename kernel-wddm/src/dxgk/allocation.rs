@@ -256,10 +256,9 @@ impl Drop for Pin {
                 // the owning callback or device for this entire scope.
                 if (*self.0).charge.active {
                     let _guard = (*self.1).state_lock.lock_raise_to_dpc();
-                    (*self.0).charge.finalize(
-                        (*self.0).input.size as u32,
-                        &mut (*self.1).allocations.bytes,
-                    );
+                    (*self.0)
+                        .charge
+                        .finalize((*self.0).input.size, &mut (*self.1).allocations.bytes);
                 }
                 free(self.0);
             }
@@ -416,12 +415,8 @@ unsafe fn charge(ctx: *mut WddmAdapterContext, a: *mut Backing, mode: accounting
     // SAFETY: state_lock serializes the adapter counters.
     unsafe {
         let _state = (*ctx).state_lock.lock_raise_to_dpc();
-        (*a).charge.update(
-            mode,
-            (*a).input.size as u32,
-            &mut (*ctx).allocations.bytes,
-            None,
-        );
+        (*a).charge
+            .update(mode, (*a).input.size, &mut (*ctx).allocations.bytes, None);
     }
 }
 
