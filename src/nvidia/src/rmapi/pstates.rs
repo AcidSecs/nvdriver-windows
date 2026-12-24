@@ -105,6 +105,19 @@ fn states(ranges: &[u8]) -> impl Iterator<Item = (&'static Family, &[u8])> {
     })
 }
 
+/// The records of the graphics, the memory and the video clock in the highest state (`rank` 0) or the ones below it: their words are
+/// the kind, the lowest, the highest and the usual kHz, each time without and with what the maker of the board added.
+pub(super) fn main_clocks(ranges: &[u8], rank: usize) -> Option<[&[u8]; 3]> {
+    const VIDEO: u32 = 0x10_0000;
+    let higher = |bit: u32| states(ranges).filter(|(_, s)| word(s, 4) < bit).count();
+    let (family, state) = states(ranges).find(|(_, s)| higher(word(s, 4)) == rank)?;
+    Some([GRAPHICS, MEMORY, VIDEO].map(|clock| {
+        let record = family.records.iter().find(|r| r.0 == clock);
+        let at = record.map_or(STATE, |r| RECORDS + r.1 * RECORD);
+        state.get(at..).unwrap_or_default()
+    }))
+}
+
 /// What the maker of the board added to the graphics clock, in kHz.
 fn added(state: &[u8]) -> u32 {
     word(state, RECORDS + 0x10).wrapping_sub(word(state, RECORDS + 0x0c))

@@ -84,26 +84,6 @@ pub fn format_bios(v: [u8; 5]) -> [u8; 14] {
     out
 }
 
-/// `NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`: the clock range of every P-state. Entries from +0ch, 228h bytes each, with the
-/// bit of the P-state at +04h (1 is P0) and one record of 1ch bytes per clock domain from +14h. Its highest kHz is at +10h.
-pub const CMD_PSTATES: u32 = 0x2080_a0a7;
-pub const PSTATES_SIZE: usize = 0x450c;
-
-/// The highest graphics, memory and video clock of P0 in kHz.
-pub fn max_clocks(reply: &[u8]) -> Option<[u32; 3]> {
-    const FIRST: usize = 0x0c;
-    const STRIDE: usize = 0x228;
-    const DOMAINS: [usize; 3] = [0, 2, 5];
-    let p0 = (FIRST..reply.len().checked_sub(STRIDE)?)
-        .step_by(STRIDE)
-        .find(|&e| rd32(reply, e) != Some(0) && rd32(reply, e + 4) == Some(1))?;
-    let clocks = DOMAINS.map(|d| rd32(reply, p0 + 0x14 + d * 0x1c + 0x10).unwrap_or(0));
-    clocks
-        .iter()
-        .all(|khz| (100_000..=40_000_000).contains(khz))
-        .then_some(clocks)
-}
-
 fn rd32(b: &[u8], off: usize) -> Option<u32> {
     let s = b.get(off..off.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
@@ -111,9 +91,7 @@ fn rd32(b: &[u8], off: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
     use super::*;
-    use std::vec;
 
     fn put(b: &mut [u8], off: usize, v: u32) {
         b[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -131,25 +109,6 @@ mod tests {
         put(&mut p, 8, 0x9803_9a00);
         put(&mut p, 0x10, 4);
         assert_eq!(&format_bios(bios_version(&p).unwrap()), b"98.03.9a.00.04");
-    }
-
-    #[test]
-    fn the_highest_clocks_are_those_of_p0() {
-        let mut p = vec![0u8; PSTATES_SIZE];
-        assert_eq!(max_clocks(&p), None);
-        for (entry, state, khz) in [(0, 0x100, 885_000), (1, 1, 3_090_000)] {
-            let at = 0x0c + entry * 0x228;
-            put(&mut p, at, 0x80);
-            put(&mut p, at + 4, state);
-            for d in 0..6 {
-                put(
-                    &mut p,
-                    at + 0x14 + d * 0x1c + 0x10,
-                    if d == 2 { 14_001_000 } else { khz },
-                );
-            }
-        }
-        assert_eq!(max_clocks(&p), Some([3_090_000, 14_001_000, 3_090_000]));
     }
 
     #[test]

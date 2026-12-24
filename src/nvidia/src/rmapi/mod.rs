@@ -5,6 +5,7 @@
 mod allocation;
 #[cfg(test)]
 mod allocation_tests;
+pub mod board;
 pub mod bus_info;
 mod capabilities;
 pub mod channel;
@@ -15,6 +16,7 @@ pub mod gpu_list;
 pub mod groups;
 pub mod guard;
 mod identity;
+pub mod info_tables;
 pub mod lists;
 pub mod load;
 pub mod mainboard;
@@ -28,6 +30,8 @@ pub mod pstates;
 pub mod recovery;
 pub mod runlist;
 pub mod stock_answers;
+#[cfg(test)]
+mod test_cards;
 pub mod time_pairs;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
@@ -181,6 +185,8 @@ pub struct RmServer {
     pub engines: engines::EngineInventory,
     pub system_memory_bytes: u64,
     pub host_bridge: crate::gpu::pci_inventory::Bridge,
+    /// What the card says about itself, from the start on.
+    pub board: board::Board,
     cpu: cpu::CpuInfo,
     next_client_handle: u32,
     /// Whose request is being dispatched. Only set inside `with_caller`.
@@ -225,6 +231,7 @@ impl RmServer {
             engines: engines::EngineInventory::EMPTY,
             system_memory_bytes: 0,
             host_bridge: crate::gpu::pci_inventory::Bridge::EMPTY,
+            board: board::Board::UNKNOWN,
             cpu: cpu::CpuInfo::EMPTY,
             next_client_handle: CLIENT_BASE + 1,
             caller: Caller::NOBODY,
@@ -254,6 +261,7 @@ impl RmServer {
         self.engines = engines::EngineInventory::EMPTY;
         self.system_memory_bytes = 0;
         self.host_bridge = crate::gpu::pci_inventory::Bridge::EMPTY;
+        self.board.forget();
         self.cpu = cpu::CpuInfo::EMPTY;
         self.next_client_handle = CLIENT_BASE + 1;
         self.caller = Caller::NOBODY;
@@ -400,6 +408,7 @@ impl RmServer {
             self.system_memory_bytes,
             out,
         )?;
+        capabilities::describe_board(identity, &self.board, out);
         self.host_bridge.write_private(out);
         self.mainboard.write(out);
         policy.publish(out);
@@ -993,11 +1002,9 @@ impl RmServer {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
-            _ if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => {
-                b"NVIDIA RTX PRO 4000 Blackwell\0"
-            }
             _ => b"NVIDIA GeForce RTX 5090\0",
         };
+        let name = self.board.name().map_or(name, |own| own);
         let n = name.len().min(64);
         payload[0x50..0x50 + n].copy_from_slice(&name[..n]);
         Ok(())
@@ -1317,6 +1324,7 @@ impl RmServer {
         controls::dispatch_registered(
             identity,
             &self.registration,
+            &self.board,
             self.control_storage,
             cmd,
             params,
@@ -2029,9 +2037,6 @@ pub fn fill_umdriver_private_with_inventory(
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
                 crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
                 crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
-                // GB203 RTX PRO 4000 Blackwell (build 2544): report the real PCI
-                // device so the UMD matches it against the registry MatchingDeviceId.
-                _ if id.boot_id.chip_id == 0x1b3 => 0x2c34u32,
                 _ => 0x2b85u32,
             };
             (
@@ -2144,14 +2149,8 @@ pub fn fill_umdriver_private_with_inventory(
         .copy_from_slice(&gpu_instance.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
-    out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4].copy_from_slice(
-        &(if pci_dev_id == 0x2c34 {
-            0x2052_1028u32
-        } else {
-            0x1761_19dau32
-        })
-        .to_le_bytes(),
-    );
+    out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
+        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -2192,11 +2191,8 @@ pub fn fill_umdriver_private_with_inventory(
 
     // The live 621.01 GB202 profile is a single physical device with no
     // linked GPU group. Keep the legacy 582 format and other chips separate.
-    let single_gb202 = out.len() == UMDRIVERPRIVATE_SIZE_621
-        && matches!(
-            (arch_id, impl_id, pci_dev_id),
-            (0x1b0, 2, 0x2b85) | (0x1b0, 3, 0x2c34)
-        );
+    let single_gb202 =
+        out.len() == UMDRIVERPRIVATE_SIZE_621 && matches!((arch_id, impl_id), (0x1b0, 2 | 3));
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         // Cached `NV2080_CTRL_GR_INFO[63]` table at `+0x01EB..+0x03E3` (63 * 8B `(index, data)`),
         // read directly by `nvoglv64.dll` (`0x180a79e0d`) to serve `NV2080_CTRL_CMD_GR_GET_INFO`.
@@ -2210,6 +2206,7 @@ pub fn fill_umdriver_private_with_inventory(
             }
             fill_gr_info_entries(
                 identity,
+                &board::Board::UNKNOWN,
                 &mut out[GR_CACHE_OFF..GR_CACHE_OFF + GR_CACHE_COUNT * 8],
             );
         }
@@ -2225,7 +2222,6 @@ pub fn fill_umdriver_private_with_inventory(
                 Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
-                _ if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => 0x017e_4c00,
                 _ => capabilities::GB202_RAM_KIB,
             };
             for i in 0..FB_CACHE_COUNT {
@@ -2310,8 +2306,6 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
-            // GB203 RTX PRO 4000 Blackwell: usable framebuffer read from the live card.
-            _ if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => 0x5_f930_0000,
             _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
         };
         let sysmem_budget = if single_gb202 && capabilities::gb202(identity) {
@@ -2394,9 +2388,6 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
-            _ if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => {
-                b"NVIDIA RTX PRO 4000 Blackwell"
-            }
             _ => b"NVIDIA GeForce RTX 5090",
         };
         for (i, &b) in name.iter().take(63).enumerate() {
@@ -2407,9 +2398,6 @@ pub fn fill_umdriver_private_with_inventory(
         // ASCII chip name at `+0xcd78` (verified against stock 621.01 qai_ump_stock.bin).
         const CHIP_STR: &[u8] = b"GB202-A\0";
         out[0xcd78..0xcd78 + CHIP_STR.len()].copy_from_slice(CHIP_STR);
-        if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) {
-            capabilities::refine_gb203(out);
-        }
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
@@ -5844,40 +5832,91 @@ mod tests {
     }
 
     #[test]
-    fn gb203_private_reply_describes_its_own_chip() {
+    fn the_private_reply_describes_the_started_card() {
         let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        let build = |identity| {
-            let mut out = std::vec![0u8; UMDRIVERPRIVATE_SIZE_621];
-            fill_umdriver_private(identity, 2, 0x200, &mut out).unwrap();
-            out
-        };
-        let (ours, base) = (build(Some(gb203())), build(None));
-        assert_eq!(&ours[0xcd78..0xcd82], b"GB203GL-A\0");
-        assert_eq!(
-            (word(&ours, 0x189f) & 0x20, word(&base, 0x189f) & 0x20),
-            (0x20, 0)
-        );
-        assert_eq!(&base[0xcd78..0xcd80], b"GB202-A\0");
-        let gr = |b: &[u8], i: usize| (word(b, 0x1eb + i * 8), word(b, 0x1ef + i * 8));
-        let fb = |b: &[u8], i: usize| (word(b, 0x11ab + i * 8), word(b, 0x11af + i * 8));
-        // Six GPCs with 35 TPCs: the masks, the shader pipe count and the SM count agree.
-        assert_eq!((gr(&ours, 7), gr(&base, 7)), ((7, 6), (7, 11)));
-        let gpcs = word(&ours, 0x18bb);
-        assert_eq!(gpcs.count_ones(), gr(&ours, 7).1);
-        let tpcs: u32 = (0..32)
-            .map(|g| word(&ours, 0x18db + g * 4).count_ones())
-            .sum();
-        assert_eq!((tpcs, tpcs * 2), (35, gr(&ours, 0x22).1));
-        for logical in 0..6 {
-            let physical = word(&ours, 0x1adb + logical * 4);
-            assert_ne!(gpcs & (1 << physical), 0);
+        for card in &test_cards::CARDS {
+            let mut rm = RmServer::new();
+            rm.set_gpu_id(0x0200);
+            rm.board = card.board();
+            let private = |rm: &RmServer, size: usize| {
+                let mut out = std::vec![0u8; size];
+                rm.write_private(Some(card.identity()), 1, &mut out)
+                    .unwrap();
+                out
+            };
+            let ours = private(&rm, UMDRIVERPRIVATE_SIZE_621);
+            for &(at, value) in card.words {
+                assert_eq!(word(&ours, at), value, "{:08x} at {at:x}", card.pci[0]);
+            }
+            let [device, subsystem] = card.pci;
+            assert_eq!(
+                [0x30, 0x34].map(|at| word(&ours, at)),
+                [device >> 16, subsystem]
+            );
+            assert_eq!(&ours[0xcd78..0xcd78 + card.chip_name.len()], card.chip_name);
+            let letters = card.name.iter().flat_map(|&letter| [letter, 0]);
+            assert!(ours[0xccf8..]
+                .iter()
+                .copied()
+                .zip(letters)
+                .all(|(a, b)| a == b));
+            // Units of the clusters, processors and the width of the memory bus agree in all places.
+            let units: u32 = (0..32)
+                .map(|cluster| word(&ours, 0x18db + cluster * 4).count_ones())
+                .sum();
+            assert_eq!(units * 2, word(&ours, 0x01eb + 8 * 8 + 4));
+            assert_eq!(word(&ours, 0x24), word(&ours, 0x11ab + 0x0b * 8 + 4));
+            let bytes = u64::from(card.memory[0]) << 10;
+            assert_eq!(ours[0xb968..0xb970], bytes.to_le_bytes());
+            // A card for workstations.
+            assert_eq!(word(&ours, 0x189f) & 0x20, 0x20);
+            let compact = private(&rm, UMDRIVERPRIVATE_COMPACT_SIZE);
+            assert_eq!(word(&compact, 0x34), device >> 16);
+            // Without the answers of GSP-RM the values of the GB202 stay, but the number is that of the card.
+            rm.board.forget();
+            let base = private(&rm, UMDRIVERPRIVATE_SIZE_621);
+            assert_eq!(&base[0xcd78..0xcd80], b"GB202-A\0");
+            assert_eq!([word(&base, 0x30), word(&base, 0x24)], [device >> 16, 512]);
         }
-        // Bus width agrees between the summary and the cached table.
-        assert_eq!((word(&ours, 0x24), fb(&ours, 0x0b)), (192, (0x0b, 192)));
-        assert_eq!(fb(&ours, 0x1b), (0x1b, 48 << 20));
-        assert_eq!(fb(&ours, 0x07), (0x07, 0x017e_4c00));
-        assert_eq!(fb(&base, 0x0b), (0x0b, 512));
-        assert_eq!(word(&ours, 0x30), 0x2c34);
+    }
+
+    #[test]
+    fn controls_answer_for_the_started_card() {
+        use controls::cmd;
+        for card in &test_cards::CARDS {
+            let mut rm = RmServer::new();
+            rm.board = card.board();
+            let mut ask = |command: u32, p: &mut [u8]| {
+                let id = Some(card.identity());
+                assert_eq!(
+                    rm.dispatch_control_params(id, 0, 0, command, p),
+                    NvStatus::OK
+                );
+            };
+            let mut name = [0; 0x44];
+            ask(cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING, &mut name);
+            assert_eq!(name[4..4 + card.name.len()], *card.name);
+            let mut chip = [0; 0x40];
+            ask(cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING, &mut chip);
+            assert_eq!(chip[..card.chip_name.len()], *card.chip_name);
+            let mut pci = [0; 0x14];
+            ask(cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO, &mut pci);
+            let word = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+            assert_eq!([word(&pci, 0), word(&pci, 4)], card.pci);
+            let mut units = [0; 0x14];
+            units[0] = 2;
+            (units[4], units[12]) = (8, 0x3f);
+            ask(cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2, &mut units);
+            assert_eq!([word(&units, 8), word(&units, 16)], [card.graphics[8], 0]);
+            // The older question has its list in the memory of the program. NVML takes the number of cores from it.
+            let mut list = [0; 16];
+            (list[0], list[8]) = (8, 0x1d);
+            fill_gr_info_entries(Some(card.identity()), &card.board(), &mut list);
+            assert_eq!(
+                [word(&list, 4), word(&list, 12)],
+                [8, 0x1d].map(|i| card.graphics[i])
+            );
+        }
     }
 
     #[test]
@@ -6134,6 +6173,7 @@ mod tests {
             controls::dispatch_registered(
                 Some(gb202),
                 &registered,
+                &board::Board::UNKNOWN,
                 None,
                 cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
                 &mut gid

@@ -9,6 +9,7 @@
 //!
 //! All handlers are `#[inline(never)]` to keep kernel stack frames well below 1,024 bytes.
 
+use super::board::Board;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::{NvStatus, DRIVER_VERSION};
@@ -146,28 +147,24 @@ struct ChipSpecs {
     uses_gsp: bool,
 }
 
-fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
+/// The started card: its own number, memory and shader units when GSP-RM has named them, and the values of one card with the same
+/// architecture for the rest.
+fn chip_specs(identity: Option<ProbedIdentity>, board: &Board) -> ChipSpecs {
+    let mut specs = reference_card(identity);
+    if let Some([device, _]) = board.pci_ids() {
+        specs.pci_device_id = (device >> 16) as u16;
+    }
+    if board.known() {
+        specs.vram_mb = board.memory_kib() >> 10;
+        specs.bus_width_bits = board.memory_bus();
+        specs.sm_count = board.graphics(8);
+    }
+    specs
+}
+
+fn reference_card(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
-        // GB203 bring-up: RTX PRO 4000 Blackwell (10de:2c34). Chip id 0x1b3 is
-        // shared with other GB203 boards; this entry describes the PRO 4000:
-        // usable framebuffer 0x5_f930_0000 bytes (24467 MiB, read from the live
-        // card), 192-bit memory bus, 8960 CUDA cores = 70 SMs (public spec sheet).
-        ArchFamily::Blackwell2 if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3) => {
-            ChipSpecs {
-                name: b"NVIDIA RTX PRO 4000 Blackwell\0",
-                short_name: b"GB203-A\0",
-                pci_device_id: 0x2c34,
-                vram_mb: 24_467,
-                bus_width_bits: 192,
-                sm_count: 70,
-                max_threads_per_sm: 1536,
-                cc_major: 12,
-                pcie_gen: 5,
-                pcie_lanes: 16,
-                uses_gsp: true,
-            }
-        }
         ArchFamily::Blackwell2 => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
@@ -431,18 +428,19 @@ fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> 
 }
 
 #[inline(never)]
-fn handle_gpu_name(specs: &ChipSpecs, short: bool, params: &mut [u8]) -> NvStatus {
+fn handle_gpu_name(specs: &ChipSpecs, board: &Board, short: bool, params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
     // Live-verified [O] on RTX 5090 621.01:
     // - 0x2080_0110 (68B in R620, 132B in R580): +0x00 = flags (0), +0x04 = ASCII name
     // - 0x2080_0111 (64B): +0x00 = ASCII short name ("GB202-A\0"), NO 4-byte flags prefix!
-    let (src, dst_off) = if short {
-        (specs.short_name, 0)
+    let (own, src, dst_off) = if short {
+        (board.chip(), specs.short_name, 0)
     } else {
-        (specs.name, 4)
+        (board.name(), specs.name, 4)
     };
+    let src = own.map_or(src, |own| own);
     params.fill(0);
     let max_len = params.len().saturating_sub(dst_off);
     let n = src.len().min(max_len);
@@ -526,13 +524,14 @@ fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> N
 }
 
 #[inline(never)]
-fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_bus_pci_info(specs: &ChipSpecs, board: &Board, params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return NvStatus::INVALID_ARGUMENT;
     }
     let pci_dev_id = (u32::from(specs.pci_device_id) << 16) | 0x10de;
     wr32(params, 0x00, pci_dev_id);
-    wr32(params, 0x04, 0x1761_19da); // subsys
+    let subsystem = board.pci_ids().map_or(0x1761_19da, |[_, own]| own);
+    wr32(params, 0x04, subsystem);
     wr32(params, 0x08, 0xa1); // rev
     wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
     NvStatus::OK
@@ -548,15 +547,12 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
-    let bar0_mb: u32 = if matches!(specs.pci_device_id, 0x2b85 | 0x2c34) {
-        64
-    } else {
-        16
-    };
+    let blackwell = specs.cc_major == 12;
+    let bar0_mb: u32 = if blackwell { 64 } else { 16 };
     let bar0_bytes = u64::from(bar0_mb) << 20;
-    // The PRO 4000 Blackwell keeps a 32 GiB BAR1 in front of 24 GB of memory.
-    let bar1_mb = if specs.pci_device_id == 0x2c34 {
-        32 * 1024
+    // The size of a window is a power of two: 32 GiB in front of the 24 GB of an RTX PRO 4000 Blackwell.
+    let bar1_mb = if blackwell {
+        specs.vram_mb.next_power_of_two()
     } else {
         specs.vram_mb
     };
@@ -691,13 +687,23 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
 /// Fills an array of `NV2080_CTRL_GR_INFO` `(index: u32, data: u32)` pairs for
 /// `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) and `GR_GET_INFO_V2`.
 #[inline(never)]
-pub fn fill_gr_info_entries(identity: Option<ProbedIdentity>, entries: &mut [u8]) {
-    let specs = chip_specs(identity);
-    fill_gr_info_entries_specs(&specs, entries);
+pub fn fill_gr_info_entries(identity: Option<ProbedIdentity>, board: &Board, entries: &mut [u8]) {
+    if !board.known() {
+        fill_gr_info_entries_specs(&reference_card(identity), entries);
+        return;
+    }
+    for entry in entries.as_chunks_mut::<8>().0 {
+        let value = board.graphics(rd32(entry, 0));
+        wr32(entry, 4, value);
+    }
 }
 
 #[inline(never)]
-fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_gr_info_v2(
+    identity: Option<ProbedIdentity>,
+    board: &Board,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
@@ -706,7 +712,7 @@ fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if count > max_items {
         return NvStatus::INVALID_ARGUMENT;
     }
-    fill_gr_info_entries_specs(specs, &mut params[4..4 + count * 8]);
+    fill_gr_info_entries(identity, board, &mut params[4..4 + count * 8]);
     NvStatus::OK
 }
 
@@ -886,6 +892,7 @@ pub fn dispatch_rm_control_with_gpu_id(
     dispatch_registered(
         identity,
         &super::identity::Registration::active(gpu_id),
+        &Board::UNKNOWN,
         None,
         control_cmd,
         params,
@@ -896,6 +903,7 @@ pub fn dispatch_rm_control_with_gpu_id(
 pub(super) fn dispatch_registered(
     identity: Option<ProbedIdentity>,
     registration: &super::identity::Registration,
+    board: &Board,
     storage: Option<super::ControlStorage>,
     control_cmd: u32,
     params: &mut [u8],
@@ -904,7 +912,7 @@ pub(super) fn dispatch_registered(
         return registration.query(control_cmd, params, storage);
     }
     let gpu_id = registration.id;
-    let specs = chip_specs(identity);
+    let specs = chip_specs(identity, board);
     match control_cmd {
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => handle_sys_build_version(params),
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS | cmd::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2 => {
@@ -971,8 +979,10 @@ pub(super) fn dispatch_registered(
         cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS | cmd::NV0080_CTRL_CMD_DMA_GET_CAPS => {
             super::dma::control(identity, control_cmd, params, None)
         }
-        cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING => handle_gpu_name(&specs, false, params),
-        cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING => handle_gpu_name(&specs, true, params),
+        cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING => handle_gpu_name(&specs, board, false, params),
+        cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING => {
+            handle_gpu_name(&specs, board, true, params)
+        }
         cmd::NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -1015,7 +1025,7 @@ pub(super) fn dispatch_registered(
         cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE
         | cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 => handle_thermal_temp(params),
         cmd::NV2080_CTRL_CMD_FIFO_GET_INFO => handle_fifo_info(params),
-        cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(&specs, params),
+        cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(identity, board, params),
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 | cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2
             if super::capabilities::gb202(identity) =>
         {
@@ -1023,7 +1033,7 @@ pub(super) fn dispatch_registered(
         }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, board, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => handle_bus_pci_bar_info(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO | 0x2080_012f | 0x2080_2a03 => {

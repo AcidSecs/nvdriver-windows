@@ -3,6 +3,7 @@
 
 use super::*;
 use nv_win_core::gpu::board_info as info;
+use nv_win_core::rmapi::board::{Board as Facts, QUESTIONS};
 use nv_win_core::rmapi::{AdapterPerfData, NodePerfData};
 
 /// All zeros is the start: nothing is known. The owner of `gsp_lock` writes it.
@@ -12,6 +13,7 @@ pub(super) struct Board {
     /// Graphics, memory and video.
     max_khz: [u32; 3],
     limit_mw: u32,
+    pub(super) fan_max_rpm: u32,
     power_mw: u32,
     fan_rpm: u32,
     read_us: u64,
@@ -26,7 +28,7 @@ fn ask<T>(
     bar: &mut MappedBar0,
     (cmd, size): (u32, usize),
     request: fn(&mut [u8]),
-    decode: fn(&[u8]) -> Option<T>,
+    decode: impl FnOnce(&[u8]) -> Option<T>,
 ) -> Option<T> {
     let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size, NVWIN_POOL_TAG) };
     if raw.is_null() {
@@ -45,13 +47,44 @@ fn ask<T>(
 
 /// What stays the same until the next start. PASSIVE_LEVEL, StartDevice owns the session.
 #[inline(never)]
-pub(super) fn learn(board: &mut Board, gsp: &mut GspRuntimeSession, bar: &mut MappedBar0) {
+pub(super) fn learn(
+    board: &mut Board,
+    facts: &mut Facts,
+    gsp: &mut GspRuntimeSession,
+    bar: &mut MappedBar0,
+) {
+    facts.forget();
+    let mut answered = 0u64;
+    for (i, question) in QUESTIONS.iter().enumerate() {
+        let learn = |reply: &[u8]| {
+            (question.learn)(facts, reply);
+            Some(1u64 << i)
+        };
+        answered |= ask(
+            gsp,
+            bar,
+            (question.cmd, question.bytes),
+            question.ask,
+            learn,
+        )
+        .unwrap_or(0);
+    }
+    let known = facts.settle();
+    // Which questions have an answer (bit 31: enough of them), clusters, processors, KiB of memory.
+    klog::record(
+        b"BoardInf",
+        answered | u64::from(known) << 31,
+        u64::from(facts.clusters()),
+        u64::from(facts.graphics(8)),
+        u64::from(facts.memory_kib()),
+    );
+    board.max_khz = facts.clocks().highest;
     let bios = (info::CMD_BIOS_INFO, info::BIOS_INFO_SIZE);
     board.bios = ask(gsp, bar, bios, info::bios_request, info::bios_version).unwrap_or_default();
-    let pstates = (info::CMD_PSTATES, info::PSTATES_SIZE);
-    board.max_khz = ask(gsp, bar, pstates, |_| {}, info::max_clocks).unwrap_or_default();
     let limit = (info::CMD_POWER_LIMIT, info::POWER_LIMIT_SIZE);
     board.limit_mw = ask(gsp, bar, limit, |p| p[0] = 1, info::power_limit_mw).unwrap_or(0);
+    let fan = (info::CMD_FAN_INFO, info::FAN_INFO_SIZE);
+    board.fan_max_rpm = ask(gsp, bar, fan, |_| {}, info::fan_max_rpm).unwrap_or(0);
     // `Board`: BIOS revision, highest graphics and memory clock in kHz, power limit in mW.
     klog::record(
         b"Board",

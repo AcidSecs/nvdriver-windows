@@ -26,7 +26,7 @@ use nv_win_abi::wddm::{
     IOCTL_NV_ADMIN_ESCAPE, NVL_ESC_HEADER_BYTES, NVL_ESC_STATUS_SUCCESS,
 };
 use nv_win_abi::{NtStatus, NvStatus, RmControl, Wire};
-use nv_win_core::rmapi::{rm_class, Caller, RmServer};
+use nv_win_core::rmapi::{board::Board, rm_class, Caller, RmServer};
 
 /// Verified `DeviceType` passed to `IoCreateDeviceSecure` in `nvlddmkm.sys` (`0x141996a55`).
 pub const NV_ADMIN_DEVICE_TYPE: u32 = 0x90DE;
@@ -362,11 +362,9 @@ unsafe fn handle_admin_rm_control_nvos54(
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
         let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
         let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
-        let identity = if !ctx_ptr.is_null() {
-            unsafe { (*ctx_ptr).adapter.identity }
-        } else {
-            None
-        };
+        let ctx = unsafe { ctx_ptr.as_ref() };
+        let identity = ctx.and_then(|ctx| ctx.adapter.identity);
+        let board = ctx.map_or(&Board::UNKNOWN, |ctx| &ctx.rm_server.board);
         let mut st_gr = NvStatus::INVALID_ARGUMENT;
         if cnt > 0 && cnt <= 64 && ptr != 0 {
             let bytes = cnt * 8;
@@ -374,7 +372,7 @@ unsafe fn handle_admin_rm_control_nvos54(
             if !ep.is_null() {
                 let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
                 if unsafe { copy_from_user(ptr, eslice) } {
-                    nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+                    nv_win_core::rmapi::fill_gr_info_entries(identity, board, eslice);
                     if unsafe { copy_to_user(ptr, eslice) } {
                         st_gr = NvStatus::OK;
                     }
@@ -595,18 +593,14 @@ unsafe fn handle_admin_rm_control_nvos54(
             } else if req.cmd == 0x0000_0202 && psize >= 0x28 {
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
-                    let identity = if !ctx_ptr.is_null() {
-                        unsafe { (*ctx_ptr).adapter.identity }
-                    } else {
-                        None
-                    };
-                    let gpu_name: &[u8] = if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b3)
-                    {
-                        b"NVIDIA RTX PRO 4000 Blackwell\0"
-                    } else {
-                        b"NVIDIA GeForce RTX 5090\0"
-                    };
-                    let _ = unsafe { copy_to_user(p_name, gpu_name) };
+                    let ctx = unsafe { ctx_ptr.as_ref() };
+                    let own = ctx.and_then(|ctx| ctx.rm_server.board.name());
+                    // With the 0 at its end.
+                    let name = own.map_or(&b"NVIDIA GeForce RTX 5090\0"[..], |name| {
+                        let used = name.iter().position(|&b| b == 0).map_or(0, |n| n + 1);
+                        &name[..used]
+                    });
+                    let _ = unsafe { copy_to_user(p_name, name) };
                 }
             }
             let _ = unsafe { copy_to_user(req.params, slice) };

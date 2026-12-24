@@ -2760,6 +2760,11 @@ unsafe fn start_runtime(
         u64::from(pci_sub_vendor),
         u64::from(pci_sub_device),
     );
+    let numbers = |device: u16, vendor: u16| u32::from(device) << 16 | u32::from(vendor);
+    ctx.rm_server.board.set_pci_ids(
+        numbers(pci_device, pci_vendor),
+        numbers(pci_sub_device, pci_sub_vendor),
+    );
 
     unsafe {
         DbgPrintEx(
@@ -2847,7 +2852,12 @@ unsafe fn start_runtime(
                     at(tensor::ADA_SM_SPEED_SELECT_1),
                 );
             }
-            board::learn(&mut ctx.board, gsp, &mut ctx.bar0_map);
+            board::learn(
+                &mut ctx.board,
+                &mut ctx.rm_server.board,
+                gsp,
+                &mut ctx.bar0_map,
+            );
             // Each finished job wakes the completion poller. Only with message-signaled interrupts.
             ctx.notifications = if unsafe { ctx.resources.message_interrupt() } {
                 unsafe { query_notifications(gsp, &mut ctx.bar0_map) }.unwrap_or_default()
@@ -4021,10 +4031,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B): highest fan speed and temperature (in tenths of a degree)
-                // of the RTX PRO 4000. 621.47 leaves the bandwidths and the warning temperature at 0.
-                out[0x10..0x14].copy_from_slice(&4800u32.to_le_bytes());
-                out[0x14..0x18].copy_from_slice(&900u32.to_le_bytes());
+                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B): the highest fan speed, the highest temperature and the one that
+                // the fan holds, in tenths of a degree. 621.47 leaves the bandwidths at 0.
+                let (highest, held) = ctx.rm_server.board.temperatures().unwrap_or((900, 0));
+                for (at, value) in [(0x10, ctx.board.fan_max_rpm), (0x14, highest), (0x18, held)] {
+                    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -8566,7 +8578,7 @@ unsafe fn answer_list(ctx: &mut WddmAdapterContext, packet: &mut [u8]) -> bool {
     }
     let cmd = word(0x38);
     let card = lists::Card {
-        device: ctx.adapter.pci_device_id,
+        rated: ctx.rm_server.board.rated(),
         bios: (ctx.board.bios != [0; 5]).then_some(ctx.board.bios),
         load: (cmd == lists::LOADS)
             .then(|| unsafe { read_load(ctx) })
@@ -8703,7 +8715,8 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
             if !ep.is_null() {
                 let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
                 let answered = unsafe { copy_from_user(gr_uptr, eslice) } && {
-                    nv_win_core::rmapi::fill_gr_info_entries(ctx.adapter.identity, eslice);
+                    let board = &ctx.rm_server.board;
+                    nv_win_core::rmapi::fill_gr_info_entries(ctx.adapter.identity, board, eslice);
                     unsafe { copy_to_user(gr_uptr, eslice) }
                 };
                 unsafe { ExFreePoolWithTag(ep, NVWIN_POOL_TAG) };
