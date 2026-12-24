@@ -680,7 +680,7 @@ pub struct HwChannel {
     /// Submissions the channel has taken (same report).
     pub submissions: AtomicU32,
     pub tsg_handle: u32,
-    rm_client: u32,
+    pub(crate) rm_client: u32,
     pub chan_handle: u32,
     pub compute_handle: u32,
     pub gr3d_handle: u32,
@@ -733,6 +733,24 @@ pub struct HwChannel {
 }
 
 impl HwChannel {
+    /// Takes the whole group off its engine, whether its job has ended or not. When the job does not let go, GSP-RM resets
+    /// the engine, which takes seconds. True: nothing of it runs any more.
+    ///
+    /// The caller owns the GSP session.
+    pub(crate) fn stop_now(&self, gsp: &mut GspRuntimeSession, bar: &mut MappedBar0) -> bool {
+        const LIMIT_US: u64 = 10_000_000;
+        core::iter::once(self.chan_handle)
+            .chain(self.siblings.iter().map(|s| s.chan_handle))
+            .filter(|&member| member != 0)
+            .all(|member| {
+                // bImmediate
+                let immediate = &mut [1];
+                let cmd = CTRL_CHAN_STOP_CHANNEL;
+                gsp.forward_rm_control_for(bar, self.rm_client, member, cmd, immediate, LIMIT_US)
+                    == Ok(NvStatus::OK)
+            })
+    }
+
     /// Video-memory slot of the channel's `MAIN` and ZCull images.
     pub fn fb_slot(&self) -> Option<usize> {
         usize::from(self.fb_slot_tag).checked_sub(1)
@@ -923,7 +941,7 @@ fn zero_slice(buf: &mut [u8]) {
 }
 
 #[inline]
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     unsafe { KeQueryUnbiasedInterruptTime() / 10 }
 }
 

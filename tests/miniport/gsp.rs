@@ -3719,3 +3719,58 @@ fn private_slot_returns_after_a_completed_invalidate() {
     }
     assert_eq!(crate::host::pool_balance(), before);
 }
+
+/// The stop before a reset does not wait for the end of the job (`bImmediate`), takes the
+/// siblings of the channel along, and ends at the first member that GSP-RM does not stop.
+#[test]
+fn a_forced_stop_reaches_every_member_until_one_refuses() {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmControlHeader};
+    for refused in [None, Some(1)] {
+        let mut f = Fixture::new();
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        let hw = unsafe { &mut *manager };
+        let ch = &mut hw.channels[0];
+        ch.rm_client = 123;
+        ch.chan_handle = 500;
+        ch.siblings[0].chan_handle = 507;
+        ch.siblings[1].chan_handle = 509;
+        let members = [500u32, 507, 509];
+        let mut requests = std::vec::Vec::new();
+        for (slot, channel) in members.into_iter().enumerate() {
+            let mut body = [0; 64];
+            let n = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0)
+                .encode(&[1], &mut body)
+                .unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, n as u32, slot as u32, 0);
+            rpc.rpc_result = if refused == Some(slot) { 0x65 } else { 0 };
+            pack_message_620(
+                f.page(slot as u32),
+                NVDM_TYPE_RM_RPC,
+                &rpc,
+                &body[..n],
+                false,
+                None,
+            )
+            .unwrap();
+            requests.push(body[..n].to_vec());
+        }
+        let sent = refused.map_or(3, |slot| slot + 1);
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        crate::host::script_reply_tail(Some(sent as u32));
+        let stopped = hw.channels[0].stop_now(s, &mut f.bar);
+        crate::host::script_reply_tail(None);
+        assert_eq!(stopped, refused.is_none());
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), sent as u32);
+        let bytes = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        for (slot, request) in requests.iter().take(sent).enumerate() {
+            let off = s.queues.cmdq_entry(slot as u32) as usize;
+            let (_, _, payload) =
+                unpack_message_620(&bytes[off..off + MSG_PAGE_BYTES], false).unwrap();
+            assert_eq!(payload, request, "member {slot}");
+        }
+        unsafe { ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG) };
+    }
+}
