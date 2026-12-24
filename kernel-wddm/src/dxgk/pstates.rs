@@ -1,4 +1,4 @@
-//! The clocks of every P-state for `NvAPI_GPU_GetPstates20`, see [`pstates`].
+//! The clocks of every P-state for `NvAPI_GPU_GetPstates20` and `NvAPI_GPU_GetPstatesInfoEx`, see [`pstates`].
 
 use super::*;
 use nv_win_core::rmapi::pstates;
@@ -52,18 +52,33 @@ unsafe fn fill(cmd: u32, params: &mut [u8], ranges: &[u8]) -> NvStatus {
     if cmd == pstates::INFO {
         return pstates::info(params, ranges);
     }
-    let Some((states, _)) = pstates::asked(params) else {
-        return NvStatus::INVALID_ARGUMENT;
+    let one = cmd == pstates::STATE_CLOCKS;
+    let lists = if one {
+        2
+    } else {
+        pstates::asked(params).map_or(0, |(states, _)| states)
     };
-    for n in 0..states {
-        let Some(list) = pstates::list(params, n) else {
+    if lists == 0 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    for n in 0..lists {
+        let list = if one {
+            pstates::state_list(params, n)
+        } else {
+            pstates::list(params, n)
+        };
+        let Some(list) = list else {
             return NvStatus::INVALID_ARGUMENT;
         };
         let mut clocks = [0u8; pstates::MOST];
         let clocks = &mut clocks[..list.bytes];
         let mut status = pointer_status(unsafe { copy_from_user(list.address, clocks) });
         if status == NvStatus::OK {
-            status = pstates::clocks(params, n, clocks, ranges);
+            status = if one {
+                pstates::state_clocks(params, n, clocks, ranges)
+            } else {
+                pstates::clocks(params, n, clocks, ranges)
+            };
         }
         if status == NvStatus::OK {
             status = pointer_status(unsafe { copy_to_user(list.address, clocks) });
