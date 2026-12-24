@@ -4,6 +4,8 @@
 //! `DxgkInitialize` IOCTL handshakes are verified via REA (`[A]`) against `621.47` `nvlddmkm.sys`
 //! (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `0x1461f3f70`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
+#[path = "dxgk/ahead.rs"]
+mod ahead;
 #[path = "dxgk/allocation.rs"]
 mod allocation;
 #[path = "dxgk/cuda_nodes.rs"]
@@ -4776,6 +4778,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             // The next job of a burst comes soon, and waking this thread up takes longer than a small job.
             core::hint::spin_loop();
         } else {
+            unsafe { ahead::prepare(ctx, moved_us) };
             let interval: i64 = -10_000; // 1 ms, or until work is submitted
             unsafe { KeWaitForSingleObject(POLLER_WAKE.0.get().cast(), 0, 0, 0, &interval) };
         }

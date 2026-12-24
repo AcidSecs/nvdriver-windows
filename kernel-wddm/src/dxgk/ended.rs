@@ -14,7 +14,7 @@ use crate::nt::{
 const LONG_US: u64 = 50_000;
 /// `STATUS_PENDING`, the exit status of a process that runs.
 const RUNNING: NtStatusRaw = 0x103;
-/// Threads of this module and of `opening` that are at work.
+/// Threads of this module, of `opening` and of `ahead` that are at work.
 static THREADS: AtomicU32 = AtomicU32::new(0);
 
 struct Order {
@@ -68,15 +68,16 @@ pub(super) unsafe fn look_after(
     };
     ch.stopping.store(STOP_ASKED, Ordering::Release);
     if unsafe { spawn(stop_job, raw) } < 0 {
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         ch.stopping.store(STOP_NONE, Ordering::Release);
     }
 }
 
 /// Runs `work` in a thread of its own, which owns `order` from then on, calls `leave` at its end and returns. When there is
-/// no thread, `order` is freed here.
+/// no thread, `order` still belongs to the caller.
 ///
 /// # Safety
-/// PASSIVE_LEVEL. `order` comes from the pool and is what `work` expects.
+/// PASSIVE_LEVEL. `order` is what `work` expects.
 pub(super) unsafe fn spawn(work: unsafe extern "system" fn(Pvoid), order: Pvoid) -> NtStatusRaw {
     THREADS.fetch_add(1, Ordering::AcqRel);
     let mut thread = core::ptr::null_mut();
@@ -94,7 +95,6 @@ pub(super) unsafe fn spawn(work: unsafe extern "system" fn(Pvoid), order: Pvoid)
         )
     };
     if status < 0 {
-        unsafe { ExFreePoolWithTag(order, NVWIN_POOL_TAG) };
         THREADS.fetch_sub(1, Ordering::AcqRel);
     } else {
         unsafe { crate::nt::ZwClose(thread) };

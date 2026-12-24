@@ -119,6 +119,9 @@ unsafe fn start(ctx: &mut WddmAdapterContext, context: u32) {
         let adapter: *mut WddmAdapterContext = ctx;
         unsafe { raw.cast::<Order>().write(Order { adapter, context }) };
         status = unsafe { ended::spawn(open, raw) };
+        if status < 0 {
+            unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        }
     }
     if status < 0 {
         klog::record(b"OpenErr", u64::from(context), status as u64, 0, 0);

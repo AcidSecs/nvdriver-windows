@@ -8,6 +8,8 @@
 //!
 //! Allocated exclusively in NonPagedPool to maintain `largest_stack <= 1024` and `simd_instructions == 0`.
 
+pub(crate) mod spare;
+
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
 use crate::gsp_session::GspRuntimeSession;
 use crate::klog;
@@ -1044,6 +1046,8 @@ impl ContextBuffer {
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
 pub struct HwExecManager {
     pub next_rm_handle: u32,
+    /// An address space for the next program.
+    pub(crate) spare: spare::Spare,
     pub last_ce_pb_pa: u64,
     pub poller_epoch: AtomicU64,
     pub gr_global: GrGlobalCtx,
@@ -1133,7 +1137,7 @@ impl HwExecManager {
     }
 
     #[inline]
-    fn alloc_rm_handle(&mut self) -> u32 {
+    pub(crate) fn alloc_rm_handle(&mut self) -> u32 {
         let h = self.next_rm_handle;
         self.next_rm_handle = self.next_rm_handle.wrapping_add(1);
         if self.next_rm_handle < 0x7700_0001 {
@@ -2568,21 +2572,20 @@ impl HwExecManager {
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
 
-        // 1. Allocate externally owned FERMI_VASPACE_A (0x90f1) if not yet allocated.
+        // 1. Allocate externally owned FERMI_VASPACE_A (0x90f1) if not yet allocated: the one made ahead, if there is one.
+        if self.vaspaces[idx].gsp_vaspace_handle == 0 {
+            self.vaspaces[idx].gsp_vaspace_handle = self.spare.take(client, device).unwrap_or(0);
+        }
         if self.vaspaces[idx].gsp_vaspace_handle == 0 {
             let va_h = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x38]);
-            // +0x00 index = 0 (GPU_NEW), +0x04 flags = 0x08 (IS_EXTERNALLY_OWNED)
-            self.rpc_buf[0x04..0x08].copy_from_slice(&0x08u32.to_le_bytes());
-            // +0x20 bigPageSize = 0x10000 (64 KiB)
-            self.rpc_buf[0x20..0x24].copy_from_slice(&0x1_0000u32.to_le_bytes());
+            spare::fill(&mut self.rpc_buf[..spare::PARAMS]);
             let res = gsp.forward_rm_alloc_live(
                 bar0,
                 client,
                 device,
                 va_h,
                 CLASS_FERMI_VASPACE_A,
-                &mut self.rpc_buf[..0x38],
+                &mut self.rpc_buf[..spare::PARAMS],
             );
             let st_raw = match res {
                 Ok(s) => s.0,
@@ -4779,6 +4782,9 @@ impl HwExecManager {
                     }
                     mgr.vaspaces[i].release();
                 }
+            }
+            if let Some(gsp) = gsp.filter(|gsp| gsp.ready) {
+                mgr.spare.free(gsp, bar0);
             }
             for b in &mut mgr.gr_global.bufs {
                 b.take();
