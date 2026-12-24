@@ -1818,7 +1818,10 @@ unsafe extern "system" fn dxgk_ddi_add_device(
 
 /// Before the start of a card. Those of one driver file are of one kind, see [`crate::hw_exec::join_cards`].
 fn join_cards(ctx: &mut WddmAdapterContext, family: ArchFamily) -> NtStatus {
-    let ga10x = matches!(family, ArchFamily::Ampere | ArchFamily::Ada);
+    let ga10x = matches!(
+        family,
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada
+    );
     if !ctx.joined && !crate::hw_exec::join_cards(ga10x) {
         // `OneKind`: the card, and its family.
         klog::record(b"OneKind", u64::from(ctx.adapter.card), family as u64, 0, 0);
