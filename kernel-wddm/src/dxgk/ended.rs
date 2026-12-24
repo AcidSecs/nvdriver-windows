@@ -64,6 +64,22 @@ pub(super) unsafe fn look_after(
         })
     };
     ch.stopping.store(STOP_ASKED, Ordering::Release);
+    if !unsafe { on_a_thread(adapter, stop_job, raw) } {
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        ch.stopping.store(STOP_NONE, Ordering::Release);
+    }
+}
+
+/// `work` runs on a system thread of its own, for which `finish` waits. As its last action it takes one from `stops`. False
+/// when Windows gave no thread.
+///
+/// # Safety
+/// PASSIVE_LEVEL, and the adapter does not stop meanwhile.
+pub(super) unsafe fn on_a_thread(
+    adapter: *mut WddmAdapterContext,
+    work: unsafe extern "system" fn(Pvoid),
+    argument: Pvoid,
+) -> bool {
     let stops = unsafe { &(*adapter).stops };
     stops.fetch_add(1, Ordering::AcqRel);
     let mut thread = core::ptr::null_mut();
@@ -76,17 +92,16 @@ pub(super) unsafe fn look_after(
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
-            stop_job,
-            raw,
+            work,
+            argument,
         )
     };
     if status < 0 {
-        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
-        ch.stopping.store(STOP_NONE, Ordering::Release);
         stops.fetch_sub(1, Ordering::AcqRel);
-    } else {
-        unsafe { ZwClose(thread) };
+        return false;
     }
+    unsafe { ZwClose(thread) };
+    true
 }
 
 unsafe extern "system" fn stop_job(order: Pvoid) {

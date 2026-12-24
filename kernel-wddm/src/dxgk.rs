@@ -3,6 +3,8 @@
 //! Registration uses WDDM 2.6. The allocation includes later slots so its layout
 //! can be checked against the full WDK 10.0.28000.0 table as well.
 
+#[path = "dxgk/ahead.rs"]
+mod ahead;
 #[path = "dxgk/allocation.rs"]
 mod allocation;
 #[path = "dxgk/board.rs"]
@@ -5082,6 +5084,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         } else if quiet_us < burst_us {
             core::hint::spin_loop();
         } else {
+            unsafe { ahead::prepare(ptr, quiet_us, now_us) };
             unsafe { ctx.poller.rest() };
         }
     }

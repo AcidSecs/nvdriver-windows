@@ -15,6 +15,7 @@ mod private;
 #[path = "../../tests/miniport/progress.rs"]
 mod progress_tests;
 mod release;
+pub(crate) mod spare;
 
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
 use crate::gsp_session::{AllocReceipt, GspRuntimeSession};
@@ -818,6 +819,8 @@ pub struct HwExecManager {
     paging_provider: primary::Provider,
     gr_partners: GrPartners,
     pub next_rm_handle: u32,
+    /// An address space for the next program.
+    pub(crate) spare: spare::Spare,
     last_producer: [Cache; GP_LANES],
     pub gr_global: GrGlobalCtx,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
@@ -1147,7 +1150,7 @@ impl HwExecManager {
     }
 
     #[inline]
-    fn alloc_rm_handle(&mut self) -> u32 {
+    pub(crate) fn alloc_rm_handle(&mut self) -> u32 {
         let h = self.next_rm_handle;
         self.next_rm_handle = self.next_rm_handle.wrapping_add(1);
         if self.next_rm_handle < 0x7700_0001 {
@@ -2729,21 +2732,22 @@ impl HwExecManager {
         unsafe { ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3) };
         fence(Ordering::SeqCst);
 
-        // 1. Allocate externally owned FERMI_VASPACE_A (0x90f1) if not yet allocated.
+        // 1. Allocate externally owned FERMI_VASPACE_A (0x90f1) if not yet allocated: the one made ahead, if there is one.
+        if self.vaspaces[idx].gsp_vaspace_handle == 0
+            && let Some(va_h) = self.spare.take(client, device)
+        {
+            self.vaspaces[idx].record_directory(client, device, va_h);
+        }
         if self.vaspaces[idx].gsp_vaspace_handle == 0 {
             let va_h = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x38]);
-            // +0x00 index = 0 (GPU_NEW), +0x04 flags = 0x08 (IS_EXTERNALLY_OWNED)
-            self.rpc_buf[0x04..0x08].copy_from_slice(&0x08u32.to_le_bytes());
-            // +0x20 bigPageSize = 0x10000 (64 KiB)
-            self.rpc_buf[0x20..0x24].copy_from_slice(&0x1_0000u32.to_le_bytes());
+            spare::fill(&mut self.rpc_buf[..spare::PARAMS]);
             let res = gsp.forward_rm_alloc_live(
                 bar0,
                 client,
                 device,
                 va_h,
                 CLASS_FERMI_VASPACE_A,
-                &mut self.rpc_buf[..0x38],
+                &mut self.rpc_buf[..spare::PARAMS],
             );
             let st_raw = res.status().0;
             klog::record(
@@ -4567,6 +4571,9 @@ impl HwExecManager {
         }
         if mgr.vaspaces.iter().any(|va| va.in_use) {
             return false;
+        }
+        if let Some(gsp) = gsp {
+            mgr.spare.free(gsp, bar0);
         }
         // Includes detached ADL/MDL owners and adapter-wide GR storage.
         // Their destructors run at PASSIVE_LEVEL, outside the GSP lock.
