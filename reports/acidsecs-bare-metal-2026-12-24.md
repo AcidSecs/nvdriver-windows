@@ -4,13 +4,16 @@ Reported by Soroosh Hedayat (GitHub: AcidSecs), VectorNine Systems Inc. and Acid
 
 ## In short
 
-All three cards run nvdriver-windows in one PC at the same time. Round 2762 (06:10 to 06:24, Toronto time) ran these commits, together with some code that is not public yet, most of it for sleep: 149 tests, all of them good.
+All three cards run nvdriver-windows in one PC at the same time. Round 2774 (12:48 to 13:04, Toronto time) ran exactly these commits: 149 tests, all of them good.
 
 | Card | Branch | Tested commit |
 |---|---|---|
-| RTX PRO 4000 Blackwell (GB203) | `gb203-merge-main` | `9072a1b` |
-| RTX 4060 (AD107) and RTX 3050 6 GB (GA107), on one driver file | `ga107-ad107-experiment` | `3461cae` |
+| RTX PRO 4000 Blackwell (GB203) | `gb203-merge-main` | `f7db79e` |
+| RTX 4060 (AD107) and RTX 3050 6 GB (GA107), on one driver file | `ga107-ad107-experiment` | `87d0b24` |
 
+- **Quake II RTX runs as fast as on the stock driver** on all three cards ([numbers](#games)).
+- **Ten long CUDA programs at once on each card**, 30 in all, with the usual watchdog of Windows (2 seconds): none is lost.
+- **A card that hangs comes back by itself.** With an endless Vulkan shader, Windows resets the card after 5 to 6 seconds, and the next program works.
 - **The capability sweep of the author** (`tools/capsweep`, 148 checks): on each of the three cards one check differs from the stock driver, hardware scheduling.
 - **Long run:** 75 minutes of CUDA and Direct3D 12 programs on all three cards at once. 67,995 programs ran, and none failed. The memory of the driver was the same at the end as at the start (13.3 MB).
 - **Many programs:** 96 CUDA programs at the same time work on each card, as with stock. Before it was 41 on the RTX 4060 and the RTX 3050 and 42 on the RTX PRO 4000 Blackwell. All 96 have their first answer after 4.2 to 6.5 s, depending on the card (stock 10.1 to 12.7 s).
@@ -20,7 +23,7 @@ All three cards run nvdriver-windows in one PC at the same time. Round 2762 (06:
 - **One driver file runs several cards.** The RTX 4060 and the RTX 3050 share one now. While Windows took the RTX 4060 off that file, 105 CUDA programs in a row ran on the RTX 3050, and none failed.
 - **Every RTX 30, 40 and 50 card gets its own values.** The driver asks the firmware for them. Before, it had a table for each board.
 - **A reset of a whole card** in the middle of the work, twice on each card: the programs end with an error after 0.1 to 0.3 s, and new ones work at once.
-- **Still open:** no picture on a monitor that is plugged into one of these cards, no sleep in the public commits, no hardware scheduling, and long kernels of more than four CUDA programs at once. No game was tested. The full list is [below](#still-open).
+- **Still open:** no picture on a monitor that is plugged into one of these cards, no sleep in the public commits, and no hardware scheduling. The full list is [below](#still-open).
 
 Thank you to everybody who tests, reads and writes with us: Olifff (RTX 4090), FrcJules (Turing), matiasblancor (RTX 3050 8 GB), onepercentlows (RTX 3060 Ti), Dibiscus, whose pull request #87 is the base of our second branch, and ehartford, the author.
 
@@ -52,7 +55,7 @@ Olifff ran `11c28fc` on an RTX 4090 and wrote about it in [pull request #87](htt
 
 We had not seen it, because the watchdog of this PC waits 15 minutes. Our 12 programs above say nothing about it.
 
-The first half of a fix has run. In round 2763 a test build took every long CUDA kernel off the RTX 4060 and the RTX 3050 for 20 ms, again and again, and brought it back. GSP-RM needs 0.24 ms for the way off the card and 0.20 ms for the way back. All sums were right, and so were programs that were killed while they were away. The second half, the bookkeeping with Windows, is written and has not run on a card yet. It becomes public when it has.
+The fix is public now (`1821623`, `6baac97`). When Windows asks for a node, the driver waits up to 8 ms, then takes the long kernels off the card, and Windows brings them back later. On the way off the card GSP-RM needs 0.24 ms, and 0.20 ms on the way back. This PC has the usual watchdog since this morning, and ten programs with kernels of 5 seconds ran on each of the three cards at the same time. All 30 came to their end with the right sums. It was not run on an RTX 4090 yet.
 
 ## Numbers
 
@@ -92,6 +95,18 @@ From round 2752, one run each next to stock on 23 December, so differences of a 
 | Longest wait of small CUDA jobs beside a CUDA kernel of about 1 s, ms | 1.6 | 27.6 | 1.4 | 27.8 | 1.3 | 25.9 |
 | the same with Direct3D 11 jobs, ms | 1.3 | 2.3 | 1.4 | 1.2 | 1.3 | 0.8 |
 
+## Games
+
+Quake II RTX 1.8.1 plays its demo as fast as it can (`timedemo`), 1600x900 in a window, frames a second:
+
+| Card | nvdriver | stock 621.47 |
+|---|---|---|
+| RTX PRO 4000 Blackwell | 228 | 227 |
+| RTX 4060 | 123 | 121 |
+| RTX 3050 | 58 | 58 |
+
+In full screen, 3440x1440, the RTX PRO 4000 Blackwell makes 72 frames a second (stock 71). SuperTuxKart 1.5 runs too, on all three cards. The first run this morning was much slower: 130 frames on the RTX PRO 4000 Blackwell, and on the other two cards the game stopped while it was loading. There were three reasons, and they are the last three rows [below](#what-was-wrong).
+
 ## New since round 2735
 
 - **Several cards on one driver file.** Everything that the driver kept once is kept for each card now, and every card has its own control device. The cards of one file have to be of one kind: Turing, Ampere and Ada, or Blackwell (`d4a189e`, `caac2d7`).
@@ -107,15 +122,15 @@ From round 2752, one run each next to stock on 23 December, so differences of a 
 ## Still open
 
 - No picture on a monitor that is plugged into one of these cards.
-- No sleep and no hibernation in the public commits. The code is written: all three cards sleep and wake up again while Windows runs. It becomes public when this PC has really slept with it.
+- No sleep and no hibernation in the public commits. The code is written: all three cards sleep and wake up again while Windows runs. This PC has really slept with it this morning, and new programs worked afterwards. Programs that were open lost the card.
 - No hardware-accelerated GPU scheduling. The author works on that.
 - A long shader on the 3D node still makes the jobs of other programs on that node wait. CUDA kernels no longer do.
-- More than four CUDA programs that run kernels of more than 2 seconds at once: some lose their work with the usual watchdog, [see above](#an-rtx-4090-with-the-usual-watchdog).
-- The watchdog of Windows waits 15 minutes on this PC (`TdrDelay` 900). The resets of a whole card were asked for on purpose. The reset of one engine alone was not tested with the usual values yet.
+- A reset of one node that is asked for on purpose, while only short jobs run there, leaves the program of these jobs waiting until somebody ends it. We do not know yet whether the stock driver does the same.
+- Reading at random in 2 GiB that came in blocks of 1 MiB takes four times as long as with stock on the RTX 4060. Our page tables are in the memory of the PC.
 - Pinned copies are 1 to 5 % slower than with stock on the RTX PRO 4000 Blackwell, and many small CUDA jobs in a row are a third slower on the RTX 3050.
 - FFmpeg 9.0 with Vulkan and HEVC sometimes decodes the first picture wrong on the RTX PRO 4000 Blackwell (18 of 190 runs, stock 0 of 82). This is a race in FFmpeg: it resets the video session in one decode queue and decodes the first picture in another one, and nothing says which goes first. It only shows on cards with two decoders. Newer sources of FFmpeg stay in one queue, and with `limit_queues=1` it did not come in 55 runs.
 - With the stock driver on some cards and ours on others, `nvidia-smi` lists only the stock cards.
-- Not tested: games, OBS itself, and a picture with DLSS.
+- Not tested: other games, OBS itself, and a picture with DLSS.
 
 ## Test rounds
 
@@ -142,6 +157,13 @@ A round installs one package for all three cards, starts them, runs a fixed list
 | 2759 to 2761 | up to a test build | `dae4712` | Measurements only. |
 | 2762 | `9072a1b` | `3461cae` | 149 tests, all good. |
 | 2763 | `9072a1b` | a test build | Measurements only: long CUDA kernels leave the card and come back. |
+| 2764 to 2767 | not public | not public | Measurements only: long CUDA programs together, sleep of the PC, games. |
+| 2768 | not public | not public | Windows stopped twice (bug check 0xDEAD4E56). A sum in a new piece of code for the RTX 4060 and the RTX 3050 ran over. That build was never public. |
+| 2769 | `c7029c0` | `f4a5387` | 148 of 149 tests are good. `nvidia-smi -q` took more than its 60 seconds once, and 19 seconds in the later rounds. |
+| 2770 to 2772 | up to `f7db79e` | up to `87d0b24` | Measurements only: Quake II RTX. |
+| 2773 | `f7db79e` | `87d0b24` | 149 tests, all good, with the code for sleep. |
+| 2774 | `f7db79e` | `87d0b24` | 149 tests, all good. The first round without any code that is not public. |
+| 2775 | `f7db79e` | `87d0b24` | Resets on purpose, and a real hang of each card. |
 
 ## What was wrong
 
@@ -159,3 +181,6 @@ A round installs one package for all three cards, starts them, runs a fixed list
 | After a reset with more than 64 busy channels the others would have kept their stuck work | A list with 64 places. Found by reading | `63c04f6`, `db0aa0f` |
 | Games and videos ran 3 to 5 % slower after a CUDA program had been killed, until the driver started again | CUDA asks for a lower memory clock while it works. GSP-RM counts these wishes for each device object, and all programs share the one of the driver. So the wish of a killed program stayed | `705f3a9`, `dae4712` |
 | On a Turing card no channel of a program worked. FrcJules found and fixed it on his emulated card | Since several cards can share a driver file, a card says at its start of which kind it is. Turing was not in that list, so it got page tables of Blackwell | `4a62858` in `turing-merged` |
+| Quake II RTX stopped while it was loading, on the RTX 4060 and the RTX 3050 | The library sends more than 2000 pieces in one job when nobody tells it how long a job may be | `bd71af9` |
+| Clearing an image took up to ten times as long | The images of Vulkan never got a compressed page kind | `c7029c0`, `f4a5387` |
+| The indirect lighting of Quake II RTX took 3.4 ms on the RTX PRO 4000 Blackwell (stock 0.9) | The card never kept anything from the memory of the PC in its cache. The library says for each allocation whether it may | `f7db79e`, `87d0b24` |
