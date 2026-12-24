@@ -14,9 +14,9 @@ pub const POWER_LIMIT_SIZE: usize = 8;
 pub const CMD_FAN_STATUS: u32 = 0x2080_852f;
 pub const FAN_STATUS_SIZE: usize = 0x34c;
 
-/// Fan properties. Request: zero. Reply: highest speed of the first fan in RPM at +0x38.
-pub const CMD_FAN_INFO: u32 = 0x2080_852e;
-pub const FAN_INFO_SIZE: usize = 0x598;
+/// Fan settings. Request: fan mask at +0x0c. Reply: lowest and highest speed of the first fan in RPM at +0x1c and +0x20.
+pub const CMD_FAN_INFO: u32 = 0x2080_8530;
+pub const FAN_INFO_SIZE: usize = 0x3d4;
 
 /// Fills a zeroed [`CMD_POWER_STATUS`] request.
 pub fn power_status_request(p: &mut [u8]) {
@@ -43,9 +43,14 @@ pub fn fan_rpm(reply: &[u8]) -> Option<u32> {
     rd32(reply, 0x14).filter(|&rpm| rpm <= 20_000)
 }
 
+/// Fills a zeroed [`CMD_FAN_INFO`] request for the first fan.
+pub fn fan_info_request(p: &mut [u8]) {
+    p[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+}
+
 /// Highest speed of the first fan in RPM, `None` when the value is not believable.
 pub fn fan_max_rpm(reply: &[u8]) -> Option<u32> {
-    rd32(reply, 0x38).filter(|rpm| (1..=20_000).contains(rpm))
+    rd32(reply, 0x20).filter(|rpm| (1..=20_000).contains(rpm))
 }
 
 /// Power as the tenths of a percent of `limit_mw` that `DXGK_ADAPTER_PERFDATA` wants, 0 without a limit.
@@ -127,5 +132,14 @@ mod tests {
         assert_eq!(fan_rpm(&b), Some(1500));
         put(&mut b, 0x14, u32::MAX);
         assert_eq!(fan_rpm(&b), None);
+        // An RTX 3050 6 GB.
+        let mut b = [0u8; FAN_INFO_SIZE];
+        fan_info_request(&mut b);
+        assert_eq!(b[..0x10], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(fan_max_rpm(&b), None);
+        for (i, v) in [1, 1, 0, 1, 0, 3, 0, 1500, 2700].into_iter().enumerate() {
+            put(&mut b, i * 4, v);
+        }
+        assert_eq!(fan_max_rpm(&b), Some(2700));
     }
 }

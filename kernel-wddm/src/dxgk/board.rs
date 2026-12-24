@@ -84,7 +84,7 @@ pub(super) fn learn(
     let limit = (info::CMD_POWER_LIMIT, info::POWER_LIMIT_SIZE);
     board.limit_mw = ask(gsp, bar, limit, |p| p[0] = 1, info::power_limit_mw).unwrap_or(0);
     let fan = (info::CMD_FAN_INFO, info::FAN_INFO_SIZE);
-    board.fan_max_rpm = ask(gsp, bar, fan, |_| {}, info::fan_max_rpm).unwrap_or(0);
+    board.fan_max_rpm = ask(gsp, bar, fan, info::fan_info_request, info::fan_max_rpm).unwrap_or(0);
     // `Board`: BIOS revision, highest graphics and memory clock in kHz, power limit in mW.
     klog::record(
         b"Board",
