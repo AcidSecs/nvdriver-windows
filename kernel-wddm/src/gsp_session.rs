@@ -2331,27 +2331,28 @@ impl GspRuntimeSession {
         )
     }
 
-    /// The lists about the memory and the bus, see [`nv_win_core::rmapi::info_tables`].
+    /// The memory, shader units, engines, clocks and the name of the card, see [`nv_win_core::rmapi::board`].
     #[inline(never)]
-    pub fn read_info(
-        &mut self,
-        bar0: &mut MappedBar0,
-        info: &mut nv_win_core::rmapi::info_tables::Tables,
-    ) {
-        use nv_win_core::rmapi::{controls::cmd, info_tables as t};
-        self.pool_control(
-            bar0,
-            cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2,
-            t::BUS_QUESTION,
-            t::question::<{ t::BUS_COUNT }>,
-            |p| t::answer(p, &mut info.bus).then_some(()),
-        );
-        self.pool_control(
-            bar0,
-            cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2,
-            t::FB_QUESTION,
-            t::question::<{ t::FB_COUNT }>,
-            |p| t::answer(p, &mut info.fb).then_some(()),
+    pub fn read_board(&mut self, bar0: &mut MappedBar0) {
+        use nv_win_core::rmapi::board::{board, QUESTIONS};
+        let mut answered = 0u64;
+        for (i, question) in QUESTIONS.iter().enumerate() {
+            let learn = |reply: &[u8]| {
+                (question.learn)(board(), reply);
+                Some(1u64 << i)
+            };
+            answered |= self
+                .pool_control(bar0, question.cmd, question.bytes, question.ask, learn)
+                .unwrap_or_default();
+        }
+        let known = board().settle();
+        // Which questions have an answer (bit 63: enough of them), clusters, processors, engines.
+        klog::record(
+            b"BoardInf",
+            answered | u64::from(known) << 63,
+            u64::from(board().clusters()),
+            u64::from(board().graphics(8)),
+            board().engines(),
         );
     }
 

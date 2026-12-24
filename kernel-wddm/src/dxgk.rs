@@ -2510,7 +2510,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 if let Some(uuid) = board_uuid(gsp, &mut ctx.bar0_map) {
                                     ctx.rm_server.set_board_uuid(uuid);
                                 }
-                                gsp.read_info(&mut ctx.bar0_map, ctx.rm_server.info_mut());
+                                gsp.read_board(&mut ctx.bar0_map);
                                 // GA10x: Ver2 page tables, Ampere classes and TLB invalidate from here on.
                                 crate::hw_exec::ADA.store(
                                     identity.arch_family == ArchFamily::Ada,
@@ -3189,7 +3189,6 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     Ok(()) => {
                         ctx.rm_server.fill_host_words(out);
                         ctx.rm_server.fill_info(
-                            ctx.adapter.identity,
                             ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
                             out,
                         );
@@ -3579,9 +3578,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 out.fill(0);
                 // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B). The stock driver leaves the two bandwidths at 0.
                 let (fan_rpm, (temp_max, temp_warn)) = if crate::hw_exec::is_ampere() {
+                    // The temperatures of nvidia-smi on an RTX 3060 if GSP-RM has not named them.
+                    let board = nv_win_core::rmapi::board::board();
                     (
                         board_info::published_limits().1,
-                        nv_win_core::rmapi::board_temperatures(ctx.adapter.identity),
+                        board.temperatures().unwrap_or((950, 930)),
                     )
                 } else {
                     (3200, (900, 880))
@@ -6831,7 +6832,7 @@ unsafe fn answer_list(ctx: &mut WddmAdapterContext, packet: &mut [u8]) -> bool {
     }
     let cmd = word(0x38);
     let card = lists::Card {
-        device: ctx.adapter.pci_device_id,
+        rated: nv_win_core::rmapi::board::board().rated(),
         bios: board_info::published_vbios(),
         load: (cmd == lists::LOADS)
             .then(|| unsafe { read_load(ctx) })

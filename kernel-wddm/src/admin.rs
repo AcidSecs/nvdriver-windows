@@ -420,7 +420,9 @@ unsafe fn handle_admin_rm_control_nvos54(
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
                     let name = nv_win_core::rmapi::controls::chip_name(active_identity);
-                    let _ = unsafe { copy_to_user(p_name, name) };
+                    // With the 0 at its end.
+                    let used = name.iter().position(|&b| b == 0).map_or(0, |n| n + 1);
+                    let _ = unsafe { copy_to_user(p_name, &name[..used]) };
                 }
             } else if req.cmd == 0x2080_1002 && psize >= 16 {
                 // NV2080_CTRL_CMD_CLK_GET_INFO: +0x00 flags, +0x04 listSize, +0x08 NvP64 list

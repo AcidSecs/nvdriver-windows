@@ -1,227 +1,17 @@
-//! Values read from the user-mode private data of the stock 621.47 driver on real boards
-//! (`D3DKMTQueryAdapterInfo`, `KMTQAITYPE_UMDRIVERPRIVATE`): the GR info table at `+0x01eb` and the ZCULL info at
-//! `+0x6fcb`. Entries that are 0 there are left out. The RTX 3060 Ti was read with 621.24, whose reply has the same layout.
+//! What the stock driver puts into the private data of an adapter (`D3DKMTQueryAdapterInfo`, `KMTQAITYPE_UMDRIVERPRIVATE`) for every
+//! card of these generations, and GSP-RM does not say. Read with 621.47 on an RTX 3050 6GB, an RTX 3050 8GB and an RTX 4060 and with
+//! 621.24 on an RTX 3060 Ti; the layout is the same. What differs from card to card is in [`super::board`].
 
-/// GeForce RTX 3050 6GB (GA107, `10de:2584`).
-const GR_INFO_2584: [(u32, u32); 45] = [
-    (0x00, 0x1),
-    (0x03, 0x200),
-    (0x05, 0x10),
-    (0x07, 0x2),
-    (0x08, 0x12),
-    (0x09, 0x9),
-    (0x0c, 0x806),
-    (0x0d, 0x30),
-    (0x0e, 0x20),
-    (0x0f, 0xa0),
-    (0x10, 0xa0),
-    (0x11, 0x20),
-    (0x12, 0x20),
-    (0x14, 0x7),
-    (0x15, 0x6),
-    (0x16, 0x4),
-    (0x17, 0x6),
-    (0x18, 0x1),
-    (0x19, 0x8),
-    (0x1a, 0x1),
-    (0x1b, 0x6),
-    (0x1c, 0x3),
-    (0x1d, 0x900),
-    (0x1e, 0x2),
-    (0x1f, 0x8),
-    (0x20, 0x2),
-    (0x21, 0x2),
-    (0x22, 0x12),
-    (0x23, 0x48),
-    (0x24, 0x1),
-    (0x25, 0xc),
-    (0x26, 0x8),
-    (0x27, 0x1),
-    (0x28, 0x2),
-    (0x29, 0x2),
-    (0x2a, 0x8),
-    (0x2b, 0x1),
-    (0x2c, 0x40),
-    (0x2d, 0x2),
-    (0x2e, 0x40),
-    (0x32, 0x4),
-    (0x34, 0xf),
-    (0x35, 0x1),
-    (0x36, 0x7),
-    (0x37, 0x9),
-];
+use super::board::board;
+use crate::gpu::{chip_arch::ArchFamily, ga10x_admit::uses_ga10x_boot, ProbedIdentity};
 
-/// GeForce RTX 4060 (AD107, `10de:2882`).
-const GR_INFO_2882: [(u32, u32); 45] = [
-    (0x00, 0x1),
-    (0x03, 0x200),
-    (0x05, 0x10),
-    (0x07, 0x3),
-    (0x08, 0x18),
-    (0x09, 0xc),
-    (0x0c, 0x809),
-    (0x0d, 0x30),
-    (0x0e, 0x20),
-    (0x0f, 0xa0),
-    (0x10, 0xa0),
-    (0x11, 0x20),
-    (0x12, 0x20),
-    (0x14, 0xc),
-    (0x15, 0x6),
-    (0x16, 0x4),
-    (0x17, 0x6),
-    (0x18, 0x1),
-    (0x19, 0x8),
-    (0x1a, 0x1),
-    (0x1b, 0x6),
-    (0x1c, 0x3),
-    (0x1d, 0xc00),
-    (0x1e, 0x2),
-    (0x1f, 0x8),
-    (0x20, 0x2),
-    (0x21, 0x2),
-    (0x22, 0x18),
-    (0x23, 0x60),
-    (0x24, 0x1),
-    (0x25, 0xc),
-    (0x26, 0x8),
-    (0x27, 0x1),
-    (0x28, 0x2),
-    (0x29, 0x2),
-    (0x2a, 0x8),
-    (0x2b, 0x1),
-    (0x2c, 0x40),
-    (0x2d, 0x2),
-    (0x2e, 0x40),
-    (0x32, 0x4),
-    (0x34, 0xf),
-    (0x35, 0x1),
-    (0x36, 0xc),
-    (0x37, 0x5),
-];
-
-/// GeForce RTX 4090 (AD102, `10de:2684`), read by @Olifff on his card (PR #87).
-const GR_INFO_2684: [(u32, u32); 45] = [
-    (0x00, 0x1),
-    (0x03, 0x200),
-    (0x05, 0x10),
-    (0x07, 0xb),
-    (0x08, 0x80),
-    (0x09, 0x40),
-    (0x0c, 0x809),
-    (0x0d, 0x30),
-    (0x0e, 0x20),
-    (0x0f, 0xa0),
-    (0x10, 0xa0),
-    (0x11, 0x20),
-    (0x12, 0x20),
-    (0x14, 0xc),
-    (0x15, 0x6),
-    (0x16, 0x4),
-    (0x17, 0x6),
-    (0x18, 0x1),
-    (0x19, 0x8),
-    (0x1a, 0x1),
-    (0x1b, 0x6),
-    (0x1c, 0x3),
-    (0x1d, 0x4000),
-    (0x1e, 0x2),
-    (0x1f, 0x8),
-    (0x20, 0x2),
-    (0x21, 0x2),
-    (0x22, 0x80),
-    (0x23, 0x200),
-    (0x24, 0x1),
-    (0x25, 0xc),
-    (0x26, 0x8),
-    (0x27, 0x1),
-    (0x28, 0x2),
-    (0x29, 0x2),
-    (0x2a, 0x8),
-    (0x2b, 0x1),
-    (0x2c, 0x40),
-    (0x2d, 0x2),
-    (0x2e, 0x40),
-    (0x32, 0x4),
-    (0x34, 0xf),
-    (0x35, 0x1),
-    (0x36, 0xc),
-    (0x37, 0x5),
-];
-
-/// GeForce RTX 3060 Ti (GA104, `10de:2489`), read by @onepercentlows on his card (PR #87).
-const GR_INFO_2489: [(u32, u32); 45] = [
-    (0x00, 0x1),
-    (0x03, 0x200),
-    (0x05, 0x10),
-    (0x07, 0x5),
-    (0x08, 0x26),
-    (0x09, 0x13),
-    (0x0c, 0x806),
-    (0x0d, 0x30),
-    (0x0e, 0x20),
-    (0x0f, 0xa0),
-    (0x10, 0xa0),
-    (0x11, 0x20),
-    (0x12, 0x20),
-    (0x14, 0x7),
-    (0x15, 0x6),
-    (0x16, 0x4),
-    (0x17, 0x6),
-    (0x18, 0x1),
-    (0x19, 0x8),
-    (0x1a, 0x1),
-    (0x1b, 0x6),
-    (0x1c, 0x3),
-    (0x1d, 0x1300),
-    (0x1e, 0x2),
-    (0x1f, 0x8),
-    (0x20, 0x2),
-    (0x21, 0x2),
-    (0x22, 0x26),
-    (0x23, 0x98),
-    (0x24, 0x1),
-    (0x25, 0xc),
-    (0x26, 0x8),
-    (0x27, 0x1),
-    (0x28, 0x2),
-    (0x29, 0x2),
-    (0x2a, 0x8),
-    (0x2b, 0x1),
-    (0x2c, 0x40),
-    (0x2d, 0x2),
-    (0x2e, 0x40),
-    (0x32, 0x4),
-    (0x34, 0xf),
-    (0x35, 0x1),
-    (0x36, 0x7),
-    (0x37, 0x9),
-];
-
-/// `NV2080_CTRL_GR_INFO` `(index, data)` pairs of the board, `None` for boards nobody has read.
-pub(super) fn gr_info(pci_device_id: u16) -> Option<&'static [(u32, u32)]> {
-    match pci_device_id {
-        0x2489 => Some(&GR_INFO_2489),
-        0x2584 => Some(&GR_INFO_2584),
-        0x2684 => Some(&GR_INFO_2684),
-        0x2882 => Some(&GR_INFO_2882),
-        _ => None,
-    }
+/// Whether these values are for the card.
+pub(super) fn has(identity: Option<ProbedIdentity>) -> bool {
+    identity.is_some_and(|id| uses_ga10x_boot(id.arch_family, id.boot_id.implementation))
 }
 
-/// The ten `NV2080_CTRL_GR_GET_ZCULL_INFO` fields in blob order.
-pub(super) fn zcull_info(pci_device_id: u16) -> Option<[u32; 10]> {
-    match pci_device_id {
-        0x2489 => Some([304, 32, 4864, 5120, 160, 224, 1344, 16, 304, 64]),
-        0x2584 => Some([144, 32, 1843, 5120, 64, 224, 1344, 16, 144, 64]),
-        0x2684 => Some([1024, 32, 10922, 5120, 352, 384, 2304, 16, 1024, 64]),
-        0x2882 => Some([192, 32, 3072, 5120, 96, 384, 2304, 16, 192, 64]),
-        _ => None,
-    }
-}
-
-/// Device class list of the GeForce RTX 3050 6GB and of the RTX 3060 Ti (`+0xb998` of the same private data), stock order.
-const CLASSES_2584: [u16; 125] = [
+/// Classes of the device in the order of the stock driver (`+0xb998`).
+const CLASSES_GA10X: [u16; 125] = [
     0x000f, 0x906f, 0x90cc, 0x0093, 0x83de, 0x0090, 0x0100, 0x0101, 0xb1cc, 0xb2cc, 0x900e, 0x0020,
     0x0092, 0x0002, 0x0080, 0x0005, 0x0078, 0x007e, 0x0079, 0x90ce, 0x0076, 0x00b1, 0x0082, 0x0083,
     0x0081, 0x00c2, 0x003f, 0x003e, 0x0071, 0x0000, 0x0041, 0x0001, 0x0004, 0x2081, 0x2082, 0x2080,
@@ -234,9 +24,7 @@ const CLASSES_2584: [u16; 125] = [
     0xc67a, 0xc67b, 0xc67d, 0xc67e, 0xc77f, 0xc7b0, 0xc7b7, 0xc7fa, 0xcb33, 0xc572, 0x00de, 0xc46f,
     0xc461, 0xc58b, 0xc36f, 0xc310, 0xc361,
 ];
-
-/// Device class list of the GeForce RTX 4060, stock order.
-const CLASSES_2882: [u16; 127] = [
+const CLASSES_AD10X: [u16; 127] = [
     0x000f, 0x906f, 0x90cc, 0x0093, 0x83de, 0x0090, 0x0100, 0x0101, 0xb1cc, 0xb2cc, 0x900e, 0x0020,
     0x0092, 0x0002, 0x0080, 0x0005, 0x0078, 0x007e, 0x0079, 0x90ce, 0x0076, 0x00b1, 0x0082, 0x0083,
     0x0081, 0x00c2, 0x003f, 0x003e, 0x0071, 0x0000, 0x0041, 0x0001, 0x0004, 0x2081, 0x2082, 0x2080,
@@ -251,218 +39,25 @@ const CLASSES_2882: [u16; 127] = [
 ];
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` as host RM answers it. GSP-RM's own list has 114 of the 127 on the RTX 4060.
-pub fn classes(device: u16) -> Option<&'static [u16]> {
-    match device {
-        0x2489 | 0x2584 => Some(&CLASSES_2584),
-        0x2882 => Some(&CLASSES_2882),
-        _ => None,
-    }
-}
-
-/// `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` of the three boards on stock: GR0, COPY0..3, then the video and software engines.
-/// GSP-RM's list has a fifth copy engine (0x0d) that stock does not hand out.
-const ENGINES_107: [u32; 10] = [1, 9, 0x0a, 0x0b, 0x0c, 0x13, 0x1b, 0x22, 0x26, 0x33];
-
-pub fn engines(device: u16) -> Option<&'static [u32]> {
-    matches!(device, 0x2489 | 0x2584 | 0x2882).then_some(&ENGINES_107[..])
-}
-
-/// `NV2080_CTRL_FB_INFO` (`+0x11ab` of the same private data) entries the RTX 3050 6GB and the RTX 4060 share; most of them are
-/// the same on the RTX 3060 Ti.
-const FB_INFO_107: [(u32, u32); 22] = [
-    (0x01, 0xffff0000),
-    (0x02, 0x8000),
-    (0x04, 0x2),
-    (0x05, 0x800000),
-    (0x06, 0x10000),
-    (0x0d, 0x11),
-    (0x0e, 0x1),
-    (0x14, 0x3),
-    (0x15, 0x400),
-    (0x19, 0x2),
-    (0x1a, 0x3),
-    (0x1d, 0x800000),
-    (0x1f, 0x800000),
-    (0x23, 0xc),
-    (0x29, 0x10000000),
-    (0x2a, 0x1),
-    (0x30, 0x80000),
-    (0x31, 0x10000),
-    (0x32, 0x40000),
-    (0x35, 0x2),
-    (0x39, 0x1),
-    (0x3b, 0xffffffff),
-];
-/// Memory size (0x07, KiB), bus width, L2 and slices of the RTX 3050 6GB.
-const FB_INFO_2584: [(u32, u32); 13] = [
-    (0x07, 0x600000),
-    (0x08, 0x600000),
-    (0x09, 0x5e5f80),
-    (0x0a, 0x5e5f80),
-    (0x0b, 0x60),
-    (0x0c, 0x7),
-    (0x12, 0x5e5f80),
-    (0x16, 0x5e5f80),
-    (0x1b, 0x180000),
-    (0x1c, 0xf),
-    (0x20, 0x5ffe00),
-    (0x22, 0x3),
-    (0x2b, 0xe),
-];
-/// The same of the RTX 4060.
-const FB_INFO_2882: [(u32, u32); 13] = [
-    (0x07, 0x7ff000),
-    (0x08, 0x7ff000),
-    (0x09, 0x7db840),
-    (0x0a, 0x7db840),
-    (0x0b, 0x80),
-    (0x0c, 0x5),
-    (0x12, 0x7db840),
-    (0x16, 0x7db840),
-    (0x1b, 0x1800000),
-    (0x1c, 0x6),
-    (0x20, 0x7fee00),
-    (0x22, 0x4),
-    (0x2b, 0xf),
-];
-/// The same of the RTX 3060 Ti, with its partitions and L2 slices.
-const FB_INFO_2489: [(u32, u32); 18] = [
-    (0x04, 0x4),
-    (0x07, 0x800000),
-    (0x08, 0x800000),
-    (0x09, 0x7e3e80),
-    (0x0a, 0x7e3e80),
-    (0x0b, 0x100),
-    (0x0c, 0x5),
-    (0x12, 0x7e3e80),
-    (0x14, 0xf),
-    (0x16, 0x7e3e80),
-    (0x19, 0x4),
-    (0x1a, 0xf),
-    (0x1b, 0x300000),
-    (0x1c, 0x6),
-    (0x20, 0x7ffe00),
-    (0x22, 0x8),
-    (0x23, 0x18),
-    (0x2b, 0xff),
-];
-
-/// `NV2080_CTRL_BUS_INFO` (`+0x13d3`) entries the same two boards share. The bus number (0x0f) comes from the slot.
-const BUS_INFO_107: [(u32, u32); 14] = [
-    (0x00, 0x3),
-    (0x0b, 0x5),
-    (0x0c, 0x5),
-    (0x0d, 0x20000000),
-    (0x0e, 0x2),
-    (0x13, 0x3),
-    (0x14, 0x333000),
-    (0x18, 0x9),
-    (0x1b, 0x1),
-    (0x2d, 0x333000),
-    (0x2e, 0x3),
-    (0x2f, 0x333000),
-    (0x30, 0x333000),
-    (0x31, 0x1),
-];
-/// PCIe link capabilities and state of the RTX 3050 6GB, x4 in the slot it was read in.
-const BUS_INFO_2584: [(u32, u32); 10] = [
-    (0x03, 0x454d04),
-    (0x04, 0x9734044),
-    (0x05, 0x454d04),
-    (0x06, 0x9734044),
-    (0x07, 0x10440140),
-    (0x08, 0xf0440040),
-    (0x09, 0x10440140),
-    (0x0a, 0xf0440040),
-    (0x16, 0x454d04),
-    (0x17, 0x10440140),
-];
-/// The same of the RTX 4060, x8.
-const BUS_INFO_2882: [(u32, u32); 10] = [
-    (0x03, 0x457884),
-    (0x04, 0x2726085),
-    (0x05, 0x457884),
-    (0x06, 0x2726085),
-    (0x07, 0x10840140),
-    (0x08, 0xf0840040),
-    (0x09, 0x10840140),
-    (0x0a, 0xf0840040),
-    (0x16, 0x457884),
-    (0x17, 0x10840140),
-];
-/// The same of the RTX 3060 Ti, x16 in a slot of generation 3.
-const BUS_INFO_2489: [(u32, u32); 14] = [
-    (0x03, 0x454d03),
-    (0x04, 0x261ad03),
-    (0x05, 0x454d03),
-    (0x06, 0x261ad03),
-    (0x07, 0x11030140),
-    (0x08, 0xd1030040),
-    (0x09, 0x11030140),
-    (0x0a, 0xd1030040),
-    (0x14, 0x322000),
-    (0x16, 0x454d03),
-    (0x17, 0x11030140),
-    (0x2d, 0x322000),
-    (0x2f, 0x322000),
-    (0x30, 0x322000),
-];
-
-/// An index table that the boards share for the most part. A board can have another value for a shared entry.
-#[derive(Clone, Copy)]
-pub(super) struct InfoTable {
-    shared: &'static [(u32, u32)],
-    own: &'static [(u32, u32)],
-}
-
-impl InfoTable {
-    /// Entries stock leaves at 0 are not in the lists.
-    pub(super) fn get(self, index: u32) -> u32 {
-        self.own
-            .iter()
-            .chain(self.shared)
-            .find(|e| e.0 == index)
-            .map_or(0, |e| e.1)
-    }
-}
-
-/// Stock's `NV2080_CTRL_FB_INFO` of the board.
-pub(super) fn fb_info(device: u16) -> Option<InfoTable> {
-    let own: &[_] = match device {
-        0x2489 => &FB_INFO_2489,
-        0x2584 => &FB_INFO_2584,
-        0x2882 => &FB_INFO_2882,
-        _ => return None,
-    };
-    Some(InfoTable {
-        shared: &FB_INFO_107,
-        own,
+pub fn classes(identity: Option<ProbedIdentity>) -> Option<&'static [u16]> {
+    let id = identity.filter(|_| has(identity))?;
+    Some(match id.arch_family {
+        ArchFamily::Ada => &CLASSES_AD10X,
+        _ => &CLASSES_GA10X,
     })
 }
 
-/// Stock's `NV2080_CTRL_BUS_INFO` of the board, without the bus number.
-pub(super) fn bus_info(device: u16) -> Option<InfoTable> {
-    let own: &[_] = match device {
-        0x2489 => &BUS_INFO_2489,
-        0x2584 => &BUS_INFO_2584,
-        0x2882 => &BUS_INFO_2882,
-        _ => return None,
-    };
-    Some(InfoTable {
-        shared: &BUS_INFO_107,
-        own,
-    })
+/// The numbers of the engines that the driver hands out (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`), `None` before GSP-RM has named them.
+pub fn engines(identity: Option<ProbedIdentity>) -> Option<impl Iterator<Item = u32> + Clone> {
+    let engines = board().engines();
+    (has(identity) && board().known()).then(|| (0..64).filter(move |e| engines >> e & 1 != 0))
 }
 
 /// `NV0080_CTRL_CMD_BSP_GET_CAPS_V2`: eight caps bytes.
-pub(super) const BSP_CAPS_107: [u8; 8] = [1, 0, 0, 0, 0x16, 0, 0, 0];
-/// `NV0080_CTRL_CMD_GR_GET_CAPS_V2`. Byte 21 was 0xc0 on the RTX 3060 Ti with 621.24; all cards read with 621.47 have 0x40.
-const GR_CAPS_107: [u8; 23] = [
-    0xb0, 0x62, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x10, 1, 8, 0, 0x10, 0x10, 0, 0, 0, 4, 0x40, 5,
-];
+pub(super) const BSP_CAPS: [u8; 8] = [1, 0, 0, 0, 0x16, 0, 0, 0];
 
-/// The rest of the private reply that depends on the board and not on the PC, as (offset, dword).
-const WORDS_107: [(usize, u32); 21] = [
+/// The rest of the private data that depends neither on the board nor on the PC, as (offset, dword).
+const WORDS: [(usize, u32); 19] = [
     (0x0020, 3), // PCI Express
     (0x0094, 0x8000),
     (0x0098, 0x8000),
@@ -475,83 +70,25 @@ const WORDS_107: [(usize, u32); 21] = [
     // One GPU: no linked adapter, no list of them.
     (0x3df8, 0),
     (0x3e04, 0),
-    // Physical GPC of the logical ones.
-    (0x1adb, 0),
-    (0x1adf, 1),
     (0x6fc7, 0x1000),
     (0xcc90, 1),
     (0xcca0, 5),
     (0xcca8, 1),
     (0xccbc, 1),
     (0xccc0, 1),
+    // Compute shaders can be interrupted. Without it `nvcuda64.dll` leaves the node for CUDA alone and does all its work on the 3D
+    // node, where Windows ends a kernel after some seconds when somebody else waits.
     (0xcce8, 1),
     // Attached nodes 0 to 4, one bit each; their records follow in `write_attachments`.
     (0x1cdb, 0x1f),
 ];
-const WORDS_2584: [(usize, u32); 13] = [
-    (0x0024, 0x60), // memory bus width
-    // Highest graphics, memory and video clock, then the set with the boost clock, kHz.
-    (0x00c0, 2_115_000),
-    (0x00c4, 6_801_000),
-    (0x00c8, 1_950_000),
-    (0x00cc, 1_477_000),
-    (0x00d0, 7_001_000),
-    (0x00d4, 900_000),
-    (0x00fc, 0x600), // L2, KiB
-    // Present GPCs, TPCs of each.
-    (0x18bb, 3),
-    (0x18db, 0x1e),
-    (0x18df, 0x1f),
-    (0x18e3, 0),
-    (0x6fc3, 0x0005_0400),
-];
-const WORDS_2882: [(usize, u32); 14] = [
-    (0x0024, 0x80),
-    (0x00c0, 3_105_000),
-    (0x00c4, 8_251_000),
-    (0x00c8, 2_415_000),
-    (0x00cc, 2_475_000),
-    (0x00d0, 8_501_000),
-    (0x00d4, 1_185_000),
-    (0x00fc, 0x6000),
-    (0x18bb, 7),
-    (0x18db, 0xf),
-    (0x18df, 0xf),
-    (0x18e3, 0xf),
-    (0x1ae3, 2),
-    (0x6fc3, 0x0007_8600),
-];
-const WORDS_2489: [(usize, u32); 21] = [
-    (0x0024, 0x100),
-    (0x00c0, 2_100_000),
-    (0x00c4, 6_801_000),
-    (0x00c8, 1_950_000),
-    (0x00cc, 1_755_000), // boost clock of the maker of this card; 1,665 MHz on the reference card
-    (0x00d0, 7_001_000),
-    (0x00d4, 900_000),
-    (0x00fc, 0xc00),
-    // Present GPCs and TPCs of the card that was read. Other cards of this model have other ones switched off.
-    (0x18bb, 0x3e),
-    (0x18db, 0),
-    (0x18df, 0xe),
-    (0x18e3, 0xf),
-    (0x18e7, 0xf),
-    (0x18eb, 0xf),
-    (0x18ef, 0xf),
-    (0x1adb, 1),
-    (0x1adf, 2),
-    (0x1ae3, 3),
-    (0x1ae7, 4),
-    (0x1aeb, 5),
-    (0x6fc3, 0x000c_8a00),
-];
 /// `+0x58`: the features stock derives from the class list.
-const FEATURES_2584: [u8; 36] = [
+const FEATURES_GA10X: [u8; 36] = [
     0x20, 0x01, 0x00, 0x10, 0x00, 0x00, 0x10, 0x20, 0x00, 0x03, 0x80, 0x20, 0x01, 0x00, 0x04, 0x00,
     0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x80, 0x00, 0x00,
     0x00, 0x00, 0x02, 0x00,
 ];
-const FEATURES_2882: [u8; 36] = [
+const FEATURES_AD10X: [u8; 36] = [
     0x20, 0x00, 0x20, 0x10, 0x00, 0x00, 0x80, 0x21, 0x80, 0x20, 0x80, 0x20, 0x01, 0x00, 0x08, 0x00,
     0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00,
     0x00, 0x00, 0x02, 0x00,
@@ -561,11 +98,6 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
     if let Some(slot) = out.get_mut(at..at + bytes.len()) {
         slot.copy_from_slice(bytes);
     }
-}
-
-/// Bit per RM engine ID, as the video libraries read it.
-fn engine_mask(device: u16) -> Option<u64> {
-    engines(device).map(|list| list.iter().fold(0, |m, id| m | 1 << id))
 }
 
 /// `+0x1d02`: a record of 0x110 bytes per node with flags, count of copy engines and copy engine. Stock's rows for
@@ -597,56 +129,60 @@ fn write_classes(out: &mut [u8], at: usize, list: &[u16]) {
     }
 }
 
-/// Completes the full private reply for a board whose stock reply is known. The GR, ZCULL and node tables are written
-/// before; the fields that describe the PC (chipset, CPU, Windows version, UUID) are not from here.
+/// Completes the full private reply. The node tables are written before; the fields that describe the PC (chipset, CPU, Windows
+/// version, UUID), the memory and the bus are not from here.
 #[inline(never)]
-pub(super) fn complete_private(device: u16, out: &mut [u8]) {
-    let (words, features, caps, chip): (&[_], _, u8, &[u8]) = match device {
-        0x2489 => (&WORDS_2489, &FEATURES_2584, 0x18, b"GA104-A\0\0\0"),
-        0x2584 => (&WORDS_2584, &FEATURES_2584, 0x18, b"GA107-A\0\0\0"),
-        0x2882 => (&WORDS_2882, &FEATURES_2882, 0x10, b"AD107-A\0\0\0"),
-        _ => return,
+pub(super) fn complete_private(identity: Option<ProbedIdentity>, out: &mut [u8]) {
+    let (Some(id), Some(list)) = (identity, classes(identity)) else {
+        return;
+    };
+    let ada = id.arch_family == ArchFamily::Ada;
+    let (features, caps) = if ada {
+        (&FEATURES_AD10X, 0x10)
+    } else {
+        (&FEATURES_GA10X, 0x18)
     };
     put(out, 0x58, features);
-    for &(at, value) in WORDS_107.iter().chain(words) {
+    for (at, value) in WORDS {
         put(out, at, &value.to_le_bytes());
     }
-    // HOST, FB and FIFO caps, then GR, NVENC and BSP.
+    // HOST, FB and FIFO caps, then NVENC and BSP. Those of GR are the board's.
     put(out, 0x124, &[0, 0, 0, 0x0b, 0x81, caps, 0x06, 0x20]);
-    put(out, 0x12c, &GR_CAPS_107);
     put(out, 0x143, &[0x14]);
-    put(out, 0x144, &BSP_CAPS_107);
-    if let Some(mask) = engine_mask(device) {
-        put(out, 0x1d2, &[0x24]);
-        put(out, 0x1d3, &mask.to_le_bytes());
-    }
+    put(out, 0x144, &BSP_CAPS);
     write_attachments(out);
-    if let Some(list) = classes(device) {
-        write_classes(out, 0xb998, list);
+    write_classes(out, 0xb998, list);
+    // Generation, number and major revision of the chip.
+    let chip = [
+        if ada { *b"AD10" } else { *b"GA10" },
+        [b'0' + id.boot_id.implementation as u8, b'-', b'A', 0],
+        [0; 4],
+    ];
+    put(out, 0xcd78, chip.as_flattened());
+    if board().known() {
+        // Bit per engine, as the video libraries read it.
+        put(out, 0x1d2, &[0x24]);
+        put(out, 0x1d3, &board().engines().to_le_bytes());
+        board().write(out);
     }
-    put(out, 0xcd78, chip);
 }
 
 /// Completes the short reply `nvcuvid.dll` and `nvEncodeAPI64.dll` ask for.
 #[inline(never)]
-pub(super) fn complete_compact(device: u16, out: &mut [u8]) {
-    let (Some(mask), Some(list)) = (engine_mask(device), classes(device)) else {
+pub(super) fn complete_compact(identity: Option<ProbedIdentity>, out: &mut [u8]) {
+    let Some(list) = classes(identity).filter(|_| board().known()) else {
         return;
     };
-    let video_khz: u32 = if device == 0x2882 {
-        2_415_000
-    } else {
-        1_950_000
-    };
-    put(out, 0x18, &video_khz.to_le_bytes());
-    put(out, 0x1c, &mask.to_le_bytes());
-    put(out, 0x40, &GR_CAPS_107);
-    put(out, 0x57, &BSP_CAPS_107);
+    put(out, 0x18, &board().clocks().compute_video.to_le_bytes());
+    put(out, 0x1c, &board().engines().to_le_bytes());
+    put(out, 0x40, &board().caps());
+    put(out, 0x57, &BSP_CAPS);
     write_classes(out, 0xe9, list);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_cards;
     use super::*;
 
     fn word(b: &[u8], at: usize) -> u32 {
@@ -654,36 +190,16 @@ mod tests {
     }
 
     #[test]
-    fn memory_size_is_entry_7() {
-        assert_eq!(fb_info(0x2882).unwrap().get(7), 8188 << 10);
-        assert_eq!(fb_info(0x2584).unwrap().get(7), 6144 << 10);
-        // Bus width at 0x0b, nothing at 0x00.
-        assert_eq!(fb_info(0x2584).unwrap().get(0x0b), 96);
-        // The board's own value comes before the shared one: partitions of the RTX 3060 Ti, its bus width, and its slot.
-        let ti = fb_info(0x2489).unwrap();
-        assert_eq!(
-            [7, 0x0b, 4, 0x23, 2].map(|i| ti.get(i)),
-            [8192 << 10, 256, 4, 24, 0x8000]
-        );
-        assert_eq!(fb_info(0x2584).unwrap().get(4), 2);
-        assert_eq!(
-            [0x14, 0x0b].map(|i| bus_info(0x2489).unwrap().get(i)),
-            [0x32_2000, 5]
-        );
-        assert_eq!(fb_info(0x2882).unwrap().get(0), 0);
-        assert!(fb_info(0x2684).is_none() && bus_info(0x2684).is_none());
-        assert_eq!(bus_info(0x2882).unwrap().get(0), 3);
-    }
-
-    #[test]
     fn private_reply_lists_the_engines_and_classes_of_the_board() {
-        for (device, count, features) in [
-            (0x2489u16, 125, 0x1000_0120),
-            (0x2584, 125, 0x1000_0120),
-            (0x2882, 127, 0x1020_0020),
+        for (device, count, features, chip) in [
+            (0x2489u16, 125, 0x1000_0120, b"GA104-A\0"),
+            (0x2507, 125, 0x1000_0120, b"GA106-A\0"),
+            (0x2584, 125, 0x1000_0120, b"GA107-A\0"),
+            (0x2882, 127, 0x1020_0020, b"AD107-A\0"),
         ] {
+            let id = Some(test_cards::start(device));
             let mut out = [0u8; 0xcdf8];
-            complete_private(device, &mut out);
+            complete_private(id, &mut out);
             assert_eq!(out[0x1d2], 0x24);
             assert_eq!(out[0x1d3..0x1db], 0x0008_0044_0808_1e02u64.to_le_bytes());
             assert_eq!(word(&out, 0xb998), count);
@@ -695,14 +211,37 @@ mod tests {
             assert_eq!(word(&out, 0x1d02 + 4 * 0x110), 0x1a4);
             assert_eq!(word(&out, 0x1d02 + 5 * 0x110), 0);
             assert_eq!(word(&out, 0x1cdb), 0x1f);
+            assert_eq!(&out[0xcd78..0xcd80], chip);
             let mut short = [0u8; 0x40d];
-            complete_compact(device, &mut short);
+            complete_compact(id, &mut short);
             assert_eq!(short[0x1c..0x24], 0x0008_0044_0808_1e02u64.to_le_bytes());
-            assert_eq!(short[0x57..0x5f], BSP_CAPS_107);
+            assert_eq!(short[0x57..0x5f], BSP_CAPS);
             assert_eq!(word(&short, 0xe9), count);
+            assert!(engines(id)
+                .unwrap()
+                .eq([1, 9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26, 0x33]));
+            assert!(engines(None).is_none() && classes(None).is_none());
         }
+        // Before GSP-RM has said anything only what all cards share is there.
+        board().forget();
+        let id = Some(test_cards::CARDS[0].identity());
         let mut out = [0u8; 0xcdf8];
-        complete_private(0x2684, &mut out);
-        assert!(out.iter().all(|&b| b == 0));
+        complete_private(id, &mut out);
+        assert_eq!((word(&out, 0xb998), word(&out, 0x18bb)), (125, 0));
+        assert!(engines(id).is_none());
+        let mut short = [0u8; 0x40d];
+        complete_compact(id, &mut short);
+        assert_eq!(short, [0; 0x40d]);
+        // Among it, on every chip, that compute shaders can be interrupted.
+        for (chips, family) in [
+            ([0x172, 0x173, 0x174, 0x176, 0x177], ArchFamily::Ampere),
+            ([0x192, 0x193, 0x194, 0x196, 0x197], ArchFamily::Ada),
+        ] {
+            for chip in chips {
+                let mut out = [0u8; 0xcdf8];
+                complete_private(Some(test_cards::identity(chip, family)), &mut out);
+                assert_eq!((word(&out, 0xcce8), word(&out, 0x1cdb)), (1, 0x1f));
+            }
+        }
     }
 }

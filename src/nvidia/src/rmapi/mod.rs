@@ -2,6 +2,7 @@
 //! core `NV0000`/`NV0080`/`NV2080` RM controls, and `KMTQAITYPE_UMDRIVERPRIVATE` serializer.
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
+pub mod board;
 pub mod bus_info;
 pub mod controls;
 pub mod cpu;
@@ -17,6 +18,8 @@ pub mod programs;
 pub mod pstates;
 pub mod stock_answers;
 mod stock_tables;
+#[cfg(test)]
+mod test_cards;
 pub mod time_pairs;
 pub mod video;
 pub use controls::fill_gr_info_entries;
@@ -27,6 +30,7 @@ use crate::gpu::gsp_transport::{
     recv_rpc_reassembled_620, send_rpc_fragmented_620, GspBootHost, RingIndices, PRIMARY_QUEUE_ID,
 };
 use crate::gpu::ProbedIdentity;
+use board::board;
 use nv_win_abi::wddm::{
     esc_id, CommonProcessAdapterInfo, EscapeCategory, EscapeHeader, KmdAdapterInfo, KmdCudaP2pCaps,
     KmdCudaSyncObj, KmdNvmlTelemetry, KmdNvmlUtilization, KmdVramMemoryInfo, NativeEscapeOp,
@@ -178,7 +182,6 @@ pub struct RmServer {
     system_memory: u64,
     /// UUID of the board as GSP-RM names it, all zero while unknown.
     board_uuid: [u8; 16],
-    info: info_tables::Tables,
     mainboard: mainboard::Mainboard,
 }
 
@@ -201,7 +204,6 @@ impl RmServer {
             cpu: cpu::CpuInfo::EMPTY,
             system_memory: 0,
             board_uuid: [0; 16],
-            info: info_tables::Tables::EMPTY,
             mainboard: mainboard::Mainboard::UNKNOWN,
         }
     }
@@ -218,7 +220,6 @@ impl RmServer {
         self.cpu = cpu::CpuInfo::EMPTY;
         self.system_memory = 0;
         self.board_uuid = [0; 16];
-        self.info = info_tables::Tables::EMPTY;
         self.mainboard = mainboard::Mainboard::UNKNOWN;
     }
 
@@ -280,39 +281,23 @@ impl RmServer {
         self.board_uuid = uuid;
     }
 
-    /// For what GSP-RM says about the memory and the bus.
-    pub fn info_mut(&mut self) -> &mut info_tables::Tables {
-        &mut self.info
-    }
-
-    /// Writes both into the private data. A board with a table of its own keeps that one.
-    pub fn fill_info(
-        &self,
-        identity: Option<ProbedIdentity>,
-        link: Option<bus_info::Link>,
-        out: &mut [u8],
-    ) {
-        if stock_tables::fb_info(controls::chip_specs(identity).pci_device_id).is_none() {
-            self.info.write(out);
-        }
+    /// Writes what GSP-RM says about the memory and the bus into the private data, with the link of this moment.
+    pub fn fill_info(&self, link: Option<bus_info::Link>, out: &mut [u8]) {
+        board().write_lists(out);
         info_tables::write_link(out, self.gpu_id, link);
     }
 
     /// Whether this server answers `cmd` itself although GSP-RM would take it: GSP-RM refuses the copy engine caps, and
     /// its class and engine lists differ from the ones stock host RM hands to user mode.
     pub fn answers_before_gsp(identity: Option<ProbedIdentity>, cmd: u32) -> bool {
-        let Some(id) = identity else { return false };
-        let device = controls::chip_specs(identity).pci_device_id;
         match cmd {
-            CE_GET_CAPS_V2 => {
-                crate::gpu::ga10x_admit::uses_ga10x_boot(id.arch_family, id.boot_id.implementation)
-            }
-            controls::cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => {
-                stock_tables::classes(device).is_some()
-            }
-            controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+            CE_GET_CAPS_V2
+            | controls::cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2
             | BSP_GET_CAPS_V2
-            | DMA_GET_CAPS_V2 => stock_tables::engines(device).is_some(),
+            | DMA_GET_CAPS_V2 => stock_tables::has(identity),
+            controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => {
+                stock_tables::engines(identity).is_some()
+            }
             _ => false,
         }
     }
@@ -326,20 +311,14 @@ impl RmServer {
         cmd: u32,
         params: &mut [u8],
     ) -> Option<NvStatus> {
-        let id = identity?;
-        if !crate::gpu::ga10x_admit::uses_ga10x_boot(id.arch_family, id.boot_id.implementation) {
-            return None;
-        }
-        let device = controls::chip_specs(identity).pci_device_id;
+        let id = identity.filter(|_| stock_tables::has(identity))?;
         let word = |p: &[u8], o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
         match cmd {
             controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO => {
                 Some(self.cpu.write_control(params))
             }
             // Stock gives these boards the SLI status 0x40 (offset 0x10) where a GB202 has 1.
-            controls::cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2
-                if params.len() == 32 && stock_tables::engines(device).is_some() =>
-            {
+            controls::cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 if params.len() == 32 => {
                 let st =
                     controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params);
                 params[0x10..0x14].copy_from_slice(&0x40u32.to_le_bytes());
@@ -386,25 +365,22 @@ impl RmServer {
                 _ => Some(NvStatus::INVALID_ARGUMENT),
             },
             controls::cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => {
-                let list = stock_tables::classes(device)?;
+                let list = stock_tables::classes(identity)?;
                 Some(write_counted_list(
                     params,
                     list.iter().map(|&c| u32::from(c)),
                 ))
             }
             controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => {
-                let list = stock_tables::engines(device)?;
-                Some(write_counted_list(params, list.iter().copied()))
+                Some(write_counted_list(params, stock_tables::engines(identity)?))
             }
             // Caps bytes, then the instance the caller asked for. nvoglv64.dll lists its video queues only with these.
             BSP_GET_CAPS_V2 if params.len() == 12 => {
-                stock_tables::engines(device)?;
-                params[..8].copy_from_slice(&stock_tables::BSP_CAPS_107);
+                params[..8].copy_from_slice(&stock_tables::BSP_CAPS);
                 Some(NvStatus::OK)
             }
             // Table size (8), then the caps bytes.
             DMA_GET_CAPS_V2 if params.len() == 12 => {
-                stock_tables::engines(device)?;
                 params[4..].copy_from_slice(&[0x19, 0, 0, 0, 0, 0, 0, 0]);
                 Some(NvStatus::OK)
             }
@@ -761,9 +737,7 @@ impl RmServer {
         payload[0x00..0x04].copy_from_slice(&62147u32.to_le_bytes());
         const BRANCH: &[u8] = b"r620_97-3\0";
         payload[0x10..0x10 + BRANCH.len()].copy_from_slice(BRANCH);
-        let name: &[u8] = controls::chip_name(identity);
-        let n = name.len().min(64);
-        payload[0x50..0x50 + n].copy_from_slice(&name[..n]);
+        payload[0x50..0x50 + board::NAME].copy_from_slice(&controls::chip_name(identity));
         Ok(())
     }
 
@@ -1730,8 +1704,8 @@ const GET_CLASS_ENGINE_ID: u32 = 0x906f_0101;
 const KERNEL_CHANNEL: u32 = 0xff04_0000;
 
 /// A count followed by that many words; the rest of the caller's buffer is cleared.
-fn write_counted_list(params: &mut [u8], list: impl ExactSizeIterator<Item = u32>) -> NvStatus {
-    let n = list.len();
+fn write_counted_list(params: &mut [u8], list: impl Iterator<Item = u32> + Clone) -> NvStatus {
+    let n = list.clone().count();
     if params.len() < 4 + n * 4 {
         return NvStatus::INVALID_ARGUMENT;
     }
@@ -1775,17 +1749,6 @@ pub fn fill_umdriver_private(
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
     fill_umdriver_private_with_vram(identity, adapter_id, gpu_id, 0, out)
-}
-
-/// The temperature the board may reach and the one it is held at, in tenths of a degree, for `DXGK_ADAPTER_PERFDATACAPS`.
-/// 621.47 on an RTX 3050 6GB and an RTX 4060, 621.24 on an RTX 3060 Ti; the values of nvidia-smi on an RTX 3060 for the others.
-pub fn board_temperatures(identity: Option<ProbedIdentity>) -> (u32, u32) {
-    match controls::chip_specs(identity).pci_device_id {
-        0x2489 => (930, 830),
-        0x2584 => (920, 830),
-        0x2882 => (900, 830),
-        _ => (950, 930),
-    }
 }
 
 /// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) buffer with an optional probed VRAM
@@ -1881,7 +1844,7 @@ pub fn fill_umdriver_private_with_vram(
             let off = 0x00ed + i * 4;
             out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
         }
-        stock_tables::complete_compact(controls::chip_specs(identity).pci_device_id, out);
+        stock_tables::complete_compact(identity, out);
         return Ok(());
     }
 
@@ -1940,22 +1903,20 @@ pub fn fill_umdriver_private_with_vram(
             Some(crate::gpu::chip_arch::ArchFamily::Turing) => {
                 (1_815_000u32, 7_750_000u32, 1_650_000u32)
             }
-            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => match specs.pci_device_id {
-                0x2489 => (1_755_000u32, 7_001_000u32, 1_650_000u32),
-                0x2584 => (1_470_000u32, 7_001_000u32, 1_320_000u32),
-                _ => (1_700_000u32, 9_750_000u32, 1_650_000u32),
-            },
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
+                (1_700_000u32, 9_750_000u32, 1_650_000u32)
+            }
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
                 (1_980_000u32, 2_619_000u32, 1_650_000u32)
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
-                if specs.pci_device_id == 0x2882 {
-                    (2_460_000u32, 8_501_000u32, 1_950_000u32)
-                } else {
-                    (2_520_000u32, 10_501_000u32, 1_950_000u32)
-                }
+                (2_520_000u32, 10_501_000u32, 1_950_000u32)
             }
             _ => (2_407_000u32, 14_001_000u32, 1_950_000u32), // GB202 RTX 5090
+        };
+        let (gr_khz, mem_khz) = match board().rated() {
+            Some([_, boost, memory]) => (boost, memory),
+            None => (gr_khz, mem_khz),
         };
         let c = clk_pmumon::reported(ReportedClocks {
             gr_khz,
@@ -2003,12 +1964,10 @@ pub fn fill_umdriver_private_with_vram(
                     _ => specs.vram_mb * 1024,
                 }
             };
-            let stock = stock_tables::fb_info(specs.pci_device_id);
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
                 let val: u32 = match idx {
-                    _ if stock.is_some() => stock.map_or(0, |t| t.get(idx)),
                     0x00 | 0x01 | 0x13 | 0x26 => vram_kb, // RAM_SIZE / HEAP_SIZE / USABLE_SIZE (KiB)
                     0x02 => specs.ram_type,               // RAM_TYPE
                     0x05 => specs.bus_width_bits,         // BUS_WIDTH
@@ -2075,8 +2034,8 @@ pub fn fill_umdriver_private_with_vram(
                 (0x6feb, 16),    // subregionWidthAlignPixels
                 (0x6fef, 16),    // subregionHeightAlignPixels
             ];
-            if let Some(stock) = stock_tables::zcull_info(specs.pci_device_id) {
-                for (field, val) in zcull_fields.iter_mut().zip(stock) {
+            if board().known() {
+                for (field, val) in zcull_fields.iter_mut().zip(board().depth()) {
                     field.1 = val;
                 }
             }
@@ -2116,9 +2075,9 @@ pub fn fill_umdriver_private_with_vram(
             out[0x73cb..0x73cf].copy_from_slice(&1u32.to_le_bytes());
             out[0x73cf..0x73d3].copy_from_slice(&0u32.to_le_bytes());
             out[0x73d3..0x73d7].copy_from_slice(&0u32.to_le_bytes());
-            // Boards with stock tables: every row as stock has it (`+0x0c` a graphics class node, `+0x14` page table
+            // GA10x and AD10x: every row as stock has it (`+0x0c` a graphics class node, `+0x14` page table
             // levels, `+0x18` a node user mode copies or draws on).
-            if stock_tables::engines(specs.pci_device_id).is_some() {
+            if stock_tables::has(identity) {
                 let mut put = |ordinal: u32, words: [u32; 7]| {
                     let row = &mut out[0x7327 + ordinal as usize * 0x28..][..0x1c];
                     for (slot, v) in row.as_chunks_mut::<4>().0.iter_mut().zip(words) {
@@ -2232,27 +2191,20 @@ pub fn fill_umdriver_private_with_vram(
         out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
         out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
         out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
-        // GR info 0x1c (PES per GPC) and 0x20 (SMs per TPC): boards with a stock table have both from there.
-        let measured = stock_tables::gr_info(specs.pci_device_id).is_some();
-        if !measured {
-            out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
-        }
+        // GR info 0x1c (PES per GPC) and 0x20 (SMs per TPC). A board that GSP-RM has described gets both from there at the end.
+        out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
         // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5).
         let total_lanes = sm_count.saturating_mul(128);
         out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
-        if !measured {
-            out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
-        }
+        out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
         // Cached `NV2080_CTRL_BUS_INFO` table (`0x34` = 52 entries of `(index: u32, data: u32)`)
         // at `+0x13d3..+0x1573`, read directly by `nvoglv64.dll` (`DrvPresentBuffers+0x1b145`)
         // to service `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`0x2080_1823`) without a kernel roundtrip.
         // Entry `0x0d` (`GPU_GART_SIZE` in MiB) MUST be non-zero so `nvBaseAllocator` initializes
         // non-zero system-memory/pushbuffer pool capacity during `vkCreateDevice`.
-        let stock = stock_tables::bus_info(specs.pci_device_id);
         for idx in 0u32..52u32 {
             let off = 0x13d3 + (idx as usize) * 8;
             let val: u32 = match idx {
-                _ if idx != 0x0f && stock.is_some() => stock.map_or(0, |t| t.get(idx)),
                 0x00 => 0x03,                 // BUS_TYPE = PCI_EXPRESS
                 0x01 => specs.pcie_lanes,     // PCIE_GPU_LINK_LINECAPS (x16)
                 0x02 => specs.pcie_gen,       // PCIE_GEN
@@ -2275,17 +2227,19 @@ pub fn fill_umdriver_private_with_vram(
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
-        let name = specs.name.strip_suffix(b"\0").unwrap_or(specs.name);
-        out[0xccf8..0xcd78].fill(0);
-        for (i, &b) in name.iter().take(63).enumerate() {
-            let off = 0xccf8 + i * 2;
-            out[off] = b;
-            out[off + 1] = 0;
+        let name = controls::chip_name(identity);
+        for (to, byte) in out[0xccf8..0xcd78]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(name)
+        {
+            *to = [byte, 0];
         }
         // ASCII branch string at `+0xcd78` (`nvdxgdmal64.dll` `0x180003bb3`, < 32 bytes).
         const BRANCH: &[u8] = b"r620_97-3\0";
         out[0xcd78..0xcd78 + BRANCH.len()].copy_from_slice(BRANCH);
-        stock_tables::complete_private(specs.pci_device_id, out);
+        stock_tables::complete_private(identity, out);
         cuda::name_node(0, out);
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
@@ -4517,14 +4471,6 @@ mod tests {
     /// Answers recorded from host RM of stock 621.47 on 10de:2584 and 10de:2882.
     #[test]
     fn ga107_ad107_controls_match_stock_host_rm() {
-        let id = |chip: u32, family| ProbedIdentity {
-            boot0: 0,
-            boot42: (chip << 20) | 0xa1000,
-            boot_id: BootId::decode(0, (chip << 20) | 0xa1000),
-            arch_family: family,
-            gsp_abi: GspAbiVersion::R620,
-            gsp_firmware: Some("gsp_ga10x.bin"),
-        };
         let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
         let mut srv = RmServer::new();
         let cpu = cpu::CpuInfo::detect(
@@ -4550,11 +4496,10 @@ mod tests {
         srv.set_board_uuid(uuid);
         srv.fill_host_words(&mut umd);
         assert_eq!(umd[PRIVATE_UUID..PRIVATE_UUID + 16], uuid);
-        for (chip, family, threed, classes, compute) in [
-            (0x177, ArchFamily::Ampere, 0xc797, 125, 0xc7c0),
-            (0x197, ArchFamily::Ada, 0xc997, 127, 0xc9c0),
-        ] {
-            let id = Some(id(chip, family));
+        for (device, threed, classes, compute) in
+            [(0x2584, 0xc797, 125, 0xc7c0), (0x2882, 0xc997, 127, 0xc9c0)]
+        {
+            let id = Some(test_cards::start(device));
             for (child, class) in [
                 (0xff1f_e026u32, threed),
                 (0xff1f_e02c, 0x902d),
@@ -4632,7 +4577,7 @@ mod tests {
         assert!(!RmServer::answers_before_gsp(None, 0x0080_0292));
 
         // The node table of the private data and the one of escape 0x0100000f name the same nodes in the same order.
-        let id = Some(id(0x197, ArchFamily::Ada));
+        let id = Some(test_cards::start(0x2882));
         let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
         fill_umdriver_private(id, 1, 0x100, &mut umd).unwrap();
         let mut list = [0xffu8; 0x2ec];
@@ -4672,116 +4617,57 @@ mod tests {
         assert_eq!(node(&umd, 12), [0, 0, 0]);
     }
 
+    /// Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of the stock driver on these cards.
     #[test]
-    fn ga107_ad107_ad102_umdriver_private_match_stock() {
-        // Expected values: the KMTQAITYPE_UMDRIVERPRIVATE blobs of stock 621.47 on 10de:2584, 10de:2882 and
-        // 10de:2684, and of 621.24 on 10de:2489.
-        struct Want {
-            chip: u32,
-            family: ArchFamily,
-            device: u32,
-            compute: u32,
-            sms: u32,
-            sm_arch: u32,
-            isa: u32,
-            lanes: u32,
-            gpcs: u32,
-            tpcs: u32,
-            zcull_total: u32,
-            name: &'static [u8],
-        }
-        let cases = [
-            Want {
-                chip: 0x177,
-                family: ArchFamily::Ampere,
-                device: 0x2584,
-                compute: 0xc7c0,
-                sms: 18,
-                sm_arch: 0x0806,
-                isa: 0x7002,
-                lanes: 0x900,
-                gpcs: 2,
-                tpcs: 9,
-                zcull_total: 144,
-                name: b"NVIDIA GeForce RTX 3050\0",
-            },
-            Want {
-                chip: 0x174,
-                family: ArchFamily::Ampere,
-                device: 0x2489,
-                compute: 0xc7c0,
-                sms: 38,
-                sm_arch: 0x0806,
-                isa: 0x7002,
-                lanes: 0x1300,
-                gpcs: 5,
-                tpcs: 19,
-                zcull_total: 304,
-                name: b"NVIDIA GeForce RTX 3060 Ti\0",
-            },
-            Want {
-                chip: 0x197,
-                family: ArchFamily::Ada,
-                device: 0x2882,
-                compute: 0xc9c0,
-                sms: 24,
-                sm_arch: 0x0809,
-                isa: 0x7005,
-                lanes: 0xc00,
-                gpcs: 3,
-                tpcs: 12,
-                zcull_total: 192,
-                name: b"NVIDIA GeForce RTX 4060\0",
-            },
-            Want {
-                chip: 0x192,
-                family: ArchFamily::Ada,
-                device: 0x2684,
-                compute: 0xc9c0,
-                sms: 128,
-                sm_arch: 0x0809,
-                isa: 0x7005,
-                lanes: 0x4000,
-                gpcs: 11,
-                tpcs: 64,
-                zcull_total: 1024,
-                name: b"NVIDIA GeForce RTX 4090\0",
-            },
-        ];
-        for w in cases {
-            let (boot0, boot42) = ((w.chip << 20) | 0xa1, (w.chip << 20) | (0xa1 << 12));
-            let id = ProbedIdentity {
-                boot0,
-                boot42,
-                boot_id: BootId::decode(boot0, boot42),
-                arch_family: w.family,
-                gsp_abi: GspAbiVersion::R620,
-                gsp_firmware: Some("gsp_ga10x.bin"),
-            };
-            assert_eq!(id.boot_id.implementation, w.chip & 0xf);
+    fn umdriver_private_is_as_stock_on_four_cards() {
+        for card in &test_cards::CARDS {
+            let id = Some(test_cards::start(card.device));
+            let ada = card.family == ArchFamily::Ada;
             let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
-            fill_umdriver_private_with_vram(Some(id), 1, 0x0100, 0, &mut umd).unwrap();
+            fill_umdriver_private_with_vram(id, 1, 0x0100, 0, &mut umd).unwrap();
             let rd = |o: usize| u32::from_le_bytes(umd[o..o + 4].try_into().unwrap());
-            assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_DEV_ID), w.device);
-            assert_eq!(rd(0x022f), w.sms);
-            assert_eq!(rd(0x024f), w.sm_arch);
-            assert_eq!(rd(0x1893), w.isa);
-            assert_eq!(rd(0x02d7), w.lanes);
-            assert_eq!(rd(0x01ef + 0x07 * 8), w.gpcs);
-            assert_eq!(rd(0x01ef + 0x09 * 8), w.tpcs);
-            assert_eq!(rd(0x6fcb), w.zcull_total);
-            let n = rd(0xb998) as usize;
-            for c in [w.compute, 0xc56f, 0xc7b5, 0x902d, 0xa140] {
-                assert!(
-                    (0..n).any(|i| rd(0xb99c + i * 4) == c),
-                    "{:04x} lacks class {c:04x}",
-                    w.device
-                );
+            for &(at, value) in card.words {
+                assert_eq!(rd(at), value, "{:04x} at {at:x}", card.device);
             }
-            for (i, &b) in w.name.iter().enumerate() {
-                assert_eq!(umd[0xccf8 + i * 2], b);
+            assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_DEV_ID), u32::from(card.device));
+            assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID), 0x4107_1458);
+            assert_eq!(rd(0x1893), if ada { 0x7005 } else { 0x7002 });
+            assert_eq!(rd(0xb998), if ada { 127 } else { 125 });
+            for (i, byte) in card.name.iter().chain(&[0]).enumerate() {
+                assert_eq!(umd[0xccf8 + i * 2..][..2], [*byte, 0]);
             }
+            let mut entries = [8, 0, 0, 0, 0xff, 0, 0, 0, 0x1d, 0, 0, 0, 1, 0, 0, 0];
+            fill_gr_info_entries(id, &mut entries);
+            assert_eq!(entries[4..8], umd[0x022f..0x0233]);
+            assert_eq!(entries[12..], umd[0x02d7..0x02db]);
         }
+    }
+
+    /// A chip whose cards nobody has read, and no answers from GSP-RM.
+    #[test]
+    fn ad102_umdriver_private_has_the_classes_of_its_generation() {
+        let (boot0, boot42) = (0x1920_00a1u32, (0x192 << 20) | (0xa1 << 12));
+        let id = ProbedIdentity {
+            boot0,
+            boot42,
+            boot_id: BootId::decode(boot0, boot42),
+            arch_family: ArchFamily::Ada,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private_with_vram(Some(id), 1, 0x0100, 0, &mut umd).unwrap();
+        let rd = |o: usize| u32::from_le_bytes(umd[o..o + 4].try_into().unwrap());
+        assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_DEV_ID), 0x2684);
+        assert_eq!([rd(0x022f), rd(0x024f), rd(0x1893)], [128, 0x0809, 0x7005]);
+        // The stock driver lists 127 on an RTX 4090 too (issue #105).
+        let n = rd(0xb998) as usize;
+        assert_eq!(n, 127);
+        for c in [0xc9c0, 0xc56f, 0xc7b5, 0x902d, 0xa140] {
+            assert!((0..n).any(|i| rd(0xb99c + i * 4) == c), "no class {c:04x}");
+        }
+        assert_eq!(&umd[0xcd78..0xcd80], b"AD102-A\0");
+        assert_eq!(umd[0xccf8], b'N');
     }
 
     #[test]
@@ -4810,7 +4696,7 @@ mod tests {
         fill_umdriver_private_with_vram(Some(ga106), 1, 0x0100, 12u64 << 30, &mut umd).unwrap();
         let rd = |o: usize| u32::from_le_bytes(umd[o..o + 4].try_into().unwrap());
         assert_eq!(rd(UMDRIVERPRIVATE_OFF_PCI_DEV_ID), 0x2504);
-        assert_eq!(rd(0xb99c), 0xc7c0); // AMPERE_COMPUTE_B leads the class list
+        assert!((0..125).any(|i| rd(0xb99c + i * 4) == 0xc7c0)); // AMPERE_COMPUTE_B
         assert_eq!(rd(0x022f), 28); // SMs
         assert_eq!(rd(0x024f), 0x0806); // SM architecture 8.6
         assert_eq!(rd(0x1893), 0x7002); // shader ISA

@@ -1,6 +1,6 @@
 //! RM controls whose entries are in the memory of the program: `nvapi64.dll` 621.47 asks them for the version of the BIOS, for
 //! the clocks of a card and for its load. Pure logic; the kernel driver copies the entries. The answers are those of 621.47 on
-//! an RTX 4060, an RTX 3050 6GB and an RTX PRO 4000 Blackwell.
+//! an RTX 4060 and an RTX 3050 6GB.
 
 use super::load::{Load, PERIOD_US};
 use nv_win_abi::NvStatus;
@@ -29,22 +29,12 @@ pub struct List {
 /// What the kernel driver knows about the card.
 #[derive(Clone, Copy, Debug)]
 pub struct Card {
-    pub device: u16,
+    /// Base and boost clock of the graphics engine and the memory clock, in kHz.
+    pub rated: Option<[u32; 3]>,
     /// Five bytes, the most significant first.
     pub bios: Option<[u8; 5]>,
     /// Only for [`LOADS`].
     pub load: Option<Load>,
-}
-
-/// Base and boost clock of the graphics engine and the memory clock, in kHz.
-const fn rated(device: u16) -> Option<[u32; 3]> {
-    Some(match device {
-        0x2882 => [1_830_000, 2_475_000, 8_501_000],
-        0x2489 => [1_410_000, 1_755_000, 7_001_000],
-        0x2584 => [1_042_000, 1_477_000, 7_001_000],
-        0x2c34 => [1_230_000, 2_055_000, 14_001_000],
-        _ => return None,
-    })
 }
 
 fn word(b: &[u8], at: usize) -> u32 {
@@ -64,7 +54,7 @@ pub fn find(cmd: u32, params: &[u8], card: &Card) -> Option<List> {
         BIOS_INFO if card.bios.is_some() => (0x10, 0x00, 0x08, 8),
         PUBLIC_CLOCKS => (0x10, 0x04, 0x08, 16),
         LOADS if card.load.is_some() => (0x28, 0x00, 0x08, 16),
-        RATED_CLOCKS if rated(card.device).is_some() && matches!(word(params, 0), BASE | BOOST) => {
+        RATED_CLOCKS if card.rated.is_some() && matches!(word(params, 0), BASE | BOOST) => {
             (0x20, 0x10, 0x18, 16)
         }
         _ => return None,
@@ -107,7 +97,7 @@ pub fn answer(cmd: u32, params: &mut [u8], entries: &mut [u8], card: &Card) -> N
             }
         }
         RATED_CLOCKS => {
-            let Some([base, boost, memory]) = rated(card.device) else {
+            let Some([base, boost, memory]) = card.rated else {
                 return NvStatus::NOT_SUPPORTED;
             };
             let boosted = word(params, 0) == BOOST;
@@ -156,7 +146,7 @@ mod tests {
     use std::vec::Vec;
 
     const RTX_4060: Card = Card {
-        device: 0x2882,
+        rated: Some([1_830_000, 2_475_000, 8_501_000]),
         bios: Some([0x95, 0x07, 0x36, 0x00, 0xd9]),
         load: None,
     };
@@ -206,9 +196,8 @@ mod tests {
             let out = [kind, number, 0x1000_0004, 1, 2, 0, 0x0c7e_c298, 0x4b];
             assert_eq!(p, bytes(&out));
             assert_eq!(e, bytes(&[1, 0, khz, 0, 0x10, 0, 0x81_b708, 0]));
-            // Nobody has read them from other boards yet.
             let other = Card {
-                device: 0x2684,
+                rated: None,
                 ..RTX_4060
             };
             assert_eq!(find(RATED_CLOCKS, &bytes(&params), &other), None);

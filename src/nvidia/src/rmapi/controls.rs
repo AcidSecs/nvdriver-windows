@@ -9,6 +9,7 @@
 //!
 //! All handlers are `#[inline(never)]` to keep kernel stack frames well below 1,024 bytes.
 
+use super::board::{self, board};
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::{NvStatus, DRIVER_VERSION};
@@ -148,43 +149,56 @@ pub(crate) struct ChipSpecs {
     pub(crate) ram_type: u32,
 }
 
-/// Returns the NUL-terminated ASCII product name for `identity` (e.g. `b"NVIDIA GeForce RTX 2080 SUPER\0"`).
-pub fn chip_name(identity: Option<ProbedIdentity>) -> &'static [u8] {
-    chip_specs(identity).name
+/// The product name (e.g. `NVIDIA GeForce RTX 2080 SUPER`) with zeros behind it: from GSP-RM, else the one for `identity`.
+pub fn chip_name(identity: Option<ProbedIdentity>) -> [u8; board::NAME] {
+    board().name().unwrap_or_else(|| {
+        let mut name = [0; board::NAME];
+        for (to, from) in name.iter_mut().zip(chip_specs(identity).name) {
+            *to = *from;
+        }
+        name
+    })
 }
-
-/// `device << 16 | vendor` and `subsystem << 16 | subsystem vendor` of the started board, from its PCI config space.
-/// 0 until [`set_board_pci_ids`].
-static BOARD_PCI_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static BOARD_PCI_SUBSYS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Publishes PCI config dwords 0x00 and 0x2c of the board. Anything but an NVIDIA function clears them.
 pub fn set_board_pci_ids(id: u32, subsystem: u32) {
-    use core::sync::atomic::Ordering;
-    let ok = id & 0xffff == 0x10de && subsystem != 0 && subsystem != u32::MAX;
-    BOARD_PCI_ID.store(if ok { id } else { 0 }, Ordering::Relaxed);
-    BOARD_PCI_SUBSYS.store(if ok { subsystem } else { 0 }, Ordering::Relaxed);
+    board().set_pci_ids(id, subsystem);
 }
 
 /// Whether the started board is an RTX PRO, a Quadro or a Tesla, and no GeForce. False for one that is not known.
 pub fn is_professional() -> bool {
-    let id = BOARD_PCI_ID.load(core::sync::atomic::Ordering::Relaxed);
+    if let Some(name) = board().name() {
+        return !name.windows(7).any(|part| part == b"GeForce");
+    }
+    let id = board().pci_id();
     crate::hardware::admit_pci_device(id as u16, (id >> 16) as u16)
         .is_some_and(|product| !product.name.contains("GeForce"))
 }
 
 /// The subsystem dword reported for a board with `pci_device_id`: its own when published, else the reference one.
 pub(crate) fn board_subsystem(pci_device_id: u32) -> u32 {
-    use core::sync::atomic::Ordering;
-    let sub = BOARD_PCI_SUBSYS.load(Ordering::Relaxed);
-    if sub != 0 && BOARD_PCI_ID.load(Ordering::Relaxed) >> 16 == pci_device_id {
-        sub
-    } else {
-        0x1761_19da
+    match board().pci_subsystem() {
+        sub if sub != 0 && board().pci_id() >> 16 == pci_device_id => sub,
+        _ => 0x1761_19da,
     }
 }
 
+/// The chip on this board: its own number, its own shader units when GSP-RM has named them, and the values of one card with the same
+/// chip for the rest.
 pub(crate) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
+    let mut specs = reference_board(identity);
+    if let id @ 1.. = board().pci_id() >> 16 {
+        specs.pci_device_id = id as u16;
+    }
+    if board().known() {
+        specs.gpc_count = board().graphics(7) as u16;
+        specs.sm_count = board().graphics(8);
+        specs.tpc_per_gpc = board().most_units() as u16;
+    }
+    specs
+}
+
+fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
         ArchFamily::Blackwell2 => ChipSpecs {
@@ -829,12 +843,10 @@ fn handle_fb_info_v2(specs: &ChipSpecs, vram_override_bytes: u64, params: &mut [
     } else {
         specs.vram_mb * 1024
     };
-    let stock = crate::rmapi::stock_tables::fb_info(specs.pci_device_id);
     for i in 0..count {
         let base = 4 + i * 8;
         let idx = rd32(params, base);
         let val = match idx {
-            _ if stock.is_some() => stock.map_or(0, |t| t.get(idx)),
             // Linux nvdriver PR #824: NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE (0x07) is physical VRAM KiB,
             // BUS_WIDTH is 0x05, HEAP_SIZE is 0x13. Keep 0x00..0x02/0x09 aliases for legacy callers.
             0x00 | 0x01 | 0x02 | 0x07 | 0x09 | 0x13 | 0x26 => vram_kb,
@@ -925,7 +937,7 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 }
 
 /// The answer of GSP-RM to `NV2080_CTRL_CMD_BUS_GET_INFO_V2` with what only the PC knows, see [`super::bus_info`]. The kind of
-/// the bus (0, PCI Express) and the memory of the PC that the card may use (0dh) as well, when it says nothing about them.
+/// the bus (0, PCI Express) and the size of an address space in MiB (0dh) as well, when it says nothing about them.
 pub fn finish_bus_info(params: &mut [u8], gpu_id: u32, link: Option<super::bus_info::Link>) {
     if params.len() < 12 {
         return;
@@ -934,6 +946,8 @@ pub fn finish_bus_info(params: &mut [u8], gpu_id: u32, link: Option<super::bus_i
     for entry in params[4..].as_chunks_mut::<8>().0.iter_mut().take(count) {
         match (rd32(entry, 0), rd32(entry, 4)) {
             (0x00, 0) => wr32(entry, 4, 3),
+            // GA10x and AD10x have 49 bits.
+            (0x0d, 0) if board().known() => wr32(entry, 4, 1 << (49 - 20)),
             (0x0d, 0) => wr32(entry, 4, 0x0001_0000),
             _ => {}
         }
@@ -951,12 +965,10 @@ fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if count > max_items {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let stock = crate::rmapi::stock_tables::bus_info(specs.pci_device_id);
     for i in 0..count {
         let base = 4 + i * 8;
         let idx = rd32(params, base);
         let val = match idx {
-            _ if stock.is_some() => stock.map_or(0, |t| t.get(idx)),
             0x00 => 2,                // BUS_TYPE = PCI_EXPRESS
             0x01 => specs.pcie_lanes, // PCIE_GPU_LINK_LINECAPS / width
             0x02 => specs.pcie_gen,   // PCIE_GEN
@@ -979,16 +991,11 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
     let sm_ver = (specs.cc_major << 8) | specs.cc_minor;
     let sm_per_tpc = u32::from(specs.sm_per_tpc.max(1));
     let tpc_count = (specs.sm_count / sm_per_tpc).max(1);
-    let stock = crate::rmapi::stock_tables::gr_info(specs.pci_device_id);
     for i in 0..count {
         let base = i * 8;
         let idx = rd32(entries, base);
-        if let Some(table) = stock {
-            let val = table.iter().find(|e| e.0 == idx).map_or(0, |e| e.1);
-            wr32(entries, base + 4, val);
-            continue;
-        }
         let val = match idx {
+            _ if board().known() => board().graphics(idx as usize),
             0x00 => specs.sm_count,
             0x01 => 32, // warp size
             0x02 => specs.max_threads_per_sm,

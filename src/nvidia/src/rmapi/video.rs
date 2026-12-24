@@ -1,7 +1,7 @@
 //! Video engines of the GA10x path. Measured on stock 621.47 for the RTX 3050 6GB (GA107) and the RTX 4060 (AD107):
 //! the firmware of both lists NVDEC0, NVENC0 and OFA0, and the stock node table gives them the roles 0x1a, 0x13 and
-//! 0x21. Other GA10x and AD10x chips keep the five nodes they had.
-use super::{cuda, stock_tables};
+//! 0x21. A card has those that its firmware lists.
+use super::{board::board, cuda, stock_tables};
 use crate::gpu::{chip_arch::ArchFamily, ProbedIdentity};
 
 /// 3D, copy, paging, compute and the second copy node.
@@ -34,8 +34,7 @@ pub struct VideoEngine {
 
 /// The video engine behind a node ordinal.
 pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEngine> {
-    let id = identity?;
-    stock_tables::engines(super::controls::chip_specs(identity).pci_device_id)?;
+    let id = identity.filter(|_| stock_tables::has(identity) && board().known())?;
     // The three classes differ from one generation to the next only in their upper byte.
     let generation: u32 = if id.arch_family == ArchFamily::Ada {
         0xc900
@@ -50,16 +49,17 @@ pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEng
         kind,
         name,
     };
-    match ordinal.checked_sub(BASE_NODES)? {
-        0 => Some(row(0x1a, 0x13, 0xb0, 0x8f_99e1, 2, b"")),
-        1 => Some(row(0x13, 0x1b, 0xb7, 0xe9_7b6c, 3, b"")),
-        2 => Some(row(0x21, 0x33, 0xfa, 0xdd_7bab, 0, b"OFA_0")),
-        _ => None,
-    }
+    let engine = match ordinal.checked_sub(BASE_NODES)? {
+        0 => row(0x1a, 0x13, 0xb0, 0x8f_99e1, 2, b""),
+        1 => row(0x13, 0x1b, 0xb7, 0xe9_7b6c, 3, b""),
+        2 => row(0x21, 0x33, 0xfa, 0xdd_7bab, 0, b"OFA_0"),
+        _ => return None,
+    };
+    (board().engines() >> engine.id & 1 != 0).then_some(engine)
 }
 
-/// How many nodes the driver reports for this board. GA10x and AD10x boards without tables of stock have no video engine behind
-/// the three nodes for them, and the tables for user mode say so.
+/// How many nodes the driver reports for this board. A card without one of the three video engines has nothing behind its node, and
+/// the tables for user mode say so.
 pub fn node_count(identity: Option<ProbedIdentity>) -> u32 {
     match identity.map(|id| id.arch_family) {
         Some(ArchFamily::Ampere | ArchFamily::Ada) => MAX_NODES,
@@ -121,27 +121,17 @@ pub fn falcon_promotion(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_cards;
     use super::*;
-    use crate::gpu::{chip_arch::BootId, gsp_rpc::GspAbiVersion};
-
-    fn board(chip: u32, arch_family: ArchFamily) -> Option<ProbedIdentity> {
-        let boot42 = (chip << 20) | 0xa1000;
-        Some(ProbedIdentity {
-            boot0: 0,
-            boot42,
-            boot_id: BootId::decode(0, boot42),
-            arch_family,
-            gsp_abi: GspAbiVersion::R620,
-            gsp_firmware: Some("gsp_ga10x.bin"),
-        })
-    }
 
     #[test]
     fn measured_boards_have_three_video_nodes() {
-        for (id, classes) in [
-            (board(0x177, ArchFamily::Ampere), [0xc7b0, 0xc7b7, 0xc7fa]),
-            (board(0x197, ArchFamily::Ada), [0xc9b0, 0xc9b7, 0xc9fa]),
+        for (device, classes) in [
+            (0x2507, [0xc7b0, 0xc7b7, 0xc7fa]),
+            (0x2584, [0xc7b0, 0xc7b7, 0xc7fa]),
+            (0x2882, [0xc9b0, 0xc9b7, 0xc9fa]),
         ] {
+            let id = Some(test_cards::start(device));
             assert_eq!(node_count(id), 12);
             let e = [5, 6, 7].map(|n| engine(id, n).unwrap());
             assert_eq!(e.map(|e| e.class), classes);
@@ -152,10 +142,11 @@ mod tests {
         assert_eq!((0..16).filter(|&n| is_graphics(n)).count(), 3 + cuda::COUNT);
         assert_eq!((0..16).filter(|&n| has_lists(n)).count(), 1 + cuda::COUNT);
         assert!(!has_lists(3) && !has_lists(4) && !is_graphics(MAX_NODES));
-        // Another GA10x board: no video engine, but the nodes for CUDA.
-        let ga106 = board(0x176, ArchFamily::Ampere);
-        assert_eq!(node_count(ga106), 12);
-        assert!((0..12).all(|n| engine(ga106, n).is_none()));
+        // No word from GSP-RM: no video engine, but the nodes for CUDA.
+        board().forget();
+        let id = Some(test_cards::CARDS[0].identity());
+        assert_eq!(node_count(id), 12);
+        assert!((0..12).all(|n| engine(id, n).is_none()));
         assert_eq!(node_count(None), 5);
     }
 
