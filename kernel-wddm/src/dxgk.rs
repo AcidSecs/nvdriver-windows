@@ -4323,6 +4323,10 @@ unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSu
     };
     if done_now {
         count(&ctx.stats.queued);
+        if let Some(fifo) = ctx.nodes.fifo.get(item.node_ord as usize) {
+            // The ones before it in the ring have ended as well, and nobody else looks at a channel without open jobs.
+            fifo.mark_context_done_to(item.ch, item.fence_id, crate::nt::qpc_us());
+        }
         ctx.nodes.done(item.fence_id, item.node_ord);
     }
 }
