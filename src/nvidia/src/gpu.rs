@@ -21,6 +21,7 @@ pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
+pub mod long_rpc;
 pub mod nvlink;
 pub mod ofa_nvjpg;
 pub mod opening;

@@ -30,6 +30,7 @@ use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
 
 use super::os::*;
+use nv_win_core::gpu::long_rpc;
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
 struct PciRegIo<'a>(*mut c_void, Option<&'a Cell<bool>>);
@@ -2289,61 +2290,46 @@ impl fw::LargeRpcIo for Ga10xGsp {
     }
 }
 
-/// [`fw::LargeRpcIo`] adapter for GMCAPI-generation RM RPCs (`CONTINUATION_RECORD` `0x47`).
-struct GmcLargeRpcIo<'a> {
+/// The MCTP/NVDM queues for a question of several records.
+struct GmcRecords<'a> {
     gsp: &'a mut Ga10xGsp,
     max: usize,
-    /// Shared reply deadline across all fragments of one logical large RPC.
+    /// One time limit for the question and its answer.
     end: u64,
-    /// Set if `push_gmc_record` failed ambiguously (after `msgqTxSubmitBuffers`), even on record 0.
+    /// GSP-RM may have a record that could not be sent (an error after `msgqTxSubmitBuffers`), even the first one.
     published_on_err: bool,
 }
 
-impl fw::LargeRpcIo for GmcLargeRpcIo<'_> {
-    fn take_seq(&mut self) -> u32 {
+const _: () = assert!(long_rpc::MOST_RECORDS <= fw::RPC_STALE_SLOTS);
+
+impl long_rpc::Records for GmcRecords<'_> {
+    fn next_number(&mut self) -> u32 {
         let s = self.gsp.rpc_seq;
         self.gsp.rpc_seq = self.gsp.rpc_seq.wrapping_add(1);
         s
     }
 
-    fn push_record(
-        &mut self,
-        function: u32,
-        payload: &[u8],
-        seq: u32,
-    ) -> core::result::Result<(), i32> {
+    fn send(&mut self, function: u32, payload: &[u8], number: u32) -> Result<(), i32> {
         self.gsp
-            .push_gmc_record(function, payload, seq, self.max, Some(self.end))
+            .push_gmc_record(function, payload, number, self.max, Some(self.end))
             .map_err(|(e, published)| {
-                if published {
-                    self.published_on_err = true;
-                }
+                self.published_on_err |= published;
                 e
             })
     }
 
-    fn wait_record(
+    fn receive(
         &mut self,
         function: u32,
-        seq: u32,
-        rx: &mut [u8],
-    ) -> core::result::Result<(u32, usize), i32> {
+        number: u32,
+        room: &mut [u8],
+    ) -> Result<(u32, usize), i32> {
         self.gsp
-            .wait_gmc_record(function, seq, rx, self.max, self.end)
+            .wait_gmc_record(function, number, room, self.max, self.end)
     }
 
-    fn mark_stale_record(&mut self, function: u32, seq: u32) {
-        self.gsp.mark_stale(function, seq);
-    }
-
-    fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
-        self.gsp.error(
-            b"gmc: large rpc reply ended early (fn, len, tx_len)\0",
-            u64::from(function),
-            joined as u64,
-            tx_len as u64,
-            0,
-        );
+    fn forget(&mut self, function: u32, number: u32) {
+        self.gsp.mark_stale(function, number);
     }
 }
 
@@ -2826,8 +2812,7 @@ impl Ga10xGsp {
         Ok((m.result, n))
     }
 
-    /// Multi-record GMCAPI RM RPC (`CONTINUATION_RECORD` `0x47`), matching stock `rpc.c` `_issueRpcLarge`
-    /// and paralleling 580's [`Self::rpc_large`] using the caller's scratch buffer (no large stack arrays).
+    /// A GMCAPI RM RPC of several records in the caller's buffer.
     #[inline(never)]
     fn rpc_gmc_large(
         &mut self,
@@ -2837,21 +2822,34 @@ impl Ga10xGsp {
         max: usize,
         max_payload: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
+        use long_rpc::Failure;
         let buf_len = buf.len();
         let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
-        let mut io = GmcLargeRpcIo {
+        let mut io = GmcRecords {
             gsp: self,
             max,
             end,
             published_on_err: false,
         };
-        let res = fw::rpc_large_for(&mut io, function, buf, tx_len, max_payload);
-        let published_on_err = io.published_on_err;
-        res.map_err(|e| match e {
-            fw::LargeRpcErr::TooLarge => (E2BIG, false),
-            fw::LargeRpcErr::Push(e, pushed) => (e, pushed || published_on_err),
-            fw::LargeRpcErr::Wait(e) => (e, true),
-            fw::LargeRpcErr::Overflow(len) => {
+        let answer = long_rpc::ask(&mut io, function, buf, tx_len, max_payload);
+        let published = io.published_on_err;
+        match answer {
+            Ok((result, len)) => {
+                if len < tx_len {
+                    self.error(
+                        b"gmc: large rpc reply ended early (fn, len, tx_len)\0",
+                        u64::from(function),
+                        len as u64,
+                        tx_len as u64,
+                        0,
+                    );
+                }
+                Ok((result, len))
+            }
+            Err(Failure::TooLong) => Err((E2BIG, false)),
+            Err(Failure::Send(e, sent)) => Err((e, sent || published)),
+            Err(Failure::Receive(e)) => Err((e, true)),
+            Err(Failure::NoRoom(len)) => {
                 self.error(
                     b"gmc: large rpc reply does not fit the buffer (fn, len, buf)\0",
                     u64::from(function),
@@ -2859,15 +2857,14 @@ impl Ga10xGsp {
                     buf_len as u64,
                     0,
                 );
-                (EIO, true)
+                Err((EIO, true))
             }
-        })
+        }
     }
 
     /// 615+: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
     /// `_kgspRpcRecvPoll` for function and sequence; the sequence counter is shared with GMCAPI requests).
-    /// Requests larger than a single queue element are fragmented across `CONTINUATION_RECORD` (`0x47`)
-    /// records via [`Self::rpc_gmc_large`], matching stock `rpc.c` `_issueRpcLarge`. The reply payload
+    /// Requests larger than a single queue element go through [`Self::rpc_gmc_large`]. The reply payload
     /// replaces `buf` (up to its length): `(rpc_result, reply payload bytes)`. Errors carry whether the
     /// request was published, as [`Self::rpc_inplace_staged`]'s do.
     #[inline(never)]
@@ -2882,9 +2879,7 @@ impl Ga10xGsp {
         let Some(max_payload) = max.checked_sub(RPC_HEADER_BYTES).filter(|&m| m > 0) else {
             return Err((E2BIG, false));
         };
-        if tx_len > max_payload
-            && fw::rpc_records_for(tx_len, max_payload) > fw::RPC_LARGE_MAX_RECORDS
-        {
+        if long_rpc::records(tx_len, max_payload).is_none() {
             return Err((E2BIG, false));
         }
         // before the request is staged: the drain below uses the same element scratch
