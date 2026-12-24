@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod mmu;
 pub mod neighbour;
+pub mod own_memory;
 pub mod paging;
 pub mod present;
 pub mod rmapi;

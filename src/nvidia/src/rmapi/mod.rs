@@ -196,6 +196,8 @@ pub struct RmServer {
     clients_made: u32,
     next_gpu_va: u64,
     vram_total: u64,
+    /// Who gets which part of it.
+    division: crate::segments::Division,
     /// Bytes of the video memory that Windows hands out, 0 while unknown.
     segment_bytes: u64,
     vram_used: u64,
@@ -243,6 +245,7 @@ impl RmServer {
             clients_made: 0,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
+            division: crate::segments::Division::new(DEFAULT_VRAM_BYTES, 0),
             segment_bytes: 0,
             vram_used: 0,
             resident_bytes: 0,
@@ -274,6 +277,7 @@ impl RmServer {
         self.caller = Caller::NOBODY;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
+        self.division = crate::segments::Division::new(DEFAULT_VRAM_BYTES, 0);
         self.segment_bytes = 0;
         self.vram_used = 0;
         self.resident_bytes = 0;
@@ -511,6 +515,16 @@ impl RmServer {
 
     pub const fn vram_total(&self) -> u64 {
         self.vram_total
+    }
+
+    /// How GSP-RM and the driver divide the video memory of the card that runs now.
+    pub fn set_division(&mut self, division: crate::segments::Division) {
+        self.division = division;
+    }
+
+    /// Bytes of BAR1 that may back the local segment.
+    pub const fn local_span(&self, bar1_bytes: u64) -> u64 {
+        self.division.local_span(bar1_bytes)
     }
 
     /// Clients and objects made here, or adopted from another image of the driver.

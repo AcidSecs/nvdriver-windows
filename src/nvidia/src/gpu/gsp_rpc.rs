@@ -1093,6 +1093,8 @@ pub const GSP_STATIC_CONFIG_INFO_BYTES: usize = 0x80;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspStaticConfigInfo {
     pub fb_length: u64,
+    /// GSP-RM reserves nothing of the video memory below this address. 0: it does not say.
+    pub free_end: u64,
     pub bar1_pde_base: u64,
     pub bar2_pde_base: u64,
     pub vmmu_segment_size: u64,
@@ -1107,6 +1109,7 @@ impl Default for GspStaticConfigInfo {
     fn default() -> Self {
         Self {
             fb_length: 0,
+            free_end: 0,
             bar1_pde_base: 0,
             bar2_pde_base: 0,
             vmmu_segment_size: 0,
@@ -1120,6 +1123,11 @@ impl Default for GspStaticConfigInfo {
 }
 
 impl GspStaticConfigInfo {
+    /// Who gets which part of the video memory.
+    pub const fn division(&self) -> crate::segments::Division {
+        crate::segments::Division::new(self.fb_length, self.free_end)
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         if out.len() < GSP_STATIC_CONFIG_INFO_BYTES {
             return Err(Error::BufferTooSmall);
@@ -1145,6 +1153,7 @@ impl GspStaticConfigInfo {
         copy_slice(&mut gpu_name, &bytes[0x40..0x80]);
         Ok(Self {
             fb_length: rd_u64(bytes, 0x00),
+            free_end: 0,
             bar1_pde_base: rd_u64(bytes, 0x08),
             bar2_pde_base: rd_u64(bytes, 0x10),
             vmmu_segment_size: rd_u64(bytes, 0x18),

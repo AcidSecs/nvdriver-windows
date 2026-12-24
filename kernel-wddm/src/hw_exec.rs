@@ -32,8 +32,10 @@ use nv_win_abi::NvStatus;
 use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
 use nv_win_core::gpu::channel_errors::{ChannelErrors, Fault};
+use nv_win_core::gpu::gsp_rpc::GspStaticConfigInfo;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{encode_dual_pde0_v3, encode_pde_v3, Aperture, K4, V3_PDE_INVALID};
+use nv_win_core::own_memory::OwnMemory;
 use nv_win_core::paging::completion::Directories;
 use nv_win_core::scheduler::publication::{Cache, Source};
 use nv_win_core::wddm_state::{
@@ -53,8 +55,6 @@ pub const MAX_HW_CHANNELS: usize = 6 * MAX_HW_VASPACES;
 /// Channels of one address space: each has its own place in the private GPU
 /// address windows below.
 pub const MAX_VA_CHANNELS: usize = 64;
-/// Channels whose `MAIN` image has a place in video memory: the first ones.
-const MAX_FB_SLOTS: usize = 64;
 pub const SLOT_RECORD_BYTES: usize = 24;
 pub const VA_RECORD_BYTES: usize = 8;
 /// Largest reply of `HwExecManager::slot_report`.
@@ -84,56 +84,32 @@ const KMD_UMD_PROVIDER_BYTES: usize = 0x1_0000;
 /// like `MAIN` and `PATCH`, so `Span` gives them the context encoding.
 const KMD_ZCULL_VA_BASE: u64 = 0x0000_00ff_f920_0000;
 const KMD_ZCULL_VA_END: u64 = KMD_VA_BASE;
-/// GR global buffers in local video memory (IDs 3..7), at the start of the
-/// driver's own part (`own_fb`), which is outside the VidMm local segment.
-const KMD_GR_FB_BYTES: u64 = 64 << 20;
-/// Local video memory behind the ZCull images, directly above the GR
-/// global reserve. 621.47 builds the image's allocation record with segment
-/// selectors 1/1/1 (141923f39 record `+24h`, copied to private
-/// `+72h/+76h/+7Ah` at 419249b5), which is the local segment. The window is
-/// used only while it lies below the framebuffer length the firmware reports.
-const KMD_ZCULL_FB_OFFSET: u64 = KMD_GR_FB_BYTES;
-const KMD_ZCULL_FB_BYTES: u64 = 128 << 20;
 const _: () = assert!(
     KMD_ZCULL_VA_BASE >= KMD_UMD_PROVIDER_VA_BASE + KMD_UMD_PROVIDER_BYTES as u64
         && KMD_ZCULL_VA_BASE & 0x1f_ffff == 0
         && KMD_ZCULL_VA_END > KMD_ZCULL_VA_BASE
 );
-/// Local video memory behind the per-context `MAIN` images, directly above
-/// the ZCull window: one slot of the per-channel address stride for each
-/// channel index. 621.47 141923bb0 builds the `MAIN` record as it builds
-/// the ZCull record, with segment selectors 1/1/1 (record `+24h = 1`), so
-/// stock keeps this image in the local video-memory segment. The window is
-/// used only while it lies below the framebuffer length the firmware
-/// reports and inside BAR1.
-const KMD_MAIN_FB_OFFSET: u64 = KMD_ZCULL_FB_OFFSET + KMD_ZCULL_FB_BYTES;
-/// For the first 64 channels. The images of the others are in system memory.
-const KMD_MAIN_FB_BYTES: u64 = MAX_FB_SLOTS as u64 * KMD_CH_GR_STRIDE;
-/// The directories and tables of BAR1 (`bar1::Bar1`): 4.4 MiB for a BAR1 of 32 GiB.
-const KMD_BAR1_FB_OFFSET: u64 = KMD_MAIN_FB_OFFSET + KMD_MAIN_FB_BYTES;
-const KMD_BAR1_FB_BYTES: u64 = 8 << 20;
-const _: () = assert!(
-    KMD_MAIN_FB_OFFSET & (KMD_CH_GR_STRIDE - 1) == 0
-        && KMD_BAR1_FB_OFFSET + KMD_BAR1_FB_BYTES == nv_win_core::segments::OWN_BYTES
-);
-
-/// Start of the local video memory that the driver keeps for itself.
-fn own_fb(gsp: &GspRuntimeSession) -> u64 {
-    match gsp.static_info.fb_length {
-        fb if fb >= 2 << 30 => nv_win_core::segments::client_top(fb),
-        // Not known: the place on a 32 GiB board.
-        _ => 30 << 30,
-    }
+/// The places in the video memory that the driver keeps for itself (`Division`): first the directories and tables of BAR1, then
+/// `rest` for the buffers of the graphics engine and the images of contexts. The self-test of BAR1 may write over the first
+/// two pages of `rest`, before any channel exists.
+pub struct OwnPlaces {
+    pub tables: u64,
+    pub rest: u64,
+    pub end: u64,
 }
 
-/// Local video memory for the tables of BAR1: where they start, where they have to end, and two 64 KiB pages that the
-/// self-test may overwrite at start, before any channel exists (the first `MAIN` slot, which is zeroed again when a channel
-/// takes it).
-pub fn bar1_fb(gsp: &GspRuntimeSession) -> (u64, u64, u64) {
-    let own = own_fb(gsp);
-    let tables = own + KMD_BAR1_FB_OFFSET;
-    let end = (tables + KMD_BAR1_FB_BYTES).min(gsp.static_info.fb_length);
-    (tables, end, own + KMD_MAIN_FB_OFFSET)
+impl OwnPlaces {
+    pub fn of(info: &GspStaticConfigInfo, bar1_bytes: u64) -> Self {
+        let own = info.division();
+        // Not known: the place on a board with 32 GiB.
+        let (tables, end) = match own.own {
+            0 => (30 << 30, info.fb_length),
+            tables => (tables, own.firmware),
+        };
+        let bytes = crate::bar1::Bar1::table_bytes(tables, bar1_bytes).unwrap_or(0);
+        let rest = (tables + bytes).next_multiple_of(1 << 16);
+        Self { tables, rest, end }
+    }
 }
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
@@ -835,6 +811,9 @@ pub struct HwChannel {
     pub sem_va: u64,
     pub main_ctx_va: u64,
     pub patch_ctx_va: u64,
+    /// Where the driver's own video memory has the images of this context. 0: not there.
+    pub main_fb: u64,
+    pub zcull_fb: u64,
     /// Mapped ZCull image. Zero while no image is mapped.
     pub zcull_ctx_va: u64,
     /// The firmware accepted the separate-buffer bind for `zcull_ctx_va`.
@@ -881,6 +860,8 @@ pub struct HwExecManager {
     pub(crate) spare: spare::Spare,
     last_producer: [Cache; GP_LANES],
     pub gr_global: GrGlobalCtx,
+    /// Without the tables of BAR1. The first graphics context sets it up.
+    pub(crate) own: OwnMemory,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
     pub channels: [HwChannel; MAX_HW_CHANNELS],
     /// So many of them were in use at some time, see [`Self::slots`].
@@ -1519,25 +1500,20 @@ impl HwExecManager {
             specs[6].size as u64,
             specs[6].alignment as u64,
         );
-        // Place hot GPU-only global GR rendering buffers (indices 0..5 = IDs 3..7:
-        // BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL) in dedicated local
-        // GDDR7 VRAM above the VidMm ceiling.
-        let vram_base = own_fb(gsp);
-        klog::record_u64x2(b"GrVram", vram_base, gsp.static_info.fb_length);
-        let mut vram_cursor: u64 = vram_base;
-        let vram_end: u64 = vram_base + KMD_GR_FB_BYTES;
+        // The buffers that only the GPU uses (indices 0..5 = IDs 3..7: BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL)
+        // are in the driver's own video memory. The images of the contexts share the rest of it.
+        let own = OwnPlaces::of(&gsp.static_info, self.fb_cpu.1);
+        self.own.set(own.rest, own.end);
+        klog::record_u64x2(b"GrVram", own.rest, own.end);
         let specs = self.gr_global.specs;
         for (i, spec) in specs.iter().enumerate() {
             if spec.size == 0 {
                 continue;
             }
             if i < 5 {
-                let align = (spec.alignment.max(65536) as u64) - 1;
-                let base = (vram_cursor + align) & !align;
-                let sz = (spec.size as u64 + 0xfff) & !0xfff;
-                if base.checked_add(sz).is_some_and(|e| e <= vram_end) {
+                let alignment = spec.alignment.max(65536) as u64;
+                if let Some(base) = self.own.take(spec.size as u64, alignment) {
                     self.gr_global.vram_pa[i] = base;
-                    vram_cursor = base + sz;
                     continue;
                 }
             }
@@ -1580,7 +1556,7 @@ impl HwExecManager {
         // 621.47 keeps `MAIN` in local video memory (141923bb0). A channel
         // without a usable slot keeps the system pages of earlier builds.
         let main_len = self.gr_global.main_size;
-        let main_fb = unsafe { self.main_fb_slot(gsp, bar0, ch_idx) };
+        let main_fb = unsafe { self.main_fb_slot(bar0, ch_idx) };
         let main_dma = match main_fb {
             Some(_) => None,
             None => Some(unsafe { DmaAllocation::alloc_coherent(main_len, DEFAULT_DMA_MAX_PHYS)? }),
@@ -1670,33 +1646,32 @@ impl HwExecManager {
         Some((main_dma, patch_dma, main_va, patch_va, ok))
     }
 
-    /// Video-memory range for the `MAIN` image of channel slot `ch_idx`,
-    /// zeroed through BAR1. `None` leaves the image in system pages: no
-    /// BAR1, a slot beyond the firmware's framebuffer length, an image
-    /// larger than the stride, or an earlier refusal by the firmware.
+    /// A place in the video memory for the `MAIN` image of channel `ch_idx`. `None` leaves the image in system pages: no
+    /// BAR1, no room, an image larger than the stride, or an earlier refusal by the firmware.
     #[inline(never)]
-    unsafe fn main_fb_slot(
-        &self,
-        gsp: &GspRuntimeSession,
-        bar0: &mut MappedBar0,
-        ch_idx: usize,
-    ) -> Option<u64> {
+    unsafe fn main_fb_slot(&mut self, bar0: &mut MappedBar0, ch_idx: usize) -> Option<u64> {
         let len = self.gr_global.main_size;
-        if self.gr_global.main_fb_refused
-            || len == 0
-            || len & 0xfff != 0
-            || len as u64 > KMD_CH_GR_STRIDE
-            || ch_idx >= MAX_HW_CHANNELS
-        {
+        if self.gr_global.main_fb_refused || len & 0xfff != 0 || len as u64 > KMD_CH_GR_STRIDE {
             return None;
         }
-        let window = own_fb(gsp) + KMD_MAIN_FB_OFFSET;
-        let pa = window + ch_idx as u64 * KMD_CH_GR_STRIDE;
-        let end = pa.checked_add(len as u64)?;
-        if end > (window + KMD_MAIN_FB_BYTES).min(gsp.static_info.fb_length) {
-            return None;
+        let pa = unsafe { self.own_image(bar0, len, 1 << 16)? };
+        self.channels[ch_idx].main_fb = pa;
+        Some(pa)
+    }
+
+    /// `len` zeroed bytes of the driver's own video memory.
+    unsafe fn own_image(
+        &mut self,
+        bar0: &mut MappedBar0,
+        len: usize,
+        alignment: usize,
+    ) -> Option<u64> {
+        let pa = self.own.take(len as u64, alignment as u64)?;
+        if unsafe { self.zero_fb(bar0, pa, len) } {
+            return Some(pa);
         }
-        unsafe { self.zero_fb(bar0, pa, len) }.then_some(pa)
+        self.own.give_back(pa, len as u64);
+        None
     }
 
     /// Whether BAR1 still is the flat image of video memory the firmware
@@ -1867,9 +1842,10 @@ impl HwExecManager {
     /// forwards those 18h bytes to the firmware as `0x2080_0a04` (1403cff40).
     /// Without the bind the firmware keeps its default ZCull mode.
     ///
-    /// The image is zeroed local video memory at a fixed per-channel
-    /// address, as the stock record's segment selectors ask
-    /// (`KMD_ZCULL_FB_OFFSET`). A system-memory image measured 8% slower in
+    /// The image is zeroed local video memory, as the stock record's
+    /// segment selectors ask (621.47 builds the record with 1/1/1:
+    /// 141923f39 record `+24h`, copied to private `+72h/+76h/+7Ah` at
+    /// 419249b5). A system-memory image measured 8% slower in
     /// Steel Nomad than no bind at all. Every failure leaves the channel
     /// usable with ZCull unbound.
     #[inline(never)]
@@ -1894,25 +1870,19 @@ impl HwExecManager {
                 ch_idx as u64,
             );
         };
-        let (va, pa) = {
-            use nv_win_core::wddm_state::zcull_slot;
-            let window = own_fb(gsp) + KMD_ZCULL_FB_OFFSET;
-            let fb_end = (window + KMD_ZCULL_FB_BYTES).min(gsp.static_info.fb_length);
-            let slot = self.channels[ch_idx].va_slot;
-            match (
-                zcull_slot(KMD_ZCULL_VA_BASE, KMD_ZCULL_VA_END, spec, slot),
-                zcull_slot(window, fb_end, spec, ch_idx),
-            ) {
-                (Some(va), Some(pa)) => (va, pa),
-                _ => return fail(1),
-            }
+        let slot = self.channels[ch_idx].va_slot;
+        let va =
+            nv_win_core::wddm_state::zcull_slot(KMD_ZCULL_VA_BASE, KMD_ZCULL_VA_END, spec, slot);
+        let Some(va) = va else {
+            return fail(1);
         };
         // The image starts zeroed, as the system pages of the first
         // implementation did. What 621.47 leaves in a fresh image is not
         // derived.
-        if !unsafe { self.zero_fb(bar0, pa, spec.size) } {
+        let Some(pa) = (unsafe { self.own_image(bar0, spec.size, spec.alignment) }) else {
             return fail(2);
-        }
+        };
+        self.channels[ch_idx].zcull_fb = pa;
         let Some(span) = Span::vram(va, pa, spec.size) else {
             return fail(4);
         };
@@ -3139,9 +3109,11 @@ impl HwExecManager {
             ch.copy_handle = gr.copy;
             built?;
             self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)?;
-            unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
             if interruptible {
+                // A program of CUDA, which draws nothing.
                 self.make_interruptible(gsp, bar0, tsg_h);
+            } else {
+                unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
             }
             // 140e0f091..af: complete primary setup before v168.
             primary_token = Self::submit_token(gsp, bar0, engine_type, chan_h);
@@ -3433,8 +3405,8 @@ impl HwExecManager {
     ///   use, `u32` address spaces in use;
     /// - per slot in use, `SLOT_RECORD_BYTES`: `u32` slot, `u32` context,
     ///   `u32` creating process, `u32` submissions taken, `u8` node,
-    ///   `u8` address space, `u8` slot in it, `u8` video-memory slot plus
-    ///   one, `u8` ready, `u8` sibling channels, `u16` zero;
+    ///   `u8` address space, `u8` slot in it, `u8` 1 when its `MAIN` image
+    ///   is in video memory, `u8` ready, `u8` sibling channels, `u16` zero;
     /// - per address space in use, `VA_RECORD_BYTES`: `u8` index, `u8`
     ///   live channels, `u8` reserved private slots, `u8` zero, `u32`
     ///   RM handle.
@@ -3469,7 +3441,7 @@ impl HwExecManager {
                 c.node_ordinal as u8,
                 c.vaspace_idx as u8,
                 c.va_slot as u8,
-                if i < MAX_FB_SLOTS { i as u8 + 1 } else { 0 },
+                u8::from(c.main_fb != 0),
                 u8::from(c.ready),
                 c.num_siblings,
                 0,
@@ -3886,6 +3858,12 @@ impl HwExecManager {
     #[inline(never)]
     unsafe fn give_back_slot(&mut self, bar0: &mut MappedBar0, i: usize) {
         let ch = &mut self.channels[i];
+        let sizes = [self.gr_global.main_size, self.gr_global.zcull.size];
+        for (image, bytes) in [&mut ch.main_fb, &mut ch.zcull_fb].into_iter().zip(sizes) {
+            if *image != 0 {
+                self.own.give_back(core::mem::take(image), bytes as u64);
+            }
+        }
         let slot = ch.va_slot;
         let storage = self
             .vaspaces

@@ -44,6 +44,25 @@ impl R620StaticConfig {
         value.iter().any(|&b| b != 0).then_some(value)
     }
 
+    /// The regions of the video memory from address 0 up, one after the other, as long as nothing is reserved in them and they
+    /// are not protected: where they end.
+    fn free_end(&self) -> u64 {
+        let (regions, _) = self.data[0x148..0x148 + 16 * 0x38].as_chunks::<0x38>();
+        let count = (rd_u32(&self.data, 0x140) as usize).min(16);
+        let mut end = 0;
+        // In any order, so once around for each of them.
+        for _ in 0..count {
+            for region in &regions[..count] {
+                let (base, limit) = (rd_u64(region, 0), rd_u64(region, 8));
+                let free = rd_u64(region, 0x10) == 0 && region[0x1e] == 0;
+                if free && base == end && limit > base && limit != u64::MAX {
+                    end = limit + 1;
+                }
+            }
+        }
+        end
+    }
+
     /// Project the fields consumed by the existing common RPC path.
     pub fn info(&self) -> GspStaticConfigInfo {
         let mut info = GspStaticConfigInfo {
@@ -51,6 +70,7 @@ impl R620StaticConfig {
             internal_device: rd_u32(&self.data, 0x60c),
             internal_subdevice: rd_u32(&self.data, 0x610),
             fb_length: rd_u64(&self.data, 0x540),
+            free_end: self.free_end(),
             bar1_pde_base: rd_u64(&self.data, 0x5e0),
             bar2_pde_base: rd_u64(&self.data, 0x5e8),
             vmmu_segment_size: rd_u64(&self.data, 0x630),
@@ -265,5 +285,58 @@ impl R620StaticConfig {
 fn flags(d: &mut [u8], base: usize, offsets: &[usize], value: u64) {
     for (bit, &offset) in offsets.iter().enumerate() {
         d[base + offset] = ((value >> bit) & 1) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The regions of an RTX 5090 with 32607 MiB (GSP-RM 620.67.01): free memory, then the tables of BAR1 and of BAR2, and the
+    /// heap, WPR2 and the firmware.
+    const REGIONS: [[u64; 3]; 4] = [
+        [0, 0x7_ecd4_ffff, 0],
+        [0x7_ecd5_0000, 0x7_efd6_ffff, 0x302_0000],
+        [0x7_efd7_0000, 0x7_efdc_ffff, 0x6_0000],
+        [0x7_efdd_0000, 0x7_f5ef_ffff, 0x613_0000],
+    ];
+
+    fn free_end(regions: &[[u64; 3]], protected: Option<u64>) -> u64 {
+        let mut words = [0u64; 64];
+        words[0] = (regions.len() as u64) << 32 | 0x10;
+        let mut n = 1;
+        let mut put = |all: &[u64]| {
+            words[n..n + all.len()].copy_from_slice(all);
+            n += all.len();
+        };
+        for (i, region) in regions.iter().enumerate() {
+            let scope = (i as u64) << 16;
+            put(&[3 << 32 | 2 << 28 | scope | 0x1011]);
+            put(region);
+            let flags = if protected == Some(i as u64) { 7 } else { 3 };
+            put(&[flags << 32 | scope | 0x12]);
+        }
+        let mut bytes = [0u8; 64 * 8];
+        for (to, word) in bytes.as_chunks_mut().0.iter_mut().zip(words) {
+            *to = word.to_le_bytes();
+        }
+        let mut config = R620StaticConfig::default();
+        config.decode(&bytes[..n * 8], |_| {}).unwrap();
+        config.info().free_end
+    }
+
+    #[test]
+    fn free_memory_ends_where_something_is_reserved() {
+        assert_eq!(free_end(&REGIONS, None), 0x7_ecd5_0000);
+        let mut turned = REGIONS;
+        turned.reverse();
+        assert_eq!(free_end(&turned, None), 0x7_ecd5_0000);
+        // Two free regions one after the other, and a protected one.
+        let split = [[0x4000_0000, 0x7fff_ffff, 0], [0, 0x3fff_ffff, 0]];
+        assert_eq!(free_end(&split, None), 0x8000_0000);
+        assert_eq!(free_end(&split, Some(0)), 0x4000_0000);
+        // Nothing usable at the start, and no answer at all.
+        assert_eq!(free_end(&REGIONS[1..], None), 0);
+        assert_eq!(free_end(&[], None), 0);
     }
 }

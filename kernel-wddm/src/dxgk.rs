@@ -2801,8 +2801,18 @@ unsafe fn start_runtime(
         let gsp = unsafe { &mut *ctx.gsp_session };
         if gsp.ready && gsp.static_info.fb_length != 0 {
             ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
-            let span = segments::local_span(ctx.adapter.bar1.size, gsp.static_info.fb_length);
+            let division = gsp.static_info.division();
+            ctx.rm_server.set_division(division);
+            let span = division.local_span(ctx.adapter.bar1.size);
             ctx.rm_server.set_segment_bytes(segments::local_bytes(span));
+            // `Memory`: all of it, where GSP-RM says that its part starts, the parts of the driver and of GSP-RM.
+            klog::record(
+                b"Memory",
+                gsp.static_info.fb_length,
+                gsp.static_info.free_end,
+                division.own,
+                division.firmware,
+            );
         }
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.
@@ -2865,17 +2875,14 @@ unsafe fn start_runtime(
             // The BAR1 bind registers are derived for GB202
             // (621.47 140a384e0) and have the same place on GB203. A
             // failed bind leaves the local segment without CPU access.
-            let (tables, end, scratch) = crate::hw_exec::bar1_fb(gsp);
+            let own = crate::hw_exec::OwnPlaces::of(&gsp.static_info, ctx.bar1_size);
             // The tables are installed on every start. `Trial\Bar1` = 0
             // leaves BAR1 as the firmware left it, for diagnosis.
             let bind = unsafe { driver_settings::trial_dword("Bar1") } != Some(0);
             let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
-            let fits = crate::bar1::Bar1::table_bytes(tables, size)
-                .is_some_and(|bytes| tables + bytes <= end);
             if bind
                 && matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3)
-                && fits
-                && scratch + 0x2_0000 <= gsp.static_info.fb_length
+                && own.rest + 0x2_0000 <= own.end
             {
                 // `Trial\HostAperture` = 0 keeps the tables but does not
                 // publish the host aperture.
@@ -2892,9 +2899,9 @@ unsafe fn start_runtime(
                                 &mut ctx.bar0_map,
                                 pa,
                                 size,
-                                tables,
+                                own.tables,
                                 root,
-                                scratch,
+                                own.rest,
                                 publish,
                             )
                         };
@@ -3640,7 +3647,7 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         let aperture =
             coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
         let bar = ctx.adapter.bar1;
-        let local_span = segments::local_span(bar.size, ctx.rm_server.vram_total());
+        let local_span = ctx.rm_server.local_span(bar.size);
         // 621.47 1419c0da0: the local segment is not `CpuVisible`; the CPU
         // reaches it through the host aperture, a range of BAR1 that
         // `DxgkDdiMapCpuHostAperture` fills. Without a bound BAR1 the
@@ -3795,10 +3802,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 ctx.adapter.identity,
                                 ctx.rm_server.system_memory_bytes,
                             )),
-                            segments::local_bytes(segments::local_span(
-                                ctx.adapter.bar1.size,
-                                ctx.rm_server.vram_total(),
-                            )),
+                            segments::local_bytes(ctx.rm_server.local_span(ctx.adapter.bar1.size)),
                             out,
                         );
                         if out.len() == UMDRIVERPRIVATE_SIZE_621 {
@@ -4543,10 +4547,7 @@ unsafe fn create_allocation_record(
     );
     if !placement.fits(
         input.size,
-        segments::local_bytes(segments::local_span(
-            ctx.adapter.bar1.size,
-            ctx.rm_server.vram_total(),
-        )),
+        segments::local_bytes(ctx.rm_server.local_span(ctx.adapter.bar1.size)),
         segments::aperture_bytes(aperture),
     ) {
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
@@ -5734,8 +5735,8 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
     let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
     let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
     let limit = unsafe {
-        let board = (*(&raw const (*ctx).rm_server)).vram_total();
-        segments::local_span((&raw const (*ctx).adapter.bar1.size).read(), board)
+        let bar1 = (&raw const (*ctx).adapter.bar1.size).read();
+        (*(&raw const (*ctx).rm_server)).local_span(bar1)
     };
     let mut bytes = 0u64;
     let mut ok = true;
@@ -8638,7 +8639,7 @@ pub(crate) unsafe fn run_escape(
             let _state = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             stock_answers::Memory {
                 board,
-                usable: segments::local_span(ctx.adapter.bar1.size, board),
+                usable: ctx.rm_server.local_span(ctx.adapter.bar1.size),
                 used: ctx.allocations.bytes.current,
                 system: ctx.rm_server.system_memory_bytes,
             }

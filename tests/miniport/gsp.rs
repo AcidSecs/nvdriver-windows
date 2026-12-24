@@ -2679,6 +2679,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             .is_none());
         hw.bar1 = bar1;
         hw.bar1_mutex = mutex;
+        hw.own.set(0x7_8c00_0000, 0x7_9c00_0000);
         s.static_info.fb_length = 0x7_f000_0000;
     }
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, wish(9, true)) };
@@ -3600,6 +3601,7 @@ fn private_directory_churn_with_a_peer() {
     use crate::hw_exec::{SLOT_RECORD_BYTES, SLOT_REPORT_MAX, VA_RECORD_BYTES};
     hw.channels[peer].va_slot = 1;
     hw.channels[peer].process = 77;
+    hw.channels[0].main_fb = 0x7_8c00_0000;
     let mut report = std::vec![0u8; SLOT_REPORT_MAX];
     let n = hw.slot_report(&mut report).unwrap();
     let word = |at: usize| u32::from_le_bytes(report[at..at + 4].try_into().unwrap());
@@ -3617,6 +3619,7 @@ fn private_directory_churn_with_a_peer() {
     assert_eq!(report[16 + 19], 1);
     assert_eq!(word(slots + 4), 345);
     assert!(hw.slot_report(&mut report[..n - 1]).is_none());
+    hw.channels[0].main_fb = 0;
     hw.channels.iter_mut().for_each(|c| c.in_use = false);
     retire_private_directory(hw, &mut f, 0);
     assert_eq!(crate::host::pool_balance(), empty);

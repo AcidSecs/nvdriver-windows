@@ -692,6 +692,7 @@ mod tests {
                         name[..s.len()].copy_from_slice(s);
                         let info = GspStaticConfigInfo {
                             fb_length: 32u64 << 30,
+                            free_end: 0,
                             bar1_pde_base: 0x7_f000_0000,
                             bar2_pde_base: 0x7_f800_0000,
                             vmmu_segment_size: 0x1000_0000,

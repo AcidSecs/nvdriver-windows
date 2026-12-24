@@ -33,61 +33,92 @@ pub const fn gmmu_aperture(segment_id: u32) -> Aperture {
     }
 }
 
-/// Preserve the current WPR2/FRTS/heap exclusion pending a complete
-/// reservation inventory. The measured stock local limit is different.
-pub const fn local_bytes(bar1_bytes: u64) -> u64 {
-    if bar1_bytes < 1 << 20 {
+/// The largest local segment of a card that does not say how it divides its memory.
+const UNKNOWN_LOCAL: u64 = 30 << 30;
+
+/// Size of the local segment, whose part of BAR1 has `span` bytes.
+pub const fn local_bytes(span: u64) -> u64 {
+    if span < 1 << 20 {
         0x1000_0000
-    } else if bar1_bytes < 30 << 30 {
-        bar1_bytes
     } else {
-        30 << 30
+        span
     }
 }
 
-/// Local video memory that the driver keeps for itself: 64 MiB for the GR
-/// global buffers, 128 MiB for ZCull images, 256 MiB for `MAIN` images, 8 MiB
-/// for the tables of BAR1.
-pub const OWN_BYTES: u64 = 456 << 20;
+/// How the video memory is divided: Windows gets what is below `own`, the driver keeps the part from there to `firmware`, and
+/// GSP-RM has all above that (its tables and heaps, WPR2 and the firmware).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Division {
+    /// 0: not known.
+    pub own: u64,
+    pub firmware: u64,
+}
 
-/// First framebuffer byte the driver keeps for itself (`OWN_BYTES` start
-/// here); everything below may back the local segment.
-///
-/// GB202 (32 GiB) keeps its 30 GiB profile. On smaller boards the driver's
-/// part ends at `align_down(fb_length - 192 MiB, 64 MiB)`. Measured on GB203
-/// (RTX PRO 4000 Blackwell, fb_length 24467 MiB) with
-/// `NV2080_CTRL_CMD_FB_GET_INFO_V2`: HEAP_SIZE 24369.4 MiB,
-/// VISTA_RESERVED_HEAP_SIZE 48 MiB, GSP-RM's own free region based at
-/// 24322 MiB. The firmware area therefore starts 145.6 MiB below fb_length;
-/// the driver's part (23800 to 24256 MiB) ends 65 MiB below it.
-pub const fn client_top(fb_bytes: u64) -> u64 {
-    const GIB: u64 = 1 << 30;
-    const MIB: u64 = 1 << 20;
-    if fb_bytes >= 31 * GIB {
-        (fb_bytes & !(GIB - 1)) - GIB
-    } else {
-        ((fb_bytes - 192 * MIB) & !(64 * MIB - 1)) - OWN_BYTES
+impl Division {
+    /// For `fb_bytes` of video memory, of which GSP-RM reserves nothing below `free_end` (0: it does not say).
+    ///
+    /// The driver keeps 1/96 of the memory. The buffers of the graphics engine and the tables of BAR1 are there, and the
+    /// images of about 45 contexts that draw.
+    pub const fn new(fb_bytes: u64, free_end: u64) -> Self {
+        const MIB: u64 = 1 << 20;
+        const PAGE: u64 = 2 * MIB;
+        if fb_bytes < 2048 * MIB {
+            return Self {
+                own: 0,
+                firmware: 0,
+            };
+        }
+        let share = fb_bytes / 96;
+        let keeps = if share < 64 * MIB {
+            64 * MIB
+        } else if share > 384 * MIB {
+            384 * MIB
+        } else {
+            share & !(PAGE - 1)
+        };
+        let firmware = if free_end > fb_bytes / 2 && free_end <= fb_bytes {
+            free_end & !(PAGE - 1)
+        } else if fb_bytes >= 31 << 30 {
+            UNKNOWN_LOCAL + keeps
+        } else {
+            // On a GB203 with 24467 MiB the part of GSP-RM starts 145.6 MiB below the end.
+            (fb_bytes - 192 * MIB) & !(64 * MIB - 1)
+        };
+        Self {
+            own: firmware - keeps,
+            firmware,
+        }
+    }
+
+    /// Bytes of BAR1 that may back the local segment.
+    pub const fn local_span(self, bar1_bytes: u64) -> u64 {
+        let most = if self.own == 0 {
+            UNKNOWN_LOCAL
+        } else {
+            self.own
+        };
+        if bar1_bytes < most {
+            bar1_bytes
+        } else {
+            most
+        }
     }
 }
+
 const _: () = {
-    assert!(client_top(24467 << 20) == 23800 << 20);
-    assert!(client_top(0x7_f5f0_0000) == 30 << 30);
+    const MIB: u64 = 1 << 20;
+    // An RTX PRO 4000 Blackwell and an RTX 5090, with and without the answer of GSP-RM.
+    let pro = Division::new(24467 * MIB, 0x5_f016_0000);
+    assert!(pro.firmware == 24320 * MIB && pro.own == 24066 * MIB);
+    let guess = Division::new(24467 * MIB, 0);
+    assert!(guess.firmware == 24256 * MIB && guess.own == 24002 * MIB);
+    let large = Division::new(0x7_f5f0_0000, 0x7_ecd5_0000);
+    assert!(large.firmware == 32460 * MIB && large.own == 32122 * MIB);
+    assert!(Division::new(0x7_f5f0_0000, 0).own == UNKNOWN_LOCAL);
+    // Behind 32 GiB of BAR1, and behind 256 MiB.
+    assert!(pro.local_span(32 << 30) == pro.own && pro.local_span(256 * MIB) == 256 * MIB);
+    assert!(Division::new(0, 0).local_span(32 << 30) == UNKNOWN_LOCAL);
 };
-
-/// BAR1 extent that may back the local segment when the framebuffer is
-/// smaller than BAR1 (GB203: 24 GiB behind a 32 GiB BAR1).
-pub const fn local_span(bar1_bytes: u64, fb_bytes: u64) -> u64 {
-    const GIB: u64 = 1 << 30;
-    if fb_bytes < 2 * GIB {
-        return bar1_bytes;
-    }
-    let cap = client_top(fb_bytes);
-    if bar1_bytes > cap {
-        cap
-    } else {
-        bar1_bytes
-    }
-}
 
 pub const fn aperture_bytes(measured: Option<u64>) -> u64 {
     match measured {
