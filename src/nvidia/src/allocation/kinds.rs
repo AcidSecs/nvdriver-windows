@@ -9,6 +9,7 @@
 
 use super::{
     layout::{Descriptor, Options},
+    pool::PoolPages,
     surface::{Compression, Kinds, Mmu, Payload, Policy, Work, BYTES},
     Input, Metadata,
 };
@@ -54,8 +55,11 @@ impl PteKinds {
     /// The kind of a mapping. `protection` is the `DriverProtection` that the library gave with it (621.47 1419b1fb0): bit
     /// 0 says that it names a kind, either as it is (bits 8 to 15) or, with a 1 in bits 28 to 31, as a surface (bits 8 to
     /// 11) and a compression (bits 2 and 3).
+    ///
+    /// The memory of Vulkan's images ([`Self::pool`]) can be compressed like any other. 1419b22a0 wants a value in adapter +c18ch
+    /// for it. That is 5 on a card of its own (1418c1dee), and the libraries read the same 5 at +cca0h of the capabilities.
     pub fn of_mapping(&self, protection: u64, local: bool) -> u8 {
-        let packed = local && self.compressed && !self.pool;
+        let packed = local && self.compressed;
         let tag = (protection as u32) >> 28;
         if protection & 1 == 0 || tag > 1 {
             return self.kinds[if packed { 1 } else { 2 }];
@@ -71,6 +75,37 @@ impl PteKinds {
             mode => mode,
         };
         TABLE[if surface < TABLE.len() { surface } else { 0 }][mode]
+    }
+
+    /// The kind of `count` pages of 64 KiB from `first` on, in the address space of a program. More than one page: they are one
+    /// page of 2 MiB. `pages` are those of the allocation.
+    pub fn of_pages(
+        &self,
+        pages: &PoolPages,
+        first: usize,
+        count: usize,
+        protection: u64,
+        local: bool,
+    ) -> u8 {
+        let kind = self.of_mapping(protection, local);
+        if local && self.compressed && self.pool && !pages.map(first, count, protection) {
+            // The kind for the same surface without compression: the table at RVA ec5b78.
+            return TABLE
+                .iter()
+                .find(|row| row[1..].contains(&kind))
+                .map_or(kind, |row| row[0]);
+        }
+        kind
+    }
+
+    /// The kind in the address space in which Windows moves memory (1419b21b0). Post-L2 compression stays off there: a program may
+    /// have a plain view of the zeros that Windows writes.
+    pub fn for_windows(&self, local: bool) -> u8 {
+        if local && self.compressed {
+            9
+        } else {
+            6
+        }
     }
 
     /// Kinds that the compression hardware looks after. Such a page has a line number of 1 (`kgmmuFieldSetKindCompTags`).

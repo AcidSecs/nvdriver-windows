@@ -7,6 +7,7 @@ use nv_win_core::allocation::{
     self,
     kinds::{Memory, PteKinds},
     pages::Class,
+    pool::PoolPages,
     Private, PRIVATE_BYTES,
 };
 
@@ -148,48 +149,81 @@ fn a_shared_texture_is_not_for_the_processor() {
 
 #[test]
 fn a_mapping_may_name_its_kind() {
-    let pool = PteKinds {
-        kinds: [8, 8, 6],
-        compressed: true,
-        pool: true,
-    };
-    // As the Vulkan library maps the memory of an image: nothing named, generic, a kind as it is, S8Z24 with compression.
-    for (protection, kind) in [
-        (0, 6),
-        (0x1000_0019, 6),
-        (0x0301, 3),
-        (0x1000_0319, 3),
-        (0x2000_0301, 6),
-    ] {
-        assert_eq!(pool.of_mapping(protection, true), kind, "{protection:x}");
+    // The memory of an image, for Direct3D and for Vulkan (`pool`). The mappings are those of the libraries: 10000011h and
+    // 10000015h for colours, 10000009h and 10000209h for depth.
+    for pool in [false, true] {
+        let image = PteKinds {
+            kinds: [8, 8, 6],
+            compressed: true,
+            pool,
+        };
+        for (protection, local, kind) in [
+            // Nothing named.
+            (0, true, 8),
+            (0, false, 6),
+            (0x2000_0301, true, 8),
+            // A kind as it is.
+            (0x0301, true, 3),
+            // Generic memory.
+            (0x1000_0005, true, 8),
+            (0x1000_0015, true, 8),
+            (0x1000_0009, true, 9),
+            (0x1000_0001, true, 9),
+            (0x1000_0011, true, 9),
+            (0x1000_0f09, true, 9),
+            (0x1000_0015, false, 6),
+            // S8, Z16, S8Z24, Z24S8, ZF32_X24S8.
+            (0x1000_0109, true, 0xa),
+            (0x1000_0209, true, 0xb),
+            (0x1000_0309, true, 0xc),
+            (0x1000_0305, true, 0xc),
+            (0x1000_0409, true, 0xe),
+            (0x1000_0509, true, 0xd),
+            (0x1000_0309, false, 3),
+        ] {
+            assert_eq!(image.of_mapping(protection, local), kind, "{protection:x}");
+        }
+        // The driver has said that there is no compression.
+        let plain = PteKinds {
+            kinds: [6; 3],
+            compressed: false,
+            pool,
+        };
+        for (protection, kind) in [(0, 6), (0x1000_0015, 6), (0x1000_0209, 1), (0x1000_0509, 4)] {
+            assert_eq!(plain.of_mapping(protection, true), kind, "{protection:x}");
+        }
     }
-    // S8, Z16 (10000209h for VK_FORMAT_D16_UNORM on a card), S8Z24, Z24S8, ZF32_X24S8.
-    for (protection, kind) in [
-        (0x1000_0109, 2),
-        (0x1000_0209, 1),
-        (0x1000_0309, 3),
-        (0x1000_0409, 5),
-        (0x1000_0509, 4),
+    // An image of Vulkan that is not compressed, in a pool that can be.
+    let (pool, pages) = (
+        PteKinds {
+            kinds: [8, 8, 6],
+            compressed: true,
+            pool: true,
+        },
+        PoolPages::default(),
+    );
+    for (first, protection, local, kind) in [
+        (0, 0x1000_0011, true, 6),
+        (0, 0x1000_0009, true, 6),
+        (0, 0x1000_0209, true, 1),
+        (0, 0x1000_0509, true, 4),
+        (0, 0, true, 6),
+        (1, 0, true, 8),
+        (1, 0x1000_0015, false, 6),
+        (1, 0x1000_0015, true, 8),
+        (1, 0x1000_0009, true, 9),
+        (1, 0x1000_0209, true, 0xb),
     ] {
-        assert_eq!(pool.of_mapping(protection, true), kind, "{protection:x}");
+        let found = pool.of_pages(&pages, first, 1, protection, local);
+        assert_eq!(found, kind, "{first} {protection:x}");
     }
+    assert_eq!((pool.for_windows(true), pool.for_windows(false)), (9, 6));
     let image = PteKinds {
         pool: false,
         ..pool
     };
-    for (protection, local, kind) in [
-        (0, true, 8),
-        (0, false, 6),
-        (0x1000_0005, true, 8),
-        (0x1000_0009, true, 9),
-        (0x1000_0001, true, 9),
-        (0x1000_0309, true, 0xc),
-        (0x1000_0305, true, 0xc),
-        (0x1000_0309, false, 3),
-        (0x1000_0f09, true, 9),
-    ] {
-        assert_eq!(image.of_mapping(protection, local), kind, "{protection:x}");
-    }
+    assert_eq!(image.of_pages(&pages, 0, 1, 0x1000_0011, true), 9);
+    assert_eq!(PteKinds::PLAIN.for_windows(true), 6);
     assert!((0..=15)
         .filter(|&k| PteKinds::is_compressible(k))
         .eq(8..=14));

@@ -5,7 +5,7 @@ use super::*;
 use core::sync::atomic::AtomicBool;
 pub(super) use nv_win_core::allocation::kinds::Memory;
 use nv_win_core::allocation::{
-    self as model, describe::Description, kinds::PteKinds, Private, PRIVATE_BYTES,
+    self as model, describe::Description, kinds::PteKinds, pool::PoolPages, Private, PRIVATE_BYTES,
 };
 use nv_win_core::present::Shape;
 
@@ -14,6 +14,7 @@ use nv_win_core::present::Shape;
 struct Allocation {
     magic: u32,
     kinds: PteKinds,
+    pages: PoolPages,
     /// It counts as video memory in use.
     resident: AtomicBool,
     size: u64,
@@ -248,6 +249,7 @@ pub(super) unsafe fn create(
             raw.cast::<Allocation>().write(Allocation {
                 magic: MAGIC,
                 kinds: w.kinds,
+                pages: PoolPages::default(),
                 resident: AtomicBool::new(false),
                 size: info.size as u64,
                 surface: w.surface,
@@ -361,7 +363,7 @@ pub(super) unsafe fn open(handles: &Handles, memory: &Memory, arg: &DxgkArgOpenA
 /// `DxgkDdiDescribeAllocation`. Windows asks before it takes a surface to another card or into a window.
 ///
 /// # Safety
-/// As `kinds`.
+/// As `page_kind`.
 pub(super) unsafe fn describe(arg: &mut DxgkArgDescribeAllocation) {
     let surface = unsafe { get(arg.h_allocation) }.and_then(|a| a.surface);
     let Some((d, _)) = surface else {
@@ -375,7 +377,7 @@ pub(super) unsafe fn describe(arg: &mut DxgkArgDescribeAllocation) {
 /// How the surface behind an `hDeviceSpecificAllocation` is in memory.
 ///
 /// # Safety
-/// As `kinds`.
+/// As `page_kind`.
 pub(super) unsafe fn shape(h: Pvoid) -> Option<Shape> {
     unsafe { get(h) }?.surface.map(|(_, shape)| shape)
 }
@@ -416,19 +418,33 @@ pub(super) unsafe fn standard(arg: &mut DxgkArgGetStandardAllocationDriverData) 
     status
 }
 
-/// The page kinds of the allocation that a paging call is about.
+/// The kind of pages of the allocation that a paging call is about: `pages` from [`PoolPages::of_entry`]. `windows`: it is a mapping
+/// in which Windows moves memory, and not one of a program.
 ///
 /// # Safety
 /// `h` is null or an allocation that lives, as in the calls of VidMm.
-pub(super) unsafe fn kinds(h: Pvoid) -> PteKinds {
-    unsafe { get(h) }.map_or(PteKinds::PLAIN, |a| a.kinds)
+pub(super) unsafe fn page_kind(
+    h: Pvoid,
+    windows: bool,
+    pages: (usize, usize),
+    protection: u64,
+    local: bool,
+) -> u8 {
+    let Some(a) = (unsafe { get(h) }) else {
+        return PteKinds::PLAIN.of_mapping(protection, local);
+    };
+    if windows {
+        return a.kinds.for_windows(local);
+    }
+    a.kinds
+        .of_pages(&a.pages, pages.0, pages.1, protection, local)
 }
 
 /// VidMm brings an allocation into video memory or takes it away. Only the call for its first byte counts. `resident`: the bytes
 /// in the video memory of the card.
 ///
 /// # Safety
-/// As `kinds`.
+/// As `page_kind`.
 pub(super) unsafe fn moved(resident: &AtomicU64, h: Pvoid, offset: u64, in_video_memory: bool) {
     let Some(a) = (unsafe { get(h) }) else {
         return;

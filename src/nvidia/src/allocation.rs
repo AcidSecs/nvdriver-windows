@@ -10,6 +10,7 @@ pub mod describe;
 pub mod kinds;
 pub mod layout;
 pub mod pages;
+pub mod pool;
 pub mod segments;
 pub mod standard;
 pub mod surface;

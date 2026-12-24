@@ -77,6 +77,7 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::{NtStatus, NvStatus};
+use nv_win_core::allocation::pool::PoolPages;
 use nv_win_core::channels::{ChannelWish, JobInMemory, JobLists, JOB_LISTS};
 use nv_win_core::gpu::board_info;
 use nv_win_core::gpu::chip_arch::ArchFamily;
@@ -5449,11 +5450,23 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             let repeat = (upd.flags & 1) != 0;
             // Use64KBPages (bit 3): a level-0 update of a 64 KiB page table (GA10x only, see GpuMmuCaps).
             let use_64k = (upd.flags & 8) != 0;
-            let kinds = unsafe { allocation::kinds(upd.h_allocation) };
-            let kind = |local: bool| kinds.of_mapping(upd.driver_protection, local);
-            if kind(true) != 6 {
-                note_kind(kind(true), upd);
-            }
+            let windows = ctx
+                .fills
+                .as_ref()
+                .is_some_and(|f| f.is_system_process(upd.h_process as usize));
+            // The kind of the page of entry `i`.
+            let kind = |i: usize, bytes: u64, local: bool| {
+                let entry = if repeat { 0 } else { i };
+                let pages = PoolPages::of_entry(upd.allocation_offset_in_bytes, entry, bytes);
+                let protection = upd.driver_protection;
+                let kind = unsafe {
+                    allocation::page_kind(upd.h_allocation, windows, pages, protection, local)
+                };
+                if kind != 6 {
+                    note_kind(kind, upd);
+                }
+                kind
+            };
             if upd.update_mode == 0 && !pt_cpu.is_null() && !upd.p_page_table_entries.is_null() {
                 let count = upd.num_page_table_entries as usize;
                 let start = upd.start_index as usize;
@@ -5494,6 +5507,11 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                             if valid && use_64k {
                                 note_64k_pte(upd.first_pte_virtual_address, pa, idx);
                             }
+                            let page = if use_64k {
+                                nv_win_core::mmu::K64
+                            } else {
+                                nv_win_core::mmu::K4
+                            };
                             let val = if valid && !(use_64k && pa & 0xffff != 0) {
                                 crate::hw_exec::mmu_page(
                                     Pte {
@@ -5507,12 +5525,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                         cached,
                                         access_counters_disabled: true,
                                     },
-                                    if use_64k {
-                                        nv_win_core::mmu::K64
-                                    } else {
-                                        nv_win_core::mmu::K4
-                                    },
-                                    kind(ap == Aperture::Video),
+                                    page,
+                                    kind(i, page, ap == Aperture::Video),
                                 )
                                 .unwrap_or(0)
                             } else {
@@ -5570,7 +5584,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 let pte = nv_win_core::mmu::encode_page_v2(
                                     page,
                                     nv_win_core::mmu::M2,
-                                    kind(aperture == Aperture::Video),
+                                    kind(i, nv_win_core::mmu::M2, aperture == Aperture::Video),
                                 );
                                 let va = upd
                                     .first_pte_virtual_address
