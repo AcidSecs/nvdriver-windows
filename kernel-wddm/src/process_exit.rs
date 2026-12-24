@@ -5,16 +5,16 @@
 //! noted for the process that makes it, and the callback frees what is left when that process ends. This is the GA10x form
 //! of #137: here `gsp_lock` alone guards the clients, so the callback, which runs at PASSIVE_LEVEL, takes that lock.
 
-use crate::dxgk::{GspLockGuard, WddmAdapterContext};
+use crate::dxgk::{GspLock, GspLockGuard, WddmAdapterContext};
 use crate::nt::{Handle, PsGetCurrentProcessId, PsSetCreateProcessNotifyRoutineEx, Pvoid};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::MAX_CARDS;
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Held while the callback uses one of `ADAPTERS`, and taken before its `gsp_lock`.
-static GATE: AtomicU32 = AtomicU32::new(0);
+static GATE: GspLock = GspLock::new();
 /// The started adapters of this image.
 static ADAPTERS: [AtomicPtr<WddmAdapterContext>; MAX_CARDS] =
     [const { AtomicPtr::new(null_mut()) }; MAX_CARDS];
@@ -32,6 +32,7 @@ pub unsafe fn register() -> NtStatus {
     if REGISTERED.swap(true, Ordering::AcqRel) {
         return NtStatus::SUCCESS;
     }
+    unsafe { GATE.init() };
     let status = NtStatus(unsafe { PsSetCreateProcessNotifyRoutineEx(on_process_notify, 0) });
     if !status.is_success() {
         REGISTERED.store(false, Ordering::Release);

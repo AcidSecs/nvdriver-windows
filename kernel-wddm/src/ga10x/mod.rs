@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use nv_win_abi::wddm::PciResourceBar;
 
+use crate::dxgk::{GspLock, GspLockGuard};
 use crate::klog;
 use crate::pci::MappedBar0;
 pub use os::Card;
@@ -50,8 +51,8 @@ pub unsafe fn boot_live(
     write_space: Option<DeviceSpaceFn>,
 ) -> Result<Ga10xLive, i32> {
     // One card after the other: the profile below is that of the whole driver file.
-    static BOOTING: AtomicU32 = AtomicU32::new(0);
-    let _alone = crate::dxgk::GspLockGuard::acquire(&BOOTING);
+    static BOOTING: GspLock = GspLock::new();
+    let _alone = GspLockGuard::acquire(&BOOTING);
     log_temp(bar0, 2);
     let o = os::nv_rs_clock_store_alloc_typed::<Ga10xOs>();
     let Some(o) = o else { return Err(gsp::ENOMEM) };
