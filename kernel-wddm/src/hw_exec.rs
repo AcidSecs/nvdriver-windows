@@ -141,6 +141,11 @@ const GR_GLOBAL_INIT_ONCE: [bool; GR_GLOBAL_COUNT] =
     [false, false, false, false, false, true, true, true, true];
 /// Index of `PRIV_ACCESS_MAP` (id 10): initialized but never mapped for a privileged channel (`bNonmapped`).
 const GR_GLOBAL_NONMAPPED: usize = 8;
+/// The range of a kernel-managed VA space that GSP-RM maps in itself (`SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`).
+const SPLIT_VAS_START: u64 = 0x1_0000_0000;
+const SPLIT_VAS_SIZE: u64 = 0x2000_0000;
+/// `NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES`.
+const CTRL_VASPACE_COPY_SERVER_RESERVED_PDES: u32 = 0x90f1_0106;
 /// The slot of the buffer for compute shaders that are stopped in the middle (`COMPUTE_PREEMPT`): 256 KiB per SM on GA10x and AD10x.
 const COMPUTE_PREEMPT_SLOT: usize = 0x0a;
 /// End of their addresses. The first one is right below it, and the global context buffers come from the other side
@@ -1564,6 +1569,8 @@ impl HwExecManager {
 
         let mut g = 0usize;
         while g < GR_GLOBAL_COUNT {
+            // SAFETY: nothing is allocated yet. The memory of the manager starts zeroed, and that is not `None`.
+            unsafe { ptr::write(&raw mut self.gr_global.bufs[g], None) };
             if gsz[g] > 0 {
                 let buffer = if g < GR_GLOBAL_RENDER {
                     unsafe { ContextBuffer::alloc(&self.shared().own, gsz[g]) }
@@ -1663,9 +1670,13 @@ impl HwExecManager {
         };
         fill_invalid_pdes_4k(&mut pd2, false);
         let pd2_pa = pd2.phys_addr();
-        let Some(va_idx) = (unsafe {
-            self.bind_vaspace_live(gsp, bar0, pd2_pa, Aperture::SystemCoherent, pd2_pa)
-        }) else {
+        let space = if self.family() == Some(ArchFamily::Turing) {
+            unsafe { self.golden_vaspace(gsp, bar0, &mut pd2) }
+        } else {
+            unsafe { self.bind_vaspace_live(gsp, bar0, pd2_pa, Aperture::SystemCoherent, pd2_pa) }
+                .map(|idx| (idx, None, true))
+        };
+        let Some((va_idx, tables, ready)) = space else {
             klog::record(b"GoldVas", 0, 0, 0, 0);
             return false;
         };
@@ -1688,14 +1699,18 @@ impl HwExecManager {
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthd.phys_addr(), 0x1_0000);
         self.rpc_buf[0xf8..0xfc].copy_from_slice(&group_h.to_le_bytes()); // hPhysChannelGroup
         self.rpc_buf[0xfc..0x100].copy_from_slice(&0x16u32.to_le_bytes());
-        let r_ch = gsp.forward_rm_alloc_live(
-            bar0,
-            client,
-            device,
-            chan_h,
-            classes.channel,
-            &mut self.rpc_buf[..0x178],
-        );
+        let r_ch = if ready {
+            gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                device,
+                chan_h,
+                classes.channel,
+                &mut self.rpc_buf[..0x178],
+            )
+        } else {
+            Ok(NvStatus::INVALID_DATA)
+        };
         let cid = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
         let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
         klog::record(
@@ -1758,9 +1773,109 @@ impl HwExecManager {
         } else {
             // GSP-RM may still use all of it: keep the memory (leaked) rather than free it under the GPU.
             klog::record(b"GoldHeld", code(r_vas), 0, 0, 0);
-            core::mem::forget((pd2, inst, userd, mthd, bufs.0, bufs.1));
+            core::mem::forget((pd2, tables, inst, userd, mthd, bufs.0, bufs.1));
         }
         self.gr_global.golden_done
+    }
+
+    /// The address space of the golden context on Turing: a kernel-managed one, as NVIDIA's kernel side has there and
+    /// upstream nvdriver (`vas_kernel_side`). GSP-RM refuses `PROMOTE_CTX` in one whose directory the client sets. The
+    /// page tables are the driver's, but a range in them is GSP-RM's own. `pd2` is its empty PD2.
+    ///
+    /// Returns the slot, the tables of that range, and whether GSP-RM took them.
+    #[inline(never)]
+    unsafe fn golden_vaspace(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        pd2: &mut DmaAllocation,
+    ) -> Option<(usize, Option<[DmaAllocation; 2]>, bool)> {
+        const LEVELS: usize = 4;
+        /// `GMMU_APERTURE_SYS_COH`.
+        const APERTURE_SYS_COH: u32 = 4;
+        let sys = Aperture::SystemCoherent;
+        let pd2_pa = pd2.phys_addr();
+        let mut pd1 = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+        let mut pd0 = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+        fill_invalid_pdes_4k(&mut pd1, false);
+        fill_invalid_pdes_4k(&mut pd0, true);
+        let pde3 = mmu_pde(pd2_pa, sys, true).ok()?;
+        let pde2 = mmu_pde(pd1.phys_addr(), sys, true).ok()?;
+        let pde1 = mmu_pde(pd0.phys_addr(), sys, true).ok()?;
+        let idx = unsafe { self.get_or_create_vaspace(pd2_pa)? };
+        let Some(pd3) = self.vaspaces[idx].pd3_dma.as_mut() else {
+            self.vaspaces[idx].release();
+            return None;
+        };
+        let pd3_pa = pd3.phys_addr();
+        let index = |shift: u32| (SPLIT_VAS_START >> shift & 0x1ff) as usize;
+        // SAFETY: each index is inside a page of 512 entries.
+        unsafe {
+            ptr::write_volatile(pd1.as_mut_ptr().cast::<u64>().add(index(29)), pde1);
+            ptr::write_volatile(pd2.as_mut_ptr().cast::<u64>().add(index(38)), pde2);
+            ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3);
+        }
+        fence(Ordering::SeqCst);
+        // GSP-RM writes the root into the instance block as non-coherent memory, whatever aperture it gets here. The GPU
+        // then reads the root past the caches, and the entry above must be in memory: with a stale one the first
+        // bundle of the golden context stops the graphics engine (INJECTED_BUNDLE_ERROR). The levels below the root are
+        // read as their entries say, coherent.
+        pd3.write_back();
+
+        let client = gsp.static_info.internal_client;
+        let device = gsp.static_info.internal_device;
+        let va_h = self.alloc_rm_handle();
+        let is_ok = |r: &Result<NvStatus, NvStatus>| matches!(r, Ok(NvStatus::OK));
+        let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
+        zero_slice(&mut self.rpc_buf[..spare::PARAMS]);
+        let mut result = gsp.forward_rm_alloc_live(
+            bar0,
+            client,
+            device,
+            va_h,
+            CLASS_FERMI_VASPACE_A,
+            &mut self.rpc_buf[..spare::PARAMS],
+        );
+        if is_ok(&result) {
+            // Page size, first and last address of the range, number of levels, then address, size, aperture and
+            // shift of each level from the root.
+            let levels: [(u64, u64, u32); LEVELS] = [
+                (pd3_pa, 0x20, 47),
+                (pd2_pa, 0x1000, 38),
+                (pd1.phys_addr(), 0x1000, 29),
+                (pd0.phys_addr(), 0x1000, 21),
+            ];
+            let b = &mut self.rpc_buf[..0xb8];
+            zero_slice(b);
+            b[0x08..0x10].copy_from_slice(&0x20_0000u64.to_le_bytes());
+            b[0x10..0x18].copy_from_slice(&SPLIT_VAS_START.to_le_bytes());
+            b[0x18..0x20].copy_from_slice(&(SPLIT_VAS_START + SPLIT_VAS_SIZE - 1).to_le_bytes());
+            b[0x20..0x24].copy_from_slice(&(LEVELS as u32).to_le_bytes());
+            for (i, (address, size, shift)) in levels.into_iter().enumerate() {
+                let l = 0x28 + 24 * i;
+                b[l..l + 8].copy_from_slice(&address.to_le_bytes());
+                b[l + 8..l + 16].copy_from_slice(&size.to_le_bytes());
+                b[l + 16..l + 20].copy_from_slice(&APERTURE_SYS_COH.to_le_bytes());
+                b[l + 20..l + 24].copy_from_slice(&shift.to_le_bytes());
+            }
+            result = gsp.forward_rm_control_obj_live(
+                bar0,
+                client,
+                va_h,
+                CTRL_VASPACE_COPY_SERVER_RESERVED_PDES,
+                &mut self.rpc_buf[..0xb8],
+            );
+        }
+        klog::record(
+            b"GoldVa",
+            code(result),
+            u64::from(va_h),
+            pd3_pa,
+            pd0.phys_addr(),
+        );
+        self.vaspaces[idx].gsp_vaspace_handle = va_h;
+        self.vaspaces[idx].pd_bound = true;
+        Some((idx, Some([pd1, pd0]), is_ok(&result)))
     }
 
     /// Allocates per-channel `MAIN` & `PATCH` GR context buffers, maps all GR context buffers into
