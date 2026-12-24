@@ -1973,12 +1973,12 @@ fn rejected_channel_releases_head_without_advancing_reported_fences() {
         );
         assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 2);
         assert_eq!(ctx.d3d_q[1].pre_gp[0], 0x400000 | (21u64 << 42));
-        ctx.gsp_lock.store(1, Ordering::Release);
+        ctx.gsp_lock.word.store(1, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
-        ctx.gsp_lock.store(0, Ordering::Release);
+        ctx.gsp_lock.word.store(0, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
@@ -2101,12 +2101,12 @@ fn rejection_preempt_respects_adapter_fifo_across_nodes() {
         let mut private = [0u8; paging::PRIVATE_SIZE];
         assert_eq!(enqueue_paging_fill(ctx, &mut first, &mut private, 1), 0);
         submit_preempt(ctx, 2, 7);
-        ctx.gsp_lock.store(1, Ordering::Release);
+        ctx.gsp_lock.word.store(1, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
         let premature = trace.packets.clone();
-        ctx.gsp_lock.store(0, Ordering::Release);
+        ctx.gsp_lock.word.store(0, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
@@ -7006,5 +7006,120 @@ fn an_escape_client_belongs_to_the_calling_process() {
         assert!(!ctx.rm_server.release_process_client(pid + 1));
         assert!(ctx.rm_server.release_process_client(pid));
         assert!(!ctx.rm_server.release_process_client(pid));
+    });
+}
+
+// DxgkDdiQueryAdapterInfo may run on several threads at once, and the full
+// private record reads the live clocks from the firmware (2080_1037h). The
+// device guard is what serialises those readers: while it is held, a reader
+// reaches neither the session nor the command queue registers.
+#[test]
+fn adapter_queries_reach_the_firmware_one_at_a_time() {
+    use nv_win_abi::wddm::{PciResourceBar, UMDRIVERPRIVATE_SIZE_621};
+    use nv_win_core::gpu::gsp_rpc::NV_PGSP_QUEUE_HEAD_0;
+    use nv_win_core::gpu::AdapterLifecycle;
+
+    fn query(adapter: usize) -> (NtStatusRaw, [u8; 12]) {
+        let mut buf = std::vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        let mut q: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+        q.r#type = QueryAdapterInfoType::UmDriverPrivate as u32;
+        q.output_data = buf.as_mut_ptr().cast();
+        q.output_data_size = buf.len() as u32;
+        let status = unsafe { dxgk_ddi_query_adapter_info(adapter as Pvoid, &mut q) };
+        (status, buf[0xa8..0xb4].try_into().unwrap())
+    }
+
+    with_adapter(|ctx| {
+        let base = crate::host::pool_balance();
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(PciResourceBar {
+                physical_address: 0x10000,
+                size: 0x112000,
+                ..Default::default()
+            })
+        }
+        .unwrap();
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let session = ctx.gsp_session;
+        {
+            let s = unsafe { &mut *session };
+            s.shm_dma = unsafe {
+                crate::dma::DmaAllocation::alloc_coherent(
+                    s.queues.total_bytes() as usize,
+                    crate::dma::DEFAULT_DMA_MAX_PHYS,
+                )
+            };
+            assert!(s.shm_dma.is_some());
+            s.static_info.internal_client = 11;
+            s.internal_subdevice = 22;
+            s.ready = true;
+        }
+        ctx.adapter.lifecycle = AdapterLifecycle::Started;
+        // From here the context is shared: it is used through this address
+        // only, as Dxgkrnl passes it to concurrent callbacks.
+        let adapter = from_mut(ctx) as usize;
+        let ptr = adapter as *const WddmAdapterContext;
+        let issued = || unsafe {
+            (
+                (&raw const (*session).rpc_seq).read(),
+                MappedBar0::registers(&raw const (*ptr).bar0_map).read32(NV_PGSP_QUEUE_HEAD_0),
+            )
+        };
+
+        // One reader alone: the firmware does not answer in this fixture, so
+        // the control times out and the per-family clocks stay.
+        let before = issued();
+        let (status, family) = query(adapter);
+        assert_eq!(status, 0);
+        let alone = issued();
+        let step = (
+            alone.0.wrapping_sub(before.0),
+            alone.1.wrapping_sub(before.1),
+        );
+        assert!(step.0 != 0 && step.1 != 0, "the control was not issued");
+
+        let finished = AtomicU32::new(0);
+        let guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });
+        std::thread::scope(|scope| {
+            let readers: std::vec::Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let result = query(adapter);
+                        finished.fetch_add(1, Ordering::SeqCst);
+                        result
+                    })
+                })
+                .collect();
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                assert_eq!(finished.load(Ordering::SeqCst), 0);
+                assert_eq!(issued(), alone);
+            }
+            drop(guard);
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), (0, family));
+            }
+        });
+        // Each reader issued exactly one control: no sequence number or
+        // queue position was lost to a second writer.
+        assert_eq!(
+            issued(),
+            (
+                alone.0.wrapping_add(3 * step.0),
+                alone.1.wrapping_add(3 * step.1)
+            )
+        );
+        assert_eq!(unsafe { (*ptr).gsp_lock.word.load(Ordering::SeqCst) }, 0);
+
+        let ctx = unsafe { &mut *(adapter as *mut WddmAdapterContext) };
+        ctx.adapter.lifecycle = AdapterLifecycle::Stopped;
+        unsafe {
+            (*session).ready = false;
+            GspRuntimeSession::destroy(session);
+            ctx.bar0_map.unmap();
+        }
+        ctx.gsp_session = null_mut();
+        assert_eq!(crate::host::pool_balance(), base);
     });
 }

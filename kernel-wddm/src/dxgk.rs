@@ -7,6 +7,8 @@
 mod allocation;
 #[path = "dxgk/clock.rs"]
 mod clock;
+#[path = "dxgk/intr.rs"]
+pub(crate) mod intr;
 #[path = "dxgk/page_table.rs"]
 mod page_table;
 #[path = "dxgk/paging_sync.rs"]
@@ -32,25 +34,35 @@ pub(crate) mod rm_pool;
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
+/// The device guard. Beside its word sits the adapter's interrupt state,
+/// so that a release wakes that adapter's completion thread and no other.
+pub struct GspLock {
+    /// The source line of the owner's acquisition; 0 when free.
+    pub(crate) word: AtomicU32,
+    pub(crate) intr: intr::State,
+}
+
 pub(crate) struct GspLockGuard<'a> {
-    lock: &'a AtomicU32,
+    lock: &'a GspLock,
 }
 impl<'a> GspLockGuard<'a> {
     /// The lock word holds the source line of the owner's acquisition, so
     /// that a waiter can name the path it waits for; 0 when free.
     #[track_caller]
-    fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
+    fn try_acquire(lock: &'a GspLock) -> Option<Self> {
         let site = core::panic::Location::caller().line();
-        lock.compare_exchange(0, site, Ordering::Acquire, Ordering::Relaxed)
+        lock.word
+            .compare_exchange(0, site, Ordering::Acquire, Ordering::Relaxed)
             .ok()
             .map(|_| Self { lock })
     }
 
     #[inline(never)]
     #[track_caller]
-    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
+    pub(crate) fn acquire(lock: &'a GspLock) -> Self {
         let site = core::panic::Location::caller().line();
         while lock
+            .word
             .compare_exchange_weak(0, site, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
@@ -73,12 +85,15 @@ impl<'a> GspLockGuard<'a> {
     /// for a lock the caller holds.
     #[inline(never)]
     #[track_caller]
-    unsafe fn acquire_passive(lock: &'a AtomicU32) -> Self {
+    unsafe fn acquire_passive(lock: &'a GspLock) -> Self {
         let site = core::panic::Location::caller().line();
         let interval: i64 = -10_000;
         let mut waited_ms = 0u32;
         loop {
-            match lock.compare_exchange(0, site, Ordering::Acquire, Ordering::Relaxed) {
+            match lock
+                .word
+                .compare_exchange(0, site, Ordering::Acquire, Ordering::Relaxed)
+            {
                 Ok(_) => break,
                 Err(owner) => {
                     if waited_ms == 100 || (waited_ms != 0 && waited_ms % 1000 == 0) {
@@ -100,7 +115,9 @@ impl<'a> GspLockGuard<'a> {
 }
 impl Drop for GspLockGuard<'_> {
     fn drop(&mut self) {
-        self.lock.store(0, Ordering::Release);
+        self.lock.word.store(0, Ordering::SeqCst);
+        // The adapter's completion thread may wait for this release.
+        self.lock.intr.guard_released();
     }
 }
 use crate::gsp_session::GspRuntimeSession;
@@ -458,7 +475,7 @@ pub struct WddmAdapterContext {
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
-    pub gsp_lock: AtomicU32,
+    pub gsp_lock: GspLock,
     // Owned by this adapter. gp_lane uses 8 * NodeOrdinal + EngineOrdinal.
     lanes: [SchedulerLane; GP_LANES],
     /// Bitmask of lanes with active tracked/submitted/preemption work so the
@@ -2339,7 +2356,9 @@ unsafe fn admit_start(
     ctx.gp_sequences.fill(0);
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
-    ctx.gsp_lock.store(0, Ordering::Release);
+    ctx.gsp_lock.word.store(0, Ordering::Release);
+    // No completion thread of this adapter exists here (checked above).
+    unsafe { ctx.gsp_lock.intr.open() };
     ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
     Ok(true)
@@ -2461,6 +2480,21 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     crate::hw_exec::HANG_ARMED.store(0, Ordering::Relaxed);
     crate::hw_exec::ROOT_DROP_ARMED.store(0, Ordering::Relaxed);
     klog::record(b"TrialHang", u64::from(hang), 0, 0, 0xffff);
+    // Experiment mask; absent on an installed system.
+    let exp = unsafe { driver_settings::trial_dword("Exp") };
+    crate::hw_exec::EXP_ADMITTED.store(u32::from(exp.is_some()), Ordering::Relaxed);
+    crate::hw_exec::EXP.store(exp.unwrap_or(0), Ordering::Relaxed);
+    klog::record(
+        b"TrialExp",
+        u64::from(exp.unwrap_or(0)),
+        u64::from(exp.is_some()),
+        0,
+        0,
+    );
+    // Completion by interrupt (issue #153); absent on an installed system.
+    let intr_mode = unsafe { driver_settings::trial_dword("IntrCompletion") }.unwrap_or(0);
+    intr::MODE.store(intr_mode, Ordering::Relaxed);
+    klog::record(b"TrialIntr", u64::from(intr_mode), 0, 0, 0);
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
@@ -2922,6 +2956,18 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     // withdrawn finish before BAR0 is unmapped or the context is freed.
     unsafe { crate::admin::drain_adapter_users() };
     let status = unsafe { (*ctx_ptr).poller.stop() };
+    // Only the completion thread enables the interrupt tree, so the mask
+    // comes after its join: a thread that had passed the publication check
+    // when the adapter was withdrawn can still have enabled it. The mask
+    // runs under the interrupt lock, because the interrupt routine ends
+    // with `TOP_EN_SET`. `close` also covers a thread that could not be
+    // joined: its later enable is refused.
+    if unsafe { (*ctx_ptr).gsp_lock.intr.close() } {
+        unsafe {
+            intr_switch(ctx_ptr, IntrSwitch::Mask);
+            (*ctx_ptr).gsp_lock.intr.disarm();
+        }
+    }
     if status != 0 {
         return status;
     }
@@ -3556,6 +3602,55 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
     }
 }
 
+/// Live output frequencies in kHz (graphics, memory, video) from the firmware's
+/// `2080_1037h` (1788h bytes: input `+14h` = 1, output `+20h`, `+24h`, `+28h`).
+/// `None` when there is no firmware session, no memory, or the control fails.
+///
+///
+/// `DxgkDdiQueryAdapterInfo` holds a shared reference to the context and may
+/// run on several threads at once, so no exclusive reference to the context
+/// or to one of its fields is formed here. The device guard is taken through
+/// the shared reference; under it this caller is the only user of the
+/// firmware session (a separate allocation, used nowhere without the
+/// guard), and the registers are reached through a handle that is read from
+/// the mapping by raw pointer. A second caller waits at the guard.
+///
+/// # Safety
+/// IRQL: `PASSIVE_LEVEL`. `ctx` is the started adapter's device context.
+unsafe fn live_clocks_khz(ctx: &WddmAdapterContext) -> Option<(u32, u32, u32)> {
+    const CLK_1037_SIZE: usize = 0x1788;
+    if ctx.gsp_session.is_null() || unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
+        return None;
+    }
+    let vp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, CLK_1037_SIZE, NVWIN_POOL_TAG) };
+    if vp.is_null() {
+        return None;
+    }
+    let vslice = unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
+    vslice.fill(0);
+    vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    let status = {
+        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        // SAFETY: the mapping is written only by StartDevice and StopDevice,
+        // which Dxgkrnl does not run beside this DDI.
+        let mut bar0 = unsafe { MappedBar0::registers(&raw const ctx.bar0_map) };
+        // SAFETY: read under the guard; the session is a pool allocation
+        // of its own, and the guard makes this the only reference to it.
+        match unsafe { ctx.gsp_session.as_mut() } {
+            Some(gsp) => gsp
+                .forward_rm_control_live(&mut bar0, 0x2080_1037, vslice)
+                .unwrap_or_else(|status| status),
+            None => nv_win_abi::NvStatus::NOT_SUPPORTED,
+        }
+    };
+    let rd =
+        |o: usize| u32::from_le_bytes([vslice[o], vslice[o + 1], vslice[o + 2], vslice[o + 3]]);
+    let out = (status == nv_win_abi::NvStatus::OK && rd(0x20) != 0)
+        .then(|| (rd(0x20), rd(0x24), rd(0x28)));
+    unsafe { ExFreePoolWithTag(vp, NVWIN_POOL_TAG) };
+    out
+}
+
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
     query: *mut DxgkArgQueryAdapterInfo,
@@ -3605,6 +3700,21 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         }
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
+                        }
+                        if out.len() == UMDRIVERPRIVATE_SIZE_621
+                            && ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started
+                        {
+                            // 621.47 serializer `14194e550`: the current clock of each public
+                            // domain (`+A8h` graphics, `+ACh` memory, `+B0h` video, kHz) is read
+                            // from RM (`2080_1037h`) when the record is built, and scaled by the
+                            // domain's factor, which is 100 for all three here. The rows behind
+                            // them (`+B4h..+D7h`) are left as they are. A failed read keeps the
+                            // per-family values.
+                            if let Some((gr, mem, video)) = unsafe { live_clocks_khz(ctx) } {
+                                out[0x00a8..0x00ac].copy_from_slice(&gr.to_le_bytes());
+                                out[0x00ac..0x00b0].copy_from_slice(&mem.to_le_bytes());
+                                out[0x00b0..0x00b4].copy_from_slice(&video.to_le_bytes());
+                            }
                         }
                         if out.len() == UMDRIVERPRIVATE_SIZE_621 {
                             let fields = {
@@ -4768,6 +4878,76 @@ unsafe fn synchronize_preemption(
     status >= 0 && ret != 0
 }
 
+/// One change of the interrupt enables (`intr::State`).
+#[derive(Clone, Copy)]
+enum IntrSwitch {
+    Enable,
+    Rearm,
+    Mask,
+}
+
+struct IntrSync {
+    state: *const intr::State,
+    bar: crate::pci::RawBar0,
+    op: IntrSwitch,
+}
+
+/// DIRQL, under the interrupt lock (or PASSIVE_LEVEL when there is no
+/// interrupt object to serialize with). Registers and atomics only.
+unsafe extern "system" fn sync_intr_switch(context: Pvoid) -> u8 {
+    if context.is_null() {
+        return 0;
+    }
+    // The synchronous caller owns the stack packet; the adapter stays
+    // resident until the callback returns.
+    let s = unsafe { &mut *context.cast::<IntrSync>() };
+    let state = unsafe { &*s.state };
+    match s.op {
+        IntrSwitch::Enable => {
+            state.enable(&mut s.bar);
+        }
+        IntrSwitch::Rearm => state.rearm(&mut s.bar),
+        IntrSwitch::Mask => state.mask(&mut s.bar),
+    }
+    1
+}
+
+/// Runs one change of the interrupt enables serialized with the interrupt
+/// routine (`DxgkCbSynchronizeExecution`, message 0), which itself writes
+/// `TOP_EN_SET`. PASSIVE_LEVEL. Called only while the interrupt is
+/// connected: by the completion thread once the adapter is published, and
+/// by the stop for a tree that thread asked to enable.
+#[inline(never)]
+unsafe fn intr_switch(ptr: *mut WddmAdapterContext, op: IntrSwitch) {
+    let mut packet = unsafe {
+        IntrSync {
+            state: &raw const (*ptr).gsp_lock.intr,
+            bar: crate::pci::RawBar0::of(&raw const (*ptr).bar0_map),
+            op,
+        }
+    };
+    let (sync, handle) = unsafe {
+        (
+            (&raw const (*ptr).dxgk_interface.dxgk_cb_synchronize_execution).read(),
+            (&raw const (*ptr).dxgk_interface.device_handle).read(),
+        )
+    };
+    let context: Pvoid = core::ptr::from_mut(&mut packet).cast();
+    let mut ran = 0u8;
+    let status = match sync {
+        Some(sync) => unsafe { sync(handle, sync_intr_switch, context, 0, &mut ran) },
+        None => NtStatus::UNSUCCESSFUL.raw(),
+    };
+    if ran == 0 {
+        // Refused: no interrupt routine can be running against this
+        // adapter through Dxgkrnl, so the change is made directly.
+        if !matches!(op, IntrSwitch::Rearm) {
+            klog::record(b"IntrNoSync", op as u64, u64::from(status as u32), 0, 0);
+        }
+        unsafe { sync_intr_switch(context) };
+    }
+}
+
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
@@ -4786,6 +4966,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     }
     let mut last_active_us: u64 = 0;
     let mut last_retire_us: u64 = 0;
+    // Completion by interrupt: the thread waits instead of polling. The
+    // switch can change while the device runs (`IOCTL_NV_ADMIN_TRIAL`).
+    let mut enabled = false;
+    let mut timed_out = false;
+    #[cfg(not(test))]
+    let mut high_priority = false;
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -4793,8 +4979,40 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
             continue;
         }
+        let state = unsafe { &(*ptr).gsp_lock.intr };
+        if intr::on() != enabled && !state.closed() {
+            if enabled {
+                unsafe { intr_switch(ptr, IntrSwitch::Mask) };
+            } else {
+                // Only once the adapter is published: Dxgkrnl has
+                // connected the interrupt by then. A stop that has begun
+                // refuses the enable.
+                state.arm();
+                unsafe { intr_switch(ptr, IntrSwitch::Enable) };
+            }
+            enabled = state.live();
+        }
+        #[cfg(not(test))]
+        if (enabled && intr::high_priority()) != high_priority {
+            // Experiment (mode bit 3): the wake preempts ordinary threads.
+            high_priority = !high_priority;
+            unsafe {
+                crate::nt::KeSetPriorityThread(
+                    crate::nt::PsGetCurrentThread(),
+                    if high_priority { 16 } else { 8 },
+                )
+            };
+        }
+        if enabled {
+            state.settle();
+        }
         let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
         let (fences_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
+        if timed_out && fences_advanced {
+            intr::count(intr::C_LATE);
+        }
+        state.late_nodes(timed_out && fences_advanced);
+        timed_out = false;
         let periodic_retire = cur_us.saturating_sub(last_retire_us) >= 1_000;
         let run_retire = fences_advanced || periodic_retire;
         if run_retire {
@@ -4810,6 +5028,40 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             last_active_us = cur_us;
         }
         let recently_active = any_pending || cur_us.saturating_sub(last_active_us) < 250_000;
+        if enabled && !ctx.poller.stopping() {
+            // Work that no interrupt announces keeps the poll: a queue
+            // entry that could not be dispatched, a lock that was held,
+            // the paging channel.
+            let queued =
+                ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire);
+            if queued {
+                intr::count(intr::C_WHY + intr::WHY_QUEUE);
+            }
+            // A held device guard is waited for: its release sets the
+            // event. Any other reason keeps the poll.
+            let guard = state.guard_wait(&ctx.gsp_lock.word);
+            let blocked = state.take_poll() || (queued && !guard);
+            if blocked {
+                intr::count(intr::C_POLLED);
+                core::hint::spin_loop();
+                continue;
+            }
+            if guard {
+                intr::count(intr::C_GUARD_WAIT);
+            }
+            // The timeout bounds a lost edge and runs the hang watch; the
+            // system timer may round it up to a clock tick.
+            let timeout = if recently_active { 20_000 } else { 200_000 };
+            if recently_active {
+                // Experiment: a set event makes the wait below return at once.
+                let _ = unsafe { state.poll_window() };
+            }
+            if !unsafe { state.wait(timeout) } && any_pending {
+                timed_out = true;
+                unsafe { intr_switch(ptr, IntrSwitch::Rearm) };
+            }
+            continue;
+        }
         if any_pending {
             core::hint::spin_loop();
         } else if recently_active {
@@ -4840,6 +5092,7 @@ unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
 #[inline(never)]
 unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) else {
+        unsafe { (*ptr).gsp_lock.intr.guard_busy(intr::WHY_SCAN_GUARD) };
         return (false, false);
     };
     let manager = unsafe { (*ptr).hw_exec };
@@ -4908,6 +5161,7 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                         .is_ok()
                     {
                         any_advanced = true;
+                        unsafe { (*ptr).gsp_lock.intr.advanced_on(ch.node_ordinal) };
                         ch.pending_since_us.store(now_us, Ordering::Release);
                         ch.hung_logged.store(0, Ordering::Release);
                         if done == sub {
@@ -6320,10 +6574,23 @@ unsafe fn dispatch_paging(
     NtStatus::SUCCESS.raw()
 }
 
+/// The wake of the adapter's completion thread at the end of a submission
+/// routine. Nothing for a null context.
+fn wake_at_exit(miniport_device_context: Pvoid) -> intr::WakeAtExit {
+    let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    intr::WakeAtExit(if adapter.is_null() {
+        core::ptr::null()
+    } else {
+        // SAFETY: a place inside the adapter context Dxgkrnl passed.
+        unsafe { &raw const (*adapter).gsp_lock.intr }
+    })
+}
+
 unsafe extern "system" fn dxgk_ddi_submit_command(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSubmitCommand,
 ) -> NtStatusRaw {
+    let _wake = wake_at_exit(miniport_device_context);
     if miniport_device_context.is_null() || args.is_null() {
         // 621.01 140DE272E-27BA, no submission and no notification.
         return NtStatus::SUCCESS.raw();
@@ -6514,6 +6781,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSubmitCommandVirtual,
 ) -> NtStatusRaw {
+    let _wake = wake_at_exit(miniport_device_context);
     if miniport_device_context.is_null() || args.is_null() {
         // This wrapper has a different contract from legacy submit.
         return NtStatus::NOT_SUPPORTED.raw();
@@ -7286,6 +7554,7 @@ unsafe fn service_deferred_submissions_ex(
         // 141932e63..e74 shares this guard with ResetEngine. Acquire
         // before reading the consumer, release before reporting DMA.
         let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+            ctx.gsp_lock.intr.need_poll(intr::WHY_DISPATCH);
             return true;
         };
         loop {
@@ -7312,6 +7581,7 @@ unsafe fn service_deferred_submissions_ex(
                     // Teardown waits for the poller epoch. Never wait on its
                     // GSP guard here, and pin the channel through publication.
                     let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+                        ctx.gsp_lock.intr.guard_busy(intr::WHY_QUEUE_GUARD);
                         break;
                     };
                     let hw = unsafe { &mut *ctx.hw_exec };
@@ -7629,7 +7899,13 @@ unsafe fn service_deferred_submissions_ex(
                         let live = records.outstanding() != 0;
                         lane_busy |= live;
                         any_pending |= live;
+                        if live && is_paging_primary && !intr::paging_waits() {
+                            // Its completion is read from the channel,
+                            // not announced.
+                            ctx.gsp_lock.intr.need_poll(intr::WHY_PAGING);
+                        }
                     } else {
+                        ctx.gsp_lock.intr.guard_busy(intr::WHY_RETIRE_GUARD);
                         lane_busy = true;
                         any_pending = true;
                     }
@@ -7701,6 +7977,7 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
     miniport_device_context: Pvoid,
     args: *const DxgkArgPreemptCommand,
 ) -> NtStatusRaw {
+    let _wake = wake_at_exit(miniport_device_context);
     if miniport_device_context.is_null() || args.is_null() {
         // Suppressed at the outer DDI. No command, reset or callback.
         return NtStatus::SUCCESS.raw();
@@ -8156,14 +8433,40 @@ unsafe extern "system" fn dxgk_ddi_escape(
     }
 }
 
+/// DIRQL. 621.47 1400bddd0 -> 140e4bed0 -> 1400e6340.
 unsafe extern "system" fn dxgk_ddi_interrupt_routine(
-    _miniport_device_context: Pvoid,
+    miniport_device_context: Pvoid,
     _message_number: u32,
 ) -> u8 {
     // The synchronous high pass owns record publication. A second
     // consumer here could notify the same record twice or deadlock a
     // DPC-level submitter. The interrupt routine never acquires state_lock.
-    0
+    // With `Trial\IntrCompletion` it acknowledges the non-stall vectors and
+    // asks for the deferred call, which wakes the completion thread.
+    if miniport_device_context.is_null() {
+        return 0;
+    }
+    let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    // This adapter's state only: live from its thread's enable until the
+    // mask, both made under the lock this routine runs under.
+    let state = unsafe { &(*adapter).gsp_lock.intr };
+    if !state.live() {
+        return 0;
+    }
+    let mut bar = unsafe { crate::pci::RawBar0::of(&raw const (*adapter).bar0_map) };
+    if !state.service(&mut bar) {
+        return 0;
+    }
+    let (queue, handle) = unsafe {
+        (
+            (&raw const (*adapter).dxgk_interface.dxgk_cb_queue_dpc).read(),
+            (&raw const (*adapter).dxgk_interface.device_handle).read(),
+        )
+    };
+    if let Some(queue) = queue {
+        unsafe { queue(handle) };
+    }
+    1
 }
 
 unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
@@ -8174,6 +8477,7 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     // Keep field borrows disjoint across callbacks and use the state
     // lock only for adapter-owned data at DISPATCH_LEVEL.
     let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    unsafe { (*adapter).gsp_lock.intr.deferred() };
     let (dpc, access, lock, iface) = unsafe {
         (
             &(*adapter).dpc,
