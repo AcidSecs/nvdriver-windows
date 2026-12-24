@@ -5527,7 +5527,10 @@ unsafe fn install_private_root(
 /// Sample under state_lock while holding gsp_lock. The channel owning
 /// a retiring directory must already have withdrawn its publication.
 #[inline(never)]
-fn retained_directories(batches: &paging::Batches<256>, tracking: &[scheduler::Tracking]) -> u64 {
+fn retained_directories(
+    batches: &paging::Batches<256>,
+    tracking: &[scheduler::Tracking],
+) -> paging::completion::Directories {
     tracking.iter().fold(batches.directories(), |mask, lane| {
         mask | lane.directories()
     })

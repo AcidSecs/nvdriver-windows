@@ -240,7 +240,7 @@ struct Batch {
     count: usize,
     // The build retains a conservative union through partial submission.
     // Once fully submitted, lifetime transfers entirely to the snapshots.
-    directories: u64,
+    directories: completion::Directories,
     submitted: [u64; DESCRIPTORS / 64],
     gp: [u64; DESCRIPTORS],
 }
@@ -502,7 +502,7 @@ impl<const N: usize> Batches<N> {
         ))
     }
 
-    pub fn directories(&self) -> u64 {
+    pub fn directories(&self) -> completion::Directories {
         self.batches
             .iter()
             .filter(|b| b.count != 0)

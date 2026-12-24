@@ -1275,7 +1275,7 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
         }
     };
     push_release(&mut f, &mut msg_slot, group0);
-    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u128::MAX, 11) };
     assert!(!hw.channels[0].in_use);
 
     // Second VA now installs, reusing adapter backing without reseeding gate 0x1b0.
@@ -2232,7 +2232,7 @@ fn retire_copy(
         hw.destroy_channel(
             (case != NoSession).then_some(&mut *s),
             &mut f.bar,
-            if shared { 0 } else { u64::MAX },
+            if shared { 0 } else { u128::MAX },
             context,
         );
     }
@@ -2284,7 +2284,7 @@ fn retire_copy(
     if matches!(case, Stop | Copy | Software | Channel | Group | Clean) {
         // An ambiguous failure cannot be retried against a recycled handle.
         unsafe {
-            hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, context);
+            hw.destroy_channel(Some(s), &mut f.bar, u128::MAX, context);
         }
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
         assert_eq!(
@@ -3092,7 +3092,7 @@ fn gr_release(
     let before = crate::host::pool_balance();
     let s = unsafe { &mut *f.session };
     crate::host::script_reply_tail(Some(answered));
-    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u128::MAX, 11) };
     crate::host::script_reply_tail(None);
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit, "release {fail}");
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), answered);
@@ -3112,7 +3112,7 @@ fn gr_release(
     assert!(hw.vaspaces[0].in_use);
     if held {
         assert_eq!(crate::host::pool_balance(), before);
-        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u128::MAX, 11) };
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
         assert_eq!(crate::host::pool_balance(), before);
     } else {

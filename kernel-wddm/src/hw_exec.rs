@@ -34,6 +34,7 @@ use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_G
 use nv_win_core::gpu::channel_errors::{ChannelErrors, Fault};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{encode_dual_pde0_v3, encode_pde_v3, Aperture, K4, V3_PDE_INVALID};
+use nv_win_core::paging::completion::Directories;
 use nv_win_core::scheduler::publication::{Cache, Source};
 use nv_win_core::wddm_state::{
     descriptor_route, gp_completion_offset, gp_fits, gp_progress, gp_slot_retired, gp_sync_offset,
@@ -43,11 +44,12 @@ use nv_win_core::wddm_state::{
 };
 use private::Span;
 
-pub const MAX_HW_VASPACES: usize = 64;
-const _: () = assert!(MAX_HW_VASPACES <= u64::BITS as usize);
+/// One for each program.
+pub const MAX_HW_VASPACES: usize = 128;
+const _: () = assert!(MAX_HW_VASPACES <= Directories::BITS as usize);
 /// Channels of all address spaces together. ffmpeg opens every Vulkan queue
 /// of the board, 60 channels in one program. A CUDA program has six.
-pub const MAX_HW_CHANNELS: usize = 512;
+pub const MAX_HW_CHANNELS: usize = 6 * MAX_HW_VASPACES;
 /// Channels of one address space: each has its own place in the private GPU
 /// address windows below.
 pub const VA_SLOTS: usize = 64;
@@ -2648,7 +2650,7 @@ impl HwExecManager {
     pub(crate) fn reclaim_directory(
         &mut self,
         slot: usize,
-        retained: u64,
+        retained: Directories,
         gsp: Option<&mut GspRuntimeSession>,
         bar0: &mut MappedBar0,
     ) {
@@ -2671,7 +2673,7 @@ impl HwExecManager {
         // PD2 can be recycled by Windows before an older CE invalidate
         // retires. Detach this key even if RM is temporarily unavailable.
         va.root_pd2_pa = 0;
-        if retained & (1u64 << slot) != 0 {
+        if retained & (1 << slot) != 0 {
             return;
         }
         if !va.release_directory(gsp, bar0) {
@@ -2707,7 +2709,7 @@ impl HwExecManager {
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
         root_pd2_pa: u64,
-        retained: u64,
+        retained: Directories,
         root_ap: Aperture,
     ) -> Option<usize> {
         // A new 90F1 must have the same client and Device required by
@@ -3765,7 +3767,7 @@ impl HwExecManager {
         &mut self,
         mut gsp: Option<&mut GspRuntimeSession>,
         bar0: &mut MappedBar0,
-        retained: u64,
+        retained: Directories,
         context_handle: u32,
     ) {
         for i in 0..self.slots().len() {
@@ -4583,7 +4585,7 @@ impl HwExecManager {
         for i in 0..mgr.slots().len() {
             if mgr.channels[i].in_use {
                 let h = mgr.channels[i].context_handle;
-                unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, u64::MAX, h) };
+                unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, Directories::MAX, h) };
             }
         }
         // Forced software retirement (1418B23D6) does not establish

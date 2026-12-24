@@ -2,12 +2,17 @@
 //! submission fence, tracking ticket and build sequence are independent.
 use crate::scheduler::SubmissionRecord;
 
+/// A bit for each external directory, by its slot.
+pub type Directories = u128;
+
 /// Owned fields from 140e3a4f3..55d. Only the known paging initializer
 /// installs 140e50410. Never call through an address in private storage.
+/// Packed: with the alignment of `Directories` each record would grow, and the frames of the submission path with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, packed(8))]
 pub struct Snapshot {
     /// Referenced external directories. Never stored in the private DMA block.
-    pub directories: u64,
+    pub directories: Directories,
     pub sequence: u32,
     pub callback: bool,
 }

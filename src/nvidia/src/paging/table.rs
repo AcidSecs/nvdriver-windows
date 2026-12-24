@@ -44,12 +44,12 @@ pub struct Flush<'a> {
 /// Resolved by the WDDM state under the producer lock. Keep the slot
 /// references out of the wire representation.
 pub struct ChannelFlush<'a> {
-    pub(crate) directories: u64,
+    pub(crate) directories: super::completion::Directories,
     pub(crate) flush: Flush<'a>,
 }
 
 impl Operation for ChannelFlush<'_> {
-    fn directories(&self) -> u64 {
+    fn directories(&self) -> super::completion::Directories {
         self.directories
     }
 

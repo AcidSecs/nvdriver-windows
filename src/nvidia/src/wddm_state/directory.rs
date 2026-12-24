@@ -20,7 +20,7 @@ impl Installed {
     /// Call only after a successful RM bind and channel setup. Require
     /// agreement with the actual device-visible instance at +200h.
     pub fn coherent(pd2: u64, slot: usize, pd4: u64, instance: u64, tracking: u64) -> Option<Self> {
-        if slot >= 64
+        if slot >= crate::paging::completion::Directories::BITS as usize
             || pd2 == 0
             || pd2 & 4095 != 0
             || pd4 == 0
@@ -53,8 +53,7 @@ impl WddmState {
     /// A repeated SetRoot for the same live channel must not reset its
     /// semaphore token. A different channel requires a new publication.
     pub fn publish_installed(&mut self, context: u32, installed: Installed) -> bool {
-        let Some(c) = self
-            .contexts
+        let Some(c) = self.contexts[..self.contexts_end]
             .iter_mut()
             .find(|c| c.in_use && c.handle == context)
         else {
@@ -93,7 +92,7 @@ impl WddmState {
             return None;
         }
         let mut target: Option<Installed> = None;
-        for c in &self.contexts {
+        for c in &self.contexts[..self.contexts_end] {
             if !c.in_use || c.root_pa == 0 || self.device_owner(c.device_handle) != Some(process) {
                 continue;
             }
@@ -127,7 +126,7 @@ impl WddmState {
         if self.system_context() != Some(system) {
             return None;
         }
-        let c = self.contexts.iter_mut().find(|c| {
+        let c = self.contexts[..self.contexts_end].iter_mut().find(|c| {
             c.in_use && c.handle == system && c.system && c.node_ordinal == PAGING_NODE
         })?;
         let b = c.directory.as_mut()?;
@@ -137,7 +136,7 @@ impl WddmState {
         Some(ChannelFlush {
             // A submitted operation references both the command buffer
             // mapping and the target PDB even when their owners differ.
-            directories: (1u64 << target.slot) | (1u64 << b.installed.slot),
+            directories: (1 << target.slot) | (1 << b.installed.slot),
             flush: Flush {
                 generation: 0x1b0,
                 extended: true,
@@ -161,7 +160,7 @@ impl WddmState {
         if self.system_context() != Some(system) {
             return None;
         }
-        let c = self.contexts.iter_mut().find(|c| {
+        let c = self.contexts[..self.contexts_end].iter_mut().find(|c| {
             c.in_use && c.handle == system && c.system && c.node_ordinal == PAGING_NODE
         })?;
         let b = c.directory.as_mut()?;
@@ -169,7 +168,7 @@ impl WddmState {
             return None;
         }
         Some(ChannelFlush {
-            directories: 1u64 << b.installed.slot,
+            directories: 1 << b.installed.slot,
             flush: Flush {
                 generation: 0x1b0,
                 extended: true,

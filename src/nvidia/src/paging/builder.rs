@@ -48,7 +48,7 @@ pub(super) fn span_end(descriptor: u64, base: u64) -> Option<u64> {
 pub(super) trait Operation {
     /// External PDB slots referenced by this command. Only an installed
     /// directory selected for the target process can supply a dependency.
-    fn directories(&self) -> u64 {
+    fn directories(&self) -> super::completion::Directories {
         0
     }
 

@@ -159,7 +159,7 @@ fn callback_and_store_have_separate_gates() {
 fn directory_slots_survive_observation_and_processed_publication_until_cleanup() {
     use nv_win_core::scheduler::{SubmissionRecord, Tracking};
     let mut lane = Tracking::new();
-    let mask = (1 << 2) | (1 << 63);
+    let mask = (1 << 2) | (1 << 127);
     let mut record = SubmissionRecord::new(1, 49, 4, true);
     record.private_kind = 0;
     record.paging = Some(Snapshot {

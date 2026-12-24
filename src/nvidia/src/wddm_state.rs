@@ -20,8 +20,9 @@ use allocation::access::{State as Access, Versions};
 use nv_win_abi::NvStatus;
 
 /// Of all programs together. One `ffmpeg` with Vulkan has 60 contexts.
-pub const MAX_WDDM_DEVICES: usize = 256;
-pub const MAX_WDDM_CONTEXTS: usize = 512;
+/// A CUDA program has two devices and twelve contexts.
+pub const MAX_WDDM_DEVICES: usize = 512;
+pub const MAX_WDDM_CONTEXTS: usize = 2048;
 pub const MAX_WDDM_PROCESSES: usize = 256;
 pub const MAX_WDDM_HW_QUEUES: usize = 64;
 pub const MAX_PENDING_FENCES: usize = 32;
@@ -1786,6 +1787,8 @@ pub struct WddmState {
     pub sync_timeline: SyncTimeline,
     devices: [WddmDeviceEntry; MAX_WDDM_DEVICES],
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
+    /// The entries from here on are free, so a search ends here.
+    contexts_end: usize,
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
     /// Bytes programmed into the CPU host aperture, adapter `+D018h`.
@@ -1822,6 +1825,7 @@ impl WddmState {
             sync_timeline: SyncTimeline::new(),
             devices: [WddmDeviceEntry::empty(); MAX_WDDM_DEVICES],
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
+            contexts_end: 0,
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
             host_aperture_bytes: 0,
@@ -1902,7 +1906,7 @@ impl WddmState {
         {
             self.system_process = 0;
         }
-        for c in &mut self.contexts {
+        for c in &mut self.contexts[..self.contexts_end] {
             if c.in_use && c.device_handle == device_handle {
                 if c.system {
                     self.system_context = 0;
@@ -1910,6 +1914,7 @@ impl WddmState {
                 *c = WddmContextEntry::empty();
             }
         }
+        self.forget_free_contexts();
         NvStatus::OK
     }
 
@@ -1966,14 +1971,15 @@ impl WddmState {
         {
             return Err(NvStatus::INVALID_CLIENT);
         }
-        let slot = self
+        let place = self
             .contexts
-            .iter_mut()
-            .find(|c| !c.in_use)
+            .iter()
+            .position(|c| !c.in_use)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let handle = self.next_context_handle;
         self.next_context_handle = self.next_context_handle.wrapping_add(1);
-        *slot = WddmContextEntry {
+        self.contexts_end = self.contexts_end.max(place + 1);
+        self.contexts[place] = WddmContextEntry {
             policy: context::Policy::default(),
             system: false,
             gp: GpContext::default(),
@@ -1993,6 +1999,13 @@ impl WddmState {
             preempt_fence_id: 0,
         };
         Ok(handle)
+    }
+
+    fn forget_free_contexts(&mut self) {
+        let live = self.contexts[..self.contexts_end]
+            .iter()
+            .rposition(|c| c.in_use);
+        self.contexts_end = live.map_or(0, |last| last + 1);
     }
 
     /// Caller serializes this with device creation and destruction.
@@ -2015,8 +2028,7 @@ impl WddmState {
     /// 140e0f13a..279 and 140e1cca0. Name uniqueness is evaluated
     /// in the device and physical namespace before comparing the node.
     pub fn has_context_peer(&self, handle: u32, name: u32) -> bool {
-        let Some(from) = self
-            .contexts
+        let Some(from) = self.contexts[..self.contexts_end]
             .iter()
             .find(|c| c.in_use && c.handle == handle)
         else {
@@ -2027,8 +2039,7 @@ impl WddmState {
     }
 
     pub fn set_context_policy(&mut self, handle: u32, policy: context::Policy) {
-        if let Some(c) = self
-            .contexts
+        if let Some(c) = self.contexts[..self.contexts_end]
             .iter_mut()
             .find(|c| c.in_use && c.handle == handle)
         {
@@ -2037,22 +2048,24 @@ impl WddmState {
     }
 
     pub fn context_policy(&self, handle: u32) -> Option<context::Policy> {
-        self.contexts
+        self.contexts[..self.contexts_end]
             .iter()
             .find(|c| c.in_use && c.handle == handle)
             .map(|c| c.policy)
     }
 
     pub fn context_count(&self) -> u32 {
-        self.contexts.iter().filter(|c| c.in_use).count() as u32
+        self.contexts[..self.contexts_end]
+            .iter()
+            .filter(|c| c.in_use)
+            .count() as u32
     }
 
     /// One exposed physical adapter. The slot at +6740 is indexed
     /// independently of the logical node. A class-zero teardown
     /// clears it unconditionally (1419043c0 and 14190a79f).
     pub fn publish_system_context(&mut self, handle: u32) -> bool {
-        let Some(c) = self
-            .contexts
+        let Some(c) = self.contexts[..self.contexts_end]
             .iter_mut()
             .find(|c| c.in_use && c.handle == handle)
         else {
@@ -2071,7 +2084,7 @@ impl WddmState {
     /// namespace. Never interpret it as a kernel context handle.
     fn gp_by_name(&self, from: &WddmContextEntry, name: u32) -> Option<usize> {
         let mut found = None;
-        for (i, c) in self.contexts.iter().enumerate() {
+        for (i, c) in self.contexts[..self.contexts_end].iter().enumerate() {
             if c.in_use
                 && c.device_handle == from.device_handle
                 && c.gp_valid
@@ -2092,8 +2105,7 @@ impl WddmState {
     /// resolved handle so reusing a private name cannot adopt old children.
     #[inline(never)]
     pub fn bind_gp(&mut self, handle: u32, gp: GpContext) -> bool {
-        let Some(at) = self
-            .contexts
+        let Some(at) = self.contexts[..self.contexts_end]
             .iter()
             .position(|c| c.in_use && c.handle == handle)
         else {
@@ -2120,7 +2132,7 @@ impl WddmState {
                 };
                 let parent = &self.contexts[idx];
                 if parent.gp.mode > 1
-                    || self.contexts.iter().any(|other| {
+                    || self.contexts[..self.contexts_end].iter().any(|other| {
                         other.in_use
                             && other.gp_valid
                             && other.gp_owner == parent.handle
@@ -2146,8 +2158,7 @@ impl WddmState {
     }
 
     pub fn effective_gp(&self, handle: u32, redirect: Option<u32>) -> Option<(u32, GpContext)> {
-        let c = self
-            .contexts
+        let c = self.contexts[..self.contexts_end]
             .iter()
             .find(|c| c.in_use && c.handle == handle)?;
         if let Some(id) = redirect {
@@ -2165,8 +2176,7 @@ impl WddmState {
     /// denotes the base channel, which is already provisioned.
     #[inline(never)]
     pub fn gp_members(&self, handle: u32) -> u32 {
-        let Some(ctx) = self
-            .contexts
+        let Some(ctx) = self.contexts[..self.contexts_end]
             .iter()
             .find(|c| c.in_use && c.handle == handle && c.gp_valid)
         else {
@@ -2176,7 +2186,7 @@ impl WddmState {
             return ctx.standalone;
         }
         let mut mask = 1;
-        for c in &self.contexts {
+        for c in &self.contexts[..self.contexts_end] {
             if c.in_use && c.gp_valid && c.gp_owner == ctx.gp_owner && c.handle != ctx.gp_owner {
                 mask |= 1 << c.gp.index;
             }
@@ -2191,15 +2201,14 @@ impl WddmState {
     /// Whether the channels in [`Self::gp_members`] are compute children of their group.
     #[inline(never)]
     pub fn gp_children(&self, handle: u32) -> bool {
-        self.contexts
+        self.contexts[..self.contexts_end]
             .iter()
             .any(|c| c.in_use && c.handle == handle && c.gp_valid && (c.children || c.gp.indexed()))
     }
 
     /// Marks the members published for a context as its compute children.
     pub fn publish_children(&mut self, handle: u32) {
-        if let Some(c) = self
-            .contexts
+        if let Some(c) = self.contexts[..self.contexts_end]
             .iter_mut()
             .find(|c| c.in_use && c.handle == handle && c.standalone != 0)
         {
@@ -2208,8 +2217,7 @@ impl WddmState {
     }
 
     pub fn publish_standalone_members(&mut self, handle: u32, members: u32) {
-        if let Some(c) = self
-            .contexts
+        if let Some(c) = self.contexts[..self.contexts_end]
             .iter_mut()
             .find(|c| c.in_use && c.handle == handle && c.gp_valid && matches!(c.gp.mode, 0 | 4))
         {
@@ -2229,8 +2237,7 @@ impl WddmState {
         if pa == 0 || pa & 4095 != 0 || pde == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let i = self
-            .contexts
+        let i = self.contexts[..self.contexts_end]
             .iter()
             .position(|c| c.in_use && c.handle == context)
             .ok_or(NvStatus::OBJECT_NOT_FOUND)?;
@@ -2264,15 +2271,14 @@ impl WddmState {
     }
 
     pub fn private_root_entry(&self, pa: u64) -> Option<u64> {
-        self.contexts
+        self.contexts[..self.contexts_end]
             .iter()
             .find(|c| c.in_use && c.root_pa == pa && c.private_pde != 0)
             .map(|c| c.private_pde)
     }
 
     pub fn withdraw_context_root(&mut self, context: u32) {
-        if let Some(c) = self
-            .contexts
+        if let Some(c) = self.contexts[..self.contexts_end]
             .iter_mut()
             .find(|c| c.in_use && c.handle == context)
         {
@@ -2284,12 +2290,13 @@ impl WddmState {
 
     #[inline(never)]
     pub fn destroy_context(&mut self, context_handle: u32) -> NvStatus {
-        for c in &mut self.contexts {
+        for c in &mut self.contexts[..self.contexts_end] {
             if c.in_use && c.handle == context_handle {
                 if c.system {
                     self.system_context = 0;
                 }
                 *c = WddmContextEntry::empty();
+                self.forget_free_contexts();
                 return NvStatus::OK;
             }
         }
@@ -2308,8 +2315,7 @@ impl WddmState {
         fence_id: u32,
         is_virtual: bool,
     ) -> NvStatus {
-        if let Some(ctx) = self
-            .contexts
+        if let Some(ctx) = self.contexts[..self.contexts_end]
             .iter_mut()
             .find(|c| c.in_use && c.handle == context_handle)
         {

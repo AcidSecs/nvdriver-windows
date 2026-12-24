@@ -618,7 +618,7 @@ impl Tracking {
 
     /// Include accepted work waiting for dispatch and processed work
     /// awaiting cleanup. Neither phase alone releases the dependency.
-    pub fn directories(&self) -> u64 {
+    pub fn directories(&self) -> crate::paging::completion::Directories {
         (0..self.outstanding()).fold(0, |mask, off| {
             let r = &self.records[self.slot(self.start.wrapping_add(off))];
             mask | r.paging.map_or(0, |s| s.directories)
