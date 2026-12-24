@@ -90,10 +90,13 @@ const fn window_vas(win: usize) -> WindowVas {
 /// Private 2 MiB KMD GPU VA window inside 40-bit GPFIFO segment (`PD2[3] -> PD1[511] -> PD0[255]`).
 /// Covers `512` x `4 KiB` pages: 16 windows (`HwChannel::win`) x 32 pages (`0x2_0000` B per channel).
 pub const KMD_VA_BASE: u64 = 0x0000_00ff_ffe0_0000;
-/// Private 254 MiB KMD GR context buffer GPU VA window (`PD2[3] -> PD1[511] -> PD0[128..254]`):
-/// - `0x0000_00ff_f000_0000..0x0000_00ff_f800_0000` (128 MiB): GPU-global GR context buffers
+/// Private 510 MiB KMD GR context buffer GPU VA window (`PD2[3] -> PD1[511] -> PD0[0..255]`):
+/// - `0x0000_00ff_e000_0000..0x0000_00ff_f800_0000` (384 MiB): GPU-global GR context buffers from below, and from above the
+///   buffers for stopped compute shaders ([`PREEMPT_VA_END`]). On an RTX 4090 the first ones end at 98 MiB, and each of the
+///   others takes 32 MiB.
 /// - `0x0000_00ff_f800_0000..0x0000_00ff_fc00_0000` (64 MiB): 16 x 4 MiB fixed per-channel `MAIN` + `PATCH`
-pub const KMD_GR_VA_BASE: u64 = 0x0000_00ff_f000_0000;
+pub const KMD_GR_VA_BASE: u64 = 0x0000_00ff_e000_0000;
+const _: () = assert!(KMD_EXT_VA_END <= KMD_GR_VA_BASE);
 const KMD_CH_GR_VA_BASE: u64 = 0x0000_00ff_f800_0000;
 const KMD_CH_GR_STRIDE: u64 = 0x0040_0000; // 4 MiB per channel (>= 0x377000 + 0x9000)
 /// GPFIFO ring, fence pushbuffer and semaphore of a channel.
@@ -112,8 +115,7 @@ const GR0_SIBLING_COUNT: usize = JOB_LISTS - 1;
 const SIB_GPFIFO_RING_BYTES: usize = 0x8000; // 32 KiB = 4,096 GPFIFO entries per sibling
 const SIB_GPFIFO_ENTRIES: u32 = (SIB_GPFIFO_RING_BYTES / 8) as u32;
 const SIB_GPFIFO_MASK: u32 = SIB_GPFIFO_ENTRIES - 1;
-const KMD_GR_PD0_START: usize = 128;
-const KMD_GR_PT_SLOTS: usize = 127;
+const KMD_GR_PT_SLOTS: usize = 255;
 const KMD_PD2_INDEX: usize = (nv_win_core::mmu::DRIVER_WINDOW.start >> 38) as usize;
 const _: () = assert!(KMD_EXT_VA_BASE >> 38 == KMD_PD2_INDEX as u64);
 const KMD_PD1_INDEX: usize = 511;
@@ -623,7 +625,7 @@ pub struct HwVaSpace {
     pub kmd_pd1_dma: Option<DmaAllocation>,
     pub kmd_pd0_dma: Option<DmaAllocation>,
     pub kmd_pt_dma: Option<DmaAllocation>,
-    /// Lazy 4 KiB page tables for `PD0[224..254]` (`KMD_GR_VA_BASE`, 62 MiB GR context window).
+    /// Lazy 4 KiB page tables for `PD0[0..255]` (`KMD_GR_VA_BASE`).
     pub kmd_gr_pts: [Option<DmaAllocation>; KMD_GR_PT_SLOTS],
     /// PD0 page and page tables of the windows from the 17th on.
     pub kmd_ext_dma: Option<DmaAllocation>,
@@ -1320,7 +1322,7 @@ impl HwExecManager {
     }
 
     /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
-    /// inside `vaspaces[va_idx]`'s 254 MiB KMD GR context window (`PD0[128..254]`).
+    /// inside `vaspaces[va_idx]`'s KMD GR context window (`PD0[0..255]`).
     #[inline(never)]
     unsafe fn map_gr_va_at(
         &mut self,
@@ -1340,11 +1342,10 @@ impl HwExecManager {
         let mut p = 0usize;
         while p < pages {
             let cur_va = va_start + (p as u64) * K4;
-            let pd0_idx = ((cur_va >> 21) & 0xff) as usize;
-            if pd0_idx < KMD_GR_PD0_START || pd0_idx >= KMD_GR_PD0_START + KMD_GR_PT_SLOTS {
+            let slot = ((cur_va >> 21) & 0xff) as usize;
+            if slot >= KMD_GR_PT_SLOTS {
                 return None;
             }
-            let slot = pd0_idx - KMD_GR_PD0_START;
             if self.vaspaces[va_idx].kmd_gr_pts[slot].is_none() {
                 let pt = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
                 self.vaspaces[va_idx].kmd_gr_pts[slot] = Some(pt);
@@ -1353,9 +1354,7 @@ impl HwExecManager {
                 // The first time, and when a large page was here (`map_large`).
                 let table = self.vaspaces[va_idx].kmd_gr_pts[slot].as_ref()?.phys_addr();
                 let pd0 = self.vaspaces[va_idx].kmd_pd0_dma.as_mut()?;
-                unsafe {
-                    write_table_entry(pd0.as_mut_ptr().cast::<u64>().add(pd0_idx * 2), table)?
-                };
+                unsafe { write_table_entry(pd0.as_mut_ptr().cast::<u64>().add(slot * 2), table)? };
             }
             let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
             if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {

@@ -335,20 +335,18 @@ impl Ga10xLive {
 
     /// VRAM that the driver keeps for itself, on 2 MiB: base and size. It is the start of GSP-RM's free client heap.
     /// (0, 0) when GSP-RM is down or reported nothing.
-    pub fn vram_own(&self, bar1_size: u64) -> (u64, u64) {
+    ///
+    /// The context buffers of the graphics engine grow with the number of its `processors`: on an RTX 4090 (128 of them) the
+    /// attributes of the vertices take 34 MiB, and the stopped shaders of one CUDA program 32 MiB.
+    pub fn vram_own(&self, bar1_size: u64, processors: u32) -> (u64, u64) {
         let heap = self.vram_heap_base();
         if heap == 0 {
             return (0, 0);
         }
         // Without Resizable BAR the CPU sees 256 MiB of VRAM, and Windows needs most of them.
-        let size = if bar1_size >= 1 << 30 { 128 } else { 32 } << 20;
+        let small = if bar1_size >= 1 << 30 { 128 } else { 32 } << 20;
+        let size = if processors > 64 { 2 * small } else { small };
         ((heap + 0x1f_ffff) & !0x1f_ffff, size)
-    }
-
-    /// Where WDDM's VRAM segment may start: after [`Self::vram_own`]. 0 when GSP-RM is down or reported nothing.
-    pub fn vram_segment_base(&self, bar1_size: u64) -> u64 {
-        let (base, size) = self.vram_own(bar1_size);
-        base + size
     }
 
     /// Copies what the WDDM layer reads from GSP-RM's static info (VRAM size, BAR PDE bases,

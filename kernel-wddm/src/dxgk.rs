@@ -2626,8 +2626,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
                                 ctx.surface_memory = surface_memory(gsp, &mut ctx.bar0_map);
                                 let bar1_size = ctx.adapter.bar1.size;
-                                let seg_base = gsp.ga10x.vram_segment_base(bar1_size);
-                                ctx.shared.own.set(gsp.ga10x.vram_own(bar1_size));
+                                let processors =
+                                    nv_win_core::rmapi::board::board_of(ctx.adapter.card)
+                                        .graphics(8);
+                                ctx.shared
+                                    .own
+                                    .set(gsp.ga10x.vram_own(bar1_size, processors));
+                                let seg_base = ctx.shared.own.end();
                                 unsafe {
                                     ga10x_bar1_physical(
                                         &ctx.shared.own,
@@ -3244,10 +3249,7 @@ unsafe fn video_segment(ctx: &WddmAdapterContext) -> (u64, u64) {
     let (base, limit) = unsafe { ctx.gsp_session.as_ref() }
         .filter(|g| g.ga10x.is_up())
         .map_or((0, 0), |g| {
-            (
-                g.ga10x.vram_segment_base(ctx.adapter.bar1.size),
-                g.ga10x.vram_heap_limit(),
-            )
+            (ctx.shared.own.end(), g.ga10x.vram_heap_limit())
         });
     let end =
         nv_win_core::gpu::vram_layout::segment_end_below_heap_limit(ctx.vram_segment_size, limit);
@@ -3416,7 +3418,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     .filter(|g| g.ga10x.is_up())
                     .and_then(|g| {
                         ga10x_seg3_range(
-                            g.ga10x.vram_segment_base(ctx.adapter.bar1.size),
+                            ctx.shared.own.end(),
                             g.ga10x.vram_heap_limit(),
                             ctx.adapter.bar1.size,
                         )
