@@ -1,7 +1,7 @@
-# User control of power, clocks and voltage: design for approval
+# User control of power, clocks and voltage: design
 
-Status: **proposal, nothing implemented.** No value above the stock defaults has been written to the GPU, and none
-will be until the owner approves this design. The firmware's own thermal shutdown is never disabled by anything
+Status: **approved by the owner on 2026-12-24 (section 8), nothing implemented.** No value above the stock defaults
+has been written to the GPU yet. The firmware's own thermal shutdown is never disabled by anything
 described here.
 
 The goal comes from the [mission](../README.md#mission): where NVIDIA restricts what the hardware can do, document
@@ -113,7 +113,25 @@ the matching acknowledgement:
 The connector row matters because that heat is outside the GPU's sensors: the watchdog cannot see a connector
 overheating. The driver can state it; it cannot protect against it.
 
-### 4.4 Stability run
+**Second confirmation above 600 W (owner's condition, 2026-12-24).** A power limit above 600 W needs two separate
+confirmations, not one. After the acknowledgements in the table, the tool asks again, on its own prompt:
+"Are you sure? This may damage your hardware." Only an explicit yes to that second prompt sends the request.
+
+- The second confirmation is required every time a value above 600 W is applied, including each step of a
+  raise. It is never remembered.
+- **At start.** A power limit above 600 W is never applied at start, because nobody is there to confirm it.
+  A stored set that contains one is not applied at all: the GPU starts on its defaults, and the tool offers the
+  stored set for applying with both confirmations. The driver does not substitute 600 W, because that would be
+  a combination no stability run has passed (section 4.4). A user who wants settings applied at start keeps the
+  power limit of that set at 600 W or below.
+- **What the driver enforces.** A request above 600 W must carry both acknowledgements as separate fields, and the
+  driver refuses it otherwise, so a tool cannot reach that range by leaving one out. The driver cannot verify
+  that a person was actually asked: an administrator's script that fills in both fields is taken as the
+  administrator's own decision. Tools in this repository must ask the two questions separately and must offer no
+  option that answers the second one in advance.
+- There is no switch that turns the second confirmation off.
+
+## 4.4 Stability run
 
 A built-in sequence the tool can start: a GPU load for a chosen time (minimum and default 10 min) with the
 watchdog active, recording peak temperatures, power, clock, fan speed, corrected and uncorrected error counts and
@@ -164,10 +182,13 @@ values eligible for "apply at start", and only that exact set of values.
 - It does not measure or protect against heating of the power connector or cable.
 - It does not make a setting persistent without a passed stability run and a separate request.
 
-## 8. Decisions asked of the owner
+## 8. Decisions (approved by the owner, 2026-12-24)
+
+All five are approved. Decision 1 is approved with one condition added by the owner: a second "are you sure, you
+may damage your hardware" confirmation for any power limit above 600 W (section 4.3).
 
 1. The principle in 4.3: values beyond the connector rating are allowed with an explicit acknowledgement, not
-   refused. (Alternative: refuse above the connector rating.)
+   refused, and above 600 W with the second confirmation.
 2. Watchdog thresholds 83 °C back off and 87 °C stop load as defaults, user-adjustable only within the bounds in
    section 3.
 3. Trial time 30 s and the step bounds in 4.2.
