@@ -61,6 +61,8 @@ const MAX_IMAGE_RUNS: usize = 24;
 /// Maximum coherent DMA chunks for `ucodes_ga10x.bin` (`64 * 1 MiB = 64 MiB` > 53.5 MiB).
 const MAX_UCODES_RUNS: usize = 64;
 const IMAGE_RUN_BYTES: usize = 0x10_0000;
+/// The longest question of a program so far: `nvapi64.dll` asks for the power policies with 60ef8h bytes (2080_a619h).
+const WIRE_BYTES: usize = 0x6_2000;
 /// Maximum single R620 RPC element size staged in NonPagedPool scratch (64 KiB = 16 pages).
 const SCRATCH_BYTES: usize = 16 * MSG_PAGE_BYTES;
 /// IRQL-safe microsecond delay: uses `ntoskrnl.exe!KeDelayExecutionThread` at `PASSIVE_LEVEL`
@@ -337,7 +339,7 @@ pub struct GspRuntimeSession {
     pub image_run_count: usize,
     pub page_runs: [PageRun; MAX_IMAGE_RUNS],
     pub scratch: [u8; SCRATCH_BYTES],
-    pub wire_buf: [u8; 131_072],
+    pub wire_buf: [u8; WIRE_BYTES],
 }
 
 impl GspRuntimeSession {
