@@ -2333,28 +2333,29 @@ impl GspRuntimeSession {
         )
     }
 
-    /// The memory, shader units, engines, clocks and the name of the card, see [`nv_win_core::rmapi::board`].
+    /// The memory, shader units, engines, clocks and the name of card number `card`, see [`nv_win_core::rmapi::board`].
     #[inline(never)]
-    pub fn read_board(&mut self, bar0: &mut MappedBar0) {
-        use nv_win_core::rmapi::board::{board, QUESTIONS};
+    pub fn read_board(&mut self, bar0: &mut MappedBar0, card: u8) {
+        use nv_win_core::rmapi::board::{board_of, QUESTIONS};
+        let board = board_of(card);
         let mut answered = 0u64;
         for (i, question) in QUESTIONS.iter().enumerate() {
             let learn = |reply: &[u8]| {
-                (question.learn)(board(), reply);
+                (question.learn)(board, reply);
                 Some(1u64 << i)
             };
             answered |= self
                 .pool_control(bar0, question.cmd, question.bytes, question.ask, learn)
                 .unwrap_or_default();
         }
-        let known = board().settle();
+        let known = board.settle();
         // Which questions have an answer (bit 63: enough of them), clusters, processors, engines.
         klog::record(
             b"BoardInf",
             answered | u64::from(known) << 63,
-            u64::from(board().clusters()),
-            u64::from(board().graphics(8)),
-            board().engines(),
+            u64::from(board.clusters()),
+            u64::from(board.graphics(8)),
+            board.engines(),
         );
     }
 
@@ -2384,7 +2385,7 @@ impl GspRuntimeSession {
             bar0,
             b::CMD_FAN_INFO,
             b::FAN_INFO_SIZE,
-            |_| {},
+            b::fan_info_request,
             b::fan_max_rpm,
         );
         (power.unwrap_or(0), fan.unwrap_or(0))
@@ -2571,10 +2572,15 @@ impl GspRuntimeSession {
                                 Ok(st) => {
                                     if ch.cmd == 0x2080_1823 && st == NvStatus::OK {
                                         nv_win_core::rmapi::controls::finish_bus_info(
+                                            identity,
                                             params,
                                             rm_server.gpu_id(),
                                             rm_server.complete_link(crate::pci::link(bar0)),
                                         );
+                                    }
+                                    if ch.cmd == 0x2080_1303 && st == NvStatus::OK {
+                                        let kib = (rm_server.vram_total_override() >> 10) as u32;
+                                        nv_win_core::rmapi::info_tables::finish_memory(params, kib);
                                     }
                                     ch.status = st.0;
                                     let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);

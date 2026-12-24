@@ -549,6 +549,7 @@ pub fn answer(card: &Card, board: &Board) {
 pub fn identity(chip: u32, arch_family: ArchFamily) -> ProbedIdentity {
     let (boot0, boot42) = ((chip << 20) | 0xa1, (chip << 20) | (0xa1 << 12));
     ProbedIdentity {
+        card: 0,
         boot0,
         boot42,
         boot_id: BootId::decode(boot0, boot42),
@@ -561,6 +562,6 @@ pub fn identity(chip: u32, arch_family: ArchFamily) -> ProbedIdentity {
 /// The card with this device number is the one of the running test.
 pub fn start(device: u16) -> ProbedIdentity {
     let card = CARDS.iter().find(|card| card.device == device).unwrap();
-    answer(card, board());
+    answer(card, board(None));
     card.identity()
 }

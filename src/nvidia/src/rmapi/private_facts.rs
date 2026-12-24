@@ -4,6 +4,7 @@
 //! describes a shared texture in the layout of Windows before build 15024 (`0x180a887a0`). Direct3D 12 then sees a texture
 //! without a size, refuses the copy into the window and gives up its device, and no Vulkan window shows a picture.
 
+use super::info_tables;
 use nv_win_abi::wddm::UMDRIVERPRIVATE_SIZE_621;
 
 /// Bytes of `RTL_OSVERSIONINFOEXW`.
@@ -68,10 +69,44 @@ pub fn memory_segments(system: u64, video: u64, out: &mut [u8]) {
     }
 }
 
+/// The sizes at `+0xb968`, and the low half of each at `+0xbcc4`: how much of the video memory can be used, what Windows hands out of
+/// it, the system memory for the card, and the video memory. `cuDeviceTotalMem` is the first one.
+pub fn memory_sizes(total: u64, video: u64, system: u64, out: &mut [u8]) {
+    if out.len() != UMDRIVERPRIVATE_SIZE_621 || total == 0 {
+        return;
+    }
+    let usable = u64::from(info_tables::usable((total >> 10) as u32)) << 10;
+    for (i, bytes) in [usable, video, system, total].into_iter().enumerate() {
+        out[0xb968 + i * 8..0xb970 + i * 8].copy_from_slice(&bytes.to_le_bytes());
+        out[0xbcc4 + i * 4..0xbcc8 + i * 4].copy_from_slice(&(bytes as u32).to_le_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn the_sizes_of_the_memory_of_an_rtx_4060() {
+        let mut out = std::vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        memory_sizes(0x1_ffc0_0000, 0x1_f3a4_e000, 0xf_f61e_4000, &mut out);
+        let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        // As the stock driver has them on this card and this PC.
+        assert_eq!(
+            [0xb968, 0xb970, 0xb978, 0xb980].map(|at| [word(at + 4), word(at)]),
+            [
+                [1, 0xffb8_0000],
+                [1, 0xf3a4_e000],
+                [0xf, 0xf61e_4000],
+                [1, 0xffc0_0000]
+            ]
+        );
+        assert_eq!(
+            [0xbcc4, 0xbcc8, 0xbccc, 0xbcd0].map(word),
+            [0xffb8_0000, 0xf3a4_e000, 0xf61e_4000, 0xffc0_0000]
+        );
+    }
 
     #[test]
     fn windows_is_where_the_user_mode_drivers_read_it() {

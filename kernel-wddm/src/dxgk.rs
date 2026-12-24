@@ -4,6 +4,8 @@
 //! `DxgkInitialize` IOCTL handshakes are verified via REA (`[A]`) against `621.47` `nvlddmkm.sys`
 //! (`DriverEntry` `0x1461f00b0`, `0x1461f2e10`, `0x1461f3f70`, `displib!DxgkInitialize` `0x1400e2b1c`).
 
+#[path = "dxgk/ahead.rs"]
+mod ahead;
 #[path = "dxgk/allocation.rs"]
 mod allocation;
 #[path = "dxgk/cuda_nodes.rs"]
@@ -12,21 +14,29 @@ mod cuda_nodes;
 mod ended;
 #[path = "dxgk/gpu_time.rs"]
 mod gpu_time;
+#[path = "dxgk/nodes.rs"]
+mod nodes;
 #[path = "dxgk/opening.rs"]
 mod opening;
 #[path = "dxgk/present.rs"]
 mod present;
 #[path = "dxgk/pstates.rs"]
 mod pstates;
+#[path = "dxgk/segments.rs"]
+mod segments;
+#[path = "dxgk/stats.rs"]
+mod stats;
+#[path = "dxgk/wake.rs"]
+mod wake;
 
 use crate::admin::{
-    clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
-    hook_major_functions, set_active_adapter_ctx,
+    card_runs, card_stops, close_all_doors, close_door, hook_major_functions, open_door,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nv_win_core::gpu::submit_fence::{self, fence_after, raise_watermark, NodeFifo};
-
-static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
+use nodes::{raise, NODES};
+use nv_win_core::gpu::submit_fence::{self, fence_after, raise_watermark};
+use stats::count;
+pub(crate) use wake::Wake;
 
 /// `STATUS_DEVICE_BUSY` (warning severity): returned when the GSP is busy for too long.
 pub(crate) const STATUS_DEVICE_BUSY: NtStatusRaw = 0x8000_0011_u32 as i32;
@@ -265,9 +275,13 @@ const _: () = {
 /// device it came from and hands `D3DKMTGetDeviceState` what follows here; the other devices go on.
 const INTERRUPT_DMA_PAGE_FAULTED: u32 = 9;
 
-/// `DXGK_FAULT_ERROR_CODE` of work that was lost without a report of GSP-RM: a general error, but none that has a name.
-/// With a code of this driver `nvcuda64.dll` asks the shader units what went wrong, and waits on when they know nothing.
+/// `DXGK_FAULT_ERROR_CODE` of work that was lost: a general error, but none that has a name. With a code of this driver
+/// `nvcuda64.dll` asks the shader units what went wrong, and waits on for ever when they know nothing.
 const LOST_WORK: u32 = 2 << 1;
+/// `ROBUST_CHANNEL_GR_EXCEPTION`, the one report of GSP-RM that the shader units can explain.
+const SHADER_EXCEPTION: u32 = 13;
+/// `ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT`: a page fault, also when the address is 0.
+const MEMORY_FAULT: u32 = 31;
 
 /// `DmaPageFaulted` of `DXGKARGCB_NOTIFY_INTERRUPT_DATA` (d3dkmddi.h of the WDK, WDDM 2.0 and later).
 fn page_fault_data(
@@ -277,10 +291,10 @@ fn page_fault_data(
     fault: nv_win_core::gpu::submit_fence::Fault,
 ) -> DxgkArgCbNotifyInterruptData {
     // `DXGK_FAULT_ERROR_CODE`: 0 = page fault; with bit 0 the code above it is one of this driver.
-    let code = if fault.address != 0 {
+    let code = if fault.address != 0 || fault.code == MEMORY_FAULT {
         0
-    } else if fault.code != 0 {
-        fault.code << 1 | 1
+    } else if fault.code == SHADER_EXCEPTION {
+        SHADER_EXCEPTION << 1 | 1
     } else {
         LOST_WORK
     };
@@ -503,6 +517,8 @@ pub struct WddmAdapterContext {
     /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
     boosted_us: AtomicU64,
     boosts: AtomicU32,
+    /// When the clocks were read last ([`read_clocks`]).
+    clocks_us: AtomicU64,
     pub last_completed_fence: [AtomicU32; NODES],
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
@@ -512,6 +528,36 @@ pub struct WddmAdapterContext {
     surface_memory: allocation::Memory,
     handles: allocation::Handles,
     reserve_range: Option<ReserveRange>,
+    nodes: nodes::Nodes,
+    stats: stats::Stats,
+    /// What it shares with its channels.
+    shared: crate::hw_exec::Shared,
+    /// See [`crate::hw_exec::join_cards`].
+    joined: bool,
+    /// Only on GB202: the others fill with the copy engine.
+    fills: Option<crate::paging_fill::Fills>,
+    stuck: [StuckWatch; crate::hw_exec::MAX_HW_CHANNELS],
+    segments: segments::Segments,
+    /// Bytes of the allocations that are in video memory now.
+    resident: AtomicU64,
+    /// Which programs use the nodes for CUDA.
+    cuda: cuda_nodes::Users,
+    /// The system paging context's handle (its channel runs paging buffers submitted with no hContext).
+    paging_ctx: AtomicU32,
+    resets: Resets,
+    /// Status of the startup clock boost, reported by "BoostSum": 1 once requested, and the NV status.
+    boost: [AtomicU32; 2],
+    /// Threads of `ended`, of `opening` and of `ahead` that are at work for this card.
+    threads: AtomicU32,
+}
+
+/// Adapter resets (`DxgkDdiResetFromTimeout`) since the card was added, and what the last one did.
+/// Reported by [`log_status_summary`] at the end of every live klog read, so it can never scroll
+/// out of the ring.
+struct Resets {
+    count: AtomicU32,
+    last_hung: AtomicU32,
+    last_rebuilt: AtomicU32,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -1870,21 +1916,73 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
         c.gsp_session = GspRuntimeSession::alloc_uninit();
-        c.hw_exec = HwExecManager::alloc_uninit();
+        c.hw_exec = HwExecManager::alloc_uninit(&raw const c.shared);
         c.adapter = GpuAdapter::new_added();
         c.rm_server.init_zeroed();
         c.wddm_state.init_zeroed();
         c.display.init_zeroed();
         c.surface_memory = allocation::Memory::new(None);
-        *miniport_device_context = raw;
     }
-    LIVE_ADAPTER_COUNT.fetch_add(1, Ordering::AcqRel);
-    let admin_st = unsafe { ensure_admin_device_created() };
-    unsafe { &mut *ctx }
-        .rm_server
-        .set_client_range(crate::admin::name_index() as u32);
-    klog::record(b"AddDevice", u64::from(admin_st.raw() as u32), 0, 0, 0);
+    // The number of its control device is the number of the card.
+    let card = match unsafe { open_door() } {
+        Ok(card) => card,
+        Err(status) => {
+            klog::record(b"AddDevice", u64::from(status.raw() as u32), 0, 0, 0);
+            unsafe { free_card(ctx) };
+            return status.raw();
+        }
+    };
+    let c = unsafe { &mut *ctx };
+    c.adapter.card = card;
+    c.rm_server.set_client_range(u32::from(card));
+    unsafe { *miniport_device_context = raw };
+    klog::record(b"AddDevice", 0, u64::from(card), 0, 0);
     NtStatus::SUCCESS.raw()
+}
+
+/// Before the start of a card. Those of one driver file are of one kind, see [`crate::hw_exec::join_cards`].
+fn join_cards(ctx: &mut WddmAdapterContext, family: ArchFamily) -> NtStatus {
+    let ga10x = matches!(family, ArchFamily::Ampere | ArchFamily::Ada);
+    if !ctx.joined && !crate::hw_exec::join_cards(ga10x) {
+        // `OneKind`: the card, and its family.
+        klog::record(b"OneKind", u64::from(ctx.adapter.card), family as u64, 0, 0);
+        return NtStatus::NOT_SUPPORTED;
+    }
+    ctx.joined = true;
+    if !ga10x && ctx.fills.is_none() {
+        ctx.fills = crate::paging_fill::Fills::new();
+        if ctx.fills.is_none() {
+            return NtStatus::INSUFFICIENT_RESOURCES;
+        }
+    }
+    NtStatus::SUCCESS
+}
+
+fn leave_cards(ctx: &mut WddmAdapterContext) {
+    if core::mem::take(&mut ctx.joined) {
+        crate::hw_exec::leave_cards();
+    }
+}
+
+/// Gives back the memory of a card that does not run.
+///
+/// # Safety
+/// PASSIVE_LEVEL. Nobody uses `ctx` any more.
+unsafe fn free_card(ctx: *mut WddmAdapterContext) {
+    let c = unsafe { &mut *ctx };
+    if !c.hw_exec.is_null() {
+        unsafe { HwExecManager::teardown_and_free(c.hw_exec, None, &mut c.bar0_map) };
+        c.hw_exec = core::ptr::null_mut();
+    }
+    if !c.gsp_session.is_null() {
+        unsafe { GspRuntimeSession::destroy(c.gsp_session) };
+        c.gsp_session = core::ptr::null_mut();
+    }
+    c.adapter.remove();
+    unsafe { c.bar0_map.unmap() };
+    leave_cards(c);
+    c.fills = None;
+    unsafe { ExFreePoolWithTag(ctx.cast(), NVWIN_POOL_TAG) };
 }
 
 /// Records the GPU's PCI config state (Vendor/Device, Command/Status, PM cap offset, PMCSR)
@@ -2020,6 +2118,14 @@ unsafe fn probe_with_recovery(
         .start_with_bars_mmio(bar0, bar1, bar2, &ctx.bar0_map)
 }
 
+fn ga10x_card(ctx: &WddmAdapterContext) -> crate::ga10x::Card {
+    crate::ga10x::Card {
+        number: ctx.adapter.card,
+        pci_bus: ctx.rm_server.gpu_id() >> 8,
+        errors: &raw const ctx.shared.errors,
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -2040,14 +2146,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         ctx.adapter_luid =
             (u64::from(si.adapter_luid_high as u32) << 32) | u64::from(si.adapter_luid_low);
     }
-    for f in &LAST_NOTIFIED_NODE_FENCE {
-        f.store(0, Ordering::Release);
-    }
-    for f in &LAST_SUBMITTED_NODE_FENCE {
-        f.store(0, Ordering::Release);
-    }
-    reset_node_fifos();
-    reset_pending_preemptions();
+    ctx.nodes.reset();
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
@@ -2057,8 +2156,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ctx.waiting_n.store(0, Ordering::Release);
     ctx.gsp_lock.store(0, Ordering::Release);
     ctx.rm_server.init_zeroed();
-    ctx.rm_server
-        .set_client_range(crate::admin::name_index() as u32);
+    ctx.rm_server.set_client_range(u32::from(ctx.adapter.card));
 
     // Query translated PCI BAR resources via `DXGKRNL_INTERFACE::DxgkCbGetDeviceInformation` (`+0x18`).
     let mut dev_info = DxgkDeviceInfo {
@@ -2156,6 +2254,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         u64::from(identity.boot_id.chip_id),
         u64::from(identity.arch_family as u32),
     );
+    let joined = join_cards(ctx, identity.arch_family);
+    if !joined.is_success() {
+        return joined.raw();
+    }
 
     unsafe {
         DbgPrintEx(
@@ -2476,6 +2578,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     ) {
                         let rc = unsafe {
                             crate::ga10x::boot_probe(
+                                ga10x_card(ctx),
                                 &ctx.bar0_map,
                                 bar1,
                                 bar2,
@@ -2489,6 +2592,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     } else if crate::ga10x::admit_marker_claim(ctx.rm_server.gpu_id() >> 8) {
                         let live = unsafe {
                             crate::ga10x::boot_live(
+                                ga10x_card(ctx),
                                 &ctx.bar0_map,
                                 bar1,
                                 bar2,
@@ -2510,27 +2614,23 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 if let Some(uuid) = board_uuid(gsp, &mut ctx.bar0_map) {
                                     ctx.rm_server.set_board_uuid(uuid);
                                 }
-                                gsp.read_board(&mut ctx.bar0_map);
-                                // GA10x: Ver2 page tables, Ampere classes and TLB invalidate from here on.
-                                crate::hw_exec::ADA.store(
-                                    identity.arch_family == ArchFamily::Ada,
-                                    Ordering::Relaxed,
-                                );
-                                crate::hw_exec::TURING.store(
-                                    identity.arch_family == ArchFamily::Turing,
-                                    Ordering::Relaxed,
-                                );
-                                crate::hw_exec::AMPERE.store(true, Ordering::Relaxed);
+                                gsp.read_board(&mut ctx.bar0_map, ctx.adapter.card);
                                 if !ctx.hw_exec.is_null() {
                                     unsafe { (*ctx.hw_exec).identity = Some(identity) };
                                 }
                                 klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
                                 ctx.surface_memory = surface_memory(gsp, &mut ctx.bar0_map);
                                 let bar1_size = ctx.adapter.bar1.size;
-                                let seg_base = gsp.ga10x.vram_segment_base(bar1_size);
-                                crate::hw_exec::own_vram(gsp.ga10x.vram_own(bar1_size));
+                                let processors =
+                                    nv_win_core::rmapi::board::board_of(ctx.adapter.card)
+                                        .graphics(8);
+                                ctx.shared
+                                    .own
+                                    .set(gsp.ga10x.vram_own(bar1_size, processors));
+                                let seg_base = ctx.shared.own.end();
                                 unsafe {
                                     ga10x_bar1_physical(
+                                        &ctx.shared.own,
                                         &mut ctx.bar0_map,
                                         ctx.adapter.bar1.physical_address,
                                         ctx.adapter.bar1.size,
@@ -2538,7 +2638,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                     )
                                 };
                                 crate::ga10x::log_temp(&ctx.bar0_map, 0);
-                                unsafe { crate::ga10x::monitor_start(&ctx.bar0_map) };
+                                unsafe { gsp.ga10x.start_monitor(&ctx.bar0_map) };
                                 unsafe { klog::flush_to_file() };
                             }
                             Ok(mut l) => {
@@ -2569,7 +2669,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     }
 
-    set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
+    // Known now that GSP-RM runs.
+    ctx.rm_server
+        .set_segment_bytes(unsafe { memory_for_windows(ctx) });
+    unsafe { card_runs(ctx) };
     unsafe { start_hw_completion_poller(ctx) };
 
     if !number_of_video_present_sources.is_null() {
@@ -2609,12 +2712,12 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
-    clear_active_adapter_ctx(ctx_ptr);
+    card_stops(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
     unsafe { stop_hw_completion_poller(ctx) };
-    ended::finish();
-    // Leave LAST_NOTIFIED_NODE_FENCE intact until StartDevice resets it.
+    ended::finish(ctx);
+    // Leave `nodes` intact until StartDevice resets them.
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
@@ -2638,6 +2741,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     }
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
+    leave_cards(ctx);
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
 }
@@ -2650,24 +2754,13 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
-    clear_active_adapter_ctx(ctx_ptr);
+    card_stops(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
     unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
     unsafe { stop_hw_completion_poller(ctx) };
-    if !ctx.hw_exec.is_null() {
-        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, None, &mut ctx.bar0_map) };
-        ctx.hw_exec = core::ptr::null_mut();
-    }
-    if !ctx.gsp_session.is_null() {
-        unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
-        ctx.gsp_session = core::ptr::null_mut();
-    }
-    ctx.adapter.remove();
-    unsafe { ctx.bar0_map.unmap() };
-    unsafe { ExFreePoolWithTag(miniport_device_context, NVWIN_POOL_TAG) };
-    if LIVE_ADAPTER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
-        unsafe { destroy_admin_device() };
-    }
+    let card = ctx.adapter.card;
+    unsafe { free_card(ctx_ptr) };
+    unsafe { close_door(card) };
     NtStatus::SUCCESS.raw()
 }
 
@@ -2811,13 +2904,16 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    NtStatus::from_nv_status(ctx.display.flip_primary(
-        arg.vid_pn_source_id,
-        arg.primary_segment,
-        seg_to_gpu_pa(arg.primary_segment, arg.primary_address),
-        1,
-        Some(&mut ctx.bar0_map),
-    ))
+    NtStatus::from_nv_status(
+        ctx.display.flip_primary(
+            arg.vid_pn_source_id,
+            arg.primary_segment,
+            ctx.segments
+                .gpu_pa(arg.primary_segment, arg.primary_address),
+            1,
+            Some(&mut ctx.bar0_map),
+        ),
+    )
     .raw()
 }
 
@@ -2996,21 +3092,20 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     let node = unsafe { *w.add(0) };
     let eng = unsafe { *w.add(1) };
     let mut last_fence = 0u32;
-    let mut n_hung = 0;
+    let mut hung = crate::hw_exec::ChannelMask::default();
     let mut rebuilt = true;
     if !miniport_device_context.is_null() {
         let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
         // Windows asked for a preemption just before, and answers it itself after the reset. A report of ours would then come for
         // a request that nobody knows.
-        if let Some(pending) = PREEMPT_PENDING_FENCE.get(node as usize) {
-            pending.store(0, Ordering::Release);
+        if let Some(pending) = ctx.nodes.preemptions.get(node as usize) {
+            pending.fence.store(0, Ordering::Release);
         }
-        // Before the loop below overwrites their semaphores.
-        let mut hung = [(0u32, 0u8, 0u8); 64];
         if !ctx.hw_exec.is_null() {
             let hw = unsafe { &*ctx.hw_exec };
-            n_hung = hw.collect_hung_channels(&mut hung);
-            for ch in &hw.channels {
+            // Before the loop below overwrites their semaphores.
+            hung = hw.hung_channels();
+            for ch in hw.slots() {
                 if ch.in_use && ch.node_ordinal == node {
                     let sub = ch.submitted_fence.load(Ordering::Acquire);
                     let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
@@ -3025,16 +3120,16 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
                 }
             }
             if (node as usize) < NODES {
-                let sub_max = LAST_SUBMITTED_NODE_FENCE[node as usize].load(Ordering::Acquire);
+                let sub_max = ctx.nodes.submitted[node as usize].load(Ordering::Acquire);
                 if sub_max != 0 {
                     last_fence = raise_watermark(last_fence, sub_max).unwrap_or(last_fence);
                 }
                 if last_fence != 0 {
-                    raise_node_watermark(&LAST_NOTIFIED_NODE_FENCE[node as usize], last_fence);
+                    raise(&ctx.nodes.notified[node as usize], last_fence);
                 }
             }
         }
-        rebuilt = unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], Some(node)) };
+        rebuilt = unsafe { rebuild_hung_channels(ctx, &hung, Some(node)) };
     }
     unsafe { *w.add(2) = last_fence };
     // `ResetEng`: node, engine, last fence that is taken back, channels << 1 | whether all of them are there again.
@@ -3043,7 +3138,7 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
         u64::from(node),
         u64::from(eng),
         u64::from(last_fence),
-        (n_hung as u64) << 1 | u64::from(rebuilt),
+        u64::from(ones(&hung)) << 1 | u64::from(rebuilt),
     );
     if rebuilt {
         NtStatus::SUCCESS.raw()
@@ -3052,17 +3147,21 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     }
 }
 
+fn ones(mask: &[u64]) -> u32 {
+    mask.iter().map(|word| word.count_ones()).sum()
+}
+
 /// Reporting the fences of hung work done is not enough: the GPU would keep running it (or stay stuck on it), so the
 /// next submission of that context hangs again or the system freezes. Tears the stuck channels down in GSP-RM and gives
-/// their contexts fresh ones; with `only_node`, those of that node. `hung` is from `collect_hung_channels`. True when every one
+/// their contexts fresh ones; with `only_node`, those of that node. `hung` is from `hung_channels`. True when every one
 /// of them has a channel again.
 #[inline(never)]
 unsafe fn rebuild_hung_channels(
     ctx: &mut WddmAdapterContext,
-    hung: &[(u32, u8, u8)],
+    hung: &crate::hw_exec::ChannelMask,
     only_node: Option<u32>,
 ) -> bool {
-    if hung.is_empty() {
+    if ones(hung) == 0 {
         return true;
     }
     // Both reset DDIs run at PASSIVE_LEVEL, which GSP RPCs require; check anyway.
@@ -3076,15 +3175,17 @@ unsafe fn rebuild_hung_channels(
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
-    for &(ctx_h, node, va_idx) in hung {
-        let (node, va_idx) = (u32::from(node), usize::from(va_idx));
+    // A fresh channel takes a free place, never one that is still to come here.
+    for i in (0..hw.channels.len()).filter(|i| hung[i / 64] >> (i % 64) & 1 != 0) {
+        let ch = &hw.channels[i];
+        let (ctx_h, node, va_idx) = (ch.context_handle, ch.node_ordinal, ch.vaspace_idx);
         if only_node.is_some_and(|n| n != node) {
             continue;
         }
         let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
         all &= ok;
         if ok {
-            TDR_LAST_REBUILT.fetch_add(1, Ordering::AcqRel);
+            count(&ctx.resets.last_rebuilt);
         }
         // Klog "TdrRebld": a = context, b = node, c = 1 if a fresh channel is ready.
         klog::record(
@@ -3102,19 +3203,47 @@ unsafe fn rebuild_hung_channels(
 unsafe extern "system" fn dxgk_ddi_unload() {
     klog::record(b"Unload", 0, 0, 0, 0);
     unsafe { klog::flush_to_file() };
-    unsafe { destroy_admin_device() };
+    unsafe { close_all_doors() };
 }
 
-/// The current and highest clocks last published, 0 = not known.
-fn reported_clocks() -> (
+/// The current and highest clocks last published of card number `card`, 0 = not known.
+fn reported_clocks(
+    card: u8,
+) -> (
     nv_win_core::gpu::clk_pmumon::ReportedClocks,
     nv_win_core::gpu::clk_pmumon::ReportedClocks,
 ) {
     use nv_win_core::gpu::clk_pmumon;
     (
-        clk_pmumon::reported(clk_pmumon::ReportedClocks::default()),
-        clk_pmumon::reported_max(),
+        clk_pmumon::reported(card, clk_pmumon::ReportedClocks::default()),
+        clk_pmumon::reported_max(card),
     )
+}
+
+/// Reads the clocks again when the last ones are older than a tenth of a second: `nvidia-smi` and monitoring tools ask for the
+/// private data of the adapter and find them there.
+///
+/// # Safety
+/// PASSIVE_LEVEL with none of our locks held. `ctx` is a started adapter.
+#[inline(never)]
+unsafe fn read_clocks(ctx: *mut WddmAdapterContext) {
+    const FRESH_US: u64 = 100_000;
+    let now = crate::nt::qpc_us();
+    if now.saturating_sub(unsafe { (*ctx).clocks_us.load(Ordering::Relaxed) }) < FRESH_US {
+        return;
+    }
+    // Somebody else may have the session for long, and old clocks are good enough then.
+    let Some(_owner) = GspLockGuard::acquire_timeout(unsafe { &(*ctx).gsp_lock }, 1_000) else {
+        return;
+    };
+    let ctx = unsafe { &mut *ctx };
+    let Some(session) = unsafe { ctx.gsp_session.as_mut() }.filter(|s| s.ready) else {
+        return;
+    };
+    ctx.clocks_us.store(now, Ordering::Relaxed);
+    if let Ok(sample) = session.clk_sample_latest(&mut ctx.bar0_map) {
+        nv_win_core::gpu::clk_pmumon::publish(ctx.adapter.card, &sample);
+    }
 }
 
 /// Start and end of the memory segment for video memory. GA10x: it starts at GSP-RM's free heap, not in the VRAM it reserves
@@ -3123,14 +3252,28 @@ unsafe fn video_segment(ctx: &WddmAdapterContext) -> (u64, u64) {
     let (base, limit) = unsafe { ctx.gsp_session.as_ref() }
         .filter(|g| g.ga10x.is_up())
         .map_or((0, 0), |g| {
-            (
-                g.ga10x.vram_segment_base(ctx.adapter.bar1.size),
-                g.ga10x.vram_heap_limit(),
-            )
+            (ctx.shared.own.end(), g.ga10x.vram_heap_limit())
         });
     let end =
         nv_win_core::gpu::vram_layout::segment_end_below_heap_limit(ctx.vram_segment_size, limit);
     (base, end)
+}
+
+/// Base and size of the segment behind [`video_segment`]: the video memory that the processor does not see, on a PC without
+/// Resizable BAR.
+unsafe fn hidden_segment(ctx: &WddmAdapterContext) -> Option<(u64, u64)> {
+    let g = unsafe { ctx.gsp_session.as_ref() }.filter(|g| g.ga10x.is_up())?;
+    ga10x_seg3_range(
+        ctx.shared.own.end(),
+        g.ga10x.vram_heap_limit(),
+        ctx.adapter.bar1.size,
+    )
+}
+
+/// Bytes of the video memory that Windows hands out.
+unsafe fn memory_for_windows(ctx: &WddmAdapterContext) -> u64 {
+    let (base, end) = unsafe { video_segment(ctx) };
+    end.saturating_sub(base) + unsafe { hidden_segment(ctx) }.map_or(0, |(_, size)| size)
 }
 
 /// Puts the version of Windows into the private data of an adapter ([`private_facts::os_version`]).
@@ -3179,6 +3322,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     out[..0x10].copy_from_slice(inp);
                 }
                 let before = if unsafe { crate::nt::KeGetCurrentIrql() } == 0 {
+                    unsafe { read_clocks(miniport_device_context.cast()) };
                     unsafe { crate::displays::adapters_before(ctx.rm_server.gpu_id() >> 8) }
                 } else {
                     0
@@ -3193,17 +3337,24 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     Ok(()) => {
                         ctx.rm_server.fill_host_words(out);
                         ctx.rm_server.fill_info(
+                            ctx.adapter.identity,
                             ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
                             out,
                         );
                         private_facts::adapter_number(before, out);
                         unsafe { fill_os_version(out) };
                         private_facts::display_formats(out);
-                        cuda_nodes::name(out);
-                        let (base, end) = unsafe { video_segment(ctx) };
+                        ctx.cuda.name(out);
+                        let video = unsafe { memory_for_windows(ctx) };
                         private_facts::memory_segments(
                             ctx.rm_server.coherent_aperture(),
-                            end.saturating_sub(base),
+                            video,
+                            out,
+                        );
+                        private_facts::memory_sizes(
+                            ctx.rm_server.vram_total_override(),
+                            video,
+                            ctx.rm_server.coherent_aperture() / 2,
                             out,
                         );
                         // The whole video memory is visible to the CPU (resizable BAR): Vulkan then offers memory that is
@@ -3283,15 +3434,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 let in_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
                 klog::record_u64x2(b"Seg4Arg", desc_ptr as u64, in_stride);
                 // GA10x: VRAM past the BAR1 window becomes segment 3 (not CPU-visible), so the whole heap is usable.
-                let seg3 = unsafe { ctx.gsp_session.as_ref() }
-                    .filter(|g| g.ga10x.is_up())
-                    .and_then(|g| {
-                        ga10x_seg3_range(
-                            g.ga10x.vram_segment_base(ctx.adapter.bar1.size),
-                            g.ga10x.vram_heap_limit(),
-                            ctx.adapter.bar1.size,
-                        )
-                    });
+                let seg3 = unsafe { hidden_segment(ctx) };
                 match fill_query_segment4_header(out) {
                     Ok(()) => {
                         if seg3.is_some() {
@@ -3301,7 +3444,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             u64::from_le_bytes(out[0x20..0x28].try_into().unwrap()) as usize;
                         if !desc_ptr.is_null() && stride >= 0x58 {
                             let (vram_base, segment_end) = unsafe { video_segment(ctx) };
-                            VRAM_SEG_BASE.store(vram_base, Ordering::Relaxed);
+                            ctx.segments.first.store(vram_base, Ordering::Relaxed);
                             let s0 = unsafe { core::slice::from_raw_parts_mut(desc_ptr, stride) };
                             let _ = fill_segment_descriptor4_at(
                                 0,
@@ -3338,7 +3481,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 s2[0x00..0x04].copy_from_slice(&0x0008_0800u32.to_le_bytes());
                                 s2[0x08..0x10].copy_from_slice(&b3.to_le_bytes());
                                 s2[0x10..0x18].copy_from_slice(&n3.to_le_bytes());
-                                VRAM_SEG3_BASE.store(b3, Ordering::Relaxed);
+                                ctx.segments.rest.store(b3, Ordering::Relaxed);
                                 klog::record(b"G10seg2", 0x0008_0800, n3, b3, 0);
                             }
                             for (tag, sd) in
@@ -3483,7 +3626,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 out.fill(0);
                 // DXGK_NODE_PERFDATA: Frequency / MaxFrequency / MaxFrequencyOC (Hz)
                 let (hz, max_hz) = if crate::hw_exec::is_ampere() {
-                    let (now, max) = reported_clocks();
+                    let (now, max) = reported_clocks(ctx.adapter.card);
                     (u64::from(now.gr_khz) * 1000, u64::from(max.gr_khz) * 1000)
                 } else {
                     (2_407_000_000, 2_407_000_000)
@@ -3505,7 +3648,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 if crate::hw_exec::is_ampere() {
                     // The T.Limit query below is for GB202; GA10x has its sensor in BAR0.
                     temp_deci_c = crate::ga10x::temp_deci_c(&ctx.bar0_map).unwrap_or(0);
-                    let (now, max) = reported_clocks();
+                    let card = ctx.adapter.card;
+                    let (now, max) = reported_clocks(card);
                     mem_hz = u64::from(now.mem_khz) * 1000;
                     mem_max_hz = u64::from(max.mem_khz) * 1000;
                     let ctx_mut =
@@ -3515,11 +3659,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         if !ctx_mut.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx_mut.gsp_session };
                             let (mw, rpm) = gsp.power_and_fan(&mut ctx_mut.bar0_map);
-                            board_info::publish_reading(mw, rpm);
+                            board_info::publish_reading(card, mw, rpm);
                         }
                     }
-                    let (mw, rpm) = board_info::last_reading();
-                    let (limit_mw, _) = board_info::published_limits();
+                    let (mw, rpm) = board_info::last_reading(card);
+                    let (limit_mw, _) = board_info::published_limits(card);
                     power_permille = board_info::power_permille(mw, limit_mw);
                     fan_rpm = rpm;
                 } else if !ctx.gsp_session.is_null() {
@@ -3583,9 +3727,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B). The stock driver leaves the two bandwidths at 0.
                 let (fan_rpm, (temp_max, temp_warn)) = if crate::hw_exec::is_ampere() {
                     // The temperatures of nvidia-smi on an RTX 3060 if GSP-RM has not named them.
-                    let board = nv_win_core::rmapi::board::board();
+                    let board = nv_win_core::rmapi::board::board(ctx.adapter.identity);
                     (
-                        board_info::published_limits().1,
+                        board_info::published_limits(ctx.adapter.card).1,
                         board.temperatures().unwrap_or((950, 930)),
                     )
                 } else {
@@ -3609,7 +3753,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
-                let bios = board_info::published_vbios()
+                let bios = board_info::published_vbios(ctx.adapter.card)
                     .map_or(*b"98.02.2E.00.01", board_info::format_vbios);
                 for (i, &b) in bios.iter().enumerate() {
                     out[i * 2] = b;
@@ -3756,7 +3900,7 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
     if arg.num_allocations == 0 || arg.p_allocation_info.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    match unsafe { allocation::create(&ctx.surface_memory, arg) } {
+    match unsafe { allocation::create(ctx, arg) } {
         Ok(()) => NtStatus::SUCCESS.raw(),
         Err(e) => e.raw(),
     }
@@ -3769,13 +3913,14 @@ unsafe extern "system" fn dxgk_ddi_destroy_allocation(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args.cast::<DxgkArgDestroyAllocation>() };
     if arg.num_allocations > 0 && !arg.p_allocation_list.is_null() {
         let list = unsafe {
             core::slice::from_raw_parts(arg.p_allocation_list, arg.num_allocations as usize)
         };
         for &h in list {
-            unsafe { allocation::release(h) };
+            unsafe { allocation::release(ctx, h) };
         }
     }
     NtStatus::SUCCESS.raw()
@@ -3880,7 +4025,9 @@ unsafe extern "system" fn dxgk_ddi_create_process(
             klog::record(b"VaWindow", status as u64, process, u64::from(flags), 0);
         }
     }
-    crate::paging_fill::note_process_created(raw as usize, flags);
+    if let Some(fills) = &ctx.fills {
+        fills.note_process_created(raw as usize, flags);
+    }
     klog::record(
         b"CreateProc",
         u64::from(handle),
@@ -3900,7 +4047,9 @@ unsafe extern "system" fn dxgk_ddi_destroy_process(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let w = unsafe { &*h_kmd_process.cast::<WddmProcessWrapper>() };
-    crate::paging_fill::note_process_destroyed(h_kmd_process as usize);
+    if let Some(fills) = &ctx.fills {
+        fills.note_process_destroyed(h_kmd_process as usize);
+    }
     {
         let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
         ctx.rm_server.release_process_clients(h_kmd_process as u64);
@@ -3929,6 +4078,8 @@ unsafe extern "system" fn dxgk_ddi_get_root_page_table_size(
 #[repr(C)]
 struct SyncNotifyCtx {
     dxgk_interface: *const DxgkInterface,
+    nodes: *const nodes::Nodes,
+    stats: *const stats::Stats,
     data: DxgkArgCbNotifyInterruptData,
 }
 
@@ -3937,6 +4088,7 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         return 0;
     }
     let s = unsafe { &mut *context.cast::<SyncNotifyCtx>() };
+    let (nodes, stats) = unsafe { (&*s.nodes, &*s.stats) };
     if matches!(s.data.interrupt_type, 1 | INTERRUPT_DMA_PAGE_FAULTED) {
         let node = if s.data.interrupt_type == 1 {
             s.data.node_ordinal as usize
@@ -3945,16 +4097,16 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         };
         let fence = s.data.submission_fence_id;
         if node < NODES {
-            let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+            let prev = nodes.notified[node].load(Ordering::Acquire);
             if prev != 0 && !fence_after(fence, prev) {
                 return 0;
             }
-            let sub_max = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
+            let sub_max = nodes.submitted[node].load(Ordering::Acquire);
             if sub_max != 0 && fence_after(fence, sub_max) {
                 return 0;
             }
-            LAST_NOTIFIED_NODE_FENCE[node].store(fence, Ordering::Release);
-            STAT_NOTIFIES.fetch_add(1, Ordering::Relaxed);
+            nodes.notified[node].store(fence, Ordering::Release);
+            count(&stats.notifies);
         }
     } else if s.data.interrupt_type == 2 {
         // DXGK_INTERRUPT_DMA_PREEMPTED:
@@ -3965,7 +4117,7 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
         if node < NODES {
             // Only real completions raise this: naming a fence `dxgkrnl` took back at an earlier preemption is
             // BUGCHECK 0x119. The node is idle here (`preemption_done`), so it takes nothing back now.
-            s.data.node_ordinal = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+            s.data.node_ordinal = nodes.notified[node].load(Ordering::Acquire);
         }
     }
     let iface = unsafe { &*s.dxgk_interface };
@@ -3978,80 +4130,18 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
     1
 }
 
-/// Entries of the per-node arrays.
-const NODES: usize = nv_win_core::rmapi::video::MAX_NODES as usize;
-
-/// Safely reports `DXGK_INTERRUPT_DMA_COMPLETED` + queues DPC at device DIRQL via
-/// `DxgkCbSynchronizeExecution`. Must NOT hold `ctx.state_lock`.
-static LAST_NOTIFIED_NODE_FENCE: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
-
-static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
-
-/// Completions found inside `DxgkDdiSubmitCommand*` are not reported from there: the submit paths mark the packet done in
-/// the node's packet queue, and `hw_completion_poller` alone reports it, once every older packet of the node is done too.
-///
-/// That may be while the DDI still runs. `dxgmms2` (10.0.26100.10270) writes the fence into the node's "last submitted"
-/// field and puts the packet on its hardware queue before it calls the DDI (`VidSchiSendToExecutionQueue`), and
-/// `VidSchiVerifyDriverReportedFenceId` accepts every fence from the last completed one up to that field. BUGCHECK
-/// 0x119 with Arg1 = 1 names the reported fence (Arg2) and the last completed one (Arg3): the crashes seen live with
-/// 0x2/0x3 and 0x32/0x33 were an older fence after a newer one, not a report that came too early.
-static NODE_FIFO: [NodeFifo; NODES] = [const { NodeFifo::new() }; NODES];
-
-/// First step of a submit DDI: the packet joins its node's queue, not on the GPU yet.
-fn track_submission(fence_id: u32, context: u32, node_ordinal: u32, engine_ordinal: u32) {
-    let Some(fifo) = NODE_FIFO.get(node_ordinal as usize) else {
-        return;
-    };
-    if fence_id != 0 && !fifo.push(fence_id, context, engine_ordinal, crate::nt::qpc_us()) {
-        // Untracked: the next reported fence covers it, finished or not.
-        klog::record(
-            b"FenFull",
-            u64::from(node_ordinal),
-            u64::from(fence_id),
-            u64::from(context),
-            0,
-        );
-    }
-}
-
-/// Records the completion of exactly this packet; reported later by the poller.
-fn defer_dma_completed(fence_id: u32, node_ordinal: u32) {
-    if let Some(fifo) = NODE_FIFO.get(node_ordinal as usize) {
-        fifo.mark_done(fence_id);
-    }
-}
-
-/// This packet had work in it that never reaches the GPU. Its program loses the device instead of going on with results
-/// that nobody computed.
-fn fail_lost_work(fence_id: u32, node_ordinal: u32) {
-    if let Some(fifo) = NODE_FIFO.get(node_ordinal as usize) {
-        fifo.fail_packet(fence_id, Default::default());
-    }
-}
-
-/// Raises a per-node fence watermark to `fence_id` unless it is already at or after it.
-fn raise_node_watermark(mark: &AtomicU32, fence_id: u32) {
-    let mut cur = mark.load(Ordering::Acquire);
-    while let Some(new) = raise_watermark(cur, fence_id) {
-        match mark.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => break,
-            Err(v) => cur = v,
-        }
-    }
-}
-
 /// Poller side: reports each node's finished packets in submission order.
 /// Returns true while any packet is still waiting to be reported.
 unsafe fn report_finished_packets(ctx: &WddmAdapterContext) -> bool {
     let mut pending = false;
-    for (node, fifo) in NODE_FIFO.iter().enumerate() {
+    for (node, fifo) in ctx.nodes.fifo.iter().enumerate() {
         if fifo.is_empty() {
             continue;
         }
-        let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-        let limit = LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire);
+        let prev = ctx.nodes.notified[node].load(Ordering::Acquire);
+        let limit = ctx.nodes.submitted[node].load(Ordering::Acquire);
         if let Some(f) = fifo.drain(prev, limit, crate::nt::qpc_us()) {
-            STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
+            count(&ctx.stats.reported);
             if let Some(fault) = f.fault {
                 // `DmaFault`: node << 32 | fence, GPU address, error number of GSP-RM.
                 klog::record(
@@ -4086,114 +4176,26 @@ unsafe fn report_finished_packets(ctx: &WddmAdapterContext) -> bool {
     pending
 }
 
-/// Throughput counters, logged once a second by `hw_completion_poller` while work is flowing
-/// (`StatA` / `StatB` klog lines) to find where per-packet latency goes.
-static STAT_SUBMITS: AtomicU32 = AtomicU32::new(0);
-static STAT_NOTIFIES: AtomicU32 = AtomicU32::new(0);
-static STAT_POLLS: AtomicU32 = AtomicU32::new(0);
-static STAT_DDI_US_SUM: AtomicU32 = AtomicU32::new(0);
-static STAT_DDI_US_MAX: AtomicU32 = AtomicU32::new(0);
-static STAT_N_CH: AtomicU32 = AtomicU32::new(0);
-static STAT_N_D3D: AtomicU32 = AtomicU32::new(0);
-static STAT_N_DEF: AtomicU32 = AtomicU32::new(0);
-
-fn stat_ddi_done(t0_us: u64) {
-    let now_us = crate::nt::qpc_us();
-    let dt = now_us.saturating_sub(t0_us).min(u64::from(u32::MAX)) as u32;
-    STAT_SUBMITS.fetch_add(1, Ordering::Relaxed);
-    STAT_DDI_US_SUM.fetch_add(dt, Ordering::Relaxed);
-    STAT_DDI_US_MAX.fetch_max(dt, Ordering::Relaxed);
-}
-
-/// Logs and resets the counters if any packet was submitted since the last call.
-fn stat_flush(elapsed_ms: u64) {
-    let submits = STAT_SUBMITS.swap(0, Ordering::Relaxed);
-    let notifies = STAT_NOTIFIES.swap(0, Ordering::Relaxed);
-    let polls = STAT_POLLS.swap(0, Ordering::Relaxed);
-    let ddi_sum = STAT_DDI_US_SUM.swap(0, Ordering::Relaxed);
-    let ddi_max = STAT_DDI_US_MAX.swap(0, Ordering::Relaxed);
-    let n_ch = STAT_N_CH.swap(0, Ordering::Relaxed);
-    let n_d3d = STAT_N_D3D.swap(0, Ordering::Relaxed);
-    let n_def = STAT_N_DEF.swap(0, Ordering::Relaxed);
-    if submits == 0 && notifies == 0 {
-        return;
-    }
-    klog::record(
-        b"StatA",
-        u64::from(submits),
-        u64::from(notifies),
-        u64::from(polls),
-        elapsed_ms,
-    );
-    // `StatN`: node << 32 | packets, then their times in us, longest << 32 | average: from the submit DDI to the channel, on
-    // the GPU, and from the end to the report.
-    for (node, fifo) in NODE_FIFO.iter().enumerate() {
-        let [n, wait, run, report] = fifo.take_times();
-        let longest = fifo.take_longest();
-        if n != 0 {
-            klog::record(
-                b"StatN",
-                (node as u64) << 32 | n,
-                longest[1] << 32 | wait / n,
-                longest[2] << 32 | run / n,
-                longest[3] << 32 | report / n,
-            );
-        }
-    }
-    klog::record(
-        b"StatB",
-        u64::from(ddi_sum),
-        u64::from(ddi_max),
-        u64::from(n_ch & 0xffff) | (u64::from(n_d3d & 0xffff) << 16),
-        u64::from(n_def),
-    );
-}
-
-/// Ends the completion poller's idle sleep: without it new work waited up to 1 ms for the next poll.
-struct PollerWake(core::cell::UnsafeCell<KEvent>);
-// Only ever touched through the kernel's event routines.
-unsafe impl Sync for PollerWake {}
-static POLLER_WAKE: PollerWake = PollerWake(core::cell::UnsafeCell::new(KEvent::zeroed()));
-/// Nonzero once the event is initialized.
-static POLLER_WAKE_READY: AtomicU32 = AtomicU32::new(0);
-
-/// Callable at IRQL <= DISPATCH_LEVEL.
-pub(crate) fn wake_poller() {
-    if POLLER_WAKE_READY.load(Ordering::Acquire) != 0 {
-        unsafe { crate::nt::KeSetEvent(POLLER_WAKE.0.get(), 0, 0) };
-    }
-}
-
-/// Preemption requests waiting for the node's in-flight work to finish (0 = none pending).
-static PREEMPT_PENDING_FENCE: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
-static PREEMPT_PENDING_ENG: [AtomicU32; NODES] = [const { AtomicU32::new(0) }; NODES];
-static PREEMPT_PENDING_US: [AtomicU64; NODES] = [const { AtomicU64::new(0) }; NODES];
-fn node_has_work_in_flight(node: usize) -> bool {
-    submit_fence::work_in_flight(
-        LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire),
-        LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire),
-    )
-}
-
 /// Reports deferred preemptions whose node has drained. Returns true while any is still pending.
 unsafe fn flush_pending_preemptions(ctx: &WddmAdapterContext, now_us: u64) -> bool {
     let mut pending = false;
-    for node in 0..PREEMPT_PENDING_FENCE.len() {
-        let fence = PREEMPT_PENDING_FENCE[node].load(Ordering::Acquire);
+    for (node, waiting) in ctx.nodes.preemptions.iter().enumerate() {
+        let fence = waiting.fence.load(Ordering::Acquire);
         if fence == 0 {
             continue;
         }
-        if !submit_fence::preemption_done(fence, node_has_work_in_flight(node))
-            || PREEMPT_PENDING_FENCE[node]
+        if !submit_fence::preemption_done(fence, ctx.nodes.busy(node))
+            || waiting
+                .fence
                 .compare_exchange(fence, 0, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
             pending = true;
             continue;
         }
-        let eng = PREEMPT_PENDING_ENG[node].load(Ordering::Acquire);
-        let last_done = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
-        let waited = now_us.saturating_sub(PREEMPT_PENDING_US[node].load(Ordering::Acquire));
+        let eng = waiting.engine.load(Ordering::Acquire);
+        let last_done = ctx.nodes.notified[node].load(Ordering::Acquire);
+        let waited = now_us.saturating_sub(waiting.since_us.load(Ordering::Acquire));
         if waited > 100_000 {
             // `PreWait`: preemption fence, node, last fence completed, time it waited for the running jobs in us.
             klog::record(
@@ -4207,19 +4209,6 @@ unsafe fn flush_pending_preemptions(ctx: &WddmAdapterContext, now_us: u64) -> bo
         unsafe { notify_dma_preempted_sync(ctx, fence, node as u32, eng, last_done) };
     }
     pending
-}
-
-fn reset_pending_preemptions() {
-    for node in 0..PREEMPT_PENDING_FENCE.len() {
-        PREEMPT_PENDING_FENCE[node].store(0, Ordering::Release);
-        PREEMPT_PENDING_US[node].store(0, Ordering::Release);
-    }
-}
-
-fn reset_node_fifos() {
-    for fifo in &NODE_FIFO {
-        fifo.reset();
-    }
 }
 
 #[inline(never)]
@@ -4242,19 +4231,21 @@ unsafe fn notify_dma_finished_sync(
     fault: Option<nv_win_core::gpu::submit_fence::Fault>,
 ) {
     if (node_ordinal as usize) < NODES {
-        let prev = LAST_NOTIFIED_NODE_FENCE[node_ordinal as usize].load(Ordering::Acquire);
+        let prev = ctx.nodes.notified[node_ordinal as usize].load(Ordering::Acquire);
         if fence_id <= prev && prev.wrapping_sub(fence_id) < 0x8000_0000 {
             return;
         }
     }
     if (node_ordinal as usize) < ctx.last_completed_fence.len() {
-        raise_node_watermark(&ctx.last_completed_fence[node_ordinal as usize], fence_id);
+        raise(&ctx.last_completed_fence[node_ordinal as usize], fence_id);
     }
     let Some(sync_exec) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
         return;
     };
     let mut payload = SyncNotifyCtx {
         dxgk_interface: &ctx.dxgk_interface,
+        nodes: &ctx.nodes,
+        stats: &ctx.stats,
         data: match fault {
             Some(fault) => page_fault_data(fence_id, node_ordinal, engine_ordinal, fault),
             None => DxgkArgCbNotifyInterruptData {
@@ -4301,20 +4292,14 @@ struct StuckWatch {
     since_us: AtomicU64,
 }
 
-static STUCK_WATCH: [StuckWatch; crate::hw_exec::MAX_HW_CHANNELS] = [const {
-    StuckWatch {
-        seen: AtomicU64::new(0),
-        since_us: AtomicU64::new(0),
-    }
-};
-    crate::hw_exec::MAX_HW_CHANNELS];
-
-/// How long the channel in `slot` has had pending work without any progress, in us. A long queue that keeps moving does
+/// How long this channel has had pending work without any progress, in us. A long queue that keeps moving does
 /// not stand still, however long it takes to drain.
-fn standing_still_us(slot: usize, ch: &crate::hw_exec::HwChannel, sem_va: u64, now_us: u64) -> u64 {
-    let Some(w) = STUCK_WATCH.get(slot) else {
-        return 0;
-    };
+fn standing_still_us(
+    w: &StuckWatch,
+    ch: &crate::hw_exec::HwChannel,
+    sem_va: u64,
+    now_us: u64,
+) -> u64 {
     let read = |va: u64| u64::from(unsafe { core::ptr::read_volatile(va as *const u64) } as u32);
     let mut sum = read(sem_va);
     for sib in &ch.siblings {
@@ -4385,9 +4370,9 @@ fn log_video_done(
 #[inline(never)]
 unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSub) {
     let item = unsafe { &*item };
-    let fifo = NODE_FIFO.get(item.node_ord as usize);
+    let fifo = ctx.nodes.fifo.get(item.node_ord as usize);
     if fifo.is_some() {
-        let prev = LAST_NOTIFIED_NODE_FENCE[item.node_ord as usize].load(Ordering::Acquire);
+        let prev = ctx.nodes.notified[item.node_ord as usize].load(Ordering::Acquire);
         if prev != 0 && !fence_after(item.fence_id, prev) {
             // A reset has taken it back.
             return;
@@ -4426,7 +4411,7 @@ unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSu
                 None
             };
             if done.is_none() {
-                fail_lost_work(item.fence_id, item.node_ord);
+                ctx.nodes.lost(item.fence_id, item.node_ord);
             }
             done == Some(true)
         } else {
@@ -4455,13 +4440,13 @@ unsafe fn run_queued_job(ctx: &mut WddmAdapterContext, item: *const PendingD3dSu
         );
         let work = item.in_memory || !inline.is_empty();
         if work {
-            fail_lost_work(item.fence_id, item.node_ord);
+            ctx.nodes.lost(item.fence_id, item.node_ord);
         }
         !work
     };
     if done_now {
-        STAT_N_D3D.fetch_add(1, Ordering::Relaxed);
-        defer_dma_completed(item.fence_id, item.node_ord);
+        count(&ctx.stats.queued);
+        ctx.nodes.done(item.fence_id, item.node_ord);
     }
 }
 
@@ -4501,6 +4486,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut load = clock_boost::Load::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
+        let mut cuda = false;
         let mut marks = 0u64;
         if !ctx.hw_exec.is_null() {
             let hw = unsafe { &*ctx.hw_exec };
@@ -4517,34 +4503,39 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     read_errors = false;
                 }
             }
-            for (ch_idx, ch) in hw.channels.iter().enumerate() {
+            for (ch_idx, ch) in hw.slots().iter().enumerate() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                 if sem_va == 0 {
-                    STUCK_WATCH[ch_idx].since_us.store(0, Ordering::Relaxed);
+                    ctx.stuck[ch_idx].since_us.store(0, Ordering::Relaxed);
                     continue;
                 }
                 let sub = ch.submitted_fence.load(Ordering::Acquire);
                 let not = ch.notified_fence.load(Ordering::Acquire);
                 if sub == not || sub.wrapping_sub(not) >= 0x8000_0000 {
-                    STUCK_WATCH[ch_idx].since_us.store(0, Ordering::Relaxed);
+                    ctx.stuck[ch_idx].since_us.store(0, Ordering::Relaxed);
                 } else {
                     any_pending = true;
+                    cuda |= cuda_nodes::may_take_hours(ch.node_ordinal);
                     let still_us = if watch {
-                        standing_still_us(ch_idx, ch, sem_va, now_us)
+                        standing_still_us(&ctx.stuck[ch_idx], ch, sem_va, now_us)
                     } else {
                         0
                     };
                     read_errors |= still_us >= READ_ERRORS_US;
                     unsafe { ended::look_after(start_ctx.cast(), ch_idx, ch, still_us) };
-                    let fault = if watch { ch.failure() } else { None };
+                    let fault = if watch {
+                        ch.failure(&ctx.shared.errors)
+                    } else {
+                        None
+                    };
                     let too_long =
                         still_us > GIVE_UP_US && !cuda_nodes::may_take_hours(ch.node_ordinal);
                     if let Some(fault) = fault.or_else(|| too_long.then(Default::default)) {
-                        if let Some(fifo) = NODE_FIFO.get(ch.node_ordinal as usize) {
+                        if let Some(fifo) = ctx.nodes.fifo.get(ch.node_ordinal as usize) {
                             fifo.fail_context(ch.context_handle, fault);
                         }
                         release_dead_channel(ch, sem_va, sub);
-                        STUCK_WATCH[ch_idx].since_us.store(0, Ordering::Relaxed);
+                        ctx.stuck[ch_idx].since_us.store(0, Ordering::Relaxed);
                         klog::record(
                             b"HwRel",
                             u64::from(ch.node_ordinal),
@@ -4592,10 +4583,10 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                             if done == sub {
                                 ch.stall_fence.store(0, Ordering::Release);
                             }
-                            STAT_N_CH.fetch_add(1, Ordering::Relaxed);
+                            count(&ctx.stats.channel);
                             log_video_done(&mut ctx.bar0_map, hw.identity, ch, done, now_us);
                             // Reported by `report_finished_packets`, in the node's submission order.
-                            if let Some(fifo) = NODE_FIFO.get(ch.node_ordinal as usize) {
+                            if let Some(fifo) = ctx.nodes.fifo.get(ch.node_ordinal as usize) {
                                 fifo.mark_context_done_to(
                                     ch.context_handle,
                                     done,
@@ -4691,17 +4682,17 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             if unsafe { flush_pending_preemptions(ctx, flush_now_us) } {
                 any_pending = true;
             }
-            STAT_POLLS.fetch_add(1, Ordering::Relaxed);
+            count(&ctx.stats.polls);
             let stat_elapsed_us = flush_now_us.saturating_sub(stat_t0_us);
             if stat_elapsed_us >= 1_000_000 {
-                stat_flush(stat_elapsed_us / 1000);
+                ctx.stats.flush(&ctx.nodes, stat_elapsed_us / 1000);
                 stat_t0_us = flush_now_us;
             }
         }
         if !boost_done {
             boost_done = unsafe { boost_clocks_once(ctx) };
         }
-        unsafe { boost_under_load(ctx, any_pending, &mut load) };
+        unsafe { boost_under_load(ctx, any_pending, cuda, &mut load) };
         unsafe { clk_tick(ctx, any_pending, &mut clk) };
         // With interrupts the poller only spins for a moment, as a job that small ends before a sleeping thread is
         // awake again. It runs before ordinary threads then: they would hold up every program that waits for the GPU.
@@ -4737,8 +4728,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             {
                 // A long job: half a millisecond at its end does not matter, and the processor core is free
                 // meanwhile. New work ends the sleep, and so does the interrupt at the end of the job.
-                let interval: i64 = -5_000;
-                unsafe { KeWaitForSingleObject(POLLER_WAKE.0.get().cast(), 0, 0, 0, &interval) };
+                ctx.shared.wake.sleep(5_000);
             } else {
                 // Look again at once: programs wait for the end of a short job, and often several jobs on
                 // different engines wait for each other.
@@ -4748,8 +4738,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             // The next job of a burst comes soon, and waking this thread up takes longer than a small job.
             core::hint::spin_loop();
         } else {
-            let interval: i64 = -10_000; // 1 ms, or until work is submitted
-            unsafe { KeWaitForSingleObject(POLLER_WAKE.0.get().cast(), 0, 0, 0, &interval) };
+            unsafe { ahead::prepare(ctx, moved_us) };
+            ctx.shared.wake.sleep(10_000); // 1 ms, or until work is submitted
         }
     }
     unsafe { crate::nt::ExSetTimerResolution(0, 0) };
@@ -4761,11 +4751,7 @@ unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) {
         return;
     }
     ctx.poller_stop.store(0, Ordering::Release);
-    if POLLER_WAKE_READY.load(Ordering::Acquire) == 0 {
-        // Synchronization event (type 1): each wake-up is consumed by one wait. Initialized once per load.
-        unsafe { KeInitializeEvent(POLLER_WAKE.0.get(), 1, 0) };
-        POLLER_WAKE_READY.store(1, Ordering::Release);
-    }
+    ctx.shared.wake.prepare();
     let mut th: Handle = core::ptr::null_mut();
     let st = unsafe {
         PsCreateSystemThread(
@@ -4815,6 +4801,7 @@ unsafe fn stop_hw_completion_poller(ctx: &mut WddmAdapterContext) {
 /// (old 0x1704, new 0x1704, word read through PRAMIN after a BAR1 write, word read through BAR1 after a PRAMIN write).
 #[inline(never)]
 unsafe fn ga10x_bar1_physical(
+    own: &crate::hw_exec::OwnMemory,
     bar0: &mut MappedBar0,
     bar1_phys: u64,
     bar1_size: u64,
@@ -4857,7 +4844,7 @@ unsafe fn ga10x_bar1_physical(
     bar0.write32(0x1700, win_old);
     let ok = via_pramin == 0x6a10_b1a1 && via_bar1 == 0x6a10_b1a2;
     if ok {
-        crate::hw_exec::BAR1_PHYS.store(bar1_phys, Ordering::Relaxed);
+        own.window.store(bar1_phys, Ordering::Relaxed);
     }
     if !ok && old & 0x8000_0000 != 0 {
         bar0.write32(0x1704, old);
@@ -4871,19 +4858,6 @@ unsafe fn ga10x_bar1_physical(
     );
 }
 
-/// Where WDDM's VRAM segment (segment id 1) starts in VRAM, as reported in `QuerySegment`. VidMm hands the driver
-/// addresses relative to the segment (measured: the first video PTEs are 0x0, 0x1000, ...), so every segment-1
-/// address gets this added before it reaches the GPU. 0 except on GA10x, where GSP-RM reserves the VRAM below it.
-static VRAM_SEG_BASE: AtomicU64 = AtomicU64::new(0);
-
-/// Where segment 3 (GA10x VRAM past the BAR1 window, not CPU-visible) starts in VRAM; 0 when there is none.
-static VRAM_SEG3_BASE: AtomicU64 = AtomicU64::new(0);
-
-/// True for the segments that are video memory (1, and 3 on GA10x).
-fn is_vram_segment(segment_id: u32) -> bool {
-    segment_id == 1 || (segment_id == 3 && VRAM_SEG3_BASE.load(Ordering::Relaxed) != 0)
-}
-
 /// GA10x segment 3: `(base, size)` from the end of the CPU-visible segment (`bar1_size`, at least `seg1_base`) to
 /// the end of GSP-RM's client heap (`heap_limit` inclusive), both on 2 MiB. None when that leaves under 64 MiB.
 fn ga10x_seg3_range(seg1_base: u64, heap_limit: u64, bar1_size: u64) -> Option<(u64, u64)> {
@@ -4891,15 +4865,6 @@ fn ga10x_seg3_range(seg1_base: u64, heap_limit: u64, bar1_size: u64) -> Option<(
     let base = (bar1_size.max(seg1_base) + M2 - 1) & !(M2 - 1);
     let end = heap_limit.checked_add(1)? & !(M2 - 1);
     (heap_limit != 0 && end > base && end - base >= 64 << 20).then(|| (base, end - base))
-}
-
-/// GPU physical address of a segment-relative address in segment `segment_id`.
-fn seg_to_gpu_pa(segment_id: u32, offset: u64) -> u64 {
-    match segment_id {
-        1 => offset + VRAM_SEG_BASE.load(Ordering::Relaxed),
-        3 => offset + VRAM_SEG3_BASE.load(Ordering::Relaxed),
-        _ => offset,
-    }
 }
 
 unsafe extern "system" fn dxgk_ddi_set_root_page_table(
@@ -4911,19 +4876,19 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    let _dirty = MarkPtDirty;
+    let _dirty = MarkPtDirty(&raw const ctx.bar0_map);
     let (ctx_h, node_ord, process, lazy, wish) = if arg.h_context.is_null() {
         (0u32, 0u32, 0, false, ChannelWish::default())
     } else {
         let cw = unsafe { &*arg.h_context.cast::<WddmContextWrapper>() };
         (cw.handle, cw.node_ordinal, cw.process, cw.lazy, cw.wish)
     };
-    let ap = if is_vram_segment(arg.segment_id) {
+    let ap = if ctx.segments.is_vram(arg.segment_id) {
         Aperture::Video
     } else {
         Aperture::SystemCoherent
     };
-    let root_pa = seg_to_gpu_pa(arg.segment_id, arg.segment_offset);
+    let root_pa = ctx.segments.gpu_pa(arg.segment_id, arg.segment_offset);
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx
@@ -4966,7 +4931,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
 unsafe fn open_context(ctx: &mut WddmAdapterContext, root: &opening::Root) -> bool {
     let (ctx_h, node_ord, process) = (root.context, root.node, root.process);
     let (root_pa, ap) = (root.address, root.aperture);
-    let _dirty = MarkPtDirty;
+    let _dirty = MarkPtDirty(&raw const ctx.bar0_map);
     {
         let root_host_pa = root_host_pa_for(ctx, root_pa, ap);
         let hw = unsafe { &mut *ctx.hw_exec };
@@ -5249,7 +5214,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     let is_user_va = (arg.flags & 0x4) != 0 && (arg.flags & 0x1) == 0;
     if (arg.flags & 0x1) != 0 {
         // The system paging context: paging buffers with no hContext run on its channel.
-        PAGING_CTX.store(handle, Ordering::Relaxed);
+        ctx.paging_ctx.store(handle, Ordering::Relaxed);
     }
     unsafe {
         let w = raw.cast::<WddmContextWrapper>();
@@ -5298,7 +5263,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             paging_companion_node_id: 0,
         };
     }
-    cuda_nodes::context_made(arg.node_ordinal);
+    ctx.cuda.context_made(arg.node_ordinal);
     klog::record(
         b"CreateCtx",
         u64::from(handle),
@@ -5314,7 +5279,6 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let w = unsafe { &*h_context.cast::<WddmContextWrapper>() };
-    cuda_nodes::context_gone(w.node_ordinal);
     klog::record(
         b"DestrCtx",
         u64::from(w.handle),
@@ -5324,6 +5288,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     );
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
+        ctx.cuda.context_gone(w.node_ordinal);
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
             {
@@ -5336,7 +5301,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 Some(unsafe { &mut *ctx.gsp_session })
             };
             unsafe { (*ctx.hw_exec).destroy_channel(gsp_opt, &mut ctx.bar0_map, w.handle) };
-            for fifo in &NODE_FIFO {
+            for fifo in &ctx.nodes.fifo {
                 fifo.mark_context_gone(w.handle);
             }
         }
@@ -5346,9 +5311,6 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     unsafe { ExFreePoolWithTag(h_context, NVWIN_POOL_TAG) };
     NtStatus::SUCCESS.raw()
 }
-
-/// The system paging context's handle (its channel runs paging buffers submitted with no hContext).
-static PAGING_CTX: AtomicU32 = AtomicU32::new(0);
 
 /// Copy-engine methods per paging operation: at most this many chunks of 1 GiB.
 const PG_CHUNK: u64 = 1 << 30;
@@ -5491,12 +5453,13 @@ fn note_large_page(written: bool, va: u64, pa: u64, idx: usize) {
     }
 }
 
-/// Marks the page tables as changed when it goes out of scope.
-struct MarkPtDirty;
+/// Marks the page tables of the card as changed when it goes out of scope.
+struct MarkPtDirty(*const MappedBar0);
 
 impl Drop for MarkPtDirty {
     fn drop(&mut self) {
-        crate::hw_exec::mark_pt_dirty();
+        // SAFETY: the adapter outlives the paging call that made this.
+        unsafe { &*self.0 }.note_changed_pages();
     }
 }
 
@@ -5536,7 +5499,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &mut *args.cast::<DxgkArgBuildPagingBuffer>() };
     // DXGK_OPERATION_FLUSH_TLB is the one operation that changes nothing.
-    let _dirty = (arg.operation != 12).then_some(MarkPtDirty);
+    let _dirty = (arg.operation != 12).then(|| MarkPtDirty(&raw const ctx.bar0_map));
     match arg.operation {
         11 => {
             // DXGK_OPERATION_UPDATE_PAGE_TABLE: write native Blackwell Ver3 PDEs/dual-PDE0s/PTEs.
@@ -5564,20 +5527,20 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     let valid = (src.flags & 1) != 0 && (src.flags & 2) == 0;
                     // GA10x: system memory is never cached in the GPU L2 (VOL), as nouveau maps host memory: CPU writes
                     // do not reach L2 lines, so a reused push buffer ran stale bytes and the copy engines hung (13 Dec).
-                    let cached = is_vram_segment(((src.flags >> 5) & 0x1f) as u32)
+                    let cached = ctx.segments.is_vram(((src.flags >> 5) & 0x1f) as u32)
                         || ((src.flags & 4) != 0 && !crate::hw_exec::is_ampere());
                     let ro = (src.flags & 8) != 0;
                     let seg = ((src.flags >> 5) & 0x1f) as u32;
-                    let ap = if is_vram_segment(seg) {
+                    let ap = if ctx.segments.is_vram(seg) {
                         Aperture::Video
                     } else {
                         Aperture::SystemCoherent
                     };
-                    let pa = seg_to_gpu_pa(seg, src.page_address << 12);
+                    let pa = ctx.segments.gpu_pa(seg, src.page_address << 12);
                     let idx = start + i;
                     // the first video-memory PTEs VidMm hands over: shows whether its addresses include segment 0's
                     // BaseAddress (GA10x moves it past GSP-RM's reserved VRAM).
-                    if valid && is_vram_segment(seg) {
+                    if valid && ctx.segments.is_vram(seg) {
                         static VID_PTE_LOGS: core::sync::atomic::AtomicU32 =
                             core::sync::atomic::AtomicU32::new(0);
                         if VID_PTE_LOGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
@@ -5638,13 +5601,13 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                             };
                             let table = |e: DxgkPte| {
                                 let seg = ((e.flags >> 5) & 0x1f) as u32;
-                                let vram = is_vram_segment(seg);
+                                let vram = ctx.segments.is_vram(seg);
                                 let ap = if vram {
                                     Aperture::Video
                                 } else {
                                     Aperture::SystemCoherent
                                 };
-                                (seg_to_gpu_pa(seg, e.page_address << 12), ap, !vram)
+                                (ctx.segments.gpu_pa(seg, e.page_address << 12), ap, !vram)
                             };
                             let big = wide.filter(|_| large.is_none()).map(table);
                             let small = (valid && !is_large(&src)).then_some((pa, ap, !cached));
@@ -5678,13 +5641,10 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     .wrapping_add(i as u64 * nv_win_core::mmu::M2);
                                 note_large_page(pte.is_ok(), va, address, idx);
                                 lo = pte.unwrap_or(0);
-                                unsafe {
-                                    crate::paging_fill::note_large_update(
-                                        upd.h_process as usize,
-                                        va,
-                                        &e,
-                                    )
-                                };
+                                if let Some(fills) = &ctx.fills {
+                                    let process = upd.h_process as usize;
+                                    unsafe { fills.note_large_update(process, va, &e) };
+                                }
                             }
                             // The GPU may be at work in this address space: at no moment may the entry be empty. A
                             // page counts before the table behind it.
@@ -5723,10 +5683,10 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     }
                     i += 1;
                 }
-                if upd.page_table_level == 0 && !use_64k {
+                if let (0, false, Some(fills)) = (upd.page_table_level, use_64k, &ctx.fills) {
                     // Shadow paging-process PTEs so VIRTUAL_FILL can find the VRAM behind them.
                     let _ = unsafe {
-                        crate::paging_fill::note_leaf_update(
+                        fills.note_leaf_update(
                             upd.h_process as usize,
                             upd.first_pte_virtual_address,
                             upd.p_page_table_entries,
@@ -5780,7 +5740,14 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             // c = bytes filled, d = pattern. "PgFillX" (only if anything was skipped):
             // a = dest VA, b = bytes not mapped in the shadow, c = bytes in system memory.
             let fv = unsafe { &*(arg.payload.as_ptr().cast::<DxgkBuildPagingFillVirtual>()) };
-            unsafe { allocation::moved(fv.h_allocation, fv.allocation_offset_in_bytes, true) };
+            unsafe {
+                allocation::moved(
+                    &ctx.resident,
+                    fv.h_allocation,
+                    fv.allocation_offset_in_bytes,
+                    true,
+                )
+            };
             if crate::hw_exec::is_ampere() {
                 // GA10x: VRAM past the 256 MiB BAR1 window is not CPU-reachable, so fill on the copy engine
                 // (methods run by the paging context's channel in SubmitCommandVirtual).
@@ -5799,9 +5766,9 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 if let Err(st) = unsafe { emit_fill(arg, dst, size, pat) } {
                     return st;
                 }
-            } else {
+            } else if let Some(fills) = &ctx.fills {
                 let r = unsafe {
-                    crate::paging_fill::exec_virtual_fill(
+                    fills.execute(
                         ctx.bar1_pa,
                         ctx.bar1_size,
                         fv.destination_virtual_address,
@@ -5809,7 +5776,6 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                         fv.fill_pattern,
                     )
                 };
-                crate::paging_fill::note_fill_result(fv.fill_size_in_bytes, &r);
                 if r.unmapped != 0 || r.sysmem != 0 {
                     klog::record(
                         b"PgFillX",
@@ -5837,6 +5803,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             if tv.transfer_direction <= 1 {
                 unsafe {
                     allocation::moved(
+                        &ctx.resident,
                         tv.h_allocation,
                         tv.allocation_offset_in_bytes,
                         tv.transfer_direction == 1,
@@ -5861,7 +5828,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
         // is not logged (it used to push everything else out of the ring).
         2 => unsafe {
             let h = arg.payload.as_ptr().cast::<Pvoid>().read();
-            allocation::moved(h, 0, false);
+            allocation::moved(&ctx.resident, h, 0, false);
         },
         // Any other paging operation is not executed. Klog "BuildPg": a = operation.
         _ => klog::record(
@@ -5892,10 +5859,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
-    if (node_ord as usize) < NODES {
-        raise_node_watermark(&LAST_SUBMITTED_NODE_FENCE[node_ord as usize], fence_id);
-    }
-    track_submission(fence_id, 0, node_ord, eng_ord);
+    ctx.nodes.take(fence_id, 0, node_ord, eng_ord);
     klog::record(
         b"Submit",
         u64::from(fence_id),
@@ -5908,27 +5872,16 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         let _ = ctx.wddm_state.submit_command(0, fence_id, false);
     }
     // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer.
-    // Report it after this DDI returns (see `defer_dma_completed`), never from inside it.
+    // Report it after this DDI returns (see `Nodes::done`), never from inside it.
     if fence_id != 0 {
-        defer_dma_completed(fence_id, node_ord);
+        ctx.nodes.done(fence_id, node_ord);
     }
-    stat_ddi_done(stat_t0_us);
+    ctx.stats.submitted(stat_t0_us);
     if fence_id != 0 {
-        wake_poller();
+        ctx.shared.wake.wake();
     }
     NtStatus::SUCCESS.raw()
 }
-
-/// Adapter resets (`DxgkDdiResetFromTimeout`) since the driver loaded, and what the last one did.
-/// Reported by [`log_status_summary`] at the end of every live klog read, so it can never scroll
-/// out of the ring.
-pub static TDR_COUNT: AtomicU32 = AtomicU32::new(0);
-pub static TDR_LAST_HUNG: AtomicU32 = AtomicU32::new(0);
-pub static TDR_LAST_REBUILT: AtomicU32 = AtomicU32::new(0);
-
-/// Status of the startup clock boost, reported by "BoostSum": a = 1 once requested, d = NV status.
-static BOOST_REQUESTED: AtomicU32 = AtomicU32::new(0);
-static BOOST_STATUS: AtomicU32 = AtomicU32::new(0);
 
 /// Requests the highest P-state from GSP-RM until cleared (`request_perf_boost`), once, from the
 /// completion poller (PASSIVE_LEVEL system thread) as soon as GSP-RM is ready. Returns `true`
@@ -5967,13 +5920,13 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
             Err(e) => (0u64, e.0),
         }
     };
-    BOOST_STATUS.store(status, Ordering::Release);
-    BOOST_REQUESTED.store(1, Ordering::Release);
+    ctx.boost[1].store(status, Ordering::Release);
+    ctx.boost[0].store(1, Ordering::Release);
     klog::record(b"BoostOn", u64::from(status), sent, 0, 0);
     if crate::hw_exec::is_ampere() {
         // Fixed for the board, so once is enough. "ClkMax": graphics, memory and video kHz, 0 = not known.
         let m = gsp.max_clocks(&mut ctx.bar0_map).unwrap_or_default();
-        nv_win_core::gpu::clk_pmumon::publish_max(m);
+        nv_win_core::gpu::clk_pmumon::publish_max(ctx.adapter.card, m);
         klog::record(
             b"ClkMax",
             u64::from(m.gr_khz),
@@ -5982,7 +5935,7 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
             0,
         );
         let (limit_mw, fan_max_rpm) = gsp.power_and_fan_limits(&mut ctx.bar0_map);
-        board_info::publish_limits(limit_mw, fan_max_rpm);
+        board_info::publish_limits(ctx.adapter.card, limit_mw, fan_max_rpm);
         klog::record(b"PwrMax", u64::from(limit_mw), u64::from(fan_max_rpm), 0, 0);
         // From here on the end of a job wakes the poller.
         let vectors = if ctx.message_interrupt {
@@ -5992,7 +5945,7 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
         };
         match vectors {
             Some(bits) => unsafe {
-                let context = core::ptr::null_mut();
+                let context = (&raw const ctx.shared.wake).cast_mut().cast();
                 ctx.interrupts
                     .enable(&mut ctx.bar0_map, bits, true, job_done, context);
             },
@@ -6003,17 +5956,20 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
 }
 
 /// Asks GSP-RM for its highest clocks when work goes on after a pause (`clock_boost`). `working`: there is work on the card
-/// now.
+/// now, `cuda`: some of it is for CUDA.
 ///
 /// # Safety
 /// PASSIVE_LEVEL, from the poller only.
 unsafe fn boost_under_load(
     ctx: &mut WddmAdapterContext,
     working: bool,
+    cuda: bool,
     load: &mut clock_boost::Load,
 ) {
     let now = crate::nt::qpc_us();
-    if !load.note(now, working) || !clock_boost::due(now, ctx.boosted_us.load(Ordering::Relaxed)) {
+    if !load.note(now, working, cuda)
+        || !clock_boost::due(now, ctx.boosted_us.load(Ordering::Relaxed))
+    {
         return;
     }
     // While somebody else has the session, the load is looked at again soon.
@@ -6057,8 +6013,9 @@ unsafe fn boost_clocks(ptr: *mut WddmAdapterContext) {
 }
 
 /// DISPATCH_LEVEL, after the interrupt of a finished job.
-unsafe extern "system" fn job_done(_: *mut crate::nt::KDpc, _: Pvoid, _: Pvoid, _: Pvoid) {
-    wake_poller();
+unsafe extern "system" fn job_done(_: *mut crate::nt::KDpc, wake: Pvoid, _: Pvoid, _: Pvoid) {
+    // SAFETY: that of the card whose interrupt it is. It takes no interrupts any more when it goes.
+    unsafe { &*wake.cast::<Wake>() }.wake();
 }
 
 /// Timing of the clock sampler and its "Clk" klog line.
@@ -6074,8 +6031,8 @@ struct ClkLogState {
 
 /// Samples the real clocks from the PMU (`clk_sample_latest`) every second while the GPU is busy
 /// and for 10 s after, every 5 s when idle, and publishes them (`clk_pmumon::publish`) for the
-/// clocks reported to NVML / nvidia-smi, so a query never waits for GSP-RM. Every sample is
-/// logged while active, one every 30 s when idle.
+/// clocks reported to NVML / nvidia-smi: when [`read_clocks`] cannot ask GSP-RM, it has these. Every
+/// sample is logged while active, one every 30 s when idle.
 ///
 /// Klog "Clk": a = programmed GPC MHz, b = DRAM MHz, c = active GPC MHz,
 /// d = P-state mask (`0x1` = P0 ... `0x100` = P8) << 16 | NVD MHz; a domain the firmware does not
@@ -6102,6 +6059,7 @@ unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogStat
         return;
     }
     st.last_us = now;
+    ctx.clocks_us.store(now, Ordering::Relaxed);
     let sample = match gsp.clk_sample_latest(&mut ctx.bar0_map) {
         Ok(s) => s,
         Err(e) => {
@@ -6109,7 +6067,7 @@ unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogStat
             return;
         }
     };
-    clk_pmumon::publish(&sample);
+    clk_pmumon::publish(ctx.adapter.card, &sample);
     if !active && st.logged_us != 0 && now.saturating_sub(st.logged_us) < 30_000_000 {
         return;
     }
@@ -6129,22 +6087,22 @@ unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogStat
 /// "TdrSum": a = resets since load, b = channels stuck at the last reset, c = channels rebuilt.
 /// "FillSum": a = VIRTUAL_FILL requests, b = MiB requested, c = MiB filled, d = MiB skipped.
 /// "BoostSum": a = 1 once the startup clock boost was requested, d = its NV status.
-pub fn log_status_summary() {
+pub fn log_status_summary(ctx: &WddmAdapterContext) {
     klog::record(
         b"TdrSum",
-        u64::from(TDR_COUNT.load(Ordering::Acquire)),
-        u64::from(TDR_LAST_HUNG.load(Ordering::Acquire)),
-        u64::from(TDR_LAST_REBUILT.load(Ordering::Acquire)),
+        u64::from(ctx.resets.count.load(Ordering::Acquire)),
+        u64::from(ctx.resets.last_hung.load(Ordering::Acquire)),
+        u64::from(ctx.resets.last_rebuilt.load(Ordering::Acquire)),
         0,
     );
-    let f = crate::paging_fill::fill_totals();
-    klog::record(b"FillSum", f.0, f.1 >> 20, f.2 >> 20, f.3 >> 20);
+    let [fills, asked, done, skipped] = ctx.fills.as_ref().map_or([0; 4], |f| f.totals());
+    klog::record(b"FillSum", fills, asked >> 20, done >> 20, skipped >> 20);
     klog::record(
         b"BoostSum",
-        u64::from(BOOST_REQUESTED.load(Ordering::Acquire)),
+        u64::from(ctx.boost[0].load(Ordering::Acquire)),
         0,
         0,
-        u64::from(BOOST_STATUS.load(Ordering::Acquire)),
+        u64::from(ctx.boost[1].load(Ordering::Acquire)),
     );
 }
 
@@ -6206,7 +6164,7 @@ const LEAF_PAGE_TABLES_IN_VRAM: bool = true;
 /// returning. Was 200 us: the DDI then blocked dxgkrnl's submission thread for up to 200 us per
 /// packet, so the GPU idled between back-to-back packets (llama.cpp generation measured at a
 /// rock-steady ~25 ms/token). Completions are reported by `hw_completion_poller` regardless
-/// (see `defer_dma_completed`), so the spin bought nothing but latency.
+/// (see `Nodes::done`), so the spin bought nothing but latency.
 const SUBMIT_FAST_SPIN_US: u64 = 0;
 
 unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
@@ -6227,14 +6185,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
-    if (node_ord as usize) < NODES {
-        raise_node_watermark(&LAST_SUBMITTED_NODE_FENCE[node_ord as usize], fence_id);
-    }
-    track_submission(fence_id, ch, node_ord, eng_ord);
+    ctx.nodes.take(fence_id, ch, node_ord, eng_ord);
     // The paging context: its DMA buffer holds the copy-engine methods BuildPagingBuffer wrote for TRANSFER/FILL
     // (page table updates were already done by the CPU there). Run it on the paging channel and wait.
     let ga10x_paging =
-        ch != 0 && ch == PAGING_CTX.load(Ordering::Relaxed) && crate::hw_exec::is_ampere();
+        ch != 0 && ch == ctx.paging_ctx.load(Ordering::Relaxed) && crate::hw_exec::is_ampere();
     {
         // First 64 submissions per driver load: `SubV` ctx, node<<32|fence, dma VA, size<<32|priv size.
         static SUBV_LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -6289,7 +6244,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             )
         };
         // The copy engine may have written page tables.
-        crate::hw_exec::mark_pt_dirty();
+        ctx.bar0_map.note_changed_pages();
     }
     if ga10x_paging {
         // Done synchronously above: never hand paging work to the async path (its semaphore now holds paging
@@ -6299,9 +6254,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             unsafe { (*ctx.hw_exec).paging_fence_done(ch, fence_id) };
         }
         if fence_id != 0 {
-            defer_dma_completed(fence_id, node_ord);
+            ctx.nodes.done(fence_id, node_ord);
         }
-        wake_poller();
+        ctx.shared.wake.wake();
         return NtStatus::SUCCESS.raw();
     }
 
@@ -6462,7 +6417,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 0,
             );
             if gp_count > 0 || in_memory {
-                fail_lost_work(fence_id, node_ord);
+                ctx.nodes.lost(fence_id, node_ord);
                 completed_now = false;
             }
             if waits {
@@ -6475,7 +6430,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         if let Some(ch_idx) = channel {
             let in_flight = hw.channels[ch_idx].has_open_jobs();
             if gp_count > 0 || in_flight {
-                if let Some(fifo) = NODE_FIFO.get(node_ord as usize) {
+                if let Some(fifo) = ctx.nodes.fifo.get(node_ord as usize) {
                     fifo.mark_on_gpu(fence_id, crate::nt::qpc_us());
                 }
                 completed_now = unsafe {
@@ -6491,7 +6446,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 };
                 if completed_now {
                     // The channel is idle, so its earlier packets are done too.
-                    if let Some(fifo) = NODE_FIFO.get(node_ord as usize) {
+                    if let Some(fifo) = ctx.nodes.fifo.get(node_ord as usize) {
                         fifo.mark_context_done_to(ch, fence_id, crate::nt::qpc_us());
                     }
                 }
@@ -6505,7 +6460,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 gp_count as u64,
             );
             if gp_count > 0 {
-                fail_lost_work(fence_id, node_ord);
+                ctx.nodes.lost(fence_id, node_ord);
                 completed_now = false;
             }
         }
@@ -6519,10 +6474,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     // otherwise the background completion poller notifies DIRQL as soon as sem_dma advances.
     if completed_now {
         // Reported by `hw_completion_poller` once this DDI has returned.
-        defer_dma_completed(fence_id, node_ord);
+        ctx.nodes.done(fence_id, node_ord);
     }
-    stat_ddi_done(stat_t0_us);
-    wake_poller();
+    ctx.stats.submitted(stat_t0_us);
+    ctx.shared.wake.wake();
     NtStatus::SUCCESS.raw()
 }
 
@@ -6539,6 +6494,8 @@ unsafe fn notify_dma_preempted_sync(
     };
     let mut payload = SyncNotifyCtx {
         dxgk_interface: &ctx.dxgk_interface,
+        nodes: &ctx.nodes,
+        stats: &ctx.stats,
         data: DxgkArgCbNotifyInterruptData {
             interrupt_type: 2, // DXGK_INTERRUPT_DMA_PREEMPTED
             _pad0: 0,
@@ -6593,15 +6550,16 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
     // submitted fence on the node has been reported complete.
     let node = node_ord as usize;
     let poller_live = !ctx.hw_exec.is_null() && !ctx.poller_thread.is_null();
-    if node < PREEMPT_PENDING_FENCE.len() && poller_live && node_has_work_in_flight(node) {
+    if node < NODES && poller_live && ctx.nodes.busy(node) {
         let now_us = crate::nt::qpc_us();
-        PREEMPT_PENDING_ENG[node].store(eng_ord, Ordering::Release);
-        PREEMPT_PENDING_US[node].store(now_us, Ordering::Release);
-        PREEMPT_PENDING_FENCE[node].store(fence, Ordering::Release);
+        let waiting = &ctx.nodes.preemptions[node];
+        waiting.engine.store(eng_ord, Ordering::Release);
+        waiting.since_us.store(now_us, Ordering::Release);
+        waiting.fence.store(fence, Ordering::Release);
         klog::record(b"PreDefer", u64::from(fence), u64::from(node_ord), 0, 0);
     } else {
         let last_done = if node < NODES {
-            LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire)
+            ctx.nodes.notified[node].load(Ordering::Acquire)
         } else {
             0
         };
@@ -6792,7 +6750,7 @@ unsafe fn answer_who_uses_the_card(ctx: &WddmAdapterContext, packet: &mut [u8]) 
     let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
         return false;
     };
-    let owners = hw.channels.iter().filter(|c| c.in_use).map(|c| c.process);
+    let owners = hw.slots().iter().filter(|c| c.in_use).map(|c| c.process);
     let status = programs::answer(&mut packet[PARAMS..PARAMS + programs::BYTES], owners);
     packet[0x40..0x44].copy_from_slice(&status.0.to_le_bytes());
     packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
@@ -6836,8 +6794,8 @@ unsafe fn answer_list(ctx: &mut WddmAdapterContext, packet: &mut [u8]) -> bool {
     }
     let cmd = word(0x38);
     let card = lists::Card {
-        rated: nv_win_core::rmapi::board::board().rated(),
-        bios: board_info::published_vbios(),
+        rated: nv_win_core::rmapi::board::board(ctx.adapter.identity).rated(),
+        bios: board_info::published_vbios(ctx.adapter.card),
         load: (cmd == lists::LOADS)
             .then(|| unsafe { read_load(ctx) })
             .flatten(),
@@ -6869,14 +6827,11 @@ pub(crate) unsafe fn run_escape(
         && let Some((ctx, packet)) = unsafe { escape_packet(miniport_device_context, escape) }
     {
         gpu_time::fill_pairs(&ctx.bar0_map, packet);
-        stock_answers::memory_info(packet, || {
-            let (start, end) = unsafe { video_segment(ctx) };
-            stock_answers::Memory {
-                board: ctx.rm_server.vram_total(),
-                usable: end.saturating_sub(start),
-                used: allocation::resident_bytes(),
-                system: ctx.rm_server.system_memory(),
-            }
+        stock_answers::memory_info(packet, || stock_answers::Memory {
+            board: ctx.rm_server.vram_total(),
+            usable: unsafe { memory_for_windows(ctx) },
+            used: ctx.resident.load(Ordering::Relaxed),
+            system: ctx.rm_server.system_memory(),
         });
     }
     status
@@ -7028,6 +6983,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
                         })
                     };
                     nv_win_core::rmapi::controls::finish_bus_info(
+                        ctx.adapter.identity,
                         vslice,
                         ctx.rm_server.gpu_id(),
                         ctx.rm_server.complete_link(crate::pci::link(&ctx.bar0_map)),
@@ -7160,7 +7116,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
             return STATUS_DEVICE_BUSY;
         };
         ctx.rm_server
-            .set_resident_bytes(allocation::resident_bytes());
+            .set_resident_bytes(ctx.resident.load(Ordering::Relaxed));
         // The requests for the resource manager name their client first.
         if esc_id >> 16 == 0x0500 && buf.len() >= 0x34 {
             let client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
@@ -7199,7 +7155,7 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
 ) -> u8 {
     // A finished job wakes the poller, and only the poller reports: all DMA_COMPLETED notifications are
     // serialized at DIRQL through `notify_dma_completed_sync` (`DxgkCbSynchronizeExecution`) with monotonic
-    // `LAST_NOTIFIED_NODE_FENCE` tracking. Do not pop `wddm_state`'s synthetic queue here -- doing so at
+    // `Nodes::notified` tracking. Do not pop `wddm_state`'s synthetic queue here -- doing so at
     // DIRQL races with `state_lock` (DISPATCH_LEVEL) and can report a fence already notified via
     // `notify_dma_completed_sync`, triggering BUGCHECK 0x119 (Arg1=1, Arg2==Arg3).
     let ctx = miniport_device_context.cast::<WddmAdapterContext>();
@@ -7243,38 +7199,36 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    reset_pending_preemptions();
+    ctx.nodes.forget_preemptions();
     // Find the contexts whose work is really stuck on the GPU before the loop below overwrites
     // their completion semaphores.
-    // On the stack: a frame may have 1 KiB.
-    let mut hung = [(0u32, 0u8, 0u8); 64];
-    let n_hung = if ctx.hw_exec.is_null() {
-        0
-    } else {
-        unsafe { (*ctx.hw_exec).collect_hung_channels(&mut hung) }
-    };
+    let hung = unsafe { ctx.hw_exec.as_ref() }
+        .map(HwExecManager::hung_channels)
+        .unwrap_or_default();
+    let n_hung = ones(&hung);
     // Klog "TdrRst": a = number of channels with work stuck on the GPU.
-    klog::record(b"TdrRst", n_hung as u64, 0, 0, 0);
-    let tdr_no = TDR_COUNT.fetch_add(1, Ordering::AcqRel);
+    klog::record(b"TdrRst", u64::from(n_hung), 0, 0, 0);
+    let tdr_no = ctx.resets.count.fetch_add(1, Ordering::AcqRel);
     // "TdrNode": node << 32 | state of its oldest packet (0 waiting, 1 on the GPU, 2 done), that packet's fence
     // and context, last fence reported << 32 | last submitted.
-    for (node, fifo) in NODE_FIFO.iter().enumerate() {
+    for (node, fifo) in ctx.nodes.fifo.iter().enumerate() {
         if let Some((fence, context, state)) = fifo.front() {
             klog::record(
                 b"TdrNode",
                 (node as u64) << 32 | u64::from(state),
                 u64::from(fence),
                 u64::from(context),
-                u64::from(LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire)) << 32
-                    | u64::from(LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire)),
+                u64::from(ctx.nodes.notified[node].load(Ordering::Acquire)) << 32
+                    | u64::from(ctx.nodes.submitted[node].load(Ordering::Acquire)),
             );
         }
     }
-    TDR_LAST_HUNG.store(n_hung as u32, Ordering::Release);
-    TDR_LAST_REBUILT.store(0, Ordering::Release);
+    let resets = &ctx.resets;
+    resets.last_hung.store(n_hung, Ordering::Release);
+    resets.last_rebuilt.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
         let hw = unsafe { &*ctx.hw_exec };
-        for ch in hw.channels.iter() {
+        for ch in hw.slots() {
             let sub = ch.submitted_fence.load(Ordering::Acquire);
             if ch.has_open_jobs() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
@@ -7289,16 +7243,13 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     }
     // Windows takes back everything that is still open. Jobs that wait for their channel must not run any more, and their fences
     // must not be reported: they would come after newer ones, which is bug check 0x119.
-    for (notified, submitted) in LAST_NOTIFIED_NODE_FENCE
-        .iter()
-        .zip(&LAST_SUBMITTED_NODE_FENCE)
-    {
+    for (notified, submitted) in ctx.nodes.notified.iter().zip(&ctx.nodes.submitted) {
         let last = submitted.load(Ordering::Acquire);
         if last != 0 {
-            raise_node_watermark(notified, last);
+            raise(notified, last);
         }
     }
-    unsafe { rebuild_hung_channels(ctx, &hung[..n_hung], None) };
+    unsafe { rebuild_hung_channels(ctx, &hung, None) };
     unsafe { klog::save_reset_log(tdr_no) };
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
@@ -7426,7 +7377,7 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
     _removal_type: u32,
 ) -> NtStatusRaw {
     if !miniport_device_context.is_null() {
-        clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>());
+        card_stops(miniport_device_context.cast::<WddmAdapterContext>());
     }
     NtStatus::SUCCESS.raw()
 }

@@ -39,7 +39,8 @@ pub struct VideoEngine {
 
 /// The video engine behind a node ordinal.
 pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEngine> {
-    let id = identity.filter(|_| stock_tables::has(identity) && board().known())?;
+    let engines = board(identity).engines();
+    let id = identity.filter(|_| stock_tables::has(identity) && board(identity).known())?;
     // The three classes differ from one generation to the next only in their upper byte.
     let generation: u32 = match id.arch_family {
         ArchFamily::Turing => 0xc400,
@@ -58,14 +59,14 @@ pub fn engine(identity: Option<ProbedIdentity>, ordinal: u32) -> Option<VideoEng
     let engine = match ordinal.checked_sub(BASE_NODES)? {
         0 => row(0x1a, 0x13, 0xb0, 0x8f_99e1, 0, 2, &b""[..]),
         1 => {
-            let encoders = board().engines() >> FIRST_ENCODER;
+            let encoders = engines >> FIRST_ENCODER;
             let first = encoders.trailing_zeros().min(2);
             row(0x13, FIRST_ENCODER, 0xb7, 0xe9_7b6c, first, 3, b"")
         }
         2 => row(0x21, 0x33, 0xfa, 0xdd_7bab, 0, 0, b"OFA_0"),
         _ => return None,
     };
-    (board().engines() >> engine.id & 1 != 0).then_some(engine)
+    (engines >> engine.id & 1 != 0).then_some(engine)
 }
 
 /// How many nodes the driver reports for this board. A card without one of the three video engines has nothing behind its node, and
@@ -156,7 +157,7 @@ mod tests {
         assert_eq!((0..16).filter(|&n| has_lists(n)).count(), 1 + cuda::COUNT);
         assert!(!has_lists(3) && !has_lists(4) && !is_graphics(MAX_NODES));
         // No word from GSP-RM: no video engine, but the nodes for CUDA.
-        board().forget();
+        board(None).forget();
         let id = Some(test_cards::CARDS[0].identity());
         assert_eq!(node_count(id), 12);
         assert!((0..12).all(|n| engine(id, n).is_none()));

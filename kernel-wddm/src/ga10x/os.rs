@@ -17,6 +17,8 @@ use crate::nt::{
     KeStallExecutionProcessor, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 
+use nv_win_core::gpu::channel_errors::ChannelErrors;
+
 use super::dma::{RawBacking, RawMapping};
 use super::gsp::PciInfo;
 
@@ -33,6 +35,23 @@ pub struct Ga10xOs {
     pub read_space: Option<DeviceSpaceFn>,
     pub write_space: Option<DeviceSpaceFn>,
     pub(crate) info: PciInfo,
+    pub(crate) card: Card,
+    pub(crate) monitor: super::Monitor,
+}
+
+/// Which card it is, for what the session tells the rest of the driver. Zero-valid: none.
+#[derive(Clone, Copy)]
+pub struct Card {
+    /// `ProbedIdentity::card`.
+    pub number: u8,
+    pub pci_bus: u32,
+    /// Where channels are noted that GSP-RM has shut down. It outlives the session.
+    pub errors: *const ChannelErrors,
+}
+
+/// [`Card::number`] of the card behind `pci`.
+pub(crate) fn card_number(pci: *mut c_void) -> u8 {
+    os(pci).map_or(0, |o| o.card.number)
 }
 
 fn os<'a>(pci: *mut c_void) -> Option<&'a Ga10xOs> {
@@ -228,21 +247,13 @@ pub unsafe fn nv_rs_ga10x_note(_pci: *mut c_void, what: *const u8, a: u64, b: u6
     klog::record(b"G10v", a, b, c, d);
 }
 
-/// Channels GSP-RM has shut down. Only as fresh as the last event drain.
-pub(crate) static CHANNEL_ERRORS: nv_win_core::gpu::channel_errors::ChannelErrors =
-    nv_win_core::gpu::channel_errors::ChannelErrors::new();
-
-pub unsafe fn nv_rs_ga10x_error(
-    _pci: *mut c_void,
-    what: *const u8,
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-) {
+pub unsafe fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64) {
     klog::record_str(b"G10ERR", text_of(what));
     if text_of(what).windows(12).any(|w| w == b"RC triggered") {
-        CHANNEL_ERRORS.report(a as u32, b as u32, c as u32, d);
+        // SAFETY: null, or it outlives the session.
+        if let Some(errors) = os(pci).and_then(|o| unsafe { o.card.errors.as_ref() }) {
+            errors.report(a as u32, b as u32, c as u32, d);
+        }
     }
     klog::record(b"G10ERRv", a, b, c, d);
 }

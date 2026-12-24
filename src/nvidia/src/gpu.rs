@@ -61,8 +61,13 @@ pub enum AdapterLifecycle {
     Removed,
 }
 
+/// Cards that one copy of the driver file can run. Each of them has a control device, and there are names for so many.
+pub const MAX_CARDS: usize = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbedIdentity {
+    /// Which card of the driver file it is, below [`MAX_CARDS`].
+    pub card: u8,
     pub boot0: u32,
     pub boot42: u32,
     pub boot_id: BootId,
@@ -71,9 +76,16 @@ pub struct ProbedIdentity {
     pub gsp_firmware: Option<&'static str>,
 }
 
+/// [`ProbedIdentity::card`], or the first one for a card that is not known yet.
+pub fn card_of(identity: Option<ProbedIdentity>) -> u8 {
+    identity.map_or(0, |id| id.card)
+}
+
 /// Core per-GPU adapter state owned by `kernel-wddm`'s WDDM miniport context.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuAdapter {
+    /// See [`ProbedIdentity::card`].
+    pub card: u8,
     pub lifecycle: AdapterLifecycle,
     pub bar0: PciResourceBar,
     pub bar1: PciResourceBar,
@@ -85,6 +97,7 @@ pub struct GpuAdapter {
 impl GpuAdapter {
     pub const fn new_added() -> Self {
         Self {
+            card: 0,
             lifecycle: AdapterLifecycle::Added,
             bar0: PciResourceBar {
                 bar_index: 0,
@@ -149,6 +162,7 @@ impl GpuAdapter {
         let boot_id = BootId::decode(boot0, boot42);
         let arch_family = boot_id.arch_family().ok_or(NvStatus::NOT_SUPPORTED)?;
         let identity = ProbedIdentity {
+            card: self.card,
             boot0,
             boot42,
             boot_id,

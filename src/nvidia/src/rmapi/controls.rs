@@ -9,9 +9,9 @@
 //!
 //! All handlers are `#[inline(never)]` to keep kernel stack frames well below 1,024 bytes.
 
-use super::board::{self, board};
+use super::board::{self, board, board_of, Board};
 use crate::gpu::chip_arch::ArchFamily;
-use crate::gpu::ProbedIdentity;
+use crate::gpu::{card_of, ProbedIdentity};
 use nv_win_abi::{NvStatus, DRIVER_VERSION};
 
 /// Standard NVIDIA RM Control Command IDs (`NV0000`, `NV0080`, `NV2080`).
@@ -129,6 +129,8 @@ pub const NVENC_SESSIONS_UNLIMITED: u32 = 0xFFFF;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ChipSpecs {
+    /// See [`ProbedIdentity::card`].
+    pub(crate) card: u8,
     pub(crate) name: &'static [u8],
     pub(crate) short_name: &'static [u8],
     pub(crate) pci_device_id: u16,
@@ -151,7 +153,7 @@ pub(crate) struct ChipSpecs {
 
 /// The product name (e.g. `NVIDIA GeForce RTX 2080 SUPER`) with zeros behind it: from GSP-RM, else the one for `identity`.
 pub fn chip_name(identity: Option<ProbedIdentity>) -> [u8; board::NAME] {
-    board().name().unwrap_or_else(|| {
+    board(identity).name().unwrap_or_else(|| {
         let mut name = [0; board::NAME];
         for (to, from) in name.iter_mut().zip(chip_specs(identity).name) {
             *to = *from;
@@ -161,24 +163,25 @@ pub fn chip_name(identity: Option<ProbedIdentity>) -> [u8; board::NAME] {
 }
 
 /// Publishes PCI config dwords 0x00 and 0x2c of the board. Anything but an NVIDIA function clears them.
-pub fn set_board_pci_ids(id: u32, subsystem: u32) {
-    board().set_pci_ids(id, subsystem);
+pub fn set_board_pci_ids(card: u8, id: u32, subsystem: u32) {
+    board_of(card).set_pci_ids(id, subsystem);
 }
 
 /// Whether the started board is an RTX PRO, a Quadro or a Tesla, and no GeForce. False for one that is not known.
-pub fn is_professional() -> bool {
-    if let Some(name) = board().name() {
+pub fn is_professional(identity: Option<ProbedIdentity>) -> bool {
+    let board = board(identity);
+    if let Some(name) = board.name() {
         return !name.windows(7).any(|part| part == b"GeForce");
     }
-    let id = board().pci_id();
+    let id = board.pci_id();
     crate::hardware::admit_pci_device(id as u16, (id >> 16) as u16)
         .is_some_and(|product| !product.name.contains("GeForce"))
 }
 
 /// The subsystem dword reported for a board with `pci_device_id`: its own when published, else the reference one.
-pub(crate) fn board_subsystem(pci_device_id: u32) -> u32 {
-    match board().pci_subsystem() {
-        sub if sub != 0 && board().pci_id() >> 16 == pci_device_id => sub,
+pub(crate) fn board_subsystem(board: &Board, pci_device_id: u32) -> u32 {
+    match board.pci_subsystem() {
+        sub if sub != 0 && board.pci_id() >> 16 == pci_device_id => sub,
         _ => 0x1761_19da,
     }
 }
@@ -187,13 +190,15 @@ pub(crate) fn board_subsystem(pci_device_id: u32) -> u32 {
 /// chip for the rest.
 pub(crate) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let mut specs = reference_board(identity);
-    if let id @ 1.. = board().pci_id() >> 16 {
+    let board = board(identity);
+    specs.card = card_of(identity);
+    if let id @ 1.. = board.pci_id() >> 16 {
         specs.pci_device_id = id as u16;
     }
-    if board().known() {
-        specs.gpc_count = board().graphics(7) as u16;
-        specs.sm_count = board().graphics(8);
-        specs.tpc_per_gpc = board().most_units() as u16;
+    if board.known() {
+        specs.gpc_count = board.graphics(7) as u16;
+        specs.sm_count = board.graphics(8);
+        specs.tpc_per_gpc = board.most_units() as u16;
     }
     specs
 }
@@ -202,6 +207,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
         ArchFamily::Blackwell2 => ChipSpecs {
+            card: 0,
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
             pci_device_id: 0x2b85,
@@ -222,6 +228,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             ram_type: 18, // GDDR7
         },
         ArchFamily::Volta => ChipSpecs {
+            card: 0,
             name: b"NVIDIA Tesla V100-SXM2-32GB\0",
             short_name: b"GV100\0",
             pci_device_id: 0x1db5,
@@ -242,6 +249,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             ram_type: 14, // HBM2
         },
         ArchFamily::Hopper => ChipSpecs {
+            card: 0,
             name: b"NVIDIA H100\0",
             short_name: b"GH100\0",
             pci_device_id: 0x2330,
@@ -262,6 +270,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             ram_type: 19, // HBM3
         },
         ArchFamily::Blackwell1 => ChipSpecs {
+            card: 0,
             name: b"NVIDIA B200\0",
             short_name: b"GB100\0",
             pci_device_id: 0x2901,
@@ -284,6 +293,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
         ArchFamily::Ada if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
             // AD107 (GeForce RTX 4060 10de:2882: cc 8.9, 3 GPCs, 12 TPCs, 24 SMs, 128-bit GDDR6), stock 621.47
             ChipSpecs {
+                card: 0,
                 name: b"NVIDIA GeForce RTX 4060\0",
                 short_name: b"AD107\0",
                 pci_device_id: 0x2882,
@@ -305,6 +315,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             }
         }
         ArchFamily::Ada => ChipSpecs {
+            card: 0,
             name: b"NVIDIA GeForce RTX 4090\0",
             short_name: b"AD102\0",
             pci_device_id: 0x2684,
@@ -327,6 +338,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 0) => {
             // Linux nvdriver PR #654: GA100 (A100 PCIe 40GB HBM2e, cc 8.0, 108 SMs, 5120-bit)
             ChipSpecs {
+                card: 0,
                 name: b"NVIDIA A100-PCIE-40GB\0",
                 short_name: b"GA100\0",
                 pci_device_id: 0x20f1,
@@ -351,6 +363,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             // GA104 (GeForce RTX 3060 Ti 10de:2489: cc 8.6, 5 GPCs, 19 TPCs, 38 SMs, 256-bit GDDR6), stock 621.24.
             // The RTX 3070 (10de:2484) has the same chip and other values; it is not in the INF.
             ChipSpecs {
+                card: 0,
                 name: b"NVIDIA GeForce RTX 3060 Ti\0",
                 short_name: b"GA104\0",
                 pci_device_id: 0x2489,
@@ -374,6 +387,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
             // GA106 (GeForce RTX 3060 10de:2504: cc 8.6, 3 GPCs, 14 TPCs, 28 SMs, 192-bit GDDR6)
             ChipSpecs {
+                card: 0,
                 name: b"NVIDIA GeForce RTX 3060\0",
                 short_name: b"GA106\0",
                 pci_device_id: 0x2504,
@@ -397,6 +411,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
             // GA107 (GeForce RTX 3050 6GB 10de:2584: cc 8.6, 2 GPCs, 9 TPCs, 18 SMs, 96-bit GDDR6), stock 621.47
             ChipSpecs {
+                card: 0,
                 name: b"NVIDIA GeForce RTX 3050\0",
                 short_name: b"GA107\0",
                 pci_device_id: 0x2584,
@@ -418,6 +433,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             }
         }
         ArchFamily::Ampere => ChipSpecs {
+            card: 0,
             name: b"NVIDIA GeForce RTX 3090\0",
             short_name: b"GA102\0",
             pci_device_id: 0x2204,
@@ -440,6 +456,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
         ArchFamily::Turing if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
             // TU104 (GeForce RTX 2080 SUPER / Open-IOV Turing vGPU: cc 7.5, 48 SMs, 32 warps/SM)
             ChipSpecs {
+                card: 0,
                 name: b"NVIDIA GeForce RTX 2080 SUPER\0",
                 short_name: b"TU104\0",
                 pci_device_id: 0x1e81,
@@ -463,6 +480,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
         ArchFamily::Turing if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
             // TU106 (GeForce RTX 2060 SUPER 10de:1f06: cc 7.5, 3 GPCs, 17 TPCs, 34 SMs, 256-bit GDDR6), stock 621.47
             ChipSpecs {
+                card: 0,
                 name: b"NVIDIA GeForce RTX 2060 SUPER\0",
                 short_name: b"TU106\0",
                 pci_device_id: 0x1f06,
@@ -484,6 +502,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             }
         }
         ArchFamily::Turing => ChipSpecs {
+            card: 0,
             name: b"NVIDIA GeForce RTX 2080 Ti\0",
             short_name: b"TU102\0",
             pci_device_id: 0x1e04,
@@ -506,6 +525,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
         ArchFamily::Pascal if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
             // Linux nvdriver PR #809: GP104 (Tesla P4, cc 6.1, 20 SMs, 256-bit GDDR5)
             ChipSpecs {
+                card: 0,
                 name: b"NVIDIA Tesla P4\0",
                 short_name: b"GP104\0",
                 pci_device_id: 0x1bb3,
@@ -527,6 +547,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             }
         }
         ArchFamily::Pascal => ChipSpecs {
+            card: 0,
             name: b"NVIDIA GeForce GTX 1080 Ti\0",
             short_name: b"GP102\0",
             pci_device_id: 0x1b06,
@@ -547,6 +568,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             ram_type: 15, // GDDR5X
         },
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
+            card: 0,
             name: b"NVIDIA GeForce GTX 980 Ti\0",
             short_name: b"GM200\0",
             pci_device_id: 0x17c8,
@@ -567,6 +589,7 @@ fn reference_board(identity: Option<ProbedIdentity>) -> ChipSpecs {
             ram_type: 8, // GDDR5
         },
         ArchFamily::Rubin => ChipSpecs {
+            card: 0,
             name: b"NVIDIA Rubin GR100\0",
             short_name: b"GR100\0",
             pci_device_id: 0x3000,
@@ -915,7 +938,7 @@ fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     wr32(
         params,
         0x04,
-        board_subsystem(u32::from(specs.pci_device_id)),
+        board_subsystem(board_of(specs.card), u32::from(specs.pci_device_id)),
     );
     wr32(params, 0x08, 0xa1); // rev
     wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
@@ -961,7 +984,12 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 
 /// The answer of GSP-RM to `NV2080_CTRL_CMD_BUS_GET_INFO_V2` with what only the PC knows, see [`super::bus_info`]. The kind of
 /// the bus (0, PCI Express) and the size of an address space in MiB (0dh) as well, when it says nothing about them.
-pub fn finish_bus_info(params: &mut [u8], gpu_id: u32, link: Option<super::bus_info::Link>) {
+pub fn finish_bus_info(
+    identity: Option<ProbedIdentity>,
+    params: &mut [u8],
+    gpu_id: u32,
+    link: Option<super::bus_info::Link>,
+) {
     if params.len() < 12 {
         return;
     }
@@ -970,7 +998,7 @@ pub fn finish_bus_info(params: &mut [u8], gpu_id: u32, link: Option<super::bus_i
         match (rd32(entry, 0), rd32(entry, 4)) {
             (0x00, 0) => wr32(entry, 4, 3),
             // GA10x and AD10x have 49 bits.
-            (0x0d, 0) if board().known() => wr32(entry, 4, 1 << (49 - 20)),
+            (0x0d, 0) if board(identity).known() => wr32(entry, 4, 1 << (49 - 20)),
             (0x0d, 0) => wr32(entry, 4, 0x0001_0000),
             _ => {}
         }
@@ -1010,6 +1038,7 @@ fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 #[inline(never)]
 fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
     let count = entries.len() / 8;
+    let board = board_of(specs.card);
     let warps_per_sm = (specs.max_threads_per_sm / 32).max(32);
     let sm_ver = (specs.cc_major << 8) | specs.cc_minor;
     let sm_per_tpc = u32::from(specs.sm_per_tpc.max(1));
@@ -1018,7 +1047,7 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
         let base = i * 8;
         let idx = rd32(entries, base);
         let val = match idx {
-            _ if board().known() => board().graphics(idx as usize),
+            _ if board.known() => board.graphics(idx as usize),
             0x00 => specs.sm_count,
             0x01 => 32, // warp size
             0x02 => specs.max_threads_per_sm,

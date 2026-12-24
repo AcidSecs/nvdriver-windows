@@ -4,6 +4,7 @@
 //! The RM control layouts are as read on an RTX 3060 (GA106, GSP-RM 620.85.02), checked against what nvidia-smi
 //! shows on the same board.
 
+use super::MAX_CARDS;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Live board power. Request: +0x14 = 1. Reply: total board power in mW at +0x3c.
@@ -16,9 +17,9 @@ pub const POWER_LIMIT_SIZE: usize = 8;
 pub const CMD_FAN_STATUS: u32 = 0x2080_852f;
 pub const FAN_STATUS_SIZE: usize = 0x34c;
 
-/// Fan properties. Request: zero. Reply: highest speed of the first fan in RPM at +0x38.
-pub const CMD_FAN_INFO: u32 = 0x2080_852e;
-pub const FAN_INFO_SIZE: usize = 0x598;
+/// Fan settings. Request: fan mask at +0x0c. Reply: lowest and highest speed of the first fan in RPM at +0x1c and +0x20.
+pub const CMD_FAN_INFO: u32 = 0x2080_8530;
+pub const FAN_INFO_SIZE: usize = 0x3d4;
 
 /// Fills a zeroed [`CMD_POWER_STATUS`] request.
 pub fn power_status_request(p: &mut [u8]) {
@@ -45,9 +46,14 @@ pub fn fan_rpm(reply: &[u8]) -> Option<u32> {
     rd32(reply, 0x14).filter(|&rpm| rpm <= 20_000)
 }
 
+/// Fills a zeroed [`CMD_FAN_INFO`] request for the first fan.
+pub fn fan_info_request(p: &mut [u8]) {
+    p[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+}
+
 /// Highest speed of the first fan in RPM, `None` when the value is not believable.
 pub fn fan_max_rpm(reply: &[u8]) -> Option<u32> {
-    rd32(reply, 0x38).filter(|rpm| (1..=20_000).contains(rpm))
+    rd32(reply, 0x20).filter(|rpm| (1..=20_000).contains(rpm))
 }
 
 /// Power as the tenths of a percent of `limit_mw` that `DXGK_ADAPTER_PERFDATA` wants, 0 without a limit.
@@ -95,51 +101,66 @@ pub fn format_vbios(v: [u8; 5]) -> [u8; 14] {
     out
 }
 
-/// Bit 40 set = published, below it the five version bytes.
-static VBIOS: AtomicU64 = AtomicU64::new(0);
-static POWER_LIMIT: AtomicU32 = AtomicU32::new(0);
-static FAN_MAX: AtomicU32 = AtomicU32::new(0);
-static LAST_POWER: AtomicU32 = AtomicU32::new(0);
-static LAST_FAN: AtomicU32 = AtomicU32::new(0);
+/// What is published of one card.
+struct Published {
+    /// Bit 40 set = published, below it the five version bytes.
+    vbios: AtomicU64,
+    /// Power in mW and speed of the fan in RPM: the limits, and the latest reading.
+    limits: [AtomicU32; 2],
+    reading: [AtomicU32; 2],
+}
 
-/// Stores the board's VBIOS version (see [`published_vbios`]).
-pub fn publish_vbios(v: [u8; 5]) {
+static CARDS: [Published; MAX_CARDS] = [const {
+    Published {
+        vbios: AtomicU64::new(0),
+        limits: [const { AtomicU32::new(0) }; 2],
+        reading: [const { AtomicU32::new(0) }; 2],
+    }
+}; MAX_CARDS];
+
+fn of(card: u8) -> &'static Published {
+    &CARDS[usize::from(card) % MAX_CARDS]
+}
+
+fn set(pair: &[AtomicU32; 2], (power_mw, fan_rpm): (u32, u32)) {
+    pair[0].store(power_mw, Ordering::Relaxed);
+    pair[1].store(fan_rpm, Ordering::Relaxed);
+}
+
+fn get([power, fan]: &[AtomicU32; 2]) -> (u32, u32) {
+    (power.load(Ordering::Relaxed), fan.load(Ordering::Relaxed))
+}
+
+/// Stores the VBIOS version of card `card` (see [`published_vbios`]).
+pub fn publish_vbios(card: u8, v: [u8; 5]) {
     let n = v.into_iter().fold(1u64, |n, b| n << 8 | u64::from(b));
-    VBIOS.store(n, Ordering::Relaxed);
+    of(card).vbios.store(n, Ordering::Relaxed);
 }
 
 /// The version stored with [`publish_vbios`].
-pub fn published_vbios() -> Option<[u8; 5]> {
-    let b = VBIOS.load(Ordering::Relaxed).to_be_bytes();
+pub fn published_vbios(card: u8) -> Option<[u8; 5]> {
+    let b = of(card).vbios.load(Ordering::Relaxed).to_be_bytes();
     (b[2] == 1).then_some([b[3], b[4], b[5], b[6], b[7]])
 }
 
-/// Stores the board's power limit in mW and its highest fan speed in RPM, 0 = not known.
-pub fn publish_limits(power_mw: u32, fan_rpm: u32) {
-    POWER_LIMIT.store(power_mw, Ordering::Relaxed);
-    FAN_MAX.store(fan_rpm, Ordering::Relaxed);
+/// Stores the power limit in mW and the highest fan speed in RPM, 0 = not known.
+pub fn publish_limits(card: u8, power_mw: u32, fan_rpm: u32) {
+    set(&of(card).limits, (power_mw, fan_rpm));
 }
 
 /// The power limit in mW and fan speed in RPM stored with [`publish_limits`].
-pub fn published_limits() -> (u32, u32) {
-    (
-        POWER_LIMIT.load(Ordering::Relaxed),
-        FAN_MAX.load(Ordering::Relaxed),
-    )
+pub fn published_limits(card: u8) -> (u32, u32) {
+    get(&of(card).limits)
 }
 
 /// Stores the latest power draw in mW and fan speed in RPM, 0 = not known.
-pub fn publish_reading(power_mw: u32, fan_rpm: u32) {
-    LAST_POWER.store(power_mw, Ordering::Relaxed);
-    LAST_FAN.store(fan_rpm, Ordering::Relaxed);
+pub fn publish_reading(card: u8, power_mw: u32, fan_rpm: u32) {
+    set(&of(card).reading, (power_mw, fan_rpm));
 }
 
 /// The power draw in mW and fan speed in RPM stored with [`publish_reading`].
-pub fn last_reading() -> (u32, u32) {
-    (
-        LAST_POWER.load(Ordering::Relaxed),
-        LAST_FAN.load(Ordering::Relaxed),
-    )
+pub fn last_reading(card: u8) -> (u32, u32) {
+    get(&of(card).reading)
 }
 
 fn rd32(b: &[u8], off: usize) -> Option<u32> {
@@ -179,9 +200,10 @@ mod tests {
 
     #[test]
     fn published_version_round_trips() {
-        assert_eq!(published_vbios(), None);
-        publish_vbios([0, 0x06, 0x14, 0, 0]);
-        assert_eq!(published_vbios(), Some([0, 0x06, 0x14, 0, 0]));
+        assert_eq!(published_vbios(0), None);
+        publish_vbios(0, [0, 0x06, 0x14, 0, 0]);
+        assert_eq!(published_vbios(0), Some([0, 0x06, 0x14, 0, 0]));
+        assert_eq!(published_vbios(1), None);
     }
 
     #[test]
@@ -201,5 +223,14 @@ mod tests {
         assert_eq!(fan_rpm(&b), Some(1097));
         b[0x14..0x18].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(fan_rpm(&b), None);
+        // An RTX 3050 6 GB.
+        let mut b = [0u8; FAN_INFO_SIZE];
+        fan_info_request(&mut b);
+        assert_eq!(b[..0x10], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(fan_max_rpm(&b), None);
+        for (i, v) in [1u32, 1, 0, 1, 0, 3, 0, 1500, 2700].into_iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(fan_max_rpm(&b), Some(2700));
     }
 }

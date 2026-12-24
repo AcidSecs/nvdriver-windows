@@ -63,8 +63,9 @@ pub fn classes(identity: Option<ProbedIdentity>) -> Option<&'static [u16]> {
 
 /// The numbers of the engines that the driver hands out (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`), `None` before GSP-RM has named them.
 pub fn engines(identity: Option<ProbedIdentity>) -> Option<impl Iterator<Item = u32> + Clone> {
-    let engines = board().engines();
-    (has(identity) && board().known()).then(|| (0..64).filter(move |e| engines >> e & 1 != 0))
+    let board = board(identity);
+    let engines = board.engines();
+    (has(identity) && board.known()).then(|| (0..64).filter(move |e| engines >> e & 1 != 0))
 }
 
 /// `NV0080_CTRL_CMD_BSP_GET_CAPS_V2`: eight caps bytes.
@@ -181,23 +182,25 @@ pub(super) fn complete_private(identity: Option<ProbedIdentity>, out: &mut [u8])
     };
     let chip = [*generation, [b'0' + number, b'-', b'A', 0], [0; 4]];
     put(out, 0xcd78, chip.as_flattened());
-    if board().known() {
+    let board = board(identity);
+    if board.known() {
         // Bit per engine, as the video libraries read it.
         put(out, 0x1d2, &[if turing { 0x34 } else { 0x24 }]);
-        put(out, 0x1d3, &board().engines().to_le_bytes());
-        board().write(out);
+        put(out, 0x1d3, &board.engines().to_le_bytes());
+        board.write(out);
     }
 }
 
 /// Completes the short reply `nvcuvid.dll` and `nvEncodeAPI64.dll` ask for.
 #[inline(never)]
 pub(super) fn complete_compact(identity: Option<ProbedIdentity>, out: &mut [u8]) {
-    let Some(list) = classes(identity).filter(|_| board().known()) else {
+    let board = board(identity);
+    let Some(list) = classes(identity).filter(|_| board.known()) else {
         return;
     };
-    put(out, 0x18, &board().clocks().compute_video.to_le_bytes());
-    put(out, 0x1c, &board().engines().to_le_bytes());
-    put(out, 0x40, &board().caps());
+    put(out, 0x18, &board.clocks().compute_video.to_le_bytes());
+    put(out, 0x1c, &board.engines().to_le_bytes());
+    put(out, 0x40, &board.caps());
     put(out, 0x57, &BSP_CAPS);
     write_classes(out, 0xe9, list);
 }
@@ -256,7 +259,7 @@ mod tests {
             assert!(engines(None).is_none() && classes(None).is_none());
         }
         // Before GSP-RM has said anything only what all cards share is there.
-        board().forget();
+        board(None).forget();
         let id = Some(test_cards::CARDS[0].identity());
         let mut out = [0u8; 0xcdf8];
         complete_private(id, &mut out);

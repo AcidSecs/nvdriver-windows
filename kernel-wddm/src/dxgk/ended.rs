@@ -14,8 +14,6 @@ use crate::nt::{
 const LONG_US: u64 = 50_000;
 /// `STATUS_PENDING`, the exit status of a process that runs.
 const RUNNING: NtStatusRaw = 0x103;
-/// Threads of this module and of `opening` that are at work.
-static THREADS: AtomicU32 = AtomicU32::new(0);
 
 struct Order {
     adapter: *mut WddmAdapterContext,
@@ -67,18 +65,24 @@ pub(super) unsafe fn look_after(
         })
     };
     ch.stopping.store(STOP_ASKED, Ordering::Release);
-    if unsafe { spawn(stop_job, raw) } < 0 {
+    if unsafe { spawn(adapter, stop_job, raw) } < 0 {
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         ch.stopping.store(STOP_NONE, Ordering::Release);
     }
 }
 
-/// Runs `work` in a thread of its own, which owns `order` from then on, calls `leave` at its end and returns. When there is
-/// no thread, `order` is freed here.
+/// Runs `work` for the card in a thread of its own, which owns `order` from then on, calls `leave` at its end and returns.
+/// When there is no thread, `order` still belongs to the caller.
 ///
 /// # Safety
-/// PASSIVE_LEVEL. `order` comes from the pool and is what `work` expects.
-pub(super) unsafe fn spawn(work: unsafe extern "system" fn(Pvoid), order: Pvoid) -> NtStatusRaw {
-    THREADS.fetch_add(1, Ordering::AcqRel);
+/// PASSIVE_LEVEL. `order` is what `work` expects.
+pub(super) unsafe fn spawn(
+    adapter: *mut WddmAdapterContext,
+    work: unsafe extern "system" fn(Pvoid),
+    order: Pvoid,
+) -> NtStatusRaw {
+    let threads = unsafe { &(*adapter).threads };
+    threads.fetch_add(1, Ordering::AcqRel);
     let mut thread = core::ptr::null_mut();
     // The I/O manager keeps the image until the thread is gone.
     let status = unsafe {
@@ -94,8 +98,7 @@ pub(super) unsafe fn spawn(work: unsafe extern "system" fn(Pvoid), order: Pvoid)
         )
     };
     if status < 0 {
-        unsafe { ExFreePoolWithTag(order, NVWIN_POOL_TAG) };
-        THREADS.fetch_sub(1, Ordering::AcqRel);
+        threads.fetch_sub(1, Ordering::AcqRel);
     } else {
         unsafe { crate::nt::ZwClose(thread) };
     }
@@ -105,8 +108,11 @@ pub(super) unsafe fn spawn(work: unsafe extern "system" fn(Pvoid), order: Pvoid)
 /// The last step of such a thread: its start routine returns right after it. The I/O manager then ends the thread and gives
 /// back its reference to the driver object. A thread that ended itself with `PsTerminateSystemThread` would keep that
 /// reference, and the image could not leave the memory until the next start of Windows.
-pub(super) fn leave() {
-    THREADS.fetch_sub(1, Ordering::AcqRel);
+///
+/// # Safety
+/// The thread does not use the card any more: it may be gone at once.
+pub(super) unsafe fn leave(adapter: *mut WddmAdapterContext) {
+    unsafe { (*adapter).threads.fetch_sub(1, Ordering::AcqRel) };
 }
 
 unsafe extern "system" fn stop_job(order: Pvoid) {
@@ -138,14 +144,14 @@ unsafe extern "system" fn stop_job(order: Pvoid) {
                 crate::nt::qpc_us().saturating_sub(began),
             );
         }
-        wake_poller();
+        ctx.shared.wake.wake();
     }
-    leave();
+    unsafe { leave(adapter) };
 }
 
-/// Returns when no such thread is at work any more. PASSIVE_LEVEL, without `gsp_lock`.
-pub(super) fn finish() {
-    while THREADS.load(Ordering::Acquire) != 0 {
+/// Returns when no such thread is at work for the card any more. PASSIVE_LEVEL, without `gsp_lock`.
+pub(super) fn finish(ctx: &WddmAdapterContext) {
+    while ctx.threads.load(Ordering::Acquire) != 0 {
         let interval = -10_000i64;
         unsafe { KeDelayExecutionThread(0, 0, &interval) };
     }

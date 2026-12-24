@@ -3,6 +3,7 @@
 //! adapter, where the stock driver has put the same answers.
 
 use super::{info_tables, pstates};
+use crate::gpu::{card_of, ProbedIdentity, MAX_CARDS};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use info_tables::{BUS_COUNT, BUS_QUESTION, FB_COUNT, FB_QUESTION};
 
@@ -146,21 +147,29 @@ pub struct Board {
     pci: [AtomicU32; 2],
 }
 
-/// The card of this driver: each copy of its file runs one.
+type Boards = [Board; MAX_CARDS];
+
+/// Card number `card` of this driver file.
 #[cfg(not(test))]
-pub fn board() -> &'static Board {
-    static BOARD: Board = Board::new();
-    &BOARD
+pub fn board_of(card: u8) -> &'static Board {
+    static BOARDS: Boards = [const { Board::new() }; MAX_CARDS];
+    &BOARDS[usize::from(card) % MAX_CARDS]
 }
 
-/// Every test has a card of its own.
+/// Every test has cards of its own.
 #[cfg(test)]
-pub fn board() -> &'static Board {
+pub fn board_of(card: u8) -> &'static Board {
     extern crate std;
     std::thread_local! {
-        static BOARD: &'static Board = std::boxed::Box::leak(std::boxed::Box::new(Board::new()));
+        static BOARDS: &'static Boards =
+            std::boxed::Box::leak(std::boxed::Box::new([const { Board::new() }; MAX_CARDS]));
     }
-    BOARD.with(|board| *board)
+    BOARDS.with(|boards| &boards[usize::from(card) % MAX_CARDS])
+}
+
+/// What GSP-RM has said about this card.
+pub fn board(identity: Option<ProbedIdentity>) -> &'static Board {
+    board_of(card_of(identity))
 }
 
 fn word(b: &[u8], at: usize) -> u32 {
