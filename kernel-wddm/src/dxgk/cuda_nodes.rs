@@ -3,7 +3,10 @@
 //! `nvcuda64.dll` reads the node from the private data of the adapter, and Windows asks the driver for that data in the program
 //! that wants it. Every node serves every program: a wrong guess here costs time, nothing else.
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use nv_win_core::rmapi::cuda::{choose, index, name_node, COUNT};
+use nv_win_core::rmapi::cuda::{choose, index, name_node, COUNT, FIRST};
+
+/// A bit for each of these nodes.
+pub(super) const MASK: u64 = ((1 << COUNT) - 1) << FIRST;
 
 /// The programs on the nodes for CUDA of one card. Zero-valid.
 pub(super) struct Users {

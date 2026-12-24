@@ -5053,7 +5053,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = was_pending != 0;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
-        unsafe { boost_under_load(ctx, any_pending, &mut load) };
+        let cuda = (scan.pending | scan.ended) & cuda_nodes::MASK != 0;
+        unsafe { boost_under_load(ctx, any_pending, cuda, &mut load) };
         // The poller spins while short jobs come and go, so that a D3D12 frame of many passes never waits for a
         // 15.6 ms clock tick. It rests during a long job, whose end may be seen half a millisecond late, and when
         // there is nothing to do. New work ends a rest at once (`WakeAfter`), so no processor core is kept busy.
@@ -5114,17 +5115,20 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
 }
 
 /// Asks GSP-RM for its highest clocks when work goes on after a pause (`clock_boost`). `working`: there is work on the card
-/// now.
+/// now, `cuda`: some of it is for CUDA.
 ///
 /// # Safety
 /// PASSIVE_LEVEL, from the poller only.
 unsafe fn boost_under_load(
     ctx: &mut WddmAdapterContext,
     working: bool,
+    cuda: bool,
     load: &mut clock_boost::Load,
 ) {
     let now = crate::nt::qpc_us();
-    if !load.note(now, working) || !clock_boost::due(now, ctx.boosted_us.load(Ordering::Relaxed)) {
+    if !load.note(now, working, cuda)
+        || !clock_boost::due(now, ctx.boosted_us.load(Ordering::Relaxed))
+    {
         return;
     }
     // While somebody else has the session, the load is looked at again soon.
