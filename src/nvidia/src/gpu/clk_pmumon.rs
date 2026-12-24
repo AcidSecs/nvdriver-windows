@@ -97,7 +97,7 @@ pub fn latest_sample(params: &[u8]) -> Option<ClkSample> {
 /// Latest clocks published by the kernel driver (see [`publish`]), in kHz; 0 = not known.
 ///
 /// The clocks reported to NVML / nvidia-smi (`KMTQAITYPE_UMDRIVERPRIVATE` +0xa8) are read from here
-/// instead of a fixed rated value, so a query never costs a GSP-RM call. There is one set per driver instance (the last adapter that
+/// instead of a fixed rated value. There is one set per driver instance (the last adapter that
 /// published wins), which is enough for a single NVIDIA GPU.
 static LIVE_GR_KHZ: AtomicU32 = AtomicU32::new(0);
 static LIVE_MEM_KHZ: AtomicU32 = AtomicU32::new(0);

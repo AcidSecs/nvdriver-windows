@@ -503,6 +503,8 @@ pub struct WddmAdapterContext {
     /// When GSP-RM was last asked for its highest clocks (`qpc_us`), and how often so far. The owner of `gsp_lock` writes them.
     boosted_us: AtomicU64,
     boosts: AtomicU32,
+    /// When the clocks were read last ([`read_clocks`]).
+    clocks_us: AtomicU64,
     pub last_completed_fence: [AtomicU32; NODES],
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
@@ -3116,6 +3118,32 @@ fn reported_clocks() -> (
     )
 }
 
+/// Reads the clocks again when the last ones are older than a tenth of a second: `nvidia-smi` and monitoring tools ask for the
+/// private data of the adapter and find them there.
+///
+/// # Safety
+/// PASSIVE_LEVEL with none of our locks held. `ctx` is a started adapter.
+#[inline(never)]
+unsafe fn read_clocks(ctx: *mut WddmAdapterContext) {
+    const FRESH_US: u64 = 100_000;
+    let now = crate::nt::qpc_us();
+    if now.saturating_sub(unsafe { (*ctx).clocks_us.load(Ordering::Relaxed) }) < FRESH_US {
+        return;
+    }
+    // Somebody else may have the session for long, and old clocks are good enough then.
+    let Some(_owner) = GspLockGuard::acquire_timeout(unsafe { &(*ctx).gsp_lock }, 1_000) else {
+        return;
+    };
+    let ctx = unsafe { &mut *ctx };
+    let Some(session) = unsafe { ctx.gsp_session.as_mut() }.filter(|s| s.ready) else {
+        return;
+    };
+    ctx.clocks_us.store(now, Ordering::Relaxed);
+    if let Ok(sample) = session.clk_sample_latest(&mut ctx.bar0_map) {
+        nv_win_core::gpu::clk_pmumon::publish(&sample);
+    }
+}
+
 /// Start and end of the memory segment for video memory. GA10x: it starts at GSP-RM's free heap, not in the VRAM it reserves
 /// below it, and ends below the part it keeps at the top.
 unsafe fn video_segment(ctx: &WddmAdapterContext) -> (u64, u64) {
@@ -3178,6 +3206,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     out[..0x10].copy_from_slice(inp);
                 }
                 let before = if unsafe { crate::nt::KeGetCurrentIrql() } == 0 {
+                    unsafe { read_clocks(miniport_device_context.cast()) };
                     unsafe { crate::displays::adapters_before(ctx.rm_server.gpu_id() >> 8) }
                 } else {
                     0
@@ -6073,8 +6102,8 @@ struct ClkLogState {
 
 /// Samples the real clocks from the PMU (`clk_sample_latest`) every second while the GPU is busy
 /// and for 10 s after, every 5 s when idle, and publishes them (`clk_pmumon::publish`) for the
-/// clocks reported to NVML / nvidia-smi, so a query never waits for GSP-RM. Every sample is
-/// logged while active, one every 30 s when idle.
+/// clocks reported to NVML / nvidia-smi: when [`read_clocks`] cannot ask GSP-RM, it has these. Every
+/// sample is logged while active, one every 30 s when idle.
 ///
 /// Klog "Clk": a = programmed GPC MHz, b = DRAM MHz, c = active GPC MHz,
 /// d = P-state mask (`0x1` = P0 ... `0x100` = P8) << 16 | NVD MHz; a domain the firmware does not
@@ -6101,6 +6130,7 @@ unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogStat
         return;
     }
     st.last_us = now;
+    ctx.clocks_us.store(now, Ordering::Relaxed);
     let sample = match gsp.clk_sample_latest(&mut ctx.bar0_map) {
         Ok(s) => s,
         Err(e) => {
