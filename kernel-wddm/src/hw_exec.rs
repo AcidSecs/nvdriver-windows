@@ -40,8 +40,8 @@ pub use own_vram::{OwnMemory, OwnVram};
 
 pub const MAX_HW_VASPACES: usize = 64;
 /// Channel slots over all processes. A context without a slot gets no channel and its work is lost (`HwNoSlot`).
-/// Vulkan programs take one per queue: ffmpeg opens every queue of the board, 60 contexts in all.
-pub const MAX_HW_CHANNELS: usize = 128;
+/// Vulkan programs take one per queue: ffmpeg opens every queue of the board, 60 contexts in all. A CUDA program takes three.
+pub const MAX_HW_CHANNELS: usize = 256;
 /// Channels in one address space (`HwChannel::win`): 16 have their addresses in the KMD window below, the others in
 /// the 256 MiB before it ([`KMD_EXT_VA_BASE`]).
 const KMD_CH_WINDOWS: usize = KMD_CH_BASE_WINDOWS + KMD_EXT_WINDOWS;
@@ -980,6 +980,8 @@ pub struct HwExecManager {
     pub gr_global: GrGlobalCtx,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
     pub channels: [HwChannel; MAX_HW_CHANNELS],
+    /// So many of them were in use at some time, see [`Self::slots`].
+    peak: AtomicU32,
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (largest: `0xfc0` B KGR_GET_INFO).
     pub rpc_buf: [u8; 0x1000],
     /// The last [`Self::ensure_channel_live`] built a channel that did not finish its self-test: it must be
@@ -2499,8 +2501,8 @@ impl HwExecManager {
                 continue;
             }
             let mut has_ch = false;
-            for c in 0..MAX_HW_CHANNELS {
-                if self.channels[c].in_use && self.channels[c].vaspace_idx == v {
+            for ch in self.slots() {
+                if ch.in_use && ch.vaspace_idx == v {
                     has_ch = true;
                     break;
                 }
@@ -2671,7 +2673,7 @@ impl HwExecManager {
             .map(|n| PREEMPT_VA_END - n * place)
             .take_while(|&va| va >= low)
             .find(|&va| {
-                let mut taken = self.channels.iter();
+                let mut taken = self.slots().iter();
                 !taken.any(|c| c.in_use && c.vaspace_idx == va_idx && c.preempt_va == va)
             })?;
         let buffer = unsafe { ContextBuffer::alloc(&self.shared().own, bytes) }?;
@@ -2703,7 +2705,7 @@ impl HwExecManager {
         if !gsp.ready || context_handle == 0 || va_idx >= MAX_HW_VASPACES {
             return None;
         }
-        for i in 0..MAX_HW_CHANNELS {
+        for i in 0..self.slots().len() {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
                 return if self.channels[i].ready {
                     Some(i)
@@ -2721,8 +2723,7 @@ impl HwExecManager {
         }
         // `HwSlots`: new peak of channel slots in use. `HwNoSlot`: none left, the context gets no channel.
         {
-            static PEAK: AtomicU32 = AtomicU32::new(0);
-            let used = self.channels.iter().filter(|c| c.in_use).count() as u32 + 1;
+            let used = slot.map_or(0, |i| i as u32 + 1);
             if slot.is_none() {
                 klog::record(
                     b"HwNoSlot",
@@ -2731,7 +2732,7 @@ impl HwExecManager {
                     va_idx as u64,
                     0,
                 );
-            } else if PEAK.fetch_max(used, Ordering::Relaxed) < used {
+            } else if self.peak.fetch_max(used, Ordering::AcqRel) < used {
                 klog::record(
                     b"HwSlots",
                     u64::from(used),
@@ -2745,7 +2746,7 @@ impl HwExecManager {
         // Lowest window no other channel of this address space uses.
         let win = (0..KMD_CH_WINDOWS).find(|w| {
             !self
-                .channels
+                .slots()
                 .iter()
                 .any(|c| c.in_use && c.vaspace_idx == va_idx && c.win == *w)
         });
@@ -3599,7 +3600,7 @@ impl HwExecManager {
             (sub.wrapping_sub(done) as i32) > 0
         };
         let mut n = 0usize;
-        for ch in &self.channels {
+        for ch in self.slots() {
             if n >= out.len() {
                 break;
             }
@@ -3653,7 +3654,7 @@ impl HwExecManager {
         let (root, ap, host) = (va.root_pd2_pa, va.root_ap, va.root_host_pa);
         let old = |c: &&HwChannel| c.in_use && c.context_handle == context_handle;
         let mut wish = ChannelWish::default();
-        if let Some(ch) = self.channels.iter().find(old) {
+        if let Some(ch) = self.slots().iter().find(old) {
             wish = ch.wish;
             // As for the job of an ended program: the job goes off its engine first, whether it wants to or not. The stop in
             // `destroy_channel` waits for its end.
@@ -3679,23 +3680,23 @@ impl HwExecManager {
         made.is_some() && !self.self_test_failed
     }
 
+    /// The slots that may have a channel: the ones behind them were never in use.
+    pub fn slots(&self) -> &[HwChannel] {
+        &self.channels[..self.peak.load(Ordering::Acquire) as usize]
+    }
+
     /// There is a channel for this context, working or not.
     pub fn has_channel(&self, context_handle: u32) -> bool {
-        self.channels
+        self.slots()
             .iter()
             .any(|c| c.in_use && c.context_handle == context_handle)
     }
 
+    #[inline(never)]
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
-        for i in 0..MAX_HW_CHANNELS {
-            if self.channels[i].in_use
-                && self.channels[i].ready
-                && self.channels[i].context_handle == context_handle
-            {
-                return Some(i);
-            }
-        }
-        None
+        self.slots()
+            .iter()
+            .position(|c| c.in_use && c.ready && c.context_handle == context_handle)
     }
 
     /// Enqueues pre-encoded 64-bit Blackwell GPFIFO entries onto channel `ch_idx`, appends a
@@ -4185,7 +4186,7 @@ impl HwExecManager {
         bar0: &mut MappedBar0,
         context_handle: u32,
     ) {
-        for i in 0..MAX_HW_CHANNELS {
+        for i in 0..self.slots().len() {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
                 let began = now_us();
                 let mut in_one_step = false;
@@ -4289,8 +4290,8 @@ impl HwExecManager {
                 self.channels[i].context_handle = 0;
                 if va_idx < MAX_HW_VASPACES && self.vaspaces[va_idx].in_use {
                     let mut still_used = false;
-                    for c in 0..MAX_HW_CHANNELS {
-                        if self.channels[c].in_use && self.channels[c].vaspace_idx == va_idx {
+                    for ch in self.slots() {
+                        if ch.in_use && ch.vaspace_idx == va_idx {
                             still_used = true;
                             break;
                         }
@@ -4727,7 +4728,7 @@ impl HwExecManager {
         }
         {
             let mgr = unsafe { &mut *ptr };
-            for i in 0..MAX_HW_CHANNELS {
+            for i in 0..mgr.slots().len() {
                 if mgr.channels[i].in_use {
                     let h = mgr.channels[i].context_handle;
                     unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, h) };

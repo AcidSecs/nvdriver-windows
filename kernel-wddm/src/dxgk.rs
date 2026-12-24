@@ -4484,7 +4484,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     read_errors = false;
                 }
             }
-            for (ch_idx, ch) in hw.channels.iter().enumerate() {
+            for (ch_idx, ch) in hw.slots().iter().enumerate() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
                 if sem_va == 0 {
                     ctx.stuck[ch_idx].since_us.store(0, Ordering::Relaxed);
@@ -6727,7 +6727,7 @@ unsafe fn answer_who_uses_the_card(ctx: &WddmAdapterContext, packet: &mut [u8]) 
     let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
         return false;
     };
-    let owners = hw.channels.iter().filter(|c| c.in_use).map(|c| c.process);
+    let owners = hw.slots().iter().filter(|c| c.in_use).map(|c| c.process);
     let status = programs::answer(&mut packet[PARAMS..PARAMS + programs::BYTES], owners);
     packet[0x40..0x44].copy_from_slice(&status.0.to_le_bytes());
     packet[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
@@ -7211,7 +7211,7 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     resets.last_rebuilt.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
         let hw = unsafe { &*ctx.hw_exec };
-        for ch in hw.channels.iter() {
+        for ch in hw.slots() {
             let sub = ch.submitted_fence.load(Ordering::Acquire);
             if ch.has_open_jobs() {
                 let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
