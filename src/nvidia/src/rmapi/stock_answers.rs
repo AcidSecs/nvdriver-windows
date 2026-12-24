@@ -248,6 +248,14 @@ pub fn answer(id: u32, card: Card, p: &mut [u8]) -> Option<Result<i32, NvStatus>
             gpu_list::write_logical(p, [gpu_id].into_iter());
             1
         }
+        (gpu_list::GROUP_ID, gpu_list::GROUP_BYTES) => {
+            gpu_list::write_group(p, [gpu_id].into_iter());
+            1
+        }
+        (gpu_list::MEMBERS_ID, gpu_list::MEMBERS_BYTES) => {
+            gpu_list::write_members(p, [gpu_id].into_iter());
+            1
+        }
         // The displays of a GPU that has none.
         (0x0700_0008, 0x20) => 1,
         (0x0700_0016, 8) => {
@@ -306,6 +314,11 @@ mod tests {
         assert_eq!([word(&p, 66), word(&p, 68), word(&p, 69)], [1, 1, 0]);
     }
 
+    /// The handle of the logical GPU number `n` in the recording.
+    fn recorded_row(n: usize) -> [u8; 4] {
+        [0xaa00_0001u32, 0xaa00_0102, 0xaa00_0203][n].to_le_bytes()
+    }
+
     /// The words of the recording, of an RTX 4060, an RTX 3050 and an RTX PRO 4000 Blackwell.
     #[test]
     fn what_nvapi_asks() {
@@ -336,6 +349,34 @@ mod tests {
             asked(GPU_KIND, 0xc, &[0xb00, 0x7fff, 1]),
             (Some(Ok(1)), vec![0xb00, 1, 0x1_0000])
         );
+        // From a card to its logical GPU and back.
+        assert_eq!(
+            asked(gpu_list::GROUP_ID, 8, &[0xb00]),
+            (Some(Ok(1)), vec![0xb00, 0xaa00_0001])
+        );
+        let (code, members) = asked(gpu_list::MEMBERS_ID, 0x108, &[0xaa00_0001]);
+        assert_eq!(code, Some(Ok(1)));
+        assert_eq!(members[..4], [0xaa00_0001, 1, 0xb00, 0]);
+        let cards = || [0x100, 0xb00, 0x200].into_iter();
+        for (n, gpu) in (0..).zip(cards()) {
+            let mut p = vec![0u8; gpu_list::GROUP_BYTES];
+            put(&mut p, 0, gpu);
+            gpu_list::write_group(&mut p, cards());
+            let handle = word(&p, 1);
+            assert_eq!(handle, word(&recorded_row(n), 0));
+            let mut p = vec![0u8; gpu_list::MEMBERS_BYTES];
+            put(&mut p, 0, handle);
+            gpu_list::write_members(&mut p, cards());
+            assert_eq!([0, 1, 2, 3].map(|i| word(&p, i)), [handle, 1, gpu, 0]);
+        }
+        // Nobody has this card and this handle.
+        assert_eq!(asked(gpu_list::GROUP_ID, 8, &[0x300]).1, [0x300, 0]);
+        assert_eq!(
+            asked(gpu_list::MEMBERS_ID, 0x108, &[0xb00]).1[..3],
+            [0xb00, 0, 0]
+        );
+        gpu_list::write_group(&mut [0; 7], cards());
+        gpu_list::write_members(&mut [0; 9], cards());
         let mut p = [0u8; 12];
         let card = Card {
             gpu_id: 0x200,
