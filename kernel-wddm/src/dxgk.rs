@@ -2234,7 +2234,14 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let identity = match unsafe { probe_with_recovery(ctx, bar0, bar1, bar2) } {
         Ok(id) => id,
         Err(nv_err) => {
-            klog::record(b"ProbeErr", u64::from(nv_err.0), 0, 0, 0);
+            // What the card answered: a chip or a PCI ID that is not in the tables is refused here.
+            let [boot0, boot42, pci_id] = [
+                NV_PMC_BOOT_0,
+                nv_win_core::gpu::chip_arch::NV_PMC_BOOT_42,
+                nv_win_core::gpu::NV_PCFG_VENDOR_DEVICE,
+            ]
+            .map(|at| u64::from(ctx.bar0_map.read32(at)));
+            klog::record(b"ProbeErr", u64::from(nv_err.0), boot0, boot42, pci_id);
             unsafe {
                 DbgPrintEx(
                     DPFLTR_IHVVIDEO_ID,
