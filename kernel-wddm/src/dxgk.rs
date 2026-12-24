@@ -5158,7 +5158,7 @@ struct Scan {
 const READ_ERRORS_US: u64 = 20_000;
 /// How long a channel may stand still before the driver gives it up although GSP-RM reports no error. A job may take
 /// that long, so this is only here for a PC whose own GPU watchdog (TDR) is off: there a job that never ends would
-/// freeze the desktop.
+/// freeze the desktop. The nodes for CUDA have no such limit.
 const GIVE_UP_US: u64 = 60_000_000;
 
 /// The error that ended `ch`, on which nothing has finished for `still_us`. While somebody else has the GSP session there
@@ -5189,7 +5189,7 @@ unsafe fn channel_failure(
             return fault;
         }
     }
-    (still_us > GIVE_UP_US).then(Fault::default)
+    (still_us > GIVE_UP_US && !cuda_nodes::may_take_hours(ch.node_ordinal)).then(Fault::default)
 }
 
 /// `ch` is dead. Its job is reported as failed, and nobody waits for the ones behind it, up to `sub`: they never run.

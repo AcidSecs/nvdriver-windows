@@ -27,6 +27,12 @@ pub(super) fn name(out: &mut [u8]) {
     name_node(i, out);
 }
 
+/// Whether a kernel on this node may take as long as it wants, as with the stock driver. The engine gives the other nodes their time
+/// meanwhile, and the kernel goes when its program ends.
+pub(super) fn may_take_hours(node: u32) -> bool {
+    index(node).is_some()
+}
+
 pub(super) fn context_made(node: u32) {
     if let Some(i) = index(node) {
         CONTEXTS[i].fetch_add(1, Ordering::AcqRel);
