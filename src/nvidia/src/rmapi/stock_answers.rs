@@ -33,6 +33,8 @@ const ACCOUNTING_STATE: u32 = 0x0000_0b02;
 /// `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`: up to 32 GPUs and what they can do with each other's memory.
 const PEER_CAPS: u32 = 0x0000_012b;
 const PEER_CAPS_BYTES: usize = 0x209c;
+/// `NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO`: how many encoder sessions there are, and an address for the list of them.
+const ENCODER_SESSIONS: u32 = 0x2080_016e;
 
 /// Whether [`control`] answers this control. The firmware must not be asked then.
 pub fn is_control(cmd: u32) -> bool {
@@ -47,6 +49,7 @@ pub fn is_control(cmd: u32) -> bool {
             | DIAG_1105
             | ACCOUNTING_STATE
             | PEER_CAPS
+            | ENCODER_SESSIONS
     )
 }
 
@@ -99,6 +102,8 @@ pub fn control(identity: Option<ProbedIdentity>, cmd: u32, p: &mut [u8]) -> Opti
         }
         (ACCOUNTING_STATE, 12) => put(p, 2, 1),
         (PEER_CAPS, PEER_CAPS_BYTES) => peer_caps(p),
+        // None, as the stock driver says without statistics of the encoder.
+        (ENCODER_SESSIONS, 16) => put(p, 0, 0),
         (BINARY_0108, _) => p.fill(0),
         _ => return None,
     }
@@ -446,6 +451,15 @@ mod tests {
             assert_eq!(answer, Some(Ok(code)), "{id:x}");
             assert_eq!(after[..words.len()], *words);
         }
+    }
+
+    #[test]
+    fn no_encoder_sessions() {
+        let mut p = [0x10u8; 16];
+        assert!(is_control(ENCODER_SESSIONS));
+        assert_eq!(control(None, ENCODER_SESSIONS, &mut p), Some(NvStatus::OK));
+        assert_eq!((word(&p, 0), word(&p, 2)), (0, 0x1010_1010));
+        assert_eq!(control(None, ENCODER_SESSIONS, &mut p[..8]), None);
     }
 
     #[test]
