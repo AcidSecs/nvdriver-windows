@@ -118,14 +118,20 @@ impl Head {
 
 /// The pointer of a source.
 struct Pointer {
-    /// Room for two pictures: the new one is written while the head still shows the old one.
+    /// Room for [`PICTURES`]: a new one is written while the head still shows an old one.
     memory: Option<OwnVram>,
-    second: bool,
+    /// The room of the last one, and for each the update after which no head reads it any more.
+    room: usize,
+    free: [u32; PICTURES],
     /// Address and square of the one to show.
     picture: Option<(u64, u32)>,
     /// [`evo::pointer_place`]
     place: AtomicU32,
 }
+
+/// Windows can change a pointer faster than the monitor shows it. With less room than this the driver would wait for the end of
+/// a picture each time, and with it the program that wants to show its next one.
+const PICTURES: usize = 4;
 
 /// Bytes of the biggest picture of a pointer.
 const POINTER_BYTES: usize = (pointer::MOST * pointer::MOST * 4) as usize;
@@ -144,8 +150,9 @@ pub struct Screens {
     objects: u32,
     heads: [Head; HEADS],
     pointers: [Pointer; HEADS],
-    /// The core channel has an update whose end nobody has waited for.
-    asked: bool,
+    /// The number of the last update of the core channel, and of the last one known to be done.
+    sent: u32,
+    done: u32,
     outputs: [Output; MAX_OUTPUTS],
     count: usize,
     /// Tells Windows about changes one after the other.
@@ -271,7 +278,8 @@ impl Screens {
                 (&raw mut (*raw).heads[h].now).write(None);
                 (&raw mut (*raw).pointers[h]).write(Pointer {
                     memory: None,
-                    second: false,
+                    room: 0,
+                    free: [0; PICTURES],
                     picture: None,
                     place: AtomicU32::new(evo::pointer_place(None)),
                 });
@@ -573,7 +581,6 @@ impl Screens {
         self.drain(card, 1 + h);
         let sor = self.outputs[was.output].sor;
         let mut m = Methods::new();
-        evo::core_begin(&mut m);
         evo::sor(&mut m, sor.0, None, sor.1);
         evo::pointer(&mut m, h, None);
         evo::head_off(&mut m, h);
@@ -588,7 +595,6 @@ impl Screens {
         }
         let (id, sor) = (o.id, o.sor);
         let mut m = Methods::new();
-        evo::core_begin(&mut m);
         evo::head_on(&mut m, h, id, &want.mode, self.tables());
         evo::sor(&mut m, sor.0, Some(h), sor.1);
         let shown = self.pointers.get(want.source as usize);
@@ -623,37 +629,54 @@ impl Screens {
         done
     }
 
-    fn note_of_core(&mut self) -> Option<*mut u32> {
+    /// Where the core channel writes that `update` is done.
+    fn end_of(&mut self, update: u32) -> Option<*mut u32> {
         let system = self.system.as_mut()?;
-        Some(unsafe { system.as_mut_ptr().add(NOTIFIER_PAGE * PAGE) }.cast())
+        let at = NOTIFIER_PAGE * PAGE + (update % evo::NOTES) as usize * 16;
+        Some(unsafe { system.as_mut_ptr().add(at) }.cast())
     }
 
-    /// Ends the methods of the core channel with an update. The end of the one before it comes first.
+    /// Ends the methods of the core channel with an update, and does not wait for its end.
     fn send(&mut self, bar0: &mut MappedBar0, m: &mut Methods) -> bool {
-        self.settle(bar0);
-        let Some(note) = self.note_of_core() else {
+        let update = self.sent.wrapping_add(1);
+        // The one that had this notifier before.
+        self.reach(bar0, update.wrapping_sub(evo::NOTES));
+        let Some(note) = self.end_of(update) else {
             return false;
         };
         unsafe { note.write_volatile(0) };
-        evo::core_update(m);
-        self.asked = self.push(bar0, 0, m);
-        self.asked
+        evo::core_update(m, update);
+        let sent = self.push(bar0, 0, m);
+        if sent {
+            self.sent = update;
+        }
+        sent
     }
 
     /// Waits for the last update of the core channel. False when it did not come to its end.
     fn settle(&mut self, bar0: &mut MappedBar0) -> bool {
-        if !core::mem::take(&mut self.asked) {
+        self.reach(bar0, self.sent)
+    }
+
+    /// Waits for the end of `update`, and so of all before it. False when it did not come.
+    fn reach(&mut self, bar0: &mut MappedBar0, update: u32) -> bool {
+        if update.wrapping_sub(self.done) as i32 <= 0 {
             return true;
         }
-        let Some(note) = self.note_of_core() else {
+        let Some(note) = self.end_of(update) else {
             return false;
         };
         for _ in 0..200 {
             if unsafe { note.read_volatile() } >> 31 != 0 {
+                self.done = update;
                 return true;
+            }
+            if evo::is_stopped(bar0.read32(evo::exception(0))) {
+                break;
             }
             pause(5);
         }
+        self.done = self.sent;
         // The engine has refused something. It takes nothing more before it goes on, and no update as long as what it does not
         // want is there: a pointer, which comes and goes as Windows likes. GSP-RM would wait for ever for such a channel.
         let why = [0, 4, 8].map(|i| u64::from(bar0.read32(evo::exception(0) + i)));
@@ -665,7 +688,7 @@ impl Screens {
                 p.picture = None;
                 evo::pointer(&mut m, h, None);
             }
-            evo::core_update(&mut m);
+            evo::core_update(&mut m, self.sent);
             self.push(bar0, 0, &m);
             pause(20);
         }
@@ -678,10 +701,16 @@ impl Screens {
         let Some(slot) = self.pointers.get(source as usize) else {
             return false;
         };
-        let (had, second) = (slot.picture, !slot.second);
-        // Before the end of the last update the head may still read the place where the new one goes.
-        let new = if self.settle(card.bar0) {
-            self.draw(card.own, source as usize, second, picture)
+        let (had, before) = (slot.picture, slot.room);
+        let room = (before + 1) % PICTURES;
+        // Has the engine refused one of the last updates?
+        let until = if evo::is_stopped(card.bar0.read32(evo::exception(0))) {
+            self.sent
+        } else {
+            slot.free[room]
+        };
+        let new = if self.reach(card.bar0, until) {
+            self.draw(card.own, source as usize, room, picture)
         } else {
             None
         };
@@ -690,21 +719,22 @@ impl Screens {
             return false;
         }
         let mut m = Methods::new();
-        evo::core_begin(&mut m);
         let mut heads = 0;
         for (h, _) in self.of_source(source) {
             evo::pointer(&mut m, h, new);
             heads += 1;
         }
-        (heads == 0 || self.send(card.bar0, &mut m)) && new.is_some()
+        let sent = heads == 0 || self.send(card.bar0, &mut m);
+        self.pointers[source as usize].free[before] = self.sent;
+        sent && new.is_some()
     }
 
-    /// Writes the picture into one of the two places of the source.
+    /// Writes the picture into this room of the source.
     fn draw(
         &mut self,
         own: &OwnMemory,
         source: usize,
-        second: bool,
+        room: usize,
         picture: &Picture<'_>,
     ) -> Option<(u64, u32)> {
         let (number, side) = pointer::square(picture.width, picture.height)?;
@@ -714,12 +744,12 @@ impl Screens {
         }
         let p = &mut self.pointers[source];
         if p.memory.is_none() {
-            p.memory = OwnVram::alloc(own, 2 * POINTER_BYTES);
+            p.memory = OwnVram::alloc(own, PICTURES * POINTER_BYTES);
         }
         let memory = p.memory.as_ref()?;
-        let at = usize::from(second) * POINTER_BYTES;
+        let at = room * POINTER_BYTES;
         memory.write_words(at, scratch.words());
-        p.second = second;
+        p.room = room;
         Some((memory.address() + at as u64, number))
     }
 

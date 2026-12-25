@@ -121,12 +121,12 @@ pub const NOTIFIER: u32 = 0xcaf0_e001;
 pub const PITCH_MEMORY: u32 = 0xcaf0_e002;
 pub const TILED_MEMORY: u32 = 0xcaf0_e003;
 
-/// The core channel tells a notifier when the update is done.
-pub fn core_begin(m: &mut Methods) {
-    m.put(0x208, &[NOTIFIER, 0x1000]);
-}
+/// Notifiers of the core channel, of four words each.
+pub const NOTES: u32 = 8;
 
-pub fn core_update(m: &mut Methods) {
+/// The core channel writes notifier `note` when all this is done.
+pub fn core_update(m: &mut Methods, note: u32) {
+    m.put(0x208, &[NOTIFIER, 0x1000 | (note % NOTES) << 4]);
     m.put(0x218, &[0, 0]);
     m.put(0x200, &[1]);
 }
@@ -460,10 +460,9 @@ mod tests {
     #[test]
     fn a_mode_becomes_the_methods_of_its_head() {
         let mut m = Methods::new();
-        core_begin(&mut m);
         head_on(&mut m, 1, 0x2000, &at_200_hz(), 0);
         sor(&mut m, 1, Some(1), 9);
-        core_update(&mut m);
+        core_update(&mut m, 11);
         let v = values(&m);
         let of = |method| v.iter().find(|(m, _)| *m == method).unwrap().1;
         assert_eq!(of(0x2420), 0x2000);
@@ -475,19 +474,19 @@ mod tests {
         assert_eq!(of(0x2404), 0xfc00_0048);
         assert_eq!((of(0x1100), of(0x1110)), (1, 0x11_0a00));
         assert_eq!(of(0x320), 2 | 9 << 8);
+        assert_eq!(of(0x20c), 0x1030);
         assert_eq!(v.last(), Some(&(0x200, 1)));
     }
 
     #[test]
     fn a_whole_update_of_two_heads_has_room() {
         let mut m = Methods::new();
-        core_begin(&mut m);
         for head in 0..2 {
             head_on(&mut m, head, 0x100, &at_200_hz(), 0);
             pointer(&mut m, head, Some((0, 0)));
             sor(&mut m, head as u32, Some(head), 1);
         }
-        core_update(&mut m);
+        core_update(&mut m, 0);
         assert_eq!(values(&m).last(), Some(&(0x200, 1)));
     }
 
