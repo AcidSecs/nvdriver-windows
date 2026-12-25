@@ -62,6 +62,9 @@ pub struct Want {
     pub mode: Timing,
 }
 
+/// The flag of the processor that lets interrupts come.
+const INTERRUPTS: u64 = 1 << 9;
+
 struct Head {
     now: Option<Want>,
     /// Flips reach the window.
@@ -72,7 +75,7 @@ struct Head {
     target: AtomicU32,
     /// Windows wants to hear of every picture.
     notify: AtomicBool,
-    /// What Windows calls the surface of the last flip and of the one on the screen; and what the window calls the former.
+    /// What Windows calls the last flip and the one on the screen; and what the window calls the surface of the former.
     next: AtomicU64,
     shown: AtomicU64,
     offset: AtomicU32,
@@ -80,7 +83,34 @@ struct Head {
     last: [AtomicU64; 3],
     pictures: AtomicU32,
     flips: AtomicU32,
-    lost: AtomicU32,
+    /// The channel had no room for the last surface: the next picture tries again. And how often that was.
+    waiting: AtomicBool,
+    late: AtomicU32,
+    /// Someone changes what the window shows.
+    busy: AtomicBool,
+}
+
+impl Head {
+    /// Runs `job` when nobody else changes what the window shows. Windows flips at any IRQL, also at DIRQL: without
+    /// interrupts, or a flip could come on this processor in the middle of `job` and wait for ever.
+    fn alone(&self, job: impl FnOnce()) {
+        let flags: u64;
+        unsafe { core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags) };
+        while self.busy.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        job();
+        self.busy.store(false, Ordering::Release);
+        if flags & INTERRUPTS != 0 {
+            unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+        }
+    }
+
+    /// The end of a picture gives an interrupt while Windows or a waiting surface needs it.
+    fn listen(&self, bar0: &mut MappedBar0, h: usize) {
+        let on = self.notify.load(Ordering::Acquire) || self.waiting.load(Ordering::Relaxed);
+        bar0.write32(evo::timing_enable(h), if on { evo::LAST_DATA } else { 0 });
+    }
 }
 
 struct Channel {
@@ -104,6 +134,9 @@ pub struct Screens {
     seen: [AtomicU64; 4],
     /// Flips by one surface << 32 | by planes, and the last ones that were not possible: how many planes and of what kind.
     pub by_kind: [AtomicU32; 2],
+    /// How many of them were to be shown at once, and the flags of the last one.
+    pub at_once: AtomicU32,
+    pub flags: AtomicU32,
     pub refused: AtomicU64,
     /// Outputs whose state Windows has not heard of yet, a bit for each.
     pub news: AtomicU32,
@@ -548,7 +581,7 @@ impl Screens {
     }
 
     /// Shows a surface on every head of `source`, from the next picture on. `name`: what Windows calls its address. Any IRQL.
-    /// False when a head could not take it.
+    /// False when the window cannot show it.
     pub fn flip(
         &self,
         bar0: &mut MappedBar0,
@@ -558,31 +591,47 @@ impl Screens {
         name: u64,
         now: bool,
     ) -> bool {
-        let Some(format) = evo::shows(shape) else {
+        if evo::shows(shape).is_none() {
             return false;
-        };
-        let mut ok = true;
-        for (h, head) in self.of_source(source) {
-            let mut m = Methods::new();
-            evo::flip(&mut m, shape, format, address, now);
-            for (slot, value) in head
-                .last
-                .iter()
-                .zip(pack(shape).into_iter().chain([address]))
-            {
-                slot.store(value, Ordering::Relaxed);
-            }
-            // Before the engine can be ready with it.
-            head.next.store(name, Ordering::Relaxed);
-            head.offset.store((address >> 8) as u32, Ordering::Release);
-            if self.push(bar0, 1 + h, &m) {
-                head.flips.fetch_add(1, Ordering::Relaxed);
-            } else {
-                head.lost.fetch_add(1, Ordering::Relaxed);
-                ok = false;
-            }
         }
-        ok
+        for (h, head) in self.of_source(source) {
+            head.alone(|| {
+                for (slot, value) in head
+                    .last
+                    .iter()
+                    .zip(pack(shape).into_iter().chain([address]))
+                {
+                    slot.store(value, Ordering::Relaxed);
+                }
+                // Before the engine can be ready with it, and in this order for `picture_ends`.
+                head.offset.store((address >> 8) as u32, Ordering::Relaxed);
+                head.next.store(name, Ordering::Release);
+                head.flips.fetch_add(1, Ordering::Relaxed);
+                self.show_last(bar0, h, now);
+            });
+        }
+        true
+    }
+
+    /// Gives the window of head `h` the last surface. A program that shows many thousand pictures per second fills the
+    /// channel: then the end of the next picture tries again, so that the last one always gets to the screen.
+    fn show_last(&self, bar0: &mut MappedBar0, h: usize, now: bool) {
+        let head = &self.heads[h];
+        let [size, layout, address] =
+            [0, 1, 2].map(|i: usize| head.last[i].load(Ordering::Relaxed));
+        let shape = unpack(size, layout);
+        let (true, Some(format)) = (size != 0, evo::shows(&shape)) else {
+            return;
+        };
+        let mut m = Methods::new();
+        evo::flip(&mut m, &shape, format, address, now);
+        let full = !self.push(bar0, 1 + h, &m);
+        if full {
+            head.late.fetch_add(1, Ordering::Relaxed);
+        }
+        if head.waiting.swap(full, Ordering::Relaxed) != full {
+            head.listen(bar0, h);
+        }
     }
 
     /// Keeps the last surface that Windows wanted to show for [`Screens::log`]. Any IRQL.
@@ -599,26 +648,30 @@ impl Screens {
         }
     }
 
+    /// Flip `name` of `source` has no surface to show: Windows must not wait for it. Any IRQL.
+    pub fn skip(&self, source: u32, name: u64) {
+        for (_, head) in self.of_source(source) {
+            head.next.store(name, Ordering::Relaxed);
+            head.shown.store(name, Ordering::Relaxed);
+        }
+    }
+
     /// The heads of `source` send black. The next flip ends it. Any IRQL.
     pub fn blank(&self, bar0: &mut MappedBar0, source: u32) {
-        for (h, _) in self.of_source(source) {
-            let mut m = Methods::new();
-            evo::blank(&mut m);
-            self.push(bar0, 1 + h, &m);
+        for (h, head) in self.of_source(source) {
+            head.alone(|| {
+                let mut m = Methods::new();
+                evo::blank(&mut m);
+                head.waiting.store(false, Ordering::Relaxed);
+                self.push(bar0, 1 + h, &m);
+            });
         }
     }
 
     /// Shows the last surface again after [`Screens::blank`]. Any IRQL.
     pub fn show_again(&self, bar0: &mut MappedBar0, source: u32) {
         for (h, head) in self.of_source(source) {
-            let [size, layout, address] =
-                [0, 1, 2].map(|i: usize| head.last[i].load(Ordering::Relaxed));
-            let shape = unpack(size, layout);
-            if let (true, Some(format)) = (size != 0, evo::shows(&shape)) {
-                let mut m = Methods::new();
-                evo::flip(&mut m, &shape, format, address, false);
-                self.push(bar0, 1 + h, &m);
-            }
+            head.alone(|| self.show_last(bar0, h, false));
         }
     }
 
@@ -638,7 +691,7 @@ impl Screens {
             head.notify.store(on, Ordering::Release);
             if open {
                 bar0.write32(evo::timing_event(h), evo::LAST_DATA);
-                bar0.write32(evo::timing_enable(h), if on { evo::LAST_DATA } else { 0 });
+                head.listen(bar0, h);
             }
         }
     }
@@ -652,11 +705,16 @@ impl Screens {
             }
             bar0.write32(evo::timing_event(h), evo::LAST_DATA);
             head.pictures.fetch_add(1, Ordering::Relaxed);
-            let offset = head.offset.load(Ordering::Acquire);
+            let next = head.next.load(Ordering::Acquire);
+            let offset = head.offset.load(Ordering::Relaxed);
             let armed = bar0.read32(evo::window_armed(evo::window_of(h), 0x260));
             if armed == offset {
-                head.shown
-                    .store(head.next.load(Ordering::Relaxed), Ordering::Relaxed);
+                head.shown.store(next, Ordering::Relaxed);
+            }
+            // This is an interrupt: it cannot wait for the one that is changing the window, who does this anyway.
+            if head.waiting.load(Ordering::Relaxed) && !head.busy.swap(true, Ordering::Acquire) {
+                self.show_last(bar0, h, false);
+                head.busy.store(false, Ordering::Release);
             }
             if head.notify.load(Ordering::Acquire) {
                 tell(
@@ -682,20 +740,18 @@ impl Screens {
         ))
     }
 
-    /// `ScrHead`: head << 32 | mode, pictures << 32 | flips, flips that were lost << 32 | line, address on the screen.
+    /// `ScrHead`: head << 32 | mode, pictures << 32 | flips, flips that had to wait << 32 | line, address on the screen.
     pub fn log(&self, bar0: &MappedBar0) {
         let [a, b, c, d] = [0, 1, 2, 3].map(|i: usize| self.seen[i].load(Ordering::Relaxed));
         // `ScrFlip`: source << 32 | segment, address, format, tiled, block and pitch, size.
         klog::record(b"ScrFlip", a, b, c, d);
         let [plain, planes] =
             [0, 1].map(|i: usize| u64::from(self.by_kind[i].load(Ordering::Relaxed)));
-        klog::record(
-            b"ScrKind",
-            plain,
-            planes,
-            self.refused.load(Ordering::Relaxed),
-            0,
-        );
+        let [at_once, flags] =
+            [&self.at_once, &self.flags].map(|n| u64::from(n.load(Ordering::Relaxed)));
+        // `ScrKind`: plain flips << 32 | flips by planes, how many at once, the last one that was not possible, flags.
+        let refused = self.refused.load(Ordering::Relaxed);
+        klog::record(b"ScrKind", plain << 32 | planes, at_once, refused, flags);
         for (h, head) in self.heads.iter().enumerate() {
             let Some(want) = head.now else {
                 continue;
@@ -707,7 +763,7 @@ impl Screens {
                     | u64::from(want.mode.h.active) << 16
                     | u64::from(want.mode.v.active),
                 get(&head.pictures) << 32 | get(&head.flips),
-                get(&head.lost) << 32 | u64::from(bar0.read32(evo::raster_line(h)) & 0xffff),
+                get(&head.late) << 32 | u64::from(bar0.read32(evo::raster_line(h)) & 0xffff),
                 head.shown.load(Ordering::Relaxed),
             );
         }

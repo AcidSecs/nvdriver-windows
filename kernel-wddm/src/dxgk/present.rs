@@ -55,6 +55,8 @@ const TARGET: usize = 2;
 
 const BLT: u32 = 1;
 const FLIP: u32 = 1 << 2;
+/// A picture of a program that goes to the monitor without DWM (`RedirectedFlip`).
+const REDIRECTED_FLIP: u32 = 1 << 13;
 const LINEAR_TO_SRGB: u32 = 1 << 6;
 
 /// STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER: Windows runs this buffer and calls again with an empty one.
@@ -70,7 +72,7 @@ pub(super) const MARK: [u32; 4] = [6, u32::from_le_bytes(*b"Blt2"), 0, 0];
 /// The arguments of `DxgkDdiPresent`, at PASSIVE_LEVEL.
 pub(super) unsafe fn present(context: Pvoid, args: Pvoid) -> NtStatusRaw {
     let a = unsafe { &mut *args.cast::<Present>() };
-    if a.flags & FLIP != 0 {
+    if a.flags & (FLIP | REDIRECTED_FLIP) != 0 {
         // Nothing for the engine to do: Windows gives the surface to the monitor itself, with
         // `DxgkDdiSetVidPnSourceAddress`, when the drawing in it is complete. There may be no buffer at all.
         return NtStatus::SUCCESS.raw();

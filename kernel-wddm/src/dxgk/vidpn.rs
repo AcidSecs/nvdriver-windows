@@ -8,7 +8,7 @@
 use super::*;
 use crate::screens::{Card, Screens, Want};
 use core::sync::atomic::AtomicPtr;
-use nv_win_core::gpu::display::evo::HEADS;
+use nv_win_core::gpu::display::evo::{self, HEADS};
 use nv_win_core::gpu::display::timing::Timing;
 
 /// The first target. Output `i` is target `TARGETS + i`.
@@ -849,7 +849,7 @@ pub(super) unsafe fn show(
     };
     screens.by_kind[0].fetch_add(1, Ordering::Relaxed);
     flip(
-        screens, bar0, segments, source, segment, address, allocation, now,
+        screens, bar0, segments, source, segment, address, allocation, 0, now,
     )
 }
 
@@ -862,6 +862,7 @@ fn flip(
     segment: u32,
     address: u64,
     allocation: Pvoid,
+    name: u64,
     now: bool,
 ) -> bool {
     let shape = unsafe { allocation::shape(allocation) };
@@ -874,9 +875,127 @@ fn flip(
         source,
         &shape,
         segments.gpu_pa(segment, address),
-        address,
+        name,
         now,
     )
+}
+
+/// `DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3`
+#[repr(C)]
+pub struct Planes {
+    count: u32,
+    /// `DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2`
+    planes: *const *const Plane,
+    after_count: u32,
+    /// `DXGK_MULTIPLANE_OVERLAY_POST_COMPOSITION_WITH_SOURCE`
+    after: *const *const After,
+    supported: u32,
+    /// Number of the first plane that is not possible.
+    failing: u32,
+}
+
+#[repr(C)]
+struct Plane {
+    allocation: Pvoid,
+    source: u32,
+    layer: u32,
+    /// Bits 0 and 1: mirrored.
+    flags: u32,
+    from: Area,
+    to: Area,
+    seen: Area,
+    rotation: u32,
+    blend: u32,
+    colours: u32,
+}
+
+#[repr(C)]
+struct After {
+    source: u32,
+    flags: u32,
+    from: Area,
+    to: Area,
+    rotation: u32,
+}
+
+/// `RECT`
+type Area = [i32; 4];
+/// `D3DDDI_ROTATION_IDENTITY`
+const UPRIGHT: u32 = 1;
+
+impl Plane {
+    /// The head has one window, which shows a whole surface as big as the picture: no scaling, no turning, no blending, and
+    /// the colours of SDR.
+    fn is_possible(&self, screens: &Screens) -> bool {
+        const MIRRORED: u32 = 3;
+        let Some(shape) = (unsafe { allocation::shape(self.allocation) }) else {
+            return false;
+        };
+        let whole = [0, 0, shape.width as i32, shape.height as i32];
+        let plain = (self.layer, self.flags & MIRRORED, self.blend, self.colours) == (0, 0, 0, 0);
+        let same = [self.from, self.to, self.seen] == [whole; 3];
+        let fits = |want: &Want| size_of_mode(&want.mode) == (shape.width, shape.height);
+        let mut heads = screens
+            .wants()
+            .into_iter()
+            .flatten()
+            .filter(|want| want.source == self.source)
+            .peekable();
+        plain
+            && same
+            && self.rotation == UPRIGHT
+            && heads.peek().is_some()
+            && heads.all(|want| fits(&want))
+            && evo::shows(&shape).is_some()
+    }
+}
+
+/// `DxgkDdiCheckMultiPlaneOverlaySupport3`: one plane for each source, that the window of its head can show.
+///
+/// # Safety
+/// `args` as Windows gives it, at PASSIVE_LEVEL.
+pub(super) unsafe fn check_planes(ctx: &mut WddmAdapterContext, args: &mut Planes) {
+    let planes = unsafe { list(args.planes, args.count) };
+    let after = unsafe { list(args.after, args.after_count) };
+    let failing = with(ctx, |screens, _| {
+        let bad = |i: usize| {
+            let plane = unsafe { &*planes[i] };
+            let twice = planes[..i]
+                .iter()
+                .any(|p| unsafe { (**p).source } == plane.source);
+            twice || !plane.is_possible(screens)
+        };
+        (0..planes.len()).find(|&i| bad(i))
+    });
+    let changed = after.iter().any(|a| {
+        let a = unsafe { &**a };
+        a.flags != 0 || a.from != a.to || a.rotation != UPRIGHT
+    });
+    let possible = matches!(failing, Some(None)) && !changed;
+    args.supported = u32::from(possible);
+    args.failing = failing.flatten().unwrap_or(0) as u32 & 0xf;
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    if ASKED.fetch_add(1, Ordering::Relaxed) < 64 {
+        // `VpPlanes`: planes << 32 | answer, source << 32 | flags, blend << 32 | colours of the first, how many come after.
+        let first = planes.first().map(|p| unsafe { &**p });
+        let [a, b] = first.map_or([0; 2], |p| {
+            [
+                u64::from(p.source) << 32 | u64::from(p.flags),
+                u64::from(p.blend) << 32 | u64::from(p.colours),
+            ]
+        });
+        let answer = (planes.len() as u64) << 32 | u64::from(possible);
+        klog::record(b"VpPlanes", answer, a, b, after.len() as u64);
+    }
+}
+
+/// # Safety
+/// `at` is null or points to `count` values that stay as long as the result.
+unsafe fn list<'a, T>(at: *const T, count: u32) -> &'a [T] {
+    if at.is_null() {
+        return &[];
+    }
+    unsafe { core::slice::from_raw_parts(at, count as usize) }
 }
 
 /// `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3`: one plane, which fills the picture. Any IRQL up to that of the
@@ -911,17 +1030,24 @@ pub(super) unsafe fn show_planes(
     const ON: u32 = 1;
     const AT_ONCE: u32 = 2;
     let (flags, contexts) = (word(0x10), word(0x1c));
+    screens
+        .flags
+        .store(flags | args.input_flags << 16, Ordering::Relaxed);
+    if flags & AT_ONCE != 0 {
+        screens.at_once.fetch_add(1, Ordering::Relaxed);
+    }
+    let name = unsafe { plane.add(8).cast::<u64>().read_unaligned() }; // PresentId
     unsafe { plane.add(0x14).cast::<u32>().write_unaligned(0) };
     if args.plane_count != 1 || contexts == 0 || flags & ON == 0 {
         let about =
             u64::from(args.plane_count) << 48 | u64::from(contexts) << 32 | u64::from(flags);
         screens.refused.store(about, Ordering::Relaxed);
-        if args.plane_count == 1 && flags & ON == 0 {
+        if flags & ON == 0 {
             screens.blank(bar0, source);
-            return;
         }
     }
-    if contexts == 0 {
+    if contexts == 0 || flags & ON == 0 {
+        screens.skip(source, name);
         return;
     }
     let (allocation, segment, address) = unsafe {
@@ -936,7 +1062,7 @@ pub(super) unsafe fn show_planes(
             data.add(0x18).cast::<u64>().read_unaligned(),
         )
     };
-    flip(
+    let shown = flip(
         screens,
         bar0,
         segments,
@@ -944,8 +1070,12 @@ pub(super) unsafe fn show_planes(
         u32::from(segment),
         address,
         allocation,
+        name,
         flags & AT_ONCE != 0,
     );
+    if !shown {
+        screens.skip(source, name);
+    }
 }
 
 /// The interrupt of the display engine, at DIRQL.
@@ -953,23 +1083,37 @@ pub(super) unsafe fn show_planes(
 /// # Safety
 /// `ctx` is the adapter whose interrupt it is.
 pub(super) unsafe fn interrupt(ctx: *mut WddmAdapterContext, bar0: &mut MappedBar0) {
-    /// `DXGK_INTERRUPT_CRTC_VSYNC`
-    const VSYNC: u32 = 3;
+    /// `DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2`. Since the driver has planes (`DxgkDdiGetMultiPlaneOverlayCaps`)
+    /// Windows does not count flips with the older kinds, and resets the card.
+    const VSYNC: u32 = 10;
+    /// `DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2`
+    #[repr(C)]
+    struct Shown {
+        layer: u32,
+        name: u64,
+        flags: u32,
+    }
     let (place, windows) = unsafe { (&(*ctx).screens, &(*ctx).dxgk_interface) };
     let Some(screens) = (unsafe { place.get() }) else {
         return;
     };
-    screens.picture_ends(bar0, |target, address| {
-        // CrtcVsync: the target at +8, the address of the surface at +10h.
-        let data = DxgkArgCbNotifyInterruptData {
+    screens.picture_ends(bar0, |target, name| {
+        let shown = Shown {
+            layer: 0,
+            name,
+            flags: 0,
+        };
+        // CrtcVsyncWithMultiPlaneOverlay2: the target at +8, the number of planes at +10h and where they are at +18h.
+        let mut data = DxgkArgCbNotifyInterruptData {
             interrupt_type: VSYNC,
             _pad0: 0,
             submission_fence_id: target,
             node_ordinal: 0,
-            engine_ordinal: address as u32,
-            _pad1: (address >> 32) as u32,
+            engine_ordinal: 1,
+            _pad1: 0,
             payload_tail: [0; 7],
         };
+        data.payload_tail[0] = &raw const shown as u64;
         if let Some(notify) = windows.dxgk_cb_notify_interrupt {
             unsafe { notify(windows.device_handle, &data) };
         }

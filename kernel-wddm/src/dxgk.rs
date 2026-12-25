@@ -1263,8 +1263,11 @@ pub struct DriverInitializationData {
     pub _reserved_310_330: [Pvoid; 4],
     /// `+0x330` (slot 102): `DxgkDdiSetStablePowerState` (mandatory in WDDM 2.0+)
     pub dxgk_ddi_set_stable_power_state: Option<unsafe extern "system" fn(Pvoid, Pvoid)>,
-    /// `+0x338..+0x340`: `SetVideoProtectedRegion`, `CheckMultiPlaneOverlaySupport3` (2 slots)
-    pub _reserved_338_348: [Pvoid; 2],
+    /// `+0x338` (slot 103): `DxgkDdiSetVideoProtectedRegion`
+    pub _reserved_338: Pvoid,
+    /// `+0x340` (slot 104): `DxgkDdiCheckMultiPlaneOverlaySupport3`
+    pub dxgk_ddi_check_multi_plane_overlay_support3:
+        Option<unsafe extern "system" fn(Pvoid, *mut vidpn::Planes) -> NtStatusRaw>,
     /// `+0x348` (slot 105): `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3` (non-paged)
     pub dxgk_ddi_set_vid_pn_source_address_mpo3: Option<
         unsafe extern "system" fn(Pvoid, *mut DxgkArgSetVidPnSourceAddressMpo3) -> NtStatusRaw,
@@ -1319,8 +1322,14 @@ pub struct DriverInitializationData {
     /// `+0x3f0` (slot 126): `DxgkDdiExchangePreStartInfo`
     pub dxgk_ddi_exchange_pre_start_info:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x3f8..+0x478`: Remaining WDDM 2.2??????????????????2.4 slots (17 slots)
-    pub _reserved_3f8_480: [Pvoid; 17],
+    /// `+0x3f8` (slot 127): `DxgkDdiGetMultiPlaneOverlayCaps`
+    pub dxgk_ddi_get_multi_plane_overlay_caps:
+        Option<unsafe extern "system" fn(Pvoid, *mut [u32; 7]) -> NtStatusRaw>,
+    /// `+0x400` (slot 128): `DxgkDdiGetPostCompositionCaps`
+    pub dxgk_ddi_get_post_composition_caps:
+        Option<unsafe extern "system" fn(Pvoid, *mut [u32; 3]) -> NtStatusRaw>,
+    /// `+0x408..+0x478`: Remaining WDDM 2.3 to 2.4 slots (15 slots)
+    pub _reserved_408_480: [Pvoid; 15],
     /// `+0x480` (slot 144): `DxgkDdiSignalMonitoredFence` (WDK `dispmprt.h`, non-paged)
     pub dxgk_ddi_signal_monitored_fence:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgSignalMonitoredFence) -> NtStatusRaw>,
@@ -1606,7 +1615,12 @@ impl DriverInitializationData {
             table.dxgk_ddi_set_target_content_type = Some(dxgk_ddi_set_target_content_type);
             table.dxgk_ddi_set_target_analog_copy_protection =
                 Some(dxgk_ddi_set_target_analog_copy_protection);
+            table.dxgk_ddi_check_multi_plane_overlay_support3 =
+                Some(dxgk_ddi_check_multi_plane_overlay_support3);
             table.dxgk_ddi_control_mode_behavior = Some(dxgk_ddi_control_mode_behavior);
+            table.dxgk_ddi_get_multi_plane_overlay_caps =
+                Some(dxgk_ddi_get_multi_plane_overlay_caps);
+            table.dxgk_ddi_get_post_composition_caps = Some(dxgk_ddi_get_post_composition_caps);
             table.dxgk_ddi_update_monitor_link_info = Some(dxgk_ddi_update_monitor_link_info);
             table.dxgk_ddi_get_child_container_id = Some(dxgk_ddi_get_child_container_id);
             table.dxgk_ddi_set_target_adjusted_colorimetry =
@@ -3454,6 +3468,19 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             // Windows draws the pointer, and the card is not only there to render for another one.
                             out[0x18..0x24].fill(0);
                             out[0x21f] = 0;
+                            // FlipCaps: FlipOnVSyncMmIo, FlipImmediateMmIo, FlipIndependent and DdiPresentForIFlip; and SupportDirectFlip:
+                            // the pictures of a program that fills the screen go there without a copy. 621.47 14195e2ee has
+                            // FlipOnVSyncWithNoWait as well, which wants flips in command buffers.
+                            out[0x3c] = 0x3a;
+                            out[0x21b] = 1;
+                            // SupportMultiPlaneOverlay with one plane (MaxOverlayPlanes): only then Windows asks
+                            // `DxgkDdiCheckMultiPlaneOverlaySupport3`. SupportMultiPlaneOverlayImmediateFlip, and
+                            // MaxQueuedMultiPlaneOverlayFlipVSync.
+                            out[0x21c] = 1;
+                            out[0x220] = 1;
+                            out[0x239] = 1;
+                            out[0x23c] = 1;
+                            out[0x240] |= 1; // SupportContextlessPresent
                         }
                         klog::record(
                             b"DrvCaps",
@@ -3519,6 +3546,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             if crate::hw_exec::is_ampere() {
                                 s0[1] |= 0x08; // Use64KBPages (0x800)
                             }
+                            if !ctx.screens.is_empty() {
+                                s0[1] |= 0x04; // DirectFlip (0x400)
+                            }
                             let s1 = unsafe {
                                 core::slice::from_raw_parts_mut(desc_ptr.add(stride), stride)
                             };
@@ -3541,6 +3571,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 // LocalBudgetGroup (0x80000) only: VRAM the CPU cannot reach through BAR1.
                                 // Use64KBPages (0x800), also set on segment 0 below.
                                 s2[0x00..0x04].copy_from_slice(&0x0008_0800u32.to_le_bytes());
+                                s2[1] |= s0[1] & 0x04;
                                 s2[0x08..0x10].copy_from_slice(&b3.to_le_bytes());
                                 s2[0x10..0x18].copy_from_slice(&n3.to_le_bytes());
                                 ctx.segments.rest.store(b3, Ordering::Relaxed);
@@ -3656,7 +3687,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                unsafe { *q.output_data.cast::<u32>() = 0 };
+                // VirtualModeSupport (bit 1), as 621.47 says: DWM may scale a smaller desktop itself, to the mode of the monitor.
+                let ext = if ctx.screens.is_empty() { 0 } else { 2 };
+                unsafe { *q.output_data.cast::<u32>() = ext };
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -7696,6 +7729,46 @@ unsafe extern "system" fn dxgk_ddi_set_target_analog_copy_protection(
     _adapter: Pvoid,
     _args: Pvoid,
 ) -> NtStatusRaw {
+    NtStatus::SUCCESS.raw()
+}
+
+/// `DxgkDdiCheckMultiPlaneOverlaySupport3`: may these surfaces go to the monitors as they are? Without this function Windows
+/// copies the pictures of every program.
+unsafe extern "system" fn dxgk_ddi_check_multi_plane_overlay_support3(
+    context: Pvoid,
+    args: *mut vidpn::Planes,
+) -> NtStatusRaw {
+    if context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe { vidpn::check_planes(&mut *context.cast(), &mut *args) };
+    NtStatus::SUCCESS.raw()
+}
+
+/// 1.0 as a `float`: nothing is scaled.
+const AS_IT_IS: u32 = 0x3f80_0000;
+
+/// `DxgkDdiGetMultiPlaneOverlayCaps`: source, planes, those for RGB and for YUV, what they can do, how much they stretch and
+/// shrink. A head has one window here, which can change its picture at once (Immediate, bit 9).
+unsafe extern "system" fn dxgk_ddi_get_multi_plane_overlay_caps(
+    _context: Pvoid,
+    caps: *mut [u32; 7],
+) -> NtStatusRaw {
+    const IMMEDIATE: u32 = 1 << 9;
+    if let Some([_, can @ ..]) = unsafe { caps.as_mut() } {
+        *can = [1, 1, 0, IMMEDIATE, AS_IT_IS, AS_IT_IS];
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+/// `DxgkDdiGetPostCompositionCaps`: source, how much the finished picture can be stretched and shrunk.
+unsafe extern "system" fn dxgk_ddi_get_post_composition_caps(
+    _context: Pvoid,
+    caps: *mut [u32; 3],
+) -> NtStatusRaw {
+    if let Some([_, can @ ..]) = unsafe { caps.as_mut() } {
+        *can = [AS_IT_IS; 2];
+    }
     NtStatus::SUCCESS.raw()
 }
 
