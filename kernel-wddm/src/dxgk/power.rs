@@ -63,6 +63,8 @@ unsafe fn fall_asleep(ctx: &mut WddmAdapterContext) {
     card_stops(ctx);
     let lost = unsafe { lose_channels(ctx) };
     unsafe { stop_hardware(ctx) };
+    // Windows has taken back the long kernels of CUDA and sends them again when the card is awake. Nobody has them any more.
+    ctx.nodes.lose_all();
     // `Asleep`: channels of programs that are gone, time in us.
     let took = crate::nt::qpc_us().saturating_sub(began);
     klog::record(b"Asleep", lost, took, 0, 0);
