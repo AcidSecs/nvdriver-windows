@@ -19,8 +19,11 @@ const CAPS: usize = 23;
 pub const NAME: usize = 64;
 
 /// What the driver has nodes for, by the number of the engine: graphics, four copy engines, the first decoder, software, SEC2 and
-/// optical flow. The stock driver leaves out the other copy engines too.
-const OFFERED: u64 = 1 << 1 | 0xf << 9 | 1 << 0x13 | 1 << 0x22 | 1 << 0x26 | 1 << 0x33;
+/// optical flow. The stock driver leaves out the other copy engines too, except the fifth one on Turing. Those cards have no engine
+/// for optical flow.
+const OFFERED: u64 = 1 << 1 | 0xf << 9 | 1 << 0x13 | 1 << 0x22 | 1 << 0x26 | OPTICAL_FLOW;
+const OPTICAL_FLOW: u64 = 1 << 0x33;
+const FIFTH_COPY: u64 = 1 << 0x0d;
 /// The encoders. There is one node for them, and it gets the first one that the card has: an RTX 4090 has the second and the third.
 pub const FIRST_ENCODER: u32 = 0x1b;
 const ENCODERS: u64 = 7 << FIRST_ENCODER;
@@ -287,8 +290,13 @@ impl Board {
             all | 1u64.checked_shl(word(e, 0)).unwrap_or_default()
         });
         let first = (engines & ENCODERS).isolate_lowest_one();
+        let offered = if engines & OPTICAL_FLOW == 0 {
+            OFFERED | FIFTH_COPY
+        } else {
+            OFFERED
+        };
         self.engines
-            .store(engines & OFFERED | first, Ordering::Relaxed);
+            .store(engines & offered | first, Ordering::Relaxed);
     }
 
     /// Flags (0 is ASCII), then the name.
@@ -476,7 +484,7 @@ mod tests {
             for &(at, value) in card.words {
                 assert_eq!(word(&out, at), value, "{:04x} at {at:x}", card.device);
             }
-            assert_eq!(out[0x012c + 21], card.caps_21);
+            assert_eq!(out[0x012c + 21..0x012c + 23], card.caps);
             board.write_lists(&mut out);
             let [size, width, cache] = card.memory;
             assert_eq!(
@@ -518,9 +526,15 @@ mod tests {
         put(&mut p, 4 + 8 * 4, 0x1d);
         board.learn_engines(&p);
         assert_eq!(board.engines(), 0x0008_0044_1008_1e02);
+        put(&mut p, 0, 14);
+        put(&mut p, 4 + 8 * 4, 0x1f);
+        put(&mut p, 4 + 9 * 4, 0x20);
+        board.learn_engines(&p);
+        assert_eq!(board.engines(), 0x0008_0044_0008_1e02);
+        // Turing: no engine for optical flow, and the fifth copy engine counts.
         put(&mut p, 0, 8);
         board.learn_engines(&p);
-        assert_eq!(board.engines(), 0x0008_1e02);
+        assert_eq!(board.engines(), 0x0008_3e02);
     }
 
     #[test]

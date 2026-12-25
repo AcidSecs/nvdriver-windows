@@ -297,6 +297,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1f06,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1f08,
         "NVIDIA GeForce RTX 2060",
         ArchFamily::Turing,
@@ -696,6 +702,7 @@ mod tests {
             (0x1db5, ArchFamily::Volta, Route::PreGsp),
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
             (0x1e81, ArchFamily::Turing, Route::BothGsp), // TU104 RTX 2080 SUPER (Open-IOV vGPU)
+            (0x1f06, ArchFamily::Turing, Route::BothGsp), // TU106 RTX 2060 SUPER
             (0x1ed3, ArchFamily::Turing, Route::BothGsp), // TU104 RTX 2080 SUPER Max-Q (Open-IOV default)
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
             (0x2684, ArchFamily::Ada, Route::BothGsp),

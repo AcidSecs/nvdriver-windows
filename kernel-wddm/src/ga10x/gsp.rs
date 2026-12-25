@@ -28,6 +28,7 @@ use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
+use nv_win_core::gpu::turing_gmc;
 
 use super::os::*;
 use nv_win_core::gpu::long_rpc;
@@ -599,6 +600,8 @@ pub(crate) struct Ga10xGsp {
     logs: [DmaBuf; 8],
     /// 615: `kgspAllocRmStateMonitorBuffer` (4 KiB, `GSP_ARGUMENTS_CACHED.rmStateMonitorBufferArgs`).
     rm_state_monitor: DmaBuf,
+    /// Turing on 620: [`turing_gmc::OOM_REPORT_BYTES`] for GSP-RM's out-of-memory report.
+    oom_report: DmaBuf,
     rmargs: DmaBuf,
     shm: DmaBuf,
     /// Direct coherent CPU mapping of `shm` for lockless CMDQ/MSGQ polling and element copies.
@@ -793,6 +796,15 @@ impl Ga10xGsp {
     /// Turing falcons, Booters, LibOS2 and a V2 FWSEC: Turing and GA100 (`fw::uses_tu_falcons`).
     fn tu_falcons(&self) -> bool {
         fw::uses_tu_falcons(self.fw_family)
+    }
+
+    /// The LibOS log regions of this GPU (`kgspGetLibosVersion`).
+    fn logs_gmc(&self) -> &'static [(&'static [u8], u64)] {
+        if self.tu_falcons() {
+            &turing_gmc::LOGS
+        } else {
+            &LOGS_GMC
+        }
     }
 
     // ---- Turing falcons (580.178.04 kernel_falcon_tu102.c, kernel_gsp_falcon_tu102.c, kernel_gsp_booter_tu102.c) ----
@@ -1618,19 +1630,25 @@ impl Ga10xGsp {
     /// to GSP-RM under a radix3 table (`kgspCreateRadix3(pExternalBindata)`, `bindataArgs`).
     #[inline(never)]
     fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
-        let (data, size, handle) = self
-            .request_fw_bytes(profile_fw(
-                nv_rs_core::profile::current().firmware.gsp_ga10x,
-            ))
-            .inspect_err(|&e| {
-                self.error(
-                    b"gmc: gsp firmware: nvidia/<profile release>/gsp_ga10x.bin (error)\0",
-                    e as u64,
-                    0,
-                    0,
-                    0,
-                )
-            })?;
+        use nv_rs_core::gpu::gsp_image::{FirmwareContainer, FirmwareFiles, GspFwRelease};
+        // The profile names the GA10x files only. The two Turing ones have the same release (`gsprm_copy` checks it).
+        let profile = &nv_rs_core::profile::current().firmware;
+        let (gsp, ucodes) = if self.tu_falcons() {
+            let f =
+                FirmwareFiles::for_container(FirmwareContainer::Tu10x, GspFwRelease::V620_85_02);
+            (f.image_cstr, f.ucodes_cstr.ok_or(EOPNOTSUPP)?)
+        } else {
+            (profile.gsp_ga10x, profile.ucodes_ga10x)
+        };
+        let (data, size, handle) = self.request_fw_bytes(profile_fw(gsp)).inspect_err(|&e| {
+            self.error(
+                b"gmc: gsp firmware: nvidia/<profile release>/gsp_{ga10x,tu10x}.bin (error)\0",
+                e as u64,
+                0,
+                0,
+                0,
+            )
+        })?;
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
         if r.is_ok() {
             self.observe_staged(0, handle);
@@ -1638,12 +1656,10 @@ impl Ga10xGsp {
         unsafe { nv_rs_firmware_release(handle) };
         r?;
         let (data, size, handle) = self
-            .request_fw_bytes(profile_fw(
-                nv_rs_core::profile::current().firmware.ucodes_ga10x,
-            ))
+            .request_fw_bytes(profile_fw(ucodes))
             .inspect_err(|&e| {
                 self.error(
-                    b"gmc: gsp firmware: nvidia/<profile release>/ucodes_ga10x.bin (error)\0",
+                    b"gmc: gsp firmware: nvidia/<profile release>/ucodes_{ga10x,tu10x}.bin (error)\0",
                     e as u64,
                     0,
                     0,
@@ -1733,7 +1749,7 @@ impl Ga10xGsp {
             let zero_page = unsafe {
                 core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
             };
-            for (i, (name, size)) in LOGS_GMC.iter().enumerate() {
+            for (i, (name, size)) in self.logs_gmc().iter().enumerate() {
                 self.logs[i].alloc_into(&mut self.dma, *size)?;
                 let log_dma = self.logs[i].addr();
                 fw::write_libos_arg(args, i, fw::libos_id8(name), log_dma, *size)
@@ -1788,7 +1804,7 @@ impl Ga10xGsp {
         fw::write_libos_arg(
             args,
             if self.gmc {
-                LOGS_GMC.len()
+                self.logs_gmc().len()
             } else {
                 names.len()
             },
@@ -1797,6 +1813,9 @@ impl Ga10xGsp {
             GSP_PAGE,
         )
         .map_err(fw_errno)?;
+        if self.gmc && self.tu_falcons() {
+            self.append_oom_report(args)?;
+        }
         self.libos.write(&mut self.dma, 0, args)?;
         if self.gmc {
             return self.queues_init_gmc();
@@ -1820,6 +1839,24 @@ impl Ga10xGsp {
             u64::from(q.count),
         );
         Ok(())
+    }
+
+    /// `_kgspAllocOomReportMemDesc`: a zeroed region after `RMARGS` in the LibOS arguments. GA10x and AD10x start
+    /// without it, so they do not get it.
+    #[inline(never)]
+    fn append_oom_report(&mut self, args: &mut [u8]) -> Result<(), i32> {
+        const BYTES: u64 = turing_gmc::OOM_REPORT_BYTES;
+        self.oom_report.alloc_into(&mut self.dma, BYTES)?;
+        let zero_page = unsafe {
+            core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
+        };
+        fw::zero(zero_page);
+        for off in (0..BYTES).step_by(GSP_PAGE as usize) {
+            self.oom_report.write(&mut self.dma, off, zero_page)?;
+        }
+        let index = self.logs_gmc().len() + 1;
+        let addr = self.oom_report.addr();
+        fw::write_libos_arg(args, index, fw::libos_id8(b"OOMRPT"), addr, BYTES).map_err(fw_errno)
     }
 
     /// 615: `GspMsgQueuesInit` / `_gspMsgQueueInit` (page table, `msgqTxCreate` on the command queue with
@@ -2940,8 +2977,8 @@ impl Ga10xGsp {
             );
             return Err(EIO);
         }
-        // FALCON_OS: kgspExecuteSequencerCommand_GA102 only
-        if !self.tu_falcons() {
+        // FALCON_OS: 580 `kgspExecuteSequencerCommand_GA102`, and 620 `kgspExecuteCoreResume_TU102` on every chip
+        if self.gmc || !self.tu_falcons() {
             self.fwr(GSP, 0x080, 0);
         }
         if !self.riscv_active() {
@@ -3167,6 +3204,10 @@ impl Ga10xGsp {
         {
             self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
         }
+        if self.gmc && self.tu_falcons() {
+            // The Turing Booters of 620.85.02 are byte for byte those of 580.196.07 (`nvdriver` #1818).
+            self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07;
+        }
         self.note(
             b"GSP-RM release (580.196.07 = 1, else 580.178.04)\0",
             u64::from(self.release == nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07),
@@ -3179,11 +3220,14 @@ impl Ga10xGsp {
         if self.gmc
             && !matches!(
                 self.fw_family,
-                GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Ga10x
+                GspFirmwareChipFamily::Ad10x
+                    | GspFirmwareChipFamily::Ga10x
+                    | GspFirmwareChipFamily::Tu10x
+                    | GspFirmwareChipFamily::Tu11x
             )
         {
             self.error(
-                b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0",
+                b"gmc: a GMCAPI driver profile is for TU10x to AD10x only (PMC_BOOT_0)\0",
                 u64::from(boot0),
                 0,
                 0,
@@ -3621,6 +3665,16 @@ impl Ga10xGsp {
         );
     }
 
+    /// [`turing_gmc::grow_heap`] on the layout.
+    fn grow_heap(&mut self) -> Result<(), i32> {
+        let l = &mut self.layout;
+        let at = (l.heap_addr, l.heap_size, l.wpr2_addr, l.nonwpr_addr);
+        let to = turing_gmc::grow_heap(at, l.fb_size).ok_or(EINVAL)?;
+        (l.heap_addr, l.heap_size, l.wpr2_addr, l.nonwpr_addr) = to;
+        l.wpr2_size = l.frts_addr + l.frts_size - l.wpr2_addr;
+        Ok(())
+    }
+
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
         if !self.turing() {
@@ -3637,6 +3691,9 @@ impl Ga10xGsp {
         self.layout
             .place_wpr2(boot_len, self.image_len, self.tu_falcons())
             .map_err(fw_errno)?;
+        if self.gmc && self.tu_falcons() {
+            self.grow_heap()?;
+        }
         self.note(
             b"WPR2: start, heap, ELF, FRTS\0",
             self.layout.wpr2_addr,
@@ -4231,6 +4288,7 @@ impl Ga10xGsp {
             b.free(dma);
         }
         self.rm_state_monitor.free(dma);
+        self.oom_report.free(dma);
     }
 
     pub(crate) fn release_os(&mut self) {
@@ -4432,7 +4490,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         }
     }
     fn falcon_reset(&mut self) -> Result<(), u32> {
-        self.0.flcn_reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
+        self.0.reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
     }
     fn start_cpu(&mut self) {
         if self.0.frd(GSP, 0x100) & 0x40 != 0 {
@@ -4457,6 +4515,31 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
                 0x55 // NV_ERR_NOT_READY
             }
         })
+    }
+}
+
+/// The same falcon for the generic bootloader of Turing.
+impl turing_gmc::GspFalcon for GspHs<'_> {
+    fn rd(&mut self, addr: u32) -> u32 {
+        gsp_gmc::HsFalconIo::rd(self, addr)
+    }
+    fn wr(&mut self, addr: u32, value: u32) {
+        gsp_gmc::HsFalconIo::wr(self, addr, value)
+    }
+    fn wait_processor_suspend(&mut self) -> Result<(), u32> {
+        gsp_gmc::HsFalconIo::wait_processor_suspend(self)
+    }
+    fn falcon_reset(&mut self) -> Result<(), u32> {
+        gsp_gmc::HsFalconIo::falcon_reset(self)
+    }
+    fn start_cpu(&mut self) {
+        gsp_gmc::HsFalconIo::start_cpu(self)
+    }
+    fn wait_for_halt(&mut self) -> Result<(), u32> {
+        gsp_gmc::HsFalconIo::wait_for_halt(self)
+    }
+    fn core_resume(&mut self) -> Result<(), u32> {
+        gsp_gmc::HsFalconIo::core_resume(self)
     }
 }
 
@@ -4787,19 +4870,58 @@ impl Ga10xGsp {
     /// transport stops as when the binary's execution fails.
     #[cold]
     fn refused_gmc_event(&mut self, command: u32) -> Result<(), i32> {
-        if command != nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY {
+        if command != nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY
+            && command != turing_gmc::EXEC_GENERIC_BOOTLOADER
+        {
             return Ok(());
         }
+        self.falcon_request_failed(command, 0)
+    }
+
+    /// A falcon program that GSP-RM waits for did not run (`status` 0: the request was refused).
+    #[cold]
+    fn falcon_request_failed(&mut self, command: u32, status: u32) -> Result<(), i32> {
         self.error(
-            b"gmc: EXEC_HS_BINARY request refused: GSP-RM transport stopped (GSP mailbox0, SEC2 mailbox0)\0",
+            b"gmc: falcon request failed: GSP-RM transport stopped (command, NV_STATUS, GSP mailbox0, SEC2 mailbox0)\0",
+            u64::from(command),
+            u64::from(status),
             u64::from(self.frd(GSP, 0x040)),
             u64::from(self.frd(SEC2, 0x040)),
+        );
+        self.dump(b"gmc: falcon request\0");
+        self.running = false;
+        Err(ENODEV)
+    }
+
+    /// `EXEC_GENERIC_BOOTLOADER` ([`turing_gmc::exec_generic_bootloader`]) with the bootloader of the TU102.
+    #[inline(never)]
+    fn exec_generic_bootloader(&mut self, data: &[u8]) -> Result<(), i32> {
+        const BL: turing_gmc::GenericBl = turing_gmc::GenericBl {
+            image: FALCON_BL_TU102,
+            start_tag: FALCON_BL_START_TAG,
+            code_size: FALCON_BL_CODE_SIZE,
+        };
+        let Some(p) = turing_gmc::GenericBlParams::decode(data) else {
+            return self.falcon_request_failed(turing_gmc::EXEC_GENERIC_BOOTLOADER, 0);
+        };
+        self.note(
+            b"gmc: EXEC_GENERIC_BOOTLOADER (ctxDma, addrSpace, cpuCacheAttrib, dmemDescSize)\0",
+            u64::from(p.ctx_dma()),
+            u64::from(p.addr_space),
+            u64::from(p.cpu_cache_attrib),
+            u64::from(p.dmem_desc_size),
+        );
+        if let Err(status) = turing_gmc::exec_generic_bootloader(&mut GspHs(self), &p, &BL) {
+            return self.falcon_request_failed(turing_gmc::EXEC_GENERIC_BOOTLOADER, status);
+        }
+        self.note(
+            b"gmc: EXEC_GENERIC_BOOTLOADER done, GSP core resumed (mailbox0)\0",
+            u64::from(self.frd(GSP, 0x040)),
+            0,
             0,
             0,
         );
-        self.dump(b"gmc: EXEC_HS_BINARY\0");
-        self.running = false;
-        Err(ENODEV)
+        Ok(())
     }
 
     /// An RM RPC event (`_kgspProcessRpcEvent`): the RPC header and payload are moved to the start of the element
@@ -4898,13 +5020,13 @@ impl Ga10xGsp {
                         0,
                         0,
                     ),
-                    Err(s) => {
-                        self.error(b"gmc: EXEC_HS_BINARY failed: GSP-RM transport stopped (NV_STATUS, GSP mailbox0, SEC2 mailbox0)\0", u64::from(s), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
-                        self.dump(b"gmc: EXEC_HS_BINARY\0");
-                        self.running = false;
-                        return Err(ENODEV);
-                    }
+                    Err(s) => return self.falcon_request_failed(command, s),
                 }
+            }
+            Ok(gsp_gmc::GmcEvent::Kernel(e))
+                if e.id == turing_gmc::EXEC_GENERIC_BOOTLOADER && self.tu_falcons() =>
+            {
+                return self.exec_generic_bootloader(data);
             }
             Ok(gsp_gmc::GmcEvent::Kernel(e)) => self.note(
                 b"gmc: GMCAPI event not handled in boot-only mode (command, size)\0",
@@ -4971,7 +5093,7 @@ impl Ga10xGsp {
                 w[i * 8 + 7],
             ])
         };
-        for i in 0..LOGS_GMC.len() {
+        for i in 0..self.logs_gmc().len() {
             if !self.logs[i].live || self.logs[i].read(&mut self.dma, 0, &mut w).is_err() {
                 continue;
             }
@@ -5017,7 +5139,7 @@ impl Ga10xGsp {
     /// keeps only a few words of each, and a crash report is at the end. `tag` is `f` (failed) or `u` (came up).
     #[inline(never)]
     fn save_logs_gmc(&mut self, tag: u8) {
-        for (i, &(_, bytes)) in LOGS_GMC.iter().enumerate() {
+        for (i, &(_, bytes)) in self.logs_gmc().iter().enumerate() {
             let Ok(mut b) = Bytes::zeroed(bytes as usize) else {
                 return;
             };

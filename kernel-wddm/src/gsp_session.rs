@@ -2272,6 +2272,7 @@ impl GspRuntimeSession {
     /// Latest PMU clock sample (`NV2080_CTRL_CMD_CLK_PMUMON_CLK_DOMAINS_GET_SAMPLES`, see
     /// [`clk_pmumon`]). The 6 KB parameter block comes from non-paged pool, not the kernel stack.
     /// Returns `INVALID_DATA` when the firmware answered without a sample.
+    /// A card older than GA10x does not sample them (`NOT_SUPPORTED`), and is asked with [`clk_pmumon::CMD_CLK_INFO`].
     #[inline(never)]
     pub fn clk_sample_latest(&mut self, bar0: &mut MappedBar0) -> Result<ClkSample, NvStatus> {
         let raw = unsafe {
@@ -2292,7 +2293,17 @@ impl GspRuntimeSession {
             clk_pmumon::latest_sample(p).ok_or(NvStatus::INVALID_DATA)
         };
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
-        out
+        if out != Err(NvStatus::NOT_SUPPORTED) {
+            return out;
+        }
+        self.pool_control(
+            bar0,
+            clk_pmumon::CMD_CLK_INFO,
+            clk_pmumon::CLK_INFO_SIZE,
+            clk_pmumon::clk_info_request,
+            clk_pmumon::clk_info_sample,
+        )
+        .ok_or(NvStatus::NOT_SUPPORTED)
     }
 
     /// One RM control with a `size` byte parameter block from non-paged pool (zeroed, then filled by `request`):

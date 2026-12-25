@@ -70,7 +70,7 @@ fn main() {
     let (mut major, mut minor) = (0i32, 0i32);
     check(cu!(dll, c"cuDeviceGetAttribute", (*mut i32, i32, i32), (&mut major, 75, dev)));
     check(cu!(dll, c"cuDeviceGetAttribute", (*mut i32, i32, i32), (&mut minor, 76, dev)));
-    println!("compute capability {major}.{minor} (GA106 is 8.6)");
+    println!("compute capability {major}.{minor} (TU106 is 7.5, GA106 is 8.6)");
     let mut ctx: *mut c_void = core::ptr::null_mut();
     check(cu!(dll, c"cuCtxCreate_v2", (*mut *mut c_void, u32, i32), (&mut ctx, 0, dev)));
     let mut p = 0u64;
@@ -84,7 +84,7 @@ fn main() {
     println!("readback: {bad} wrong words of {WORDS}");
     // Compute: a PTX kernel on the GR/compute engine (one thread per word, 256 a block).
     const PTX: &core::ffi::CStr = c".version 7.1
-.target sm_86
+.target sm_75
 .address_size 64
 .visible .entry fill(.param .u64 p, .param .u32 n)
 {

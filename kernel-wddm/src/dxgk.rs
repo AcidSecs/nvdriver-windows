@@ -1827,7 +1827,10 @@ unsafe extern "system" fn dxgk_ddi_add_device(
 
 /// Before the start of a card. Those of one driver file are of one kind, see [`crate::hw_exec::join_cards`].
 fn join_cards(ctx: &mut WddmAdapterContext, family: ArchFamily) -> NtStatus {
-    let ga10x = matches!(family, ArchFamily::Ampere | ArchFamily::Ada);
+    let ga10x = matches!(
+        family,
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada
+    );
     if !ctx.joined && !crate::hw_exec::join_cards(ga10x) {
         // `OneKind`: the card, and its family.
         klog::record(b"OneKind", u64::from(ctx.adapter.card), family as u64, 0, 0);
@@ -2116,7 +2119,14 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let identity = match unsafe { probe_with_recovery(ctx, bar0, bar1, bar2) } {
         Ok(id) => id,
         Err(nv_err) => {
-            klog::record(b"ProbeErr", u64::from(nv_err.0), 0, 0, 0);
+            // What the card answered: a chip or a PCI ID that is not in the tables is refused here.
+            let [boot0, boot42, pci_id] = [
+                NV_PMC_BOOT_0,
+                nv_win_core::gpu::chip_arch::NV_PMC_BOOT_42,
+                nv_win_core::gpu::NV_PCFG_VENDOR_DEVICE,
+            ]
+            .map(|at| u64::from(ctx.bar0_map.read32(at)));
+            klog::record(b"ProbeErr", u64::from(nv_err.0), boot0, boot42, pci_id);
             unsafe {
                 DbgPrintEx(
                     DPFLTR_IHVVIDEO_ID,
@@ -2447,10 +2457,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             {
                 // GA10x and AD10x (issue #2): boot GSP-RM through FWSEC-FRTS + Booter Load. The chips in
                 // `ga10x_admit` go on to WDDM; on the others only the outcome is recorded and GSP-RM unloaded again.
-                if nv_win_core::gpu::ga10x_admit::uses_ga10x_boot(
-                    identity.arch_family,
-                    identity.boot_id.implementation,
-                ) {
+                if crate::ga10x::starts_gsp(identity.arch_family, identity.boot_id.implementation) {
                     let space = |p: Pvoid| -> Option<crate::ga10x::os::DeviceSpaceFn> {
                         if p.is_null() {
                             None
@@ -2573,8 +2580,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     NtStatus::SUCCESS.raw()
 }
 
-/// Asks GSP-RM what the memory system can do with compressed surfaces. Klog "MemSys": status, the switches (raw mode is byte
-/// 2), size and shift of a compression page, and the level 2 caches.
+/// Asks GSP-RM what the memory system can do with compressed surfaces. Klog "MemSys": status, the switches (byte 0 "one to one",
+/// byte 2 raw mode), size and shift of a compression page, and the level 2 caches.
 #[inline(never)]
 fn surface_memory(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) -> allocation::Memory {
     /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG`
@@ -5361,7 +5368,7 @@ fn note_64k_pte(first_va: u64, pa: u64, idx: usize) {
 }
 
 /// `PgKind`: the first 32 updates with a kind of their own (depth, compressed): the kind << 32 | number of entries, GPU
-/// address, what the library asked for with the mapping, level.
+/// address, what the library asked for with the mapping, the flags of the update (8: pages of 64 KiB) << 32 | level.
 #[inline(never)]
 fn note_kind(kind: u8, upd: &DxgkBuildPagingUpdatePageTable) {
     static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -5372,7 +5379,7 @@ fn note_kind(kind: u8, upd: &DxgkBuildPagingUpdatePageTable) {
             u64::from(kind) << 32 | u64::from(upd.num_page_table_entries),
             upd.first_pte_virtual_address,
             upd.driver_protection,
-            u64::from(upd.page_table_level),
+            u64::from(upd.flags) << 32 | u64::from(upd.page_table_level),
         );
     }
 }
@@ -5533,6 +5540,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     },
                                     page,
                                     kind(i, page, ap == Aperture::Video),
+                                    ctx.surface_memory.lines,
                                 )
                                 .unwrap_or(0)
                             } else {
@@ -5591,6 +5599,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     page,
                                     nv_win_core::mmu::M2,
                                     kind(i, nv_win_core::mmu::M2, aperture == Aperture::Video),
+                                    ctx.surface_memory.lines,
                                 );
                                 let va = upd
                                     .first_pte_virtual_address

@@ -34,7 +34,7 @@ use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
     encode_dual_pde0_v2, encode_dual_pde0_v3, encode_page_v2, encode_pde_v2, encode_pde_v3,
     encode_pte, encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture,
-    Protection, Pte, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
+    Protection, Pte, TagLines, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 use nv_win_core::rmapi::video::{has_lists, is_graphics};
 pub use own_vram::{OwnMemory, OwnVram};
@@ -142,6 +142,11 @@ const GR_GLOBAL_INIT_ONCE: [bool; GR_GLOBAL_COUNT] =
     [false, false, false, false, false, true, true, true, true];
 /// Index of `PRIV_ACCESS_MAP` (id 10): initialized but never mapped for a privileged channel (`bNonmapped`).
 const GR_GLOBAL_NONMAPPED: usize = 8;
+/// The range of a kernel-managed VA space that GSP-RM maps in itself (`SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`).
+const SPLIT_VAS_START: u64 = 0x1_0000_0000;
+const SPLIT_VAS_SIZE: u64 = 0x2000_0000;
+/// `NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES`.
+const CTRL_VASPACE_COPY_SERVER_RESERVED_PDES: u32 = 0x90f1_0106;
 /// The slot of the buffer for compute shaders that are stopped in the middle (`COMPUTE_PREEMPT`): 256 KiB per SM on GA10x and AD10x.
 const COMPUTE_PREEMPT_SLOT: usize = 0x0a;
 /// End of their addresses. The first one is right below it, and the global context buffers come from the other side
@@ -279,7 +284,7 @@ pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
 static KIND: AtomicU32 = AtomicU32::new(0);
 const GA10X_KIND: u32 = 1 << 31;
 
-/// Before a card starts. Cards of the GA10x kind (`ga10x`: GA10x and AD10x) have GMMU Ver2 page tables, classes and a TLB
+/// Before a card starts. Cards of the GA10x kind (`ga10x`: TU10x, TU11x, GA10x and AD10x) have GMMU Ver2 page tables, classes and a TLB
 /// invalidate of their own. The others are Blackwell GB202. One driver file runs several cards of one kind: false for a card of
 /// the other kind than those that run already.
 pub fn join_cards(ga10x: bool) -> bool {
@@ -296,7 +301,7 @@ pub fn leave_cards() {
     KIND.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// The cards of this driver file took the GA10x start path. True on AD10x as well.
+/// The cards of this driver file took the GA10x start path. True on Turing and AD10x as well.
 #[inline]
 pub fn is_ampere() -> bool {
     KIND.load(Ordering::Relaxed) & GA10X_KIND != 0
@@ -345,9 +350,14 @@ pub fn mmu_pte_kind(p: Pte, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
 
 /// The entry of a page of 4 KiB, 64 KiB or 2 MiB for a program, with the kind of what lies there. Blackwell knows only one
 /// kind without compression.
-pub fn mmu_page(p: Pte, page: u64, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
+pub fn mmu_page(
+    p: Pte,
+    page: u64,
+    kind: u8,
+    lines: TagLines,
+) -> Result<u64, nv_win_core::mmu::Error> {
     if is_ampere() {
-        encode_page_v2(p, page, kind)
+        encode_page_v2(p, page, kind, lines)
     } else {
         encode_pte_v3_with_kind(p, 6)
     }
@@ -551,6 +561,11 @@ const CLASS_AMPERE_DMA_COPY_B: u32 = 0xc7b5;
 /// AD10x: own 3D and compute classes, Ampere's channel and copy classes (stock 621.47 class list of an AD107).
 const CLASS_ADA_COMPUTE_A: u32 = 0xc9c0;
 const CLASS_ADA_A: u32 = 0xc997;
+/// TU10x and TU11x (upstream nvdriver `chip_arch.rs` `PrimaryClasses`).
+const CLASS_TURING_CHANNEL_GPFIFO_A: u32 = 0xc46f;
+const CLASS_TURING_COMPUTE_A: u32 = 0xc5c0;
+const CLASS_TURING_A: u32 = 0xc597;
+const CLASS_TURING_DMA_COPY_A: u32 = 0xc5b5;
 
 /// The classes of a card.
 #[derive(Clone, Copy)]
@@ -572,6 +587,13 @@ const AMPERE_CLASSES: Classes = Classes {
     compute: CLASS_AMPERE_COMPUTE_B,
     graphics: CLASS_AMPERE_B,
     copy: CLASS_AMPERE_DMA_COPY_B,
+};
+/// TU10x and TU11x: the other rules of GA10x hold for them, too.
+const TURING_CLASSES: Classes = Classes {
+    channel: CLASS_TURING_CHANNEL_GPFIFO_A,
+    compute: CLASS_TURING_COMPUTE_A,
+    graphics: CLASS_TURING_A,
+    copy: CLASS_TURING_DMA_COPY_A,
 };
 /// AD10x: only the 3D and compute classes differ from GA10x.
 const ADA_CLASSES: Classes = Classes {
@@ -699,7 +721,46 @@ pub struct GrGlobalCtx {
     /// GA10x golden context: an attempt was made / GSP-RM captured the image.
     pub golden_tried: bool,
     pub golden_done: bool,
+    /// The channel of [`HwExecManager::start_gr_scrubber`], for as long as GSP-RM runs.
+    gr_scrubber: Option<InternalChannel>,
 }
+
+/// The RM objects of a graphics channel of the driver's own.
+#[derive(Clone, Copy)]
+struct InternalObjects {
+    client: u32,
+    device: u32,
+    vaspace: u32,
+    channel: u32,
+    group: u32,
+    graphics: u32,
+}
+
+/// [`InternalObjects`] and the memory behind them.
+struct InternalChannel {
+    objects: InternalObjects,
+    va_idx: usize,
+    /// GSP-RM may have the channel.
+    owned: bool,
+    _tables: Option<[DmaAllocation; 2]>,
+    _pages: [DmaAllocation; 2],
+    _instance: ContextBuffer,
+    _context: (Option<ContextBuffer>, Option<ContextBuffer>),
+}
+
+/// `KGRAPHICS_SCRUBBER_HANDLE_*`: GSP-RM looks the channel up by this handle. The client is upstream nvdriver's
+/// (`kernel_client::GR_SCRUBBER`).
+const GR_SCRUBBER: InternalObjects = InternalObjects {
+    client: 0xc1e0_f004,
+    device: 0xcaf0_0000,
+    vaspace: 0xdada_0042,
+    channel: 0xdada_0045,
+    group: 0xcaf0_0002,
+    graphics: 0xdada_0046,
+};
+const GR_SCRUBBER_SUBDEVICE: u32 = 0xcaf0_0001;
+/// `NV0080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR` { bTeardown }.
+const CTRL_KGR_INIT_BUG4208224_WAR: u32 = 0x0080_2046;
 
 /// The last fence that a channel has written into its semaphore.
 fn last_fence(semaphore: Option<&DmaAllocation>) -> u32 {
@@ -1100,6 +1161,17 @@ fn run_or_stop(
             == Ok(NvStatus::OK)
 }
 
+/// [`write_mem_desc`] of a part of `memory`, which may be in VRAM.
+fn write_mem_desc_of(buf: &mut [u8], off: usize, memory: &ContextBuffer, at: u64, size: u64) {
+    /// `ADDR_FBMEM` and `NV_MEMORY_UNCACHED`.
+    const VIDEO: [u32; 2] = [2, 1];
+    write_mem_desc(buf, off, memory.address() + at, size);
+    if memory.is_video() {
+        buf[off + 16..off + 20].copy_from_slice(&VIDEO[0].to_le_bytes());
+        buf[off + 20..off + 24].copy_from_slice(&VIDEO[1].to_le_bytes());
+    }
+}
+
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
     let mut i = 0usize;
@@ -1178,6 +1250,7 @@ impl HwExecManager {
             (*p).next_rm_handle = 0x7700_0001;
             (*p).shared = shared;
             ptr::write(ptr::addr_of_mut!((*p).identity), None);
+            ptr::write(ptr::addr_of_mut!((*p).gr_global.gr_scrubber), None);
         }
         p
     }
@@ -1193,6 +1266,7 @@ impl HwExecManager {
 
     fn classes(&self) -> Classes {
         match self.family() {
+            Some(ArchFamily::Turing) => TURING_CLASSES,
             Some(ArchFamily::Ada) => ADA_CLASSES,
             _ if is_ampere() => AMPERE_CLASSES,
             _ => BLACKWELL_CLASSES,
@@ -1654,6 +1728,8 @@ impl HwExecManager {
 
         let mut g = 0usize;
         while g < GR_GLOBAL_COUNT {
+            // SAFETY: nothing is allocated yet. The memory of the manager starts zeroed, and that is not `None`.
+            unsafe { ptr::write(&raw mut self.gr_global.bufs[g], None) };
             if gsz[g] > 0 {
                 let buffer = if g < GR_GLOBAL_RENDER {
                     unsafe { ContextBuffer::alloc(&self.shared().own, gsz[g]) }
@@ -1742,49 +1818,183 @@ impl HwExecManager {
         if !unsafe { self.ensure_gr_global_ctx(gsp, bar0) } {
             return false;
         }
-        let (Some(mut pd2), Some(inst), Some(userd), Some(mthd)) = (
+        let client = gsp.static_info.internal_client;
+        let objects = InternalObjects {
+            client,
+            device: gsp.static_info.internal_device,
+            vaspace: self.alloc_rm_handle(),
+            channel: self.alloc_rm_handle(),
+            group: self.alloc_rm_handle(),
+            graphics: self.alloc_rm_handle(),
+        };
+        let (done, made) = unsafe { self.internal_gr_channel(gsp, bar0, objects) };
+        self.gr_global.golden_done = done;
+        gsp.drain_events_to_klog(bar0);
+        if let Some(made) = made {
+            unsafe { self.free_internal_gr_channel(gsp, bar0, made) };
+        }
+        if done {
+            unsafe { self.start_gr_scrubber(gsp, bar0) };
+        }
+        done
+    }
+
+    /// NVIDIA's workaround for its bug 4208224 (`kgraphicsInitializeBug4208224WAR_TU102`, as in upstream nvdriver
+    /// `gr_scrubber_start`) after the golden context, on TU102, TU104 and TU106 only: a second graphics channel with a
+    /// 3D object that never gets work and stays, and a control that tells GSP-RM. Without it FECS raises an interrupt
+    /// at each context load and waits for GSP-RM. A failure is logged and leaves that delay.
+    #[inline(never)]
+    unsafe fn start_gr_scrubber(&mut self, gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
+        let needed = self
+            .identity
+            .is_some_and(|id| matches!(id.boot_id.chip_id, 0x162 | 0x164 | 0x166));
+        if !needed || self.gr_global.gr_scrubber.is_some() {
+            return;
+        }
+        let o = GR_SCRUBBER;
+        let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
+        // NV0000_ALLOC_PARAMETERS: hClient, processID.
+        let params = &mut self.rpc_buf[..120];
+        zero_slice(params);
+        params[0..4].copy_from_slice(&o.client.to_le_bytes());
+        params[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let client = gsp.forward_rm_alloc_live(bar0, o.client, 0, o.client, 0, params);
+        let mut last = client;
+        // Device and subdevice. The 3D object needs the latter, although nothing here names it.
+        for (parent, object, class, bytes) in [
+            (o.client, o.device, 0x80, 0x38),
+            (o.device, GR_SCRUBBER_SUBDEVICE, 0x2080, 4),
+        ] {
+            if matches!(last, Ok(NvStatus::OK)) {
+                let params = &mut self.rpc_buf[..bytes];
+                zero_slice(params);
+                last = gsp.forward_rm_alloc_live(bar0, o.client, parent, object, class, params);
+            }
+        }
+        let (mut ready, mut made) = (false, None);
+        if matches!(last, Ok(NvStatus::OK)) {
+            (ready, made) = unsafe { self.internal_gr_channel(gsp, bar0, o) };
+        }
+        if ready {
+            last = gsp.forward_rm_control_obj_live(
+                bar0,
+                o.client,
+                o.device,
+                CTRL_KGR_INIT_BUG4208224_WAR,
+                &mut [0],
+            );
+            ready = matches!(last, Ok(NvStatus::OK));
+        }
+        klog::record(b"GrScrub", u64::from(ready), code(client), code(last), 0);
+        if ready {
+            self.gr_global.gr_scrubber = made;
+            return;
+        }
+        if let Some(made) = made {
+            unsafe { self.free_internal_gr_channel(gsp, bar0, made) };
+        }
+        if !matches!(client, Ok(s) if s != NvStatus::OK) {
+            let _ = gsp.forward_rm_free_live(bar0, o.client, 0, o.client);
+        }
+    }
+
+    /// `kgraphicsTeardownBug4208224State_TU102`, before GSP-RM goes.
+    #[inline(never)]
+    unsafe fn stop_gr_scrubber(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+    ) {
+        let Some(made) = self.gr_global.gr_scrubber.take() else {
+            return;
+        };
+        // Without a running GSP-RM nobody uses the memory any more, and it goes with `made`.
+        let Some(gsp) = gsp.filter(|gsp| gsp.ready) else {
+            return;
+        };
+        let o = made.objects;
+        let stopped = gsp.forward_rm_control_obj_live(
+            bar0,
+            o.client,
+            o.device,
+            CTRL_KGR_INIT_BUG4208224_WAR,
+            &mut [1],
+        );
+        unsafe { self.free_internal_gr_channel(gsp, bar0, made) };
+        let freed = gsp.forward_rm_free_live(bar0, o.client, 0, o.client);
+        let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
+        klog::record(b"GrScrubE", code(stopped), code(freed), 0, 0);
+    }
+
+    /// A privileged graphics channel of the driver's own, outside any TSG, with all context buffers and a 3D object.
+    /// Returns whether all of it was made, and what there is to free.
+    #[inline(never)]
+    unsafe fn internal_gr_channel(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        objects: InternalObjects,
+    ) -> (bool, Option<InternalChannel>) {
+        let classes = self.classes();
+        // The instance block, then USERD.
+        let (Some(mut pd2), Some(inst), Some(mthd)) = (
             unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
-            unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
-            unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) },
+            unsafe { ContextBuffer::alloc(&self.shared().own, 0x2000) },
             unsafe { DmaAllocation::alloc_coherent(0x1_0000, DEFAULT_DMA_MAX_PHYS) },
         ) else {
             klog::record(b"GoldOom", 0, 0, 0, 0);
-            return false;
+            return (false, None);
         };
         fill_invalid_pdes_4k(&mut pd2, false);
         let pd2_pa = pd2.phys_addr();
-        let Some(va_idx) = (unsafe {
-            self.bind_vaspace_live(gsp, bar0, pd2_pa, Aperture::SystemCoherent, pd2_pa)
-        }) else {
-            return false;
+        let space = if self.family() == Some(ArchFamily::Turing) {
+            unsafe { self.golden_vaspace(gsp, bar0, objects, &mut pd2) }
+        } else {
+            unsafe { self.bind_vaspace_live(gsp, bar0, pd2_pa, Aperture::SystemCoherent, pd2_pa) }
+                .map(|idx| (idx, None, true))
+        };
+        let Some((va_idx, tables, ready)) = space else {
+            klog::record(b"GoldVas", 0, 0, 0, 0);
+            return (false, None);
         };
         unsafe { self.patch_wddm_pd2(pd2_pa, pd2_pa, Aperture::SystemCoherent, pd2.as_mut_ptr()) };
-        let client = gsp.static_info.internal_client;
-        let device = gsp.static_info.internal_device;
         let vas_h = self.vaspaces[va_idx].gsp_vaspace_handle;
+        let objects = InternalObjects {
+            vaspace: vas_h,
+            ..objects
+        };
+        let InternalObjects {
+            client,
+            device,
+            channel: chan_h,
+            group: group_h,
+            ..
+        } = objects;
 
         // The channel as NVIDIA's: under the device, no GPFIFO, 0x20 entries, PRIVILEGED, engine GR0.
-        let chan_h = self.alloc_rm_handle();
-        let group_h = self.alloc_rm_handle();
         zero_slice(&mut self.rpc_buf[..0x178]);
         self.rpc_buf[0x10..0x14].copy_from_slice(&0x20u32.to_le_bytes());
         self.rpc_buf[0x14..0x18].copy_from_slice(&0x20u32.to_le_bytes()); // PRIVILEGED_CHANNEL
         self.rpc_buf[0x1c..0x20].copy_from_slice(&vas_h.to_le_bytes());
         self.rpc_buf[0x88..0x8c].copy_from_slice(&ENGINE_GR0.to_le_bytes());
-        write_mem_desc(&mut self.rpc_buf, 0x98, inst.phys_addr(), 0x1000);
-        write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
-        write_mem_desc(&mut self.rpc_buf, 0xc8, inst.phys_addr(), 0x200);
+        write_mem_desc_of(&mut self.rpc_buf, 0x98, &inst, 0, 0x1000);
+        write_mem_desc_of(&mut self.rpc_buf, 0xb0, &inst, 0x1000, 0x200);
+        write_mem_desc_of(&mut self.rpc_buf, 0xc8, &inst, 0, 0x200);
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthd.phys_addr(), 0x1_0000);
         self.rpc_buf[0xf8..0xfc].copy_from_slice(&group_h.to_le_bytes()); // hPhysChannelGroup
         self.rpc_buf[0xfc..0x100].copy_from_slice(&0x16u32.to_le_bytes());
-        let r_ch = gsp.forward_rm_alloc_live(
-            bar0,
-            client,
-            device,
-            chan_h,
-            classes.channel,
-            &mut self.rpc_buf[..0x178],
-        );
+        let r_ch = if ready {
+            gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                device,
+                chan_h,
+                classes.channel,
+                &mut self.rpc_buf[..0x178],
+            )
+        } else {
+            Ok(NvStatus::INVALID_DATA)
+        };
         let cid = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
         let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
         klog::record(
@@ -1792,12 +2002,13 @@ impl HwExecManager {
             code(r_ch),
             u64::from(cid),
             u64::from(vas_h),
-            inst.phys_addr(),
+            inst.address(),
         );
 
         let mut bufs = (None, None, 0u64, 0u64);
         // A transport error leaves open whether GSP-RM has the channel; only a refusal says it has not.
-        let mut owned = r_ch.is_err();
+        let owned = !matches!(r_ch, Ok(s) if s != NvStatus::OK);
+        let mut done = false;
         if matches!(r_ch, Ok(NvStatus::OK)) {
             bufs = unsafe {
                 self.promote_gr_channel_ctx(
@@ -1805,17 +2016,17 @@ impl HwExecManager {
                     bar0,
                     va_idx,
                     KMD_CH_BASE_WINDOWS - 1,
+                    client,
                     chan_h,
-                    &inst,
+                    None,
                 )
             };
             if bufs.2 != 0 && self.gr_global.promote_status == 0 {
-                let gr_h = self.alloc_rm_handle();
                 let r_3d = gsp.forward_rm_alloc_live(
                     bar0,
                     client,
                     chan_h,
-                    gr_h,
+                    objects.graphics,
                     classes.graphics,
                     &mut [],
                 );
@@ -1826,20 +2037,44 @@ impl HwExecManager {
                     bufs.2,
                     bufs.3,
                 );
-                self.gr_global.golden_done = matches!(r_3d, Ok(NvStatus::OK));
+                done = matches!(r_3d, Ok(NvStatus::OK));
             }
-            gsp.drain_events_to_klog(bar0);
-            let r_free = gsp.forward_rm_free_live(bar0, client, device, chan_h);
-            klog::record(b"GoldFree", code(r_free), 0, 0, 0);
-            owned = !matches!(r_free, Ok(NvStatus::OK));
         }
-        let r_vas = if owned {
-            Err(NvStatus::INVALID_DATA)
+        let made = InternalChannel {
+            objects,
+            va_idx,
+            owned,
+            _tables: tables,
+            _pages: [pd2, mthd],
+            _instance: inst,
+            _context: (bufs.0, bufs.1),
+        };
+        (done, Some(made))
+    }
+
+    /// Frees an [`Self::internal_gr_channel`] and its VA space, first in GSP-RM.
+    #[inline(never)]
+    unsafe fn free_internal_gr_channel(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        made: InternalChannel,
+    ) {
+        let o = made.objects;
+        let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
+        let r_free = if made.owned {
+            gsp.forward_rm_free_live(bar0, o.client, o.device, o.channel)
         } else {
-            gsp.forward_rm_free_live(bar0, client, device, vas_h)
+            Ok(NvStatus::OK)
+        };
+        klog::record(b"GoldFree", code(r_free), u64::from(made.owned), 0, 0);
+        let r_vas = if matches!(r_free, Ok(NvStatus::OK)) {
+            gsp.forward_rm_free_live(bar0, o.client, o.device, o.vaspace)
+        } else {
+            Err(NvStatus::INVALID_DATA)
         };
         if matches!(r_vas, Ok(NvStatus::OK)) {
-            let va = &mut self.vaspaces[va_idx];
+            let va = &mut self.vaspaces[made.va_idx];
             va.gsp_vaspace_handle = 0;
             va.pd_bound = false;
             va.release();
@@ -1847,9 +2082,112 @@ impl HwExecManager {
         } else {
             // GSP-RM may still use all of it: keep the memory (leaked) rather than free it under the GPU.
             klog::record(b"GoldHeld", code(r_vas), 0, 0, 0);
-            core::mem::forget((pd2, inst, userd, mthd, bufs.0, bufs.1));
+            core::mem::forget(made);
         }
-        self.gr_global.golden_done
+    }
+
+    /// The address space of the golden context on Turing: a kernel-managed one, as NVIDIA's kernel side has there and
+    /// upstream nvdriver (`vas_kernel_side`). GSP-RM refuses `PROMOTE_CTX` in one whose directory the client sets. The
+    /// page tables are the driver's, but a range in them is GSP-RM's own. `pd2` is its empty PD2.
+    ///
+    /// Returns the slot, the tables of that range, and whether GSP-RM took them.
+    #[inline(never)]
+    unsafe fn golden_vaspace(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        objects: InternalObjects,
+        pd2: &mut DmaAllocation,
+    ) -> Option<(usize, Option<[DmaAllocation; 2]>, bool)> {
+        const LEVELS: usize = 4;
+        /// `GMMU_APERTURE_SYS_COH`.
+        const APERTURE_SYS_COH: u32 = 4;
+        let sys = Aperture::SystemCoherent;
+        let pd2_pa = pd2.phys_addr();
+        let mut pd1 = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+        let mut pd0 = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+        fill_invalid_pdes_4k(&mut pd1, false);
+        fill_invalid_pdes_4k(&mut pd0, true);
+        let pde3 = mmu_pde(pd2_pa, sys, true).ok()?;
+        let pde2 = mmu_pde(pd1.phys_addr(), sys, true).ok()?;
+        let pde1 = mmu_pde(pd0.phys_addr(), sys, true).ok()?;
+        let idx = unsafe { self.get_or_create_vaspace(pd2_pa)? };
+        let Some(pd3) = self.vaspaces[idx].pd3_dma.as_mut() else {
+            self.vaspaces[idx].release();
+            return None;
+        };
+        let pd3_pa = pd3.phys_addr();
+        let index = |shift: u32| (SPLIT_VAS_START >> shift & 0x1ff) as usize;
+        // SAFETY: each index is inside a page of 512 entries.
+        unsafe {
+            ptr::write_volatile(pd1.as_mut_ptr().cast::<u64>().add(index(29)), pde1);
+            ptr::write_volatile(pd2.as_mut_ptr().cast::<u64>().add(index(38)), pde2);
+            ptr::write_volatile(pd3.as_mut_ptr().cast::<u64>(), pde3);
+        }
+        fence(Ordering::SeqCst);
+        // GSP-RM writes the root into the instance block as non-coherent memory, whatever aperture it gets here. The GPU
+        // then reads the root past the caches, and the entry above must be in memory: with a stale one the first
+        // bundle of the golden context stops the graphics engine (INJECTED_BUNDLE_ERROR). The levels below the root are
+        // read as their entries say, coherent.
+        pd3.write_back();
+
+        let InternalObjects {
+            client,
+            device,
+            vaspace: va_h,
+            ..
+        } = objects;
+        let is_ok = |r: &Result<NvStatus, NvStatus>| matches!(r, Ok(NvStatus::OK));
+        let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
+        zero_slice(&mut self.rpc_buf[..spare::PARAMS]);
+        let mut result = gsp.forward_rm_alloc_live(
+            bar0,
+            client,
+            device,
+            va_h,
+            CLASS_FERMI_VASPACE_A,
+            &mut self.rpc_buf[..spare::PARAMS],
+        );
+        if is_ok(&result) {
+            // Page size, first and last address of the range, number of levels, then address, size, aperture and
+            // shift of each level from the root.
+            let levels: [(u64, u64, u32); LEVELS] = [
+                (pd3_pa, 0x20, 47),
+                (pd2_pa, 0x1000, 38),
+                (pd1.phys_addr(), 0x1000, 29),
+                (pd0.phys_addr(), 0x1000, 21),
+            ];
+            let b = &mut self.rpc_buf[..0xb8];
+            zero_slice(b);
+            b[0x08..0x10].copy_from_slice(&0x20_0000u64.to_le_bytes());
+            b[0x10..0x18].copy_from_slice(&SPLIT_VAS_START.to_le_bytes());
+            b[0x18..0x20].copy_from_slice(&(SPLIT_VAS_START + SPLIT_VAS_SIZE - 1).to_le_bytes());
+            b[0x20..0x24].copy_from_slice(&(LEVELS as u32).to_le_bytes());
+            for (i, (address, size, shift)) in levels.into_iter().enumerate() {
+                let l = 0x28 + 24 * i;
+                b[l..l + 8].copy_from_slice(&address.to_le_bytes());
+                b[l + 8..l + 16].copy_from_slice(&size.to_le_bytes());
+                b[l + 16..l + 20].copy_from_slice(&APERTURE_SYS_COH.to_le_bytes());
+                b[l + 20..l + 24].copy_from_slice(&shift.to_le_bytes());
+            }
+            result = gsp.forward_rm_control_obj_live(
+                bar0,
+                client,
+                va_h,
+                CTRL_VASPACE_COPY_SERVER_RESERVED_PDES,
+                &mut self.rpc_buf[..0xb8],
+            );
+        }
+        klog::record(
+            b"GoldVa",
+            code(result),
+            u64::from(va_h),
+            pd3_pa,
+            pd0.phys_addr(),
+        );
+        self.vaspaces[idx].gsp_vaspace_handle = va_h;
+        self.vaspaces[idx].pd_bound = true;
+        Some((idx, Some([pd1, pd0]), is_ok(&result)))
     }
 
     /// Allocates per-channel `MAIN` & `PATCH` GR context buffers, maps all GR context buffers into
@@ -1861,8 +2199,9 @@ impl HwExecManager {
         bar0: &mut MappedBar0,
         va_idx: usize,
         win: usize,
+        chan_client: u32,
         chan_h: u32,
-        instance_dma: &DmaAllocation,
+        instance_dma: Option<&DmaAllocation>,
     ) -> (Option<ContextBuffer>, Option<ContextBuffer>, u64, u64) {
         if !unsafe { self.ensure_gr_global_ctx(gsp, bar0) } {
             return (None, None, 0, 0);
@@ -1931,7 +2270,7 @@ impl HwExecManager {
         let subdev = gsp.static_info.internal_subdevice;
         zero_slice(&mut self.rpc_buf[..0x230]);
         self.rpc_buf[0x00..0x04].copy_from_slice(&ENGINE_GR0.to_le_bytes());
-        self.rpc_buf[0x0c..0x10].copy_from_slice(&client.to_le_bytes());
+        self.rpc_buf[0x0c..0x10].copy_from_slice(&chan_client.to_le_bytes());
         self.rpc_buf[0x10..0x14].copy_from_slice(&chan_h.to_le_bytes());
 
         let mut count = 0usize;
@@ -2015,9 +2354,11 @@ impl HwExecManager {
         if matches!(res, Ok(NvStatus::OK)) {
             self.gr_global.initialized = true;
         }
-        let inst_p = instance_dma.as_ptr().cast::<u32>();
-        let wfi_lo = unsafe { ptr::read_volatile(inst_p.add(0x210 / 4)) };
-        let wfi_hi = unsafe { ptr::read_volatile(inst_p.add(0x214 / 4)) };
+        let [wfi_lo, wfi_hi] = [0x210, 0x214].map(|at| {
+            instance_dma.map_or(0, |dma| unsafe {
+                ptr::read_volatile(dma.as_ptr().cast::<u32>().add(at / 4))
+            })
+        });
         // `GrProm`: status, buffers, address in the instance block, MAIN's physical address with bit 0 = VRAM.
         klog::record(
             b"GrProm",
@@ -2601,8 +2942,12 @@ impl HwExecManager {
         // Reclaim any unreferenced HwVaSpace slots (e.g. transient DWM contexts) so the table never exhausts.
         let client_r = gsp.static_info.internal_client;
         let device_r = gsp.static_info.internal_device;
+        let own = self.gr_global.gr_scrubber.as_ref().map(|made| made.va_idx);
         for v in 0..MAX_HW_VASPACES {
-            if !self.vaspaces[v].in_use || self.vaspaces[v].root_pd2_pa == root_pd2_pa {
+            if !self.vaspaces[v].in_use
+                || self.vaspaces[v].root_pd2_pa == root_pd2_pa
+                || own == Some(v)
+            {
                 continue;
             }
             let mut has_ch = false;
@@ -3003,7 +3348,15 @@ impl HwExecManager {
             // GA10x: the context buffers go to GSP-RM before the first GR object (upstream `gr_object_alloc`).
             if is_ampere() {
                 let (m_dma, p_dma, m_va, p_va) = unsafe {
-                    self.promote_gr_channel_ctx(gsp, bar0, va_idx, win, chan_h, &instance_dma)
+                    self.promote_gr_channel_ctx(
+                        gsp,
+                        bar0,
+                        va_idx,
+                        win,
+                        client,
+                        chan_h,
+                        Some(&instance_dma),
+                    )
                 };
                 if m_va == 0 || self.gr_global.promote_status != 0 {
                     let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
@@ -3125,7 +3478,15 @@ impl HwExecManager {
             // Promote GR0 context buffers (GB202 bClientRmAllocatedCtxBuffer = NV_TRUE) before scheduling!
             if !is_ampere() {
                 let (m_dma, p_dma, m_va, p_va) = unsafe {
-                    self.promote_gr_channel_ctx(gsp, bar0, va_idx, win, chan_h, &instance_dma)
+                    self.promote_gr_channel_ctx(
+                        gsp,
+                        bar0,
+                        va_idx,
+                        win,
+                        client,
+                        chan_h,
+                        Some(&instance_dma),
+                    )
                 };
                 main_ctx_dma = m_dma;
                 patch_ctx_dma = p_dma;
@@ -4612,7 +4973,10 @@ impl HwExecManager {
             };
         }
         if is_ampere() {
-            log_fifo_state(bar0);
+            // Turing has another device info table.
+            if self.family() != Some(ArchFamily::Turing) {
+                log_fifo_state(bar0);
+            }
             // `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_{ADDR,INST,INFO,STATUS}` (read only).
             let mut f = [0u32; 6];
             for (i, d) in f.iter_mut().enumerate() {
@@ -4837,6 +5201,7 @@ impl HwExecManager {
                     unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, h) };
                 }
             }
+            unsafe { mgr.stop_gr_scrubber(gsp.as_deref_mut(), bar0) };
             for i in 0..MAX_HW_VASPACES {
                 if mgr.vaspaces[i].in_use {
                     if let Some(g) = gsp.as_deref_mut() {

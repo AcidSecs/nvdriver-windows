@@ -128,6 +128,19 @@ impl DmaAllocation {
         unsafe { core::slice::from_raw_parts_mut(self.va, self.size) }
     }
 
+    /// Writes the cache lines of the memory back, for a reader that does not look into the caches of the CPU.
+    pub fn write_back(&self) {
+        let mut at = 0usize;
+        while at < self.size() {
+            // SAFETY: the line is inside the allocation, which stays mapped as long as `self`.
+            unsafe {
+                core::arch::asm!("clflush [{}]", in(reg) self.as_ptr().add(at), options(nostack, preserves_flags));
+            }
+            at += 64;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Explicitly frees the contiguous DMA allocation.
     pub fn free(&mut self) {
         if !self.va.is_null() {

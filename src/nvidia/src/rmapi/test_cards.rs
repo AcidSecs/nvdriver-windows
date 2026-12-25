@@ -1,7 +1,7 @@
-//! For the tests: five cards whose owners have read the private data of the adapter with the stock driver, and what GSP-RM says on
+//! For the tests: six cards whose owners have read the private data of the adapter with the stock driver, and what GSP-RM says on
 //! them. The driver was 621.47, and 621.24 on the RTX 3060 Ti. The values of that card are from onepercentlows, those of the
-//! RTX 3050 8GB from matiasblancor and those of the RTX 4090 from Olif (PR #87). The stock driver puts the answers of GSP-RM there as
-//! they are.
+//! RTX 3050 8GB from matiasblancor, those of the RTX 4090 from Olif (PR #87) and those of the RTX 2060 SUPER from FrcJules. The stock
+//! driver puts the answers of GSP-RM there as they are.
 
 extern crate std;
 use super::board::{board, Board, Clocks, QUESTIONS};
@@ -22,8 +22,8 @@ pub struct Card {
     /// The clusters that are there, and the units of each one.
     pub clusters: u32,
     pub units: &'static [u32],
-    /// Byte 21 of `NV0080_CTRL_CMD_GR_GET_CAPS_V2`, the only one that differs.
-    pub caps_21: u8,
+    /// Bytes 21 and 22 of `NV0080_CTRL_CMD_GR_GET_CAPS_V2`, the only ones that differ.
+    pub caps: [u8; 2],
     pub depth: [u32; 10],
     pub depth_buffer: u32,
     pub clocks: Clocks,
@@ -51,7 +51,7 @@ pub static CARDS: [Card; 6] = [
         memory: [8192 << 10, 256, 3 << 20],
         clusters: 0x3e,
         units: &[0, 0xe, 0xf, 0xf, 0xf, 0xf],
-        caps_21: 0xc0,
+        caps: [0xc0, 5],
         depth: [304, 32, 4864, 5120, 160, 224, 1344, 16, 304, 64],
         depth_buffer: 0xc_8a00,
         clocks: Clocks {
@@ -109,7 +109,7 @@ pub static CARDS: [Card; 6] = [
         memory: [8192 << 10, 128, 0x18_0000],
         clusters: 5,
         units: &[0x1f, 0, 0x1f],
-        caps_21: 0xc0,
+        caps: [0xc0, 5],
         depth: [160, 32, 2048, 5120, 64, 224, 1344, 16, 160, 64],
         depth_buffer: 0x5_0400,
         clocks: Clocks {
@@ -220,7 +220,7 @@ pub static CARDS: [Card; 6] = [
         memory: [6144 << 10, 96, 0x18_0000],
         clusters: 3,
         units: &[0x1e, 0x1f],
-        caps_21: 0x40,
+        caps: [0x40, 5],
         depth: [144, 32, 1843, 5120, 64, 224, 1344, 16, 144, 64],
         depth_buffer: 0x5_0400,
         clocks: Clocks {
@@ -272,7 +272,7 @@ pub static CARDS: [Card; 6] = [
         units: &[
             0, 0x3e, 0x3e, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
         ],
-        caps_21: 0x40,
+        caps: [0x40, 5],
         depth: [1024, 32, 10922, 5120, 352, 384, 2304, 16, 1024, 64],
         depth_buffer: 0x1b_9600,
         clocks: Clocks {
@@ -323,7 +323,7 @@ pub static CARDS: [Card; 6] = [
         memory: [8188 << 10, 128, 24 << 20],
         clusters: 7,
         units: &[0xf, 0xf, 0xf],
-        caps_21: 0x40,
+        caps: [0x40, 5],
         depth: [192, 32, 3072, 5120, 96, 384, 2304, 16, 192, 64],
         depth_buffer: 0x7_8600,
         clocks: Clocks {
@@ -363,6 +363,57 @@ pub static CARDS: [Card; 6] = [
             (0x6fc3, 0x7_8600),
             (0x6fcb, 192),
             (0x6fdf, 384),
+        ],
+    },
+    Card {
+        device: 0x1f06,
+        chip: 0x166,
+        family: ArchFamily::Turing,
+        name: b"NVIDIA GeForce RTX 2060 SUPER",
+        memory: [8192 << 10, 256, 4 << 20],
+        clusters: 7,
+        units: &[0x3f, 0x3b, 0x3f],
+        caps: [0xa0, 0x0f],
+        depth: [272, 32, 2901, 5120, 96, 192, 1152, 16, 272, 64],
+        depth_buffer: 0x7_8600,
+        clocks: Clocks {
+            compute_graphics: 2_115_000,
+            compute_memory: 6_801_000,
+            compute_video: 1_950_000,
+            memory: 7_001_000,
+            video: 555_000,
+        },
+        rated: [0, 1_665_000, 7_001_000],
+        temperatures: None,
+        encoders: &[0x1b],
+        words: &[
+            gr(0x07, 3),
+            gr(0x08, 0x22),
+            gr(0x09, 0x11),
+            gr(0x0c, 0x705),
+            gr(0x0d, 0x20),
+            gr(0x14, 6),
+            gr(0x1b, 0x10),
+            gr(0x1d, 0x880),
+            gr(0x22, 0x22),
+            gr(0x23, 0x110),
+            gr(0x24, 0),
+            gr(0x25, 0x10),
+            gr(0x36, 0),
+            (0x00c0, 2_115_000),
+            (0x00c4, 6_801_000),
+            (0x00c8, 1_950_000),
+            (0x00cc, 1_665_000),
+            (0x00d0, 7_001_000),
+            (0x00d4, 555_000),
+            (0x18bb, 7),
+            (0x18db, 0x3f),
+            (0x18df, 0x3b),
+            (0x18e3, 0x3f),
+            (0x1ae3, 2),
+            (0x6fc3, 0x7_8600),
+            (0x6fcb, 272),
+            (0x6fd3, 2901),
         ],
     },
 ];
@@ -406,9 +457,9 @@ const SHARED: [(u32, u32); 35] = [
     (0x35, 0x1),
 ];
 
-/// Bytes 0 to 22 of `NV0080_CTRL_CMD_GR_GET_CAPS_V2`, with byte 21 of the card.
-const CAPS: [u8; 23] = [
-    0xb0, 0x62, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x10, 1, 8, 0, 0x10, 0x10, 0, 0, 0, 4, 0, 5,
+/// Bytes 0 to 20 of `NV0080_CTRL_CMD_GR_GET_CAPS_V2`. The next two are those of the card.
+const CAPS: [u8; 21] = [
+    0xb0, 0x62, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x10, 1, 8, 0, 0x10, 0x10, 0, 0, 0, 4,
 ];
 
 impl Card {
@@ -418,20 +469,41 @@ impl Card {
 
     fn graphics(&self) -> Vec<(u32, u32)> {
         let units: u32 = self.units.iter().map(|u| u.count_ones()).sum();
-        let ada = self.family == ArchFamily::Ada;
-        let generation = if ada {
-            [(0x0c, 0x809), (0x14, 0xc), (0x36, 0xc), (0x37, 5)]
-        } else {
-            [(0x0c, 0x806), (0x14, 7), (0x36, 7), (0x37, 9)]
+        let (lanes, warps, generation): (_, _, &[_]) = match self.family {
+            // Some entries of the others are 0 here.
+            ArchFamily::Turing => (
+                64,
+                8,
+                &[
+                    (0x0c, 0x705),
+                    (0x0d, 0x20),
+                    (0x14, 6),
+                    (0x15, 8),
+                    (0x1b, 0x10),
+                    (0x1f, 4),
+                    (0x24, 0),
+                    (0x25, 0x10),
+                    (0x27, 0),
+                    (0x29, 0),
+                    (0x32, 0),
+                ],
+            ),
+            ArchFamily::Ada => (
+                128,
+                4,
+                &[(0x0c, 0x809), (0x14, 0xc), (0x36, 0xc), (0x37, 5)],
+            ),
+            _ => (128, 4, &[(0x0c, 0x806), (0x14, 7), (0x36, 7), (0x37, 9)]),
         };
         let own = [
             (0x07, self.clusters.count_ones()),
             (0x08, units * 2),
             (0x09, units),
-            (0x1d, units * 2 * 128),
+            (0x1d, units * 2 * lanes),
             (0x22, units * 2),
-            (0x23, units * 2 * 4),
+            (0x23, units * 2 * warps),
         ];
+        let generation = generation.iter().copied();
         SHARED.into_iter().chain(generation).chain(own).collect()
     }
 
@@ -454,8 +526,8 @@ impl Card {
                 }
             }
             0x2080_0a1f => {
-                p[..23].copy_from_slice(&CAPS);
-                p[21] = self.caps_21;
+                p[..21].copy_from_slice(&CAPS);
+                p[21..23].copy_from_slice(&self.caps);
             }
             0x2080_0a26 => {
                 put(0, self.clusters);
@@ -492,8 +564,10 @@ impl Card {
                 }
             }
             0x2080_0170 => {
-                // The fifth copy engine is only in the list of GSP-RM.
+                // The fifth copy engine is only in the list of GSP-RM, except on Turing, which has no engine for optical flow.
                 let others = [1, 9, 0xa, 0xb, 0xc, 0xd, 0x13, 0x22, 0x26, 0x33];
+                let turing = usize::from(self.family == ArchFamily::Turing);
+                let others = &others[..others.len() - turing];
                 put(0, (others.len() + self.encoders.len()) as u32);
                 for (i, &engine) in others.iter().chain(self.encoders).enumerate() {
                     put(4 + i * 4, engine);

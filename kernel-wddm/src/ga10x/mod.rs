@@ -463,6 +463,12 @@ fn save_libos_log(tag: u8, index: u8, bytes: &[u8]) {
     }
 }
 
+/// True when this build starts GSP-RM on the chip ([`nv_win_core::gpu::ga10x_admit::starts_gsp`]).
+pub fn starts_gsp(family: nv_win_core::gpu::chip_arch::ArchFamily, implementation: u32) -> bool {
+    let test_build = cfg!(feature = "ga10x-admit");
+    nv_win_core::gpu::ga10x_admit::starts_gsp(family, implementation, test_build)
+}
+
 /// True when this build may bring the adapter up for WDDM (`nv_win_core::gpu::ga10x_admit`), or any chip of the
 /// two families in `ga10x-admit` test builds.
 pub fn admit_chip(family: nv_win_core::gpu::chip_arch::ArchFamily, implementation: u32) -> bool {
@@ -593,9 +599,10 @@ pub(crate) struct Monitor {
     thread: AtomicPtr<c_void>,
 }
 
-/// Decodes a raw TSENSE word to hundredths of a degree C, `None` when the sensor is not valid.
+/// Decodes a raw TSENSE word to hundredths of a degree C, `None` when the sensor is not valid. Either of the
+/// bits 30:29 makes it valid: a TU106 sets bit 29 only (`0x20001b50`, 27.3 degC).
 pub const fn tsense_centi_c(raw: u32) -> Option<i64> {
-    if raw & 0x4000_0000 == 0 || raw == u32::MAX {
+    if raw & 0x6000_0000 == 0 || raw == u32::MAX || raw >> 16 == 0xbadf {
         return None;
     }
     let fixed = (((raw << 15) as i32) >> 18) as i64; // 1/32 degC
