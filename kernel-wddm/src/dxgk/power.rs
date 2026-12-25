@@ -226,6 +226,9 @@ unsafe fn start_anew(ctx: &mut WddmAdapterContext, back: bool) -> bool {
         if gsp.ready && !ready {
             unsafe { gsp.stop_live(&mut ctx.bar0_map) };
         }
+        if ready {
+            unsafe { cuda_limit::start_over(ctx) };
+        }
     }
     ready
 }
