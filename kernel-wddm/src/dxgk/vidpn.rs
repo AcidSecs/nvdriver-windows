@@ -837,27 +837,20 @@ pub(super) unsafe fn show(
     allocation: Pvoid,
     now: bool,
 ) -> bool {
-    let (place, segments, bar0) = unsafe {
-        (
-            &(*ctx).screens,
-            &(*ctx).segments,
-            &mut *(&raw mut (*ctx).bar0_map),
-        )
-    };
+    let (place, bar0) = unsafe { (&(*ctx).screens, &mut *(&raw mut (*ctx).bar0_map)) };
     let Some(screens) = (unsafe { place.get() }) else {
         return true;
     };
     screens.by_kind[0].fetch_add(1, Ordering::Relaxed);
-    flip(
-        screens, bar0, segments, source, segment, address, allocation, now,
-    )
+    flip(screens, bar0, source, segment, address, allocation, now)
 }
 
+/// `address` is the one Windows gives: it counts from the start of the video memory, so it already has the `BaseAddress` of the
+/// segment in it (seen on the card: the picture was at `address`, and `address` + the base held zeros).
 #[allow(clippy::too_many_arguments)]
 fn flip(
     screens: &Screens,
     bar0: &mut MappedBar0,
-    segments: &super::segments::Segments,
     source: u32,
     segment: u32,
     address: u64,
@@ -869,14 +862,7 @@ fn flip(
     let Some(shape) = shape else {
         return false;
     };
-    screens.flip(
-        bar0,
-        source,
-        &shape,
-        segments.gpu_pa(segment, address),
-        address,
-        now,
-    )
+    screens.flip(bar0, source, &shape, address, address, now)
 }
 
 /// `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3`: one plane, which fills the picture. Any IRQL up to that of the
@@ -888,13 +874,7 @@ pub(super) unsafe fn show_planes(
     ctx: *mut WddmAdapterContext,
     args: &mut DxgkArgSetVidPnSourceAddressMpo3,
 ) {
-    let (place, segments, bar0) = unsafe {
-        (
-            &(*ctx).screens,
-            &(*ctx).segments,
-            &mut *(&raw mut (*ctx).bar0_map),
-        )
-    };
+    let (place, bar0) = unsafe { (&(*ctx).screens, &mut *(&raw mut (*ctx).bar0_map)) };
     let Some(screens) = (unsafe { place.get() }) else {
         return;
     };
@@ -939,7 +919,6 @@ pub(super) unsafe fn show_planes(
     flip(
         screens,
         bar0,
-        segments,
         source,
         u32::from(segment),
         address,
