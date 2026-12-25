@@ -22,6 +22,8 @@ mod gsp_lock;
 mod nodes;
 #[path = "dxgk/opening.rs"]
 mod opening;
+#[path = "dxgk/power.rs"]
+mod power;
 #[path = "dxgk/present.rs"]
 mod present;
 #[path = "dxgk/pstates.rs"]
@@ -32,6 +34,8 @@ mod segments;
 mod stats;
 #[path = "dxgk/switch.rs"]
 mod switch;
+#[path = "dxgk/vidpn.rs"]
+mod vidpn;
 #[path = "dxgk/wake.rs"]
 mod wake;
 
@@ -406,6 +410,9 @@ pub struct WddmAdapterContext {
     pub rm_server: RmServer,
     pub wddm_state: WddmState,
     pub display: DisplayEngine,
+    /// The monitors of the card.
+    screens: vidpn::Place,
+    late_callbacks: [(usize, Pvoid); 2],
     /// What the memory system can do with surfaces, read once per start.
     surface_memory: allocation::Memory,
     handles: allocation::Handles,
@@ -433,6 +440,7 @@ pub struct WddmAdapterContext {
     threads: AtomicU32,
     /// 1 while a thread brings programs back to the card (`switch`).
     returning: AtomicU32,
+    sleep: power::Sleep,
 }
 
 /// Adapter resets (`DxgkDdiResetFromTimeout`) since the card was added, and what the last one did.
@@ -719,6 +727,7 @@ pub struct DxgkArgSetVidPnSourceAddressMpo3 {
     pub input_flags: u32,
     pub output_flags: u32,
     pub plane_count: u32,
+    pub planes: *const *mut Pvoid,
 }
 
 /// WDDM `DXGKARG_CREATEPROCESS` (`+0x00`: `hDxgkProcess`, `+0x08`: `hKmdProcess` out, `+0x10`: `Flags`).
@@ -1205,8 +1214,11 @@ pub struct DriverInitializationData {
         Option<unsafe extern "system" fn(Pvoid, Pvoid, u32, u32, u32, u32, u32)>,
     /// `+0x270` (slot 78): `DxgkDdiCancelCommand`
     pub dxgk_ddi_cancel_command: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x278..+0x288`: `GetChildContainerId`, `PowerRuntimeControlRequest`, `SetVidPnMpo` (3 slots)
-    pub _reserved_278_290: [Pvoid; 3],
+    /// `+0x278` (slot 79): `DxgkDdiGetChildContainerId`
+    pub dxgk_ddi_get_child_container_id:
+        Option<unsafe extern "system" fn(Pvoid, u32, Pvoid) -> NtStatusRaw>,
+    /// `+0x280..+0x288`: `PowerRuntimeControlRequest`, `SetVidPnMpo` (2 slots)
+    pub _reserved_280_290: [Pvoid; 2],
     /// `+0x290` (slot 82): `DxgkDdiNotifySurpriseRemoval`
     pub dxgk_ddi_notify_surprise_removal:
         Option<unsafe extern "system" fn(Pvoid, u32) -> NtStatusRaw>,
@@ -1251,14 +1263,23 @@ pub struct DriverInitializationData {
     pub _reserved_310_330: [Pvoid; 4],
     /// `+0x330` (slot 102): `DxgkDdiSetStablePowerState` (mandatory in WDDM 2.0+)
     pub dxgk_ddi_set_stable_power_state: Option<unsafe extern "system" fn(Pvoid, Pvoid)>,
-    /// `+0x338..+0x340`: `SetVideoProtectedRegion`, `CheckMultiPlaneOverlaySupport3` (2 slots)
-    pub _reserved_338_348: [Pvoid; 2],
+    /// `+0x338` (slot 103): `DxgkDdiSetVideoProtectedRegion`
+    pub _reserved_338: Pvoid,
+    /// `+0x340` (slot 104): `DxgkDdiCheckMultiPlaneOverlaySupport3`
+    pub dxgk_ddi_check_multi_plane_overlay_support3:
+        Option<unsafe extern "system" fn(Pvoid, *mut vidpn::Planes) -> NtStatusRaw>,
     /// `+0x348` (slot 105): `DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3` (non-paged)
     pub dxgk_ddi_set_vid_pn_source_address_mpo3: Option<
         unsafe extern "system" fn(Pvoid, *mut DxgkArgSetVidPnSourceAddressMpo3) -> NtStatusRaw,
     >,
-    /// `+0x350..+0x368`: WDDM 2.1 slots (4 slots)
-    pub _reserved_350_370: [Pvoid; 4],
+    /// `+0x350..+0x358`: `PostMultiPlaneOverlayPresent`, `ValidateUpdateAllocationProperty` (2 slots)
+    pub _reserved_350_360: [Pvoid; 2],
+    /// `+0x360` (slot 108): `DxgkDdiControlModeBehavior`
+    pub dxgk_ddi_control_mode_behavior:
+        Option<unsafe extern "system" fn(Pvoid, *mut [u32; 3]) -> NtStatusRaw>,
+    /// `+0x368` (slot 109): `DxgkDdiUpdateMonitorLinkInfo`
+    pub dxgk_ddi_update_monitor_link_info:
+        Option<unsafe extern "system" fn(Pvoid, *mut [u32; 4]) -> NtStatusRaw>,
     /// `+0x370` (slot 110): `DxgkDdiCreateHwContext`
     pub dxgk_ddi_create_hw_context: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x378` (slot 111): `DxgkDdiDestroyHwContext`
@@ -1301,8 +1322,14 @@ pub struct DriverInitializationData {
     /// `+0x3f0` (slot 126): `DxgkDdiExchangePreStartInfo`
     pub dxgk_ddi_exchange_pre_start_info:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
-    /// `+0x3f8..+0x478`: Remaining WDDM 2.2??????????????????2.4 slots (17 slots)
-    pub _reserved_3f8_480: [Pvoid; 17],
+    /// `+0x3f8` (slot 127): `DxgkDdiGetMultiPlaneOverlayCaps`
+    pub dxgk_ddi_get_multi_plane_overlay_caps:
+        Option<unsafe extern "system" fn(Pvoid, *mut [u32; 7]) -> NtStatusRaw>,
+    /// `+0x400` (slot 128): `DxgkDdiGetPostCompositionCaps`
+    pub dxgk_ddi_get_post_composition_caps:
+        Option<unsafe extern "system" fn(Pvoid, *mut [u32; 3]) -> NtStatusRaw>,
+    /// `+0x408..+0x478`: Remaining WDDM 2.3 to 2.4 slots (15 slots)
+    pub _reserved_408_480: [Pvoid; 15],
     /// `+0x480` (slot 144): `DxgkDdiSignalMonitoredFence` (WDK `dispmprt.h`, non-paged)
     pub dxgk_ddi_signal_monitored_fence:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgSignalMonitoredFence) -> NtStatusRaw>,
@@ -1588,6 +1615,14 @@ impl DriverInitializationData {
             table.dxgk_ddi_set_target_content_type = Some(dxgk_ddi_set_target_content_type);
             table.dxgk_ddi_set_target_analog_copy_protection =
                 Some(dxgk_ddi_set_target_analog_copy_protection);
+            table.dxgk_ddi_check_multi_plane_overlay_support3 =
+                Some(dxgk_ddi_check_multi_plane_overlay_support3);
+            table.dxgk_ddi_control_mode_behavior = Some(dxgk_ddi_control_mode_behavior);
+            table.dxgk_ddi_get_multi_plane_overlay_caps =
+                Some(dxgk_ddi_get_multi_plane_overlay_caps);
+            table.dxgk_ddi_get_post_composition_caps = Some(dxgk_ddi_get_post_composition_caps);
+            table.dxgk_ddi_update_monitor_link_info = Some(dxgk_ddi_update_monitor_link_info);
+            table.dxgk_ddi_get_child_container_id = Some(dxgk_ddi_get_child_container_id);
             table.dxgk_ddi_set_target_adjusted_colorimetry =
                 Some(dxgk_ddi_set_target_adjusted_colorimetry);
             table.dxgk_ddi_display_detect_control = Some(dxgk_ddi_display_detect_control);
@@ -2014,6 +2049,83 @@ fn ga10x_card(ctx: &WddmAdapterContext) -> crate::ga10x::Card {
     }
 }
 
+/// `DxgkCbReadDeviceSpace` or `DxgkCbWriteDeviceSpace` as the start code of GA10x wants it.
+unsafe fn device_space(callback: Pvoid) -> Option<crate::ga10x::os::DeviceSpaceFn> {
+    (!callback.is_null()).then(|| unsafe {
+        core::mem::transmute::<Pvoid, crate::ga10x::os::DeviceSpaceFn>(callback)
+    })
+}
+
+/// TU10x, GA10x and AD10x: starts GSP-RM (FWSEC-FRTS, Booter Load) and takes over what the rest of the driver needs from it.
+/// `gsp.ready` tells whether it runs.
+///
+/// # Safety
+/// PASSIVE_LEVEL, BAR0 is mapped, and no GSP-RM runs on the card.
+#[inline(never)]
+unsafe fn start_ga10x(
+    ctx: &mut WddmAdapterContext,
+    gsp: &mut GspRuntimeSession,
+    identity: ProbedIdentity,
+) {
+    let (bar0, bar1, bar2) = (ctx.adapter.bar0, ctx.adapter.bar1, ctx.adapter.bar2);
+    let live = unsafe {
+        crate::ga10x::boot_live(
+            ga10x_card(ctx),
+            &ctx.bar0_map,
+            bar1,
+            bar2,
+            bar0,
+            ctx.dxgk_interface.device_handle,
+            device_space(ctx.dxgk_interface.dxgk_cb_read_device_space),
+            device_space(ctx.dxgk_interface.dxgk_cb_write_device_space),
+        )
+    };
+    match live {
+        Ok(l) if l.is_gmc() => {
+            gsp.ga10x = l;
+            gsp.ga10x.fill_static(&mut gsp.static_info);
+            gsp.internal_subdevice = gsp.static_info.internal_subdevice;
+            gsp.ready = true;
+            if gsp.static_info.fb_length != 0 {
+                ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+            }
+            if let Some(uuid) = board_uuid(gsp, &mut ctx.bar0_map) {
+                ctx.rm_server.set_board_uuid(uuid);
+            }
+            gsp.read_board(&mut ctx.bar0_map, ctx.adapter.card);
+            if !ctx.hw_exec.is_null() {
+                unsafe { (*ctx.hw_exec).identity = Some(identity) };
+            }
+            klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
+            ctx.surface_memory = surface_memory(gsp, &mut ctx.bar0_map);
+            let bar1_size = ctx.adapter.bar1.size;
+            let processors = nv_win_core::rmapi::board::board_of(ctx.adapter.card).graphics(8);
+            ctx.shared
+                .own
+                .set(gsp.ga10x.vram_own(bar1_size, processors));
+            let seg_base = ctx.shared.own.end();
+            unsafe {
+                ga10x_bar1_physical(
+                    &ctx.shared.own,
+                    &mut ctx.bar0_map,
+                    ctx.adapter.bar1.physical_address,
+                    ctx.adapter.bar1.size,
+                    seg_base,
+                )
+            };
+            crate::ga10x::log_temp(&ctx.bar0_map, 0);
+            unsafe { gsp.ga10x.start_monitor(&ctx.bar0_map) };
+            unsafe { klog::flush_to_file() };
+        }
+        Ok(mut l) => {
+            // R580 fallback: the WDDM layer speaks the 6xx RM API only.
+            unsafe { l.shutdown() };
+            klog::record(b"G10ADMIT", 0, 580, 0, 0);
+        }
+        Err(e) => klog::record(b"G10ADMIT", 0, e as u64, 0, 0),
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -2028,6 +2140,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     ctx.dxgk_interface = unsafe { *dxgk_interface };
     ctx.handles = unsafe { allocation::Handles::load(dxgk_interface) };
+    ctx.late_callbacks = unsafe { vidpn::late_callbacks(dxgk_interface) };
     ctx.reserve_range = unsafe { DxgkInterface::reserve_callback(dxgk_interface) };
     if !dxgk_start_info.is_null() {
         let si = unsafe { &*dxgk_start_info };
@@ -2043,6 +2156,11 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ctx.roots.clear();
     ctx.waiting_n.store(0, Ordering::Release);
     unsafe { ctx.gsp_lock.init() };
+    ctx.sleep = power::Sleep::default();
+    if ctx.hw_exec.is_null() {
+        // `DxgkDdiStopDevice` has taken it.
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit(&raw const ctx.shared) };
+    }
     ctx.rm_server.init_zeroed();
     ctx.rm_server.set_client_range(u32::from(ctx.adapter.card));
 
@@ -2458,15 +2576,6 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 // GA10x and AD10x (issue #2): boot GSP-RM through FWSEC-FRTS + Booter Load. The chips in
                 // `ga10x_admit` go on to WDDM; on the others only the outcome is recorded and GSP-RM unloaded again.
                 if crate::ga10x::starts_gsp(identity.arch_family, identity.boot_id.implementation) {
-                    let space = |p: Pvoid| -> Option<crate::ga10x::os::DeviceSpaceFn> {
-                        if p.is_null() {
-                            None
-                        } else {
-                            Some(unsafe {
-                                core::mem::transmute::<Pvoid, crate::ga10x::os::DeviceSpaceFn>(p)
-                            })
-                        }
-                    };
                     if !crate::ga10x::admit_chip(
                         identity.arch_family,
                         identity.boot_id.implementation,
@@ -2479,70 +2588,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 bar2,
                                 bar0,
                                 ctx.dxgk_interface.device_handle,
-                                space(ctx.dxgk_interface.dxgk_cb_read_device_space),
-                                space(ctx.dxgk_interface.dxgk_cb_write_device_space),
+                                device_space(ctx.dxgk_interface.dxgk_cb_read_device_space),
+                                device_space(ctx.dxgk_interface.dxgk_cb_write_device_space),
                             )
                         };
                         klog::record(b"G10probe", rc as u64, 0, 0, 0);
                     } else if crate::ga10x::admit_marker_claim(ctx.rm_server.gpu_id() >> 8) {
-                        let live = unsafe {
-                            crate::ga10x::boot_live(
-                                ga10x_card(ctx),
-                                &ctx.bar0_map,
-                                bar1,
-                                bar2,
-                                bar0,
-                                ctx.dxgk_interface.device_handle,
-                                space(ctx.dxgk_interface.dxgk_cb_read_device_space),
-                                space(ctx.dxgk_interface.dxgk_cb_write_device_space),
-                            )
-                        };
-                        match live {
-                            Ok(l) if l.is_gmc() => {
-                                gsp.ga10x = l;
-                                gsp.ga10x.fill_static(&mut gsp.static_info);
-                                gsp.internal_subdevice = gsp.static_info.internal_subdevice;
-                                gsp.ready = true;
-                                if gsp.static_info.fb_length != 0 {
-                                    ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
-                                }
-                                if let Some(uuid) = board_uuid(gsp, &mut ctx.bar0_map) {
-                                    ctx.rm_server.set_board_uuid(uuid);
-                                }
-                                gsp.read_board(&mut ctx.bar0_map, ctx.adapter.card);
-                                if !ctx.hw_exec.is_null() {
-                                    unsafe { (*ctx.hw_exec).identity = Some(identity) };
-                                }
-                                klog::record(b"G10ADMIT", 1, gsp.static_info.fb_length, 0, 0);
-                                ctx.surface_memory = surface_memory(gsp, &mut ctx.bar0_map);
-                                let bar1_size = ctx.adapter.bar1.size;
-                                let processors =
-                                    nv_win_core::rmapi::board::board_of(ctx.adapter.card)
-                                        .graphics(8);
-                                ctx.shared
-                                    .own
-                                    .set(gsp.ga10x.vram_own(bar1_size, processors));
-                                let seg_base = ctx.shared.own.end();
-                                unsafe {
-                                    ga10x_bar1_physical(
-                                        &ctx.shared.own,
-                                        &mut ctx.bar0_map,
-                                        ctx.adapter.bar1.physical_address,
-                                        ctx.adapter.bar1.size,
-                                        seg_base,
-                                    )
-                                };
-                                crate::ga10x::log_temp(&ctx.bar0_map, 0);
-                                unsafe { gsp.ga10x.start_monitor(&ctx.bar0_map) };
-                                unsafe { klog::flush_to_file() };
-                            }
-                            Ok(mut l) => {
-                                // R580 fallback: the WDDM layer speaks the 6xx RM API only.
-                                unsafe { l.shutdown() };
-                                klog::record(b"G10ADMIT", 0, 580, 0, 0);
-                            }
-                            Err(e) => klog::record(b"G10ADMIT", 0, e as u64, 0, 0),
-                        }
+                        unsafe { start_ga10x(ctx, gsp, identity) };
                     } else {
                         klog::record(b"G10ADMIT", 0, 0x10c, 0, 0); // lock left by a start that crashed
                     }
@@ -2567,21 +2619,23 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // Known now that GSP-RM runs.
     ctx.rm_server
         .set_segment_bytes(unsafe { memory_for_windows(ctx) });
+    vidpn::open(ctx);
     unsafe { card_runs(ctx) };
     unsafe { start_hw_completion_poller(ctx) };
 
+    let (sources, children) = vidpn::counts(ctx).unwrap_or((1, 1));
     if !number_of_video_present_sources.is_null() {
-        unsafe { *number_of_video_present_sources = 1 };
+        unsafe { *number_of_video_present_sources = sources };
     }
     if !number_of_children.is_null() {
-        unsafe { *number_of_children = 1 };
+        unsafe { *number_of_children = children };
     }
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
 }
 
-/// Asks GSP-RM what the memory system can do with compressed surfaces. Klog "MemSys": status, the switches (raw mode is byte
-/// 2), size and shift of a compression page, and the level 2 caches.
+/// Asks GSP-RM what the memory system can do with compressed surfaces. Klog "MemSys": status, the switches (byte 0 "one to one",
+/// byte 2 raw mode), size and shift of a compression page, and the level 2 caches.
 #[inline(never)]
 fn surface_memory(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) -> allocation::Memory {
     /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG`
@@ -2601,6 +2655,31 @@ fn surface_memory(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) -> allocat
     allocation::Memory::new((status == NvStatus::OK).then_some(&config))
 }
 
+/// Takes the channels off the card and ends GSP-RM. Jobs that wait for a channel stay where they are.
+///
+/// # Safety
+/// PASSIVE_LEVEL, BAR0 is mapped, and Windows calls nothing else meanwhile.
+unsafe fn stop_hardware(ctx: &mut WddmAdapterContext) {
+    unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
+    unsafe { stop_hw_completion_poller(ctx) };
+    ended::finish(ctx);
+    vidpn::close(ctx);
+    // Wait for in-flight escapes / admin IOCTLs to finish their GSP RPCs before teardown.
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    if !ctx.hw_exec.is_null() {
+        let gsp_opt = if ctx.gsp_session.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *ctx.gsp_session })
+        };
+        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+        ctx.hw_exec = core::ptr::null_mut();
+    }
+    if !ctx.gsp_session.is_null() {
+        unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -> NtStatusRaw {
     klog::record(b"StopDevice", 0, 0, 0, 0);
     if miniport_device_context.is_null() {
@@ -2609,31 +2688,13 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     card_stops(ctx_ptr);
     let ctx = unsafe { &mut *ctx_ptr };
-    unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
-    unsafe { stop_hw_completion_poller(ctx) };
-    ended::finish(ctx);
+    unsafe { stop_hardware(ctx) };
     // Leave `nodes` intact until StartDevice resets them.
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
-    {
-        // Wait for in-flight escapes / admin IOCTLs to finish their GSP RPCs before teardown.
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-        if !ctx.hw_exec.is_null() {
-            let gsp_opt = if ctx.gsp_session.is_null() {
-                None
-            } else {
-                Some(unsafe { &mut *ctx.gsp_session })
-            };
-            unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
-            ctx.hw_exec = core::ptr::null_mut();
-        }
-        if !ctx.gsp_session.is_null() {
-            unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
-        }
-    }
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
     leave_cards(ctx);
@@ -2688,6 +2749,15 @@ unsafe extern "system" fn dxgk_ddi_query_child_relations(
     for b in buf.iter_mut() {
         *b = core::hint::black_box(0);
     }
+    if let Some(screens) = unsafe {
+        (*miniport_device_context.cast::<WddmAdapterContext>())
+            .screens
+            .get()
+    } {
+        vidpn::children(screens, buf);
+        klog::record(b"ChildRel", u64::from(child_relations_size), 1, 0, 0);
+        return NtStatus::SUCCESS.raw();
+    }
     // Entry 0: TypeVideoOutput (1), DisplayPortExternal (10), MOA_NONE (1),
     // HpdAwarenessPolled (3), AcpiUid = 0, ChildUid = 0x100.
     buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // ChildDeviceType = TypeVideoOutput
@@ -2711,11 +2781,14 @@ unsafe extern "system" fn dxgk_ddi_query_child_status(
     }
     let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
     let uid = unsafe { (*child_status).child_uid };
-    let connected = ctx
-        .display
-        .heads
-        .iter()
-        .any(|h| h.target_uid == uid && h.connected);
+    let connected = match unsafe { ctx.screens.get() } {
+        Some(screens) => vidpn::is_connected(screens, uid),
+        None => ctx
+            .display
+            .heads
+            .iter()
+            .any(|h| h.target_uid == uid && h.connected),
+    };
     unsafe { (*child_status).value = u8::from(connected) };
     klog::record(b"ChildStat", u64::from(uid), u64::from(connected), 0, 0);
     NtStatus::SUCCESS.raw()
@@ -2741,6 +2814,9 @@ unsafe extern "system" fn dxgk_ddi_query_device_descriptor(
             desc.descriptor_length as usize,
         )
     };
+    if let Some(screens) = unsafe { ctx.screens.get() } {
+        return vidpn::edid(screens, _child_uid, desc.descriptor_offset as usize, out);
+    }
     match ctx.display.read_edid(desc.descriptor_offset as usize, out) {
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(e) => NtStatus::from_nv_status(e).raw(),
@@ -2755,6 +2831,12 @@ unsafe extern "system" fn dxgk_ddi_recommend_functional_vid_pn(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
+    if !unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() }
+        .screens
+        .is_empty()
+    {
+        return vidpn::YOU_CHOOSE;
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -2766,7 +2848,11 @@ unsafe extern "system" fn dxgk_ddi_is_supported_vid_pn(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    unsafe { (*args).is_vid_pn_supported = 1 };
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let supported = unsafe { ctx.screens.get() }.is_none_or(|screens| {
+        vidpn::is_supported(ctx, screens, unsafe { (*args).h_desired_vid_pn })
+    });
+    unsafe { (*args).is_vid_pn_supported = u8::from(supported) };
     NtStatus::SUCCESS.raw()
 }
 
@@ -2777,7 +2863,11 @@ unsafe extern "system" fn dxgk_ddi_recommend_monitor_modes(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::SUCCESS.raw()
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    match unsafe { ctx.screens.get() } {
+        Some(screens) => unsafe { vidpn::monitor_modes(screens, args) },
+        None => NtStatus::SUCCESS.raw(),
+    }
 }
 
 unsafe extern "system" fn dxgk_ddi_enum_vid_pn_cofunc_modality(
@@ -2787,7 +2877,22 @@ unsafe extern "system" fn dxgk_ddi_enum_vid_pn_cofunc_modality(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::SUCCESS.raw()
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let Some(screens) = (unsafe { ctx.screens.get() }) else {
+        return NtStatus::SUCCESS.raw();
+    };
+    // DXGKARG_ENUMVIDPNCOFUNCMODALITY: the VidPn, the kind of the pivot, its source and its target.
+    let vidpn = unsafe { args.cast::<Pvoid>().read() };
+    let [kind, source, target] = unsafe { args.cast::<u8>().add(8).cast::<[u32; 3]>().read() };
+    let status = vidpn::modality(ctx, screens, vidpn, (kind, source, target));
+    klog::record(
+        b"Cofunc",
+        u64::from(kind),
+        u64::from(source),
+        u64::from(target),
+        u64::from(status as u32),
+    );
+    status
 }
 
 unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address(
@@ -2797,8 +2902,25 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
+    let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    if !unsafe { &(*adapter).screens }.is_empty() {
+        let flags = unsafe { args.cast::<u8>().add(0x228).cast::<u32>().read() };
+        let (source, segment) = (arg.vid_pn_source_id, arg.primary_segment);
+        let now = flags & 2 != 0;
+        unsafe {
+            vidpn::show(
+                adapter,
+                source,
+                segment,
+                arg.primary_address,
+                arg.h_allocation,
+                now,
+            )
+        };
+        return NtStatus::SUCCESS.raw();
+    }
+    let ctx = unsafe { &mut *adapter };
     NtStatus::from_nv_status(
         ctx.display.flip_primary(
             arg.vid_pn_source_id,
@@ -2819,8 +2941,13 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address_mpo3(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let arg = unsafe { &*args };
+    let arg = unsafe { &mut *args };
+    let adapter = miniport_device_context.cast::<WddmAdapterContext>();
+    if !unsafe { &(*adapter).screens }.is_empty() {
+        unsafe { vidpn::show_planes(adapter, arg) };
+        return NtStatus::SUCCESS.raw();
+    }
+    let ctx = unsafe { &mut *adapter };
     NtStatus::from_nv_status(ctx.display.flip_primary(
         arg.vid_pn_source_id,
         2,
@@ -2840,6 +2967,21 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_visibility(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
+    if let Some(screens) = unsafe { ctx.screens.get() } {
+        klog::record(
+            b"Visible",
+            u64::from(arg.vid_pn_source_id),
+            u64::from(arg.visible),
+            0,
+            0,
+        );
+        if arg.visible == 0 {
+            screens.blank(&mut ctx.bar0_map, arg.vid_pn_source_id);
+        } else {
+            screens.show_again(&mut ctx.bar0_map, arg.vid_pn_source_id);
+        }
+        return NtStatus::SUCCESS.raw();
+    }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(
         ctx.display
@@ -2856,6 +2998,15 @@ unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if !ctx.screens.is_empty() {
+        let vidpn = unsafe { args.cast::<Pvoid>().read() };
+        klog::record(b"CommitVp", 0, 0, 0, 0);
+        return if vidpn::commit(ctx, vidpn) {
+            NtStatus::SUCCESS.raw()
+        } else {
+            NtStatus::UNSUCCESSFUL.raw()
+        };
+    }
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
     NtStatus::from_nv_status(ctx.display.commit_mode(0, DisplayMode::UHD_4K_60)).raw()
 }
@@ -2879,6 +3030,13 @@ unsafe extern "system" fn dxgk_ddi_get_scan_line(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &mut *args };
+    if let Some(screens) = unsafe { ctx.screens.get() } {
+        let line = screens.line(&ctx.bar0_map, arg.vid_pn_target_id);
+        let (line, blank) = line.unwrap_or((0, true));
+        arg.scan_line = line;
+        arg.in_vertical_blank = u8::from(blank);
+        return NtStatus::SUCCESS.raw();
+    }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     match ctx.display.get_scanline(arg.vid_pn_target_id) {
         Ok((sl, vb)) => {
@@ -2887,6 +3045,13 @@ unsafe extern "system" fn dxgk_ddi_get_scan_line(
             NtStatus::SUCCESS.raw()
         }
         Err(e) => NtStatus::from_nv_status(e).raw(),
+    }
+}
+
+/// Windows wants to hear of each picture (`DXGK_INTERRUPT_CRTC_VSYNC`), or no more.
+fn report_pictures(ctx: &mut WddmAdapterContext, kind: u32, source: Option<u32>, on: bool) {
+    if let (3, Some(screens)) = (kind, unsafe { ctx.screens.get() }) {
+        screens.notify(&mut ctx.bar0_map, source, on);
     }
 }
 
@@ -2906,6 +3071,7 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt2(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let enable = arg.interrupt_state != 0;
+    report_pictures(ctx, arg.interrupt_type, None, arg.interrupt_state == 0);
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let _ = ctx.display.control_vsync(0, enable);
     NtStatus::from_nv_status(ctx.wddm_state.control_interrupt(arg.interrupt_type, enable)).raw()
@@ -2921,6 +3087,8 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt3(
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
     let enable = arg.interrupt_state != 0;
+    let on = arg.interrupt_state == 0;
+    report_pictures(ctx, arg.interrupt_type, Some(arg.vid_pn_source_id), on);
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     let _ = ctx.display.control_vsync(arg.vid_pn_source_id, enable);
     NtStatus::from_nv_status(ctx.wddm_state.control_interrupt(arg.interrupt_type, enable)).raw()
@@ -2928,21 +3096,24 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt3(
 
 unsafe extern "system" fn dxgk_ddi_set_power_state(
     miniport_device_context: Pvoid,
-    _hardware_uid: u32,
+    hardware_uid: u32,
     device_power_state: u32,
-    _action_type: u32,
+    action_type: u32,
 ) -> NtStatusRaw {
     klog::record(
         b"SetPwr",
-        u64::from(_hardware_uid),
+        u64::from(hardware_uid),
         u64::from(device_power_state),
-        u64::from(_action_type),
+        u64::from(action_type),
         0,
     );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if !unsafe { power::set(ctx, hardware_uid, device_power_state, action_type) } {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
     NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw()
 }
 
@@ -3293,6 +3464,28 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             &nv_win_core::rmapi::video::node_count(ctx.adapter.identity)
                                 .to_le_bytes(),
                         );
+                        if !ctx.screens.is_empty() {
+                            // MaxPointerWidth, MaxPointerHeight and PointerCaps, all three kinds as 621.47 says (14195e228);
+                            // and the card is not only there to render for another one.
+                            let most = nv_win_core::gpu::display::pointer::MOST.to_le_bytes();
+                            out[0x18..0x1c].copy_from_slice(&most);
+                            out[0x1c..0x20].copy_from_slice(&most);
+                            out[0x20..0x24].copy_from_slice(&7u32.to_le_bytes());
+                            out[0x21f] = 0;
+                            // FlipCaps: FlipOnVSyncMmIo, FlipImmediateMmIo, FlipIndependent and DdiPresentForIFlip; and SupportDirectFlip:
+                            // the pictures of a program that fills the screen go there without a copy. 621.47 14195e2ee has
+                            // FlipOnVSyncWithNoWait as well, which wants flips in command buffers.
+                            out[0x3c] = 0x3a;
+                            out[0x21b] = 1;
+                            // SupportMultiPlaneOverlay with one plane (MaxOverlayPlanes): only then Windows asks
+                            // `DxgkDdiCheckMultiPlaneOverlaySupport3`. SupportMultiPlaneOverlayImmediateFlip, and
+                            // MaxQueuedMultiPlaneOverlayFlipVSync.
+                            out[0x21c] = 1;
+                            out[0x220] = 1;
+                            out[0x239] = 1;
+                            out[0x23c] = 1;
+                            out[0x240] |= 1; // SupportContextlessPresent
+                        }
                         klog::record(
                             b"DrvCaps",
                             out.len() as u64,
@@ -3357,6 +3550,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             if crate::hw_exec::is_ampere() {
                                 s0[1] |= 0x08; // Use64KBPages (0x800)
                             }
+                            if !ctx.screens.is_empty() {
+                                s0[1] |= 0x04; // DirectFlip (0x400)
+                            }
                             let s1 = unsafe {
                                 core::slice::from_raw_parts_mut(desc_ptr.add(stride), stride)
                             };
@@ -3379,6 +3575,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 // LocalBudgetGroup (0x80000) only: VRAM the CPU cannot reach through BAR1.
                                 // Use64KBPages (0x800), also set on segment 0 below.
                                 s2[0x00..0x04].copy_from_slice(&0x0008_0800u32.to_le_bytes());
+                                s2[1] |= s0[1] & 0x04;
                                 s2[0x08..0x10].copy_from_slice(&b3.to_le_bytes());
                                 s2[0x10..0x18].copy_from_slice(&n3.to_le_bytes());
                                 ctx.segments.rest.store(b3, Ordering::Relaxed);
@@ -3494,7 +3691,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                unsafe { *q.output_data.cast::<u32>() = 0 };
+                // VirtualModeSupport (bit 1), as 621.47 says: DWM may scale a smaller desktop itself, to the mode of the monitor.
+                let ext = if ctx.screens.is_empty() { 0 } else { 2 };
+                unsafe { *q.output_data.cast::<u32>() = ext };
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3683,6 +3882,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::SUCCESS.raw()
             }
         }
+        // `DXGKQAITYPE_DISPLAYID_DESCRIPTOR`: the monitors only have an EDID. Windows refuses `NOT_SUPPORTED` here.
+        _ if q.r#type == 20 && vidpn::counts(ctx).is_some() => vidpn::NO_EDID,
         _ => NtStatus::NOT_SUPPORTED.raw(),
     };
     if q.r#type != 24 && q.r#type != 25 {
@@ -4847,6 +5048,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
     if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && root_pa != 0 {
         let root = opening::Root::new(ctx_h, node_ord, process, root_pa, ap).with_wish(wish);
+        if ctx_h != 0 && ctx_h == ctx.paging_ctx.load(Ordering::Relaxed) {
+            ctx.sleep.paging = Some(root);
+        }
         if lazy && !unsafe { (*ctx.hw_exec).has_channel(ctx_h) } {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             if ctx.roots.leave(root) {
@@ -5233,6 +5437,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     if !w.adapter.is_null() {
         let ctx = unsafe { &mut *w.adapter };
         ctx.cuda.context_gone(w.node_ordinal);
+        ctx.sleep.forget(w.handle);
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
             {
@@ -5368,7 +5573,7 @@ fn note_64k_pte(first_va: u64, pa: u64, idx: usize) {
 }
 
 /// `PgKind`: the first 32 updates with a kind of their own (depth, compressed): the kind << 32 | number of entries, GPU
-/// address, what the library asked for with the mapping, level.
+/// address, what the library asked for with the mapping, the flags of the update (8: pages of 64 KiB) << 32 | level.
 #[inline(never)]
 fn note_kind(kind: u8, upd: &DxgkBuildPagingUpdatePageTable) {
     static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -5379,7 +5584,7 @@ fn note_kind(kind: u8, upd: &DxgkBuildPagingUpdatePageTable) {
             u64::from(kind) << 32 | u64::from(upd.num_page_table_entries),
             upd.first_pte_virtual_address,
             upd.driver_protection,
-            u64::from(upd.page_table_level),
+            u64::from(upd.flags) << 32 | u64::from(upd.page_table_level),
         );
     }
 }
@@ -5540,6 +5745,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     },
                                     page,
                                     kind(i, page, ap == Aperture::Video),
+                                    ctx.surface_memory.lines,
                                 )
                                 .unwrap_or(0)
                             } else {
@@ -5598,6 +5804,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     page,
                                     nv_win_core::mmu::M2,
                                     kind(i, nv_win_core::mmu::M2, aperture == Aperture::Video),
+                                    ctx.surface_memory.lines,
                                 );
                                 let va = upd
                                     .first_pte_virtual_address
@@ -5904,6 +6111,11 @@ unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
         };
         match vectors {
             Some(bits) => unsafe {
+                let bits = if ctx.screens.is_empty() {
+                    bits
+                } else {
+                    bits.with(nv_win_core::gpu::display::evo::VECTOR)
+                };
                 let context = (&raw const ctx.shared.wake).cast_mut().cast();
                 ctx.interrupts
                     .enable(&mut ctx.bar0_map, bits, true, job_done, context);
@@ -6054,6 +6266,9 @@ pub fn log_status_summary(ctx: &WddmAdapterContext) {
         u64::from(ctx.resets.last_rebuilt.load(Ordering::Acquire)),
         0,
     );
+    if let Some(screens) = unsafe { ctx.screens.get() } {
+        screens.log(&ctx.bar0_map);
+    }
     let [fills, asked, done, skipped] = ctx.fills.as_ref().map_or([0; 4], |f| f.totals());
     klog::record(b"FillSum", fills, asked >> 20, done >> 20, skipped >> 20);
     klog::record(
@@ -7149,7 +7364,8 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
             &mut *core::ptr::addr_of_mut!((*ctx).bar0_map),
         )
     };
-    u8::from(unsafe { interrupts.take(bar0) })
+    let display = |bar0: &mut MappedBar0| unsafe { vidpn::interrupt(ctx, bar0) };
+    u8::from(unsafe { interrupts.take(bar0, display) })
 }
 
 unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
@@ -7267,14 +7483,20 @@ unsafe extern "system" fn dxgk_ddi_set_palette(_adapter: Pvoid, _args: Pvoid) ->
 }
 
 unsafe extern "system" fn dxgk_ddi_set_pointer_position(
-    _adapter: Pvoid,
-    _args: Pvoid,
+    context: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
+    if !context.is_null() && !args.is_null() {
+        unsafe { vidpn::pointer_place(&mut *context.cast(), &*args.cast()) };
+    }
     NtStatus::SUCCESS.raw()
 }
 
-unsafe extern "system" fn dxgk_ddi_set_pointer_shape(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
-    NtStatus::SUCCESS.raw()
+unsafe extern "system" fn dxgk_ddi_set_pointer_shape(context: Pvoid, args: Pvoid) -> NtStatusRaw {
+    if context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe { vidpn::pointer_shape(&mut *context.cast(), &*args.cast()) }
 }
 
 unsafe extern "system" fn dxgk_ddi_collect_dbg_info(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
@@ -7292,9 +7514,13 @@ unsafe extern "system" fn dxgk_ddi_query_current_fence(
 }
 
 unsafe extern "system" fn dxgk_ddi_recommend_vid_pn_topology(
-    _adapter: Pvoid,
+    adapter: Pvoid,
     _args: Pvoid,
 ) -> NtStatusRaw {
+    let ctx = unsafe { adapter.cast::<WddmAdapterContext>().as_ref() };
+    if ctx.is_some_and(|ctx| !ctx.screens.is_empty()) {
+        return vidpn::YOU_CHOOSE_PATHS;
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -7307,6 +7533,10 @@ unsafe extern "system" fn dxgk_ddi_query_vid_pn_hw_capability(
     _args: Pvoid,
 ) -> NtStatusRaw {
     klog::record(b"VidPnHW", 0, 0, 0, 0);
+    if !_args.is_null() {
+        // D3DKMDT_VIDPN_HW_CAPABILITY: the display engine does nothing to the picture.
+        unsafe { _args.cast::<u8>().add(0x10).cast::<u32>().write(0) };
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -7481,9 +7711,16 @@ unsafe extern "system" fn dxgk_ddi_reset_hw_engine(adapter: Pvoid, args: Pvoid) 
 }
 
 unsafe extern "system" fn dxgk_ddi_set_timings_from_vid_pn(
-    _adapter: Pvoid,
-    _args: Pvoid,
+    adapter: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
+    if adapter.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+    if !ctx.screens.is_empty() {
+        return unsafe { vidpn::set_timings(ctx, &mut *args.cast()) };
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -7505,6 +7742,89 @@ unsafe extern "system" fn dxgk_ddi_set_target_analog_copy_protection(
     NtStatus::SUCCESS.raw()
 }
 
+/// `DxgkDdiCheckMultiPlaneOverlaySupport3`: may these surfaces go to the monitors as they are? Without this function Windows
+/// copies the pictures of every program.
+unsafe extern "system" fn dxgk_ddi_check_multi_plane_overlay_support3(
+    context: Pvoid,
+    args: *mut vidpn::Planes,
+) -> NtStatusRaw {
+    if context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe { vidpn::check_planes(&mut *context.cast(), &mut *args) };
+    NtStatus::SUCCESS.raw()
+}
+
+/// 1.0 as a `float`: nothing is scaled.
+const AS_IT_IS: u32 = 0x3f80_0000;
+
+/// `DxgkDdiGetMultiPlaneOverlayCaps`: source, planes, those for RGB and for YUV, what they can do, how much they stretch and
+/// shrink. A head has one window here, which can change its picture at once (Immediate, bit 9).
+unsafe extern "system" fn dxgk_ddi_get_multi_plane_overlay_caps(
+    _context: Pvoid,
+    caps: *mut [u32; 7],
+) -> NtStatusRaw {
+    const IMMEDIATE: u32 = 1 << 9;
+    if let Some([_, can @ ..]) = unsafe { caps.as_mut() } {
+        *can = [1, 1, 0, IMMEDIATE, AS_IT_IS, AS_IT_IS];
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+/// `DxgkDdiGetPostCompositionCaps`: source, how much the finished picture can be stretched and shrunk.
+unsafe extern "system" fn dxgk_ddi_get_post_composition_caps(
+    _context: Pvoid,
+    caps: *mut [u32; 3],
+) -> NtStatusRaw {
+    if let Some([_, can @ ..]) = unsafe { caps.as_mut() } {
+        *can = [AS_IT_IS; 2];
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+/// `DxgkDdiControlModeBehavior`: what is asked, what is done, what is not. No special behaviour of the modes is there.
+unsafe extern "system" fn dxgk_ddi_control_mode_behavior(
+    _context: Pvoid,
+    behavior: *mut [u32; 3],
+) -> NtStatusRaw {
+    if let Some([asked, done, not_done]) = unsafe { behavior.as_mut() } {
+        klog::record(b"ModeBeh", u64::from(*asked), 0, 0, 0);
+        *done = 0;
+        *not_done = *asked;
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+/// `DxgkDdiUpdateMonitorLinkInfo`: target, hints of Windows, what the link can do, dithering. Only 8-bit RGB is there: no
+/// capability and no dithering.
+unsafe extern "system" fn dxgk_ddi_update_monitor_link_info(
+    _context: Pvoid,
+    info: *mut [u32; 4],
+) -> NtStatusRaw {
+    if let Some([target, hints, can, dithering]) = unsafe { info.as_mut() } {
+        klog::record(
+            b"LinkInfo",
+            u64::from(*target),
+            u64::from(*hints),
+            u64::from(*can),
+            0,
+        );
+        *can = 0;
+        *dithering = 0;
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+/// `DxgkDdiGetChildContainerId`: no id of our own, as the 621.47 driver answers for both an HDMI and a DisplayPort monitor
+/// [T]. Windows gives up on a monitor when this function is missing.
+unsafe extern "system" fn dxgk_ddi_get_child_container_id(
+    _context: Pvoid,
+    _child: u32,
+    _id: Pvoid,
+) -> NtStatusRaw {
+    vidpn::NO_EDID
+}
+
 unsafe extern "system" fn dxgk_ddi_set_target_adjusted_colorimetry(
     _adapter: Pvoid,
     _target_id: u32,
@@ -7514,17 +7834,29 @@ unsafe extern "system" fn dxgk_ddi_set_target_adjusted_colorimetry(
 }
 
 unsafe extern "system" fn dxgk_ddi_display_detect_control(
-    _adapter: Pvoid,
-    _args: Pvoid,
+    adapter: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
+    if adapter.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+    if !ctx.screens.is_empty() {
+        return vidpn::detect(ctx, unsafe { args.cast::<u32>().read() });
+    }
     NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_query_connection_change(
-    _adapter: Pvoid,
+    adapter: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
     if !args.is_null() {
+        let ctx = unsafe { adapter.cast::<WddmAdapterContext>().as_ref() };
+        if let Some(screens) = ctx.and_then(|ctx| unsafe { ctx.screens.get() }) {
+            unsafe { vidpn::next_change(screens, args.cast()) };
+            return NtStatus::SUCCESS.raw();
+        }
         let out = unsafe { core::slice::from_raw_parts_mut(args.cast::<u8>(), 24) };
         out.fill(0);
     }

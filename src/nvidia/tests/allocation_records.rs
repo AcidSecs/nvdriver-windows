@@ -10,6 +10,7 @@ use nv_win_core::allocation::{
     pool::PoolPages,
     Private, PRIVATE_BYTES,
 };
+use nv_win_core::mmu::TagLines;
 
 const RECORDS: &str = include_str!("data/allocations_621_47.txt");
 
@@ -245,6 +246,15 @@ fn a_card_that_cannot_compress_says_so() {
             assert_eq!(p[at + 1] & 0x30, 0, "{at:x}");
         }
     }
+    // Turing has no raw mode. Its lines follow from the address.
+    let mut turing = lines;
+    turing[0] = 1;
+    let memory = Memory::new(Some(&turing));
+    assert_eq!(memory.lines, TagLines::ByAddress);
+    assert_eq!(Memory::new(Some(&CONFIG)).lines, TagLines::One);
+    let mut p = texture(0x0a_2004, 0x810, 4);
+    let d = allocation::answer(&mut p, &memory).unwrap();
+    assert!(d.kinds.compressed);
     // Without post-L2 compression a colour target has kind 9.
     let mut config = CONFIG;
     config[4] = 1;
