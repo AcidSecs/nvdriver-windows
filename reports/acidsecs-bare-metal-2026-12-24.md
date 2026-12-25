@@ -25,6 +25,7 @@ All three cards run nvdriver-windows in one PC at the same time. The newest roun
 - **One driver file runs several cards.** The RTX 4060 and the RTX 3050 share one now. While Windows took the RTX 4060 off that file, 105 CUDA programs in a row ran on the RTX 3050, and none failed.
 - **Every RTX 30, 40 and 50 card gets its own values.** The driver asks the firmware for them. Before, it had a table for each board.
 - **A reset of a whole card** in the middle of the work, twice on each card: the programs end with an error after 0.1 to 0.3 s, and new ones work at once.
+- **RTX 4090:** Olifff tested `87d0b24` in a virtual machine. Ten long CUDA programs at once all finish there too, and Quake II RTX runs at 97 % of the stock speed. Programs next to a job that hangs on purpose can still be lost ([his report](https://github.com/nvdriver/nvdriver-windows/pull/87#issuecomment-8050626062)).
 - **For the main project:** pull requests [184](https://github.com/nvdriver/nvdriver-windows/pull/184), [185](https://github.com/nvdriver/nvdriver-windows/pull/185), [186](https://github.com/nvdriver/nvdriver-windows/pull/186) and [187](https://github.com/nvdriver/nvdriver-windows/pull/187) bring the first four improvements from these branches to `main`. The reviewer has approved them. They are not merged yet.
 - **Still open:** no picture on a monitor that is plugged into one of these cards, no sleep in the public commits, and no hardware scheduling. The full list is [below](#still-open).
 
