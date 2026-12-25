@@ -2587,10 +2587,10 @@ pub fn fill_driver_caps_for_model(
         out[0x21f] = 1;
     }
     if out.len() >= 0x239 {
-        // +0x228, +0x230: InternalGpuVirtualAddressRangeStart = 0, InternalGpuVirtualAddressRangeEnd = 2^40 - 1
-        // (621.47 14195e2f1..312, 40 bits from 1418cebd4). Windows takes the addresses of its own DMA buffers and
-        // staging surfaces from there, and an entry of a GPFIFO has room for 40 bits.
-        out[0x230..0x238].copy_from_slice(&((1u64 << 40) - 1).to_le_bytes());
+        // +0x228, +0x230: InternalGpuVirtualAddressRangeStart and InternalGpuVirtualAddressRangeEnd (621.47 14195e2f1..312: 0
+        // and 2^40 - 1). Windows takes the addresses of its own DMA buffers and staging surfaces from there. An entry of
+        // a GPFIFO has room for 40 bits, and the last 256 GiB of them belong to this driver.
+        out[0x230..0x238].copy_from_slice(&(crate::mmu::DRIVER_WINDOW.start - 1).to_le_bytes());
         // +0x238: SupportSurpriseRemoval = TRUE
         out[0x238] = 1;
     }
@@ -4910,6 +4910,9 @@ mod tests {
         let mut caps_raw = [0u8; 0x250];
         fill_driver_caps_baseline(&mut caps_raw).unwrap();
         assert_eq!(&caps_raw[0x48..0x4c], &PAGING.ordinal.to_le_bytes());
+        // Windows' own addresses end where those of this driver begin.
+        assert_eq!(&caps_raw[0x228..0x230], &[0; 8]);
+        assert_eq!(&caps_raw[0x230..0x238], &0xbf_ffff_ffffu64.to_le_bytes());
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
             0x77

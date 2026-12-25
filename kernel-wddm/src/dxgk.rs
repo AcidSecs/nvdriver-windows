@@ -4695,6 +4695,14 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         Some(callback) => NtStatus(unsafe { callback(device, request) }),
         None => NtStatus::NOT_SUPPORTED,
     });
+    // Every address space has the driver's own mappings. NVIDIA's libraries ask for anything below 2^40, so Windows has to
+    // know that these addresses are taken.
+    if result == NtStatus::SUCCESS && let Some(callback) = reserve {
+        let status = unsafe { callback(device, &mut Reservation::driver_window(os)) };
+        if status < 0 {
+            klog::record(b"VaWindow", status as u64, os, u64::from(flags), 0);
+        }
+    }
     let handle = pending.handle();
     let publication = {
         let ctx = unsafe { &mut *adapter };
