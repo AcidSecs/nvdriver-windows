@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nv_win_core::gpu::cpu_intr::{
     leaf, leaf_en_clear, leaf_en_set, Notifications, MSI_REARM, TOP, TOP_EN_CLEAR, TOP_EN_SET,
 };
+use nv_win_core::gpu::display::evo::VECTOR;
 use nv_win_core::gpu::MmioAccess;
 
 /// So many interrupts in a row without anything pending: something is wrong, and they are switched off.
@@ -108,10 +109,11 @@ impl Interrupts {
     }
 
     /// The interrupt routine, at DIRQL: takes what is pending and queues `wake`. False when there was nothing of ours.
+    /// `display` runs first when the display engine has something.
     ///
     /// # Safety
     /// `bar0` are the registers of the adapter whose interrupt this is.
-    pub unsafe fn take(&self, bar0: &mut MappedBar0) -> bool {
+    pub unsafe fn take(&self, bar0: &mut MappedBar0, display: impl Fn(&mut MappedBar0)) -> bool {
         if !self.on.load(Ordering::Acquire) {
             return false;
         }
@@ -123,6 +125,9 @@ impl Interrupts {
         let mut found = false;
         for (i, ours) in bits.leaves_of(bar0.read32(TOP)) {
             let pending = bar0.read32(leaf(i)) & ours;
+            if i == VECTOR.0 && pending & VECTOR.1 != 0 {
+                display(bar0);
+            }
             if pending != 0 {
                 // Cleared before anybody looks for finished work, so nothing that ends later goes unnoticed.
                 bar0.write32(leaf(i), pending);

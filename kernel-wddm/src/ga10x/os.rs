@@ -327,12 +327,22 @@ pub unsafe fn nv_rs_rmapi_engine_events_later() {}
 const GSP_PAGE: usize = 0x1000;
 /// Data is staged in contiguous runs of this many bytes (256 GSP pages).
 const RUN_BYTES: usize = 1 << 20;
-const MAX_RUNS: usize = 128;
-const MAX_TABLE_PAGES: usize = 64;
+const MAX_RUNS: usize = 256;
+const MAX_TABLE_PAGES: usize = 130;
 
 struct Radix3 {
     runs: [Option<DmaAllocation>; MAX_RUNS],
     tables: [Option<DmaAllocation>; MAX_TABLE_PAGES],
+}
+
+impl Radix3 {
+    /// Physical address of a page of the data.
+    fn page(&self, page: usize) -> u64 {
+        let at = page * GSP_PAGE;
+        self.runs[at / RUN_BYTES]
+            .as_ref()
+            .map_or(0, |d| d.phys_addr() + (at % RUN_BYTES) as u64)
+    }
 }
 
 /// Test switch (`C:\\Windows\\Temp\\nvwin_ga10x_dma32`, read once per boot attempt by `boot_live`): keep every
@@ -349,6 +359,8 @@ fn alloc_dma(bytes: usize) -> Option<DmaAllocation> {
     }
 }
 
+/// Without data (`fw` null) the pages are blank, for GSP-RM to write into. They are write-combined then, so no old line of a
+/// cache lands on what GSP-RM has written.
 pub unsafe fn nv_rs_gsp_radix3_alloc(
     _pci: *mut c_void,
     fw: *const u8,
@@ -356,7 +368,7 @@ pub unsafe fn nv_rs_gsp_radix3_alloc(
     out_lvl0: *mut u64,
     out_handle: *mut *mut c_void,
 ) -> i32 {
-    if fw.is_null() || len == 0 || out_lvl0.is_null() || out_handle.is_null() {
+    if len == 0 || out_lvl0.is_null() || out_handle.is_null() {
         return -22;
     }
     let pages = len.div_ceil(GSP_PAGE);
@@ -376,24 +388,24 @@ pub unsafe fn nv_rs_gsp_radix3_alloc(
     }
     // Pool memory is zeroed: every Option starts None.
     let rr = unsafe { &mut *r };
-    let src = unsafe { core::slice::from_raw_parts(fw, len) };
+    let src = (!fw.is_null()).then(|| unsafe { core::slice::from_raw_parts(fw, len) });
     for i in 0..runs {
         let off = i * RUN_BYTES;
         let n = (len - off).min(RUN_BYTES);
-        let Some(mut d) = alloc_dma(n.div_ceil(GSP_PAGE) * GSP_PAGE) else {
+        let bytes = n.div_ceil(GSP_PAGE) * GSP_PAGE;
+        let run = match src {
+            Some(_) => alloc_dma(bytes),
+            None => unsafe { DmaAllocation::alloc_write_combined(bytes, 0xffff_ffff_ffff) },
+        };
+        let Some(mut d) = run else {
             unsafe { free_radix3(r) };
             return -12;
         };
-        unsafe { ptr::copy_nonoverlapping(src[off..off + n].as_ptr(), d.as_mut_ptr(), n) };
+        if let Some(src) = src {
+            unsafe { ptr::copy_nonoverlapping(src[off..off + n].as_ptr(), d.as_mut_ptr(), n) };
+        }
         rr.runs[i] = Some(d);
     }
-    let page_addr = |rr: &Radix3, p: usize| -> u64 {
-        let run = p * GSP_PAGE / RUN_BYTES;
-        let within = (p * GSP_PAGE) % RUN_BYTES;
-        rr.runs[run]
-            .as_ref()
-            .map_or(0, |d| d.phys_addr() + within as u64)
-    };
     // tables[0] = lvl0, [1..=n_lvl1] = lvl1, then lvl2.
     for t in 0..1 + n_lvl1 + n_lvl2 {
         let Some(d) = alloc_dma(GSP_PAGE) else {
@@ -413,7 +425,7 @@ pub unsafe fn nv_rs_gsp_radix3_alloc(
             if p >= pages {
                 break;
             }
-            let a = page_addr(rr, p);
+            let a = rr.page(p);
             unsafe { ptr::write_volatile(pt.add(j), a) };
         }
     }
@@ -448,6 +460,11 @@ unsafe fn free_radix3(r: *mut Radix3) {
         ptr::drop_in_place(r);
         nv_rs_clock_store_free(r.cast());
     }
+}
+
+/// Physical address of a page of the data. `handle` is live, `page` below the number of its pages.
+pub unsafe fn nv_rs_gsp_radix3_page(handle: *mut c_void, page: usize) -> u64 {
+    unsafe { &*handle.cast::<Radix3>() }.page(page)
 }
 
 pub unsafe fn nv_rs_gsp_radix3_free(handle: *mut c_void) {

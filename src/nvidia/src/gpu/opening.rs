@@ -28,6 +28,8 @@ enum State {
     Opening,
     Open,
     Failed,
+    /// It had a channel before the card slept.
+    Lost,
 }
 
 /// The contexts that are not open, or have jobs from that time. Guarded by `state_lock`.
@@ -100,7 +102,7 @@ impl Roots {
         if let Some(known) = self.find(root.context) {
             known.address = root.address;
             known.aperture = root.aperture;
-            return known.state == State::Unopened;
+            return matches!(known.state, State::Unopened | State::Lost);
         }
         let Some(place) = self.list.iter().position(|r| r.context == 0) else {
             return false;
@@ -108,6 +110,19 @@ impl Roots {
         self.list[place] = root;
         self.end = self.end.max(place + 1);
         true
+    }
+
+    /// The channel of a context is gone, and with it all that its program had set up there. The context gets no other one:
+    /// its next job is lost, and the program makes everything anew.
+    pub fn lose(&mut self, context: u32) {
+        self.forget(context);
+        if let Some(place) = self.list.iter().position(|r| r.context == 0) {
+            self.list[place] = Root {
+                state: State::Lost,
+                ..Root::new(context, 0, 0, 0, Aperture::Video)
+            };
+            self.end = self.end.max(place + 1);
+        }
     }
 
     /// The context is gone.
@@ -122,7 +137,8 @@ impl Roots {
 
     /// A new job. True: it goes to the poller, behind the others that wait.
     pub fn has_to_wait(&mut self, context: u32) -> bool {
-        self.find(context).is_some_and(|r| {
+        let known = self.find(context).filter(|r| r.state != State::Lost);
+        known.is_some_and(|r| {
             r.jobs += 1;
             true
         })
@@ -137,7 +153,7 @@ impl Roots {
             }
             State::Opening => Way::Waits(false),
             State::Open => Way::Free,
-            State::Failed => Way::Lost,
+            State::Failed | State::Lost => Way::Lost,
         })
     }
 
@@ -220,6 +236,32 @@ mod tests {
         assert_eq!(r.way(7), Way::Lost);
         r.served(7);
         assert_eq!(r.end, 0);
+    }
+
+    #[test]
+    fn a_context_that_had_a_channel_before_the_card_slept_gets_no_other_one() {
+        let mut r = roots();
+        // One without a channel yet, one whose jobs came before its channel, and one that nobody remembers.
+        assert!(r.leave(root(6, 0x1000)));
+        assert!(r.leave(root(7, 0x1000)));
+        assert!(r.has_to_wait(7));
+        assert_eq!(r.way(7), Way::Waits(true));
+        r.opened(7, true);
+        r.lose(7);
+        r.lose(8);
+        for context in [7, 8] {
+            // Windows sets the page tables of every context when the card is awake.
+            assert!(r.leave(root(context, 0x2000)));
+            assert!(!r.has_to_wait(context));
+            assert_eq!(r.way(context), Way::Lost);
+            assert!(r.root_to_open(context).is_none());
+            r.forget(context);
+            assert_eq!(r.way(context), Way::Free);
+        }
+        assert!(r.leave(root(6, 0x2000)));
+        assert!(r.has_to_wait(6));
+        assert_eq!(r.way(6), Way::Waits(true));
+        assert_eq!(r.root_to_open(6).unwrap().address, 0x2000);
     }
 
     #[test]

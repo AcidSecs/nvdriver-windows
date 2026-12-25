@@ -34,10 +34,10 @@ use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
     encode_dual_pde0_v2, encode_dual_pde0_v3, encode_page_v2, encode_pde_v2, encode_pde_v3,
     encode_pte, encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture,
-    Protection, Pte, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
+    Protection, Pte, TagLines, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 use nv_win_core::rmapi::video::{has_lists, is_graphics};
-pub use own_vram::{OwnMemory, OwnVram};
+pub use own_vram::{OwnMemory, OwnVram, Saved};
 
 /// One for each program.
 pub const MAX_HW_VASPACES: usize = 128;
@@ -350,9 +350,14 @@ pub fn mmu_pte_kind(p: Pte, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
 
 /// The entry of a page of 4 KiB, 64 KiB or 2 MiB for a program, with the kind of what lies there. Blackwell knows only one
 /// kind without compression.
-pub fn mmu_page(p: Pte, page: u64, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
+pub fn mmu_page(
+    p: Pte,
+    page: u64,
+    kind: u8,
+    lines: TagLines,
+) -> Result<u64, nv_win_core::mmu::Error> {
     if is_ampere() {
-        encode_page_v2(p, page, kind)
+        encode_page_v2(p, page, kind, lines)
     } else {
         encode_pte_v3_with_kind(p, 6)
     }
@@ -1802,7 +1807,6 @@ impl HwExecManager {
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
     ) -> bool {
-        let classes = self.classes();
         if !is_ampere() || self.gr_global.golden_done {
             return true;
         }
@@ -1848,24 +1852,8 @@ impl HwExecManager {
         }
         let o = GR_SCRUBBER;
         let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
-        // NV0000_ALLOC_PARAMETERS: hClient, processID.
-        let params = &mut self.rpc_buf[..120];
-        zero_slice(params);
-        params[0..4].copy_from_slice(&o.client.to_le_bytes());
-        params[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        let client = gsp.forward_rm_alloc_live(bar0, o.client, 0, o.client, 0, params);
-        let mut last = client;
-        // Device and subdevice. The 3D object needs the latter, although nothing here names it.
-        for (parent, object, class, bytes) in [
-            (o.client, o.device, 0x80, 0x38),
-            (o.device, GR_SCRUBBER_SUBDEVICE, 0x2080, 4),
-        ] {
-            if matches!(last, Ok(NvStatus::OK)) {
-                let params = &mut self.rpc_buf[..bytes];
-                zero_slice(params);
-                last = gsp.forward_rm_alloc_live(bar0, o.client, parent, object, class, params);
-            }
-        }
+        // The 3D object needs the subdevice, although nothing here names it.
+        let (client, mut last) = gsp.open_client(bar0, o.client, o.device, GR_SCRUBBER_SUBDEVICE);
         let (mut ready, mut made) = (false, None);
         if matches!(last, Ok(NvStatus::OK)) {
             (ready, made) = unsafe { self.internal_gr_channel(gsp, bar0, o) };

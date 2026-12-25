@@ -22,6 +22,7 @@ pub mod paging_fill;
 pub mod pci;
 mod peers;
 mod process_exit;
+pub mod screens;
 pub mod sync;
 
 #[cfg(test)]

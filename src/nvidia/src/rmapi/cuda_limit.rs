@@ -171,4 +171,17 @@ mod tests {
         packet[0x38] = 8;
         assert_eq!(wish(&packet), None);
     }
+
+    #[test]
+    fn after_a_new_start_the_card_is_told_again() {
+        let (limit, a) = (CudaLimit::default(), Wishes::default());
+        assert_eq!(limit.ask(&a, true), NvStatus::OK);
+        assert_eq!(tell(&limit), Some(true));
+        limit.told(false);
+        assert_eq!(tell(&limit), Some(true));
+        // Nobody wants it any more when the card starts again: there is nothing to say.
+        limit.device_gone(&a);
+        limit.told(false);
+        assert_eq!(tell(&limit), None);
+    }
 }
