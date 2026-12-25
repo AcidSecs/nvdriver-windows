@@ -2580,8 +2580,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     NtStatus::SUCCESS.raw()
 }
 
-/// Asks GSP-RM what the memory system can do with compressed surfaces. Klog "MemSys": status, the switches (raw mode is byte
-/// 2), size and shift of a compression page, and the level 2 caches.
+/// Asks GSP-RM what the memory system can do with compressed surfaces. Klog "MemSys": status, the switches (byte 0 "one to one",
+/// byte 2 raw mode), size and shift of a compression page, and the level 2 caches.
 #[inline(never)]
 fn surface_memory(gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) -> allocation::Memory {
     /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG`
@@ -5368,7 +5368,7 @@ fn note_64k_pte(first_va: u64, pa: u64, idx: usize) {
 }
 
 /// `PgKind`: the first 32 updates with a kind of their own (depth, compressed): the kind << 32 | number of entries, GPU
-/// address, what the library asked for with the mapping, level.
+/// address, what the library asked for with the mapping, the flags of the update (8: pages of 64 KiB) << 32 | level.
 #[inline(never)]
 fn note_kind(kind: u8, upd: &DxgkBuildPagingUpdatePageTable) {
     static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -5379,7 +5379,7 @@ fn note_kind(kind: u8, upd: &DxgkBuildPagingUpdatePageTable) {
             u64::from(kind) << 32 | u64::from(upd.num_page_table_entries),
             upd.first_pte_virtual_address,
             upd.driver_protection,
-            u64::from(upd.page_table_level),
+            u64::from(upd.flags) << 32 | u64::from(upd.page_table_level),
         );
     }
 }
@@ -5540,6 +5540,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     },
                                     page,
                                     kind(i, page, ap == Aperture::Video),
+                                    ctx.surface_memory.lines,
                                 )
                                 .unwrap_or(0)
                             } else {
@@ -5598,6 +5599,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     page,
                                     nv_win_core::mmu::M2,
                                     kind(i, nv_win_core::mmu::M2, aperture == Aperture::Video),
+                                    ctx.surface_memory.lines,
                                 );
                                 let va = upd
                                     .first_pte_virtual_address
