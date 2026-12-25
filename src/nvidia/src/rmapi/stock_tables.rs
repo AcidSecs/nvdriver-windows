@@ -195,7 +195,8 @@ mod tests {
     #[test]
     fn private_reply_lists_the_engines_and_classes_of_the_board() {
         for (device, count, features, chip, encoder) in [
-            (0x2489u16, 125, 0x1000_0120, b"GA104-A\0", 0x1b),
+            (0x220au16, 125, 0x1000_0120, b"GA102-A\0", 0x1b),
+            (0x2489, 125, 0x1000_0120, b"GA104-A\0", 0x1b),
             (0x2507, 125, 0x1000_0120, b"GA106-A\0", 0x1b),
             (0x2584, 125, 0x1000_0120, b"GA107-A\0", 0x1b),
             (0x2684, 127, 0x1020_0020, b"AD102-A\0", 0x1c),

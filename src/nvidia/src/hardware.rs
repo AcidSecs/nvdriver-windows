@@ -363,6 +363,13 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
+    // The 12 GB card (GA102). Stock 621.47 names it "NVIDIA GeForce RTX 3080" (read by Horizon82 on 1043:886b).
+    p(
+        0x220a,
+        "NVIDIA GeForce RTX 3080",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     p(
         0x2230,
         "NVIDIA RTX A6000",
@@ -624,12 +631,6 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
-        0x220a,
-        "NVIDIA CMP 70HX (GA104 Unlocked)",
-        ArchFamily::Ampere,
-        Route::BothGsp,
-    ),
-    p(
         0x220c,
         "NVIDIA CMP 70HX (GA104 Unlocked)",
         ArchFamily::Ampere,
@@ -680,6 +681,12 @@ mod tests {
         assert_eq!(rtx5090.name, "NVIDIA GeForce RTX 5090");
         assert_eq!(rtx5090.family, ArchFamily::Blackwell2);
         assert_eq!(rtx5090.route, Route::GspOnly);
+
+        // GA102 with 12 GB, identity as read from a live card with stock 621.47 (10de:220a)
+        let ga102_12g = admit_pci_device(0x10de, 0x220a).expect("RTX 3080 12 GB must be admitted");
+        assert_eq!(ga102_12g.name, "NVIDIA GeForce RTX 3080");
+        assert_eq!(ga102_12g.family, ArchFamily::Ampere);
+        assert_eq!(ga102_12g.route, Route::BothGsp);
 
         // Full generation sweep: Maxwell 1 -> Rubin + CMP unlock
         for (dev, expected_family, expected_route) in [
