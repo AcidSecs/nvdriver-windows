@@ -165,7 +165,7 @@ pub struct OwnVram {
 impl OwnVram {
     /// Zeroed. From 2 MiB on it has whole large pages. `None` when so much is not free, or the CPU cannot reach it.
     /// PASSIVE_LEVEL.
-    pub(super) fn alloc(memory: &OwnMemory, size: usize) -> Option<Self> {
+    pub(crate) fn alloc(memory: &OwnMemory, size: usize) -> Option<Self> {
         let bar1 = memory.window.load(Ordering::Relaxed);
         let all = memory.parts.load(Ordering::Acquire);
         if bar1 == 0 || all == 0 || size == 0 {
@@ -227,8 +227,27 @@ impl OwnVram {
         self.memory().part.load(Ordering::Relaxed)
     }
 
-    pub(super) fn address(&self) -> u64 {
+    pub(crate) fn address(&self) -> u64 {
         self.memory().base.load(Ordering::Relaxed) + u64::from(self.first) * self.part()
+    }
+
+    /// Writes words `at` bytes into its first part. PASSIVE_LEVEL.
+    pub(crate) fn write_words(&self, at: usize, words: &[u32]) {
+        let memory = self.memory();
+        if at + 4 * words.len() > self.part() as usize {
+            return;
+        }
+        unsafe {
+            memory.with_part(self.first as usize, |view| {
+                let to = view.cast::<u32>().add(at / 4);
+                for (i, word) in words.iter().enumerate() {
+                    to.add(i).write_volatile(*word);
+                }
+                fence(Ordering::SeqCst);
+                // Reading brings the writes to the card.
+                to.read_volatile()
+            })
+        };
     }
 
     pub(super) fn bytes(&self) -> usize {

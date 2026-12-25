@@ -80,6 +80,7 @@ unsafe fn fall_asleep(ctx: &mut WddmAdapterContext, may_keep: bool) {
     unsafe { ctx.interrupts.disable(&mut ctx.bar0_map) };
     unsafe { stop_hw_completion_poller(ctx) };
     ended::finish(ctx);
+    vidpn::close(ctx);
     ctx.sleep.kept = if may_keep { keep(ctx) } else { None };
     let lost = match ctx.sleep.kept {
         Some(_) => 0,
@@ -196,6 +197,9 @@ unsafe fn wake_up(ctx: &mut WddmAdapterContext) -> bool {
     }
     drop(kept);
     let ready = same || unsafe { start_anew(ctx, back) };
+    if ready {
+        vidpn::open(ctx);
+    }
     unsafe { card_runs(ctx) };
     unsafe { start_hw_completion_poller(ctx) };
     // `Awake`: whether the card answers, whether GSP-RM runs, time in us, whether programs still have their channels.
