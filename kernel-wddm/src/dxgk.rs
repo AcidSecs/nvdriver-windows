@@ -6276,7 +6276,7 @@ unsafe fn build_page_dma(
     accounting: Option<(
         &mut paging::accounting::Charge,
         paging::accounting::Mode,
-        u32,
+        u64,
     )>,
 ) -> Result<(), NtStatusRaw> {
     unsafe {
