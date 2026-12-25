@@ -7090,7 +7090,11 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
         (0, 0)
     };
     let caller = escape_caller(esc);
-    let res = {
+    let at_once =
+        nv_win_core::rmapi::answer_at_once(ctx.adapter.identity, ctx.rm_server.gpu_id(), buf);
+    let res = if let Some(answered) = at_once {
+        answered
+    } else {
         let Some(_gsp_guard) = GspLockGuard::acquire_timeout(&ctx.gsp_lock, 5_000_000) else {
             klog::record(b"GspLkBsy", u64::from(esc_id), u64::from(esc_sub), 0, 0);
             return STATUS_DEVICE_BUSY;
