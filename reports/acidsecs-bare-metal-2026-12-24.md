@@ -4,12 +4,14 @@ Reported by Soroosh Hedayat (GitHub: AcidSecs), VectorNine Systems Inc. and Acid
 
 ## In short
 
-All three cards run nvdriver-windows in one PC at the same time. Round 2774 (12:48 to 13:04, Toronto time) ran exactly these commits: 149 tests, all of them good.
+All three cards run nvdriver-windows in one PC at the same time. The newest round, 2778 (19:08 to 19:25, Toronto time), ran exactly these commits: 149 tests, all of them good.
 
 | Card | Branch | Tested commit |
 |---|---|---|
-| RTX PRO 4000 Blackwell (GB203) | `gb203-merge-main` | `f7db79e` |
-| RTX 4060 (AD107) and RTX 3050 6 GB (GA107), on one driver file | `ga107-ad107-experiment` | `87d0b24` |
+| RTX PRO 4000 Blackwell (GB203) | `gb203-merge-main` | `1a373b7` |
+| RTX 4060 (AD107) and RTX 3050 6 GB (GA107), on one driver file | `turing-merged` | `01b2fda` |
+
+`turing-merged` is `ga107-ad107-experiment` (`a1f272b`) together with the Turing work of FrcJules (`7fc98b6`). With it he runs a real RTX 2060 SUPER on his own PC; his results are in [pull request 2](https://github.com/AcidSecs/nvdriver-windows/pull/2) of this fork. The games, the resets and the hangs below were measured with the commits before (`f7db79e` and `87d0b24`).
 
 - **Quake II RTX runs as fast as on the stock driver** on all three cards ([numbers](#games)).
 - **Ten long CUDA programs at once on each card**, 30 in all, with the usual watchdog of Windows (2 seconds): none is lost.
@@ -23,6 +25,7 @@ All three cards run nvdriver-windows in one PC at the same time. Round 2774 (12:
 - **One driver file runs several cards.** The RTX 4060 and the RTX 3050 share one now. While Windows took the RTX 4060 off that file, 105 CUDA programs in a row ran on the RTX 3050, and none failed.
 - **Every RTX 30, 40 and 50 card gets its own values.** The driver asks the firmware for them. Before, it had a table for each board.
 - **A reset of a whole card** in the middle of the work, twice on each card: the programs end with an error after 0.1 to 0.3 s, and new ones work at once.
+- **For the main project:** pull requests [184](https://github.com/nvdriver/nvdriver-windows/pull/184), [185](https://github.com/nvdriver/nvdriver-windows/pull/185), [186](https://github.com/nvdriver/nvdriver-windows/pull/186) and [187](https://github.com/nvdriver/nvdriver-windows/pull/187) bring the first four improvements from these branches to `main`. The reviewer has approved them. They are not merged yet.
 - **Still open:** no picture on a monitor that is plugged into one of these cards, no sleep in the public commits, and no hardware scheduling. The full list is [below](#still-open).
 
 Thank you to everybody who tests, reads and writes with us: Olifff (RTX 4090), FrcJules (Turing), matiasblancor (RTX 3050 8 GB), onepercentlows (RTX 3060 Ti), Dibiscus, whose pull request #87 is the base of our second branch, and ehartford, the author.
@@ -164,6 +167,9 @@ A round installs one package for all three cards, starts them, runs a fixed list
 | 2773 | `f7db79e` | `87d0b24` | 149 tests, all good, with the code for sleep. |
 | 2774 | `f7db79e` | `87d0b24` | 149 tests, all good. The first round without any code that is not public. |
 | 2775 | `f7db79e` | `87d0b24` | Resets on purpose, and a real hang of each card. |
+| 2776 | `f7db79e` | `87d0b24` | Measurements only. |
+| 2777 | `1a373b7` | `a1f272b` | No tests: a setting from the round before was still on. |
+| 2778 | `1a373b7` | `01b2fda` of `turing-merged` | 149 tests, all good. Both bits of a page of a memory pool change in one step, and FrcJules' golden context with its instance block in video memory. |
 
 ## What was wrong
 
