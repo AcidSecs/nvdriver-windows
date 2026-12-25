@@ -2968,7 +2968,7 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    if !unsafe { power::set(ctx, hardware_uid, device_power_state) } {
+    if !unsafe { power::set(ctx, hardware_uid, device_power_state, action_type) } {
         return NtStatus::UNSUCCESSFUL.raw();
     }
     NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw()
