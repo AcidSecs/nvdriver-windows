@@ -74,6 +74,24 @@ pub struct Placement {
     pub instances: i32,
 }
 impl Placement {
+    /// An allocation as `DxgkDdiCreateAllocation` keeps it: B+7c..7e, whether it asked for compression, its usage word and
+    /// its cache attribute (B+1ec).
+    ///
+    /// 1419a8160: the GPU keeps a system-memory page in its L2 cache only when bits 3:2 of the attribute are 1. The two
+    /// inputs that allow the non-coherent aperture (B+75/76 and bit 36 of B+e0) are not derived yet, so a page that
+    /// Windows marks CacheCoherent stays coherent here. On bare metal the GPU skips the CPU caches otherwise.
+    pub fn of(kinds: [u8; 3], compressed: bool, usage: u32, attribute: u32) -> Self {
+        Self {
+            kind: kinds[2],
+            alternate_kind: kinds[1],
+            alternate: compressed,
+            special: usage & (1 << 25) != 0,
+            cache: attribute,
+            masks: 0x40,
+            ..Self::default()
+        }
+    }
+
     fn eligible(self, policy: Policy, local: bool, size: u32) -> bool {
         local
             && !policy.cap88

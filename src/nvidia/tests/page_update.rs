@@ -69,6 +69,26 @@ fn update(level: Level, count: u32) -> Update {
 }
 
 #[test]
+fn system_pages_of_an_allocation_are_coherent_and_cached_on_request_only() {
+    for (attribute, expected) in [(0, 0x2260d), (4, 0x22605), (8, 0x2260d), (0xc, 0x2260d)] {
+        let mut m = Memory {
+            // Valid and CacheCoherent, in the implicit system segment.
+            primary: vec![p(5, 0x22)],
+            ..Default::default()
+        };
+        update(Level::Leaf, 1)
+            .write(
+                &mut m,
+                512,
+                Policy::default(),
+                Some(Placement::of([6; 3], false, 0, attribute)),
+            )
+            .unwrap();
+        assert_eq!(m.events, [Write(0, expected)]);
+    }
+}
+
+#[test]
 fn validity_precedes_zero_and_the_first_pending_leaf_selects_the_run() {
     for (flags, expected) in [
         (2, [0, 0]),

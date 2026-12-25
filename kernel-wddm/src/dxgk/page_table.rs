@@ -221,21 +221,12 @@ pub(super) unsafe fn apply(
             ),
             |m| (m.kinds(), m.usage(), m.cache_attr()),
         );
-        // 1419a8160 tests the allocation's own attribute. Without the
-        // experiment every system-memory page of an allocation is cached.
-        let cache = if crate::hw_exec::exp(crate::hw_exec::EXP_STOCK_CACHE) {
-            attr
-        } else {
-            4
-        };
-        Some(nv_win_core::mmu::update::Placement {
-            kind: kinds.kinds[2],
-            alternate_kind: kinds.kinds[1],
-            alternate: kinds.compressed,
-            special: usage & (1 << 25) != 0,
-            cache,
-            ..nv_win_core::mmu::update::Placement::default()
-        })
+        Some(nv_win_core::mmu::update::Placement::of(
+            kinds.kinds,
+            kinds.compressed,
+            usage,
+            attr,
+        ))
     } else {
         None
     };

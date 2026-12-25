@@ -60,8 +60,8 @@ impl Metadata {
                 width,
                 selector: (self.surface.words[2] & 0xfff) as u16,
             },
-            extent: input.extent as u32,
-            size: input.size as u32,
+            extent: input.extent,
+            size: input.size,
         })
     }
 

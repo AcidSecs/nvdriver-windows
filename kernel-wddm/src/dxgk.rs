@@ -374,13 +374,68 @@ fn decode_inline_list(
     }
 }
 
+/// NonPagedPool staging buffer for decoded inline GPFIFO lists (`383 * 8` B),
+/// keeping `DxgkDdiSubmitCommandVirtual` well below the 1 KiB kernel stack
+/// limit while still decoding `dma_buffer_private_data` before `state_lock`.
+struct InlineStaging {
+    ptr: *mut [u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY],
+}
+
+impl InlineStaging {
+    const fn empty() -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+        }
+    }
+
+    #[inline(never)]
+    fn alloc() -> Option<Self> {
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                size_of::<[u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY]>(),
+                NVWIN_POOL_TAG,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        Some(Self { ptr: raw.cast() })
+    }
+
+    fn as_mut(&mut self) -> Option<&mut [u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY]> {
+        if self.ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *self.ptr })
+        }
+    }
+
+    fn as_slice(&self) -> Option<&[u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY]> {
+        if self.ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*self.ptr })
+        }
+    }
+}
+
+impl Drop for InlineStaging {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ExFreePoolWithTag(self.ptr.cast(), NVWIN_POOL_TAG) };
+            self.ptr = core::ptr::null_mut();
+        }
+    }
+}
+
 /// Trace each new largest routed inline list: the most entries for one
 /// subcontext, then the most in total.
 #[inline(never)]
 fn trace_routed_peak(groups: &nv_win_core::wddm_state::InlineGroups, ch: u32, fence_id: u32) {
     static PEAK: AtomicU32 = AtomicU32::new(0);
     let (own, most) = groups.peaks();
-    let key = (u32::from(most) << 8) | groups.total() as u32;
+    let key = (u32::from(most) << 16) | groups.total() as u32;
     if PEAK.fetch_max(key, Ordering::Relaxed) < key {
         klog::record(
             b"SubRoute",
@@ -423,7 +478,7 @@ pub struct PendingD3dSub {
     pub pre_gp: [u64; paging::DESCRIPTORS],
     /// Entries of `pre_gp` per destination when `subctx` is set: the
     /// context's channel, then the channel of each subcontext table pair.
-    pub routes: [u8; nv_win_core::wddm_state::INLINE_ROUTES],
+    pub routes: [u16; nv_win_core::wddm_state::INLINE_ROUTES],
 }
 
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
@@ -2551,6 +2606,27 @@ unsafe fn finish_start(
 }
 
 #[inline(never)]
+unsafe fn capture_os_version() -> nv_win_core::rmapi::OsVersionInfo {
+    let mut v: crate::nt::OsVersionInfoEx = unsafe { core::mem::zeroed() };
+    v.size = core::mem::size_of::<crate::nt::OsVersionInfoEx>() as u32;
+    if unsafe { crate::nt::RtlGetVersion(&mut v) } < 0 || v.major == 0 {
+        return nv_win_core::rmapi::OsVersionInfo::EMPTY;
+    }
+    nv_win_core::rmapi::OsVersionInfo {
+        size: nv_win_core::rmapi::OsVersionInfo::STRUCT_SIZE,
+        major: v.major,
+        minor: v.minor,
+        build: v.build,
+        platform: if v.platform != 0 { v.platform } else { 2 },
+        service_pack_major: v.service_pack_major,
+        service_pack_minor: v.service_pack_minor,
+        suite_mask: v.suite_mask,
+        product_type: v.product_type,
+        reserved: v.reserved,
+    }
+}
+
+#[inline(never)]
 unsafe fn start_runtime(
     ctx: &mut WddmAdapterContext,
     dxgk_interface: *const DxgkInterface,
@@ -2568,6 +2644,8 @@ unsafe fn start_runtime(
         (ticks as u64, frequency as u64)
     });
     ctx.rm_server.set_cpu_info(cpu);
+    ctx.rm_server
+        .set_os_version(unsafe { capture_os_version() });
 
     let st = unsafe { capture_device_info(ctx) };
     if st < 0 {
@@ -3894,23 +3972,26 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
                 let mut temp_deci_c: u32 = 0;
-                if !ctx.gsp_session.is_null() {
+                if !ctx.gsp_session.is_null() && unsafe { crate::nt::KeGetCurrentIrql() } == 0 {
                     const THERM_BUF_LEN: usize = 0xcfc;
                     let raw = unsafe {
                         ExAllocatePool2(POOL_FLAG_NON_PAGED, THERM_BUF_LEN, NVWIN_POOL_TAG)
                     };
                     if !raw.is_null() {
-                        let ctx_mut =
-                            unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
                         let scratch = unsafe {
                             core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN)
                         };
-                        let _gsp_guard = GspLockGuard::acquire(&ctx_mut.gsp_lock);
-                        if !ctx_mut.gsp_session.is_null() {
-                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
-                            if let Some(t) = unsafe {
-                                gsp.query_live_temp_deci_c(&mut ctx_mut.bar0_map, scratch)
-                            } {
+                        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                        // SAFETY: bar0_map base/size are immutable between StartDevice and
+                        // StopDevice; never form `&mut *miniport_device_context` while `&*ctx`
+                        // is live or concurrent DDIs are active (issue #181).
+                        let mut bar0 = unsafe { MappedBar0::registers(&raw const ctx.bar0_map) };
+                        let gsp_ptr = unsafe { (&raw const ctx.gsp_session).read() };
+                        if !gsp_ptr.is_null() {
+                            let gsp = unsafe { &mut *gsp_ptr };
+                            if let Some(t) =
+                                unsafe { gsp.query_live_temp_deci_c(&mut bar0, scratch) }
+                            {
                                 temp_deci_c = t;
                             }
                         }
@@ -3963,12 +4044,33 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
-                for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
+                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40).
+                // Non-GB202 uses an unverified placeholder BIOS string until live VBIOS version readout lands.
+                let bios: &[u8] = match ctx.adapter.identity.map(|id| id.boot_id.chip_id) {
+                    Some(0x1b2) | None => b"98.02.2E.00.01",
+                    _ => b"00.00.00.00.00", // unverified placeholder
+                };
+                for (i, &b) in bios.iter().take(31).enumerate() {
                     out[i * 2] = b;
                 }
-                for (i, &b) in b"Blackwell (GB202)".iter().enumerate() {
-                    out[0x40 + i * 2] = b;
+                let (fam, chip) = match ctx.adapter.identity {
+                    Some(id) => (
+                        nv_win_core::gpu::start_gate::family_name(id.arch_family).as_bytes(),
+                        nv_win_core::gpu::start_gate::chip_codename(id.boot_id.chip_id)
+                            .unwrap_or("GPU")
+                            .as_bytes(),
+                    ),
+                    None => (b"Blackwell".as_slice(), b"GB202".as_slice()),
+                };
+                let mut pos = 0usize;
+                for chunk in [fam, b" (".as_slice(), chip, b")".as_slice()] {
+                    for &b in chunk {
+                        if pos >= 31 {
+                            break;
+                        }
+                        out[0x40 + pos * 2] = b;
+                        pos += 1;
+                    }
                 }
                 NtStatus::SUCCESS.raw()
             }
@@ -6276,7 +6378,7 @@ unsafe fn build_page_dma(
     accounting: Option<(
         &mut paging::accounting::Charge,
         paging::accounting::Mode,
-        u32,
+        u64,
     )>,
 ) -> Result<(), NtStatusRaw> {
     unsafe {
@@ -6838,7 +6940,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     // Decode pre-encoded 64-bit Blackwell GPFIFO entries from nvcuda64.dll's NVDA private data.
     // CRITICAL: use `dma_buffer_umd_private_data_size` (actual UMD payload copied by dxgkrnl),
     // NOT `dma_buffer_private_data_size` (full reusable 0x400 kernel buffer with stale tail bytes!).
-    let mut gp_entries = [0u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY];
+    // Keep only the 32-entry GPU-resident prefix on the stack; inline lists up to
+    // INLINE_GP_CAPACITY (383) stage into NonPagedPool before acquiring state_lock.
+    let mut prefix = [0u64; nv_win_core::wddm_state::GP_PREFIX_CAPACITY];
+    let mut inline_staging = InlineStaging::empty();
     let mut gp_count = 0usize;
     let mut d3d_gp_va = 0u64;
     let mut d3d_gp_count = 0u32;
@@ -6885,11 +6990,17 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             // inline GPFIFO entries at off == 0x354 are ONLY used when gp_va (pdata[0x20]) == 0,
             // and bounded by h18 (pdata[0x18]) so stale tail bytes are never read.
             if (off == 0x30 || (off == 0x354 && h20_hdr == 0)) && off + 8 <= pdata.len() {
+                let Some(mut staging) = InlineStaging::alloc() else {
+                    return NtStatus::NO_MEMORY.raw();
+                };
+                let Some(out) = staging.as_mut() else {
+                    return NtStatus::NO_MEMORY.raw();
+                };
                 let Some(n) = decode_inline_list(
                     pdata,
                     off,
                     h18_hdr,
-                    &mut gp_entries,
+                    out,
                     &mut inline_groups,
                     (ch, node_ord, fence_id),
                 ) else {
@@ -6897,6 +7008,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 };
                 gp_count = n;
                 inline_subctx = inline_groups.total() != 0;
+                if gp_count != 0 {
+                    inline_staging = staging;
+                }
             }
             if gp_count == 0 && off >= 0x28 {
                 // NVDA private data fields (nvlddmkm.sys 0x140e3c6a0 + 0x140e59173..0x140e595a0):
@@ -6965,11 +7079,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         && pdata.len() >= 0x2a
                         && (pdata[0x29] & 0x20) == 0;
                     // The resident path is entered only with gp_count == 0
-                    // (0x140e3c72a..731). Reuse the inline staging space.
-                    let prefix = gp_entries
-                        .first_chunk_mut::<{ nv_win_core::wddm_state::GP_PREFIX_CAPACITY }>()
-                        .unwrap();
-                    match nv_win_core::wddm_state::decode_gp_prefix(pdata, group, prefix) {
+                    // (0x140e3c72a..731).
+                    match nv_win_core::wddm_state::decode_gp_prefix(pdata, group, &mut prefix) {
                         Some(n) => {
                             indexed = group && n != 0;
                             d3d_pre_n = n as u8;
@@ -7045,7 +7156,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             arg.dma_buffer_size,
             false,
         ) {
-            gp_entries[0] = gp.0;
+            prefix[0] = gp.0;
             gp_count = 1;
         }
     }
@@ -7132,14 +7243,17 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         return NtStatus::INVALID_PARAMETER.raw();
                     }
                 }
-            } else {
-                let n = if d3d_gp_count == 0 && !d3d_has_extra {
-                    gp_count
+            } else if d3d_gp_count == 0 && !d3d_has_extra {
+                slot.pre_n = gp_count as u16;
+                if let Some(entries) = inline_staging.as_slice() {
+                    slot.pre_gp[..gp_count].copy_from_slice(&entries[..gp_count]);
                 } else {
-                    d3d_pre_n as usize
-                };
+                    slot.pre_gp[..gp_count].copy_from_slice(&prefix[..gp_count]);
+                }
+            } else {
+                let n = d3d_pre_n as usize;
                 slot.pre_n = n as u16;
-                slot.pre_gp[..n].copy_from_slice(&gp_entries[..n]);
+                slot.pre_gp[..n].copy_from_slice(&prefix[..n]);
             }
             let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
             slot.kind = scheduler::SUBMIT;
@@ -8065,7 +8179,10 @@ unsafe extern "system" fn dxgk_ddi_escape(
         };
     }
 
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    // Keep raw pointer access instead of forming `&mut WddmAdapterContext`
+    // across concurrent D3DKMTEscape / QueryAdapterInfo / Admin threads (#181).
+    let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
+    let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
     let buf = unsafe {
         core::slice::from_raw_parts_mut(
             esc.private_driver_data.cast::<u8>(),
@@ -8076,7 +8193,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // 1418803b0 selects caller mode 1. Check all external packets before
     // touching pointer parameters or entering the live GSP fast path.
     if buf.starts_with(&nv_win_abi::wddm::NVWIN_ESCAPE_MAGIC.to_le_bytes()) {
-        return match nv_win_core::rmapi::dispatch_native_escape(ctx.adapter.identity, buf) {
+        return match nv_win_core::rmapi::dispatch_native_escape(identity, buf) {
             Ok(_) => NtStatus::SUCCESS.raw(),
             Err(st) => NtStatus::from_nv_status(st).for_escape().raw(),
         };
@@ -8135,7 +8252,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 unsafe {
                     core::ptr::copy_nonoverlapping(gr_uptr as *const u8, eslice.as_mut_ptr(), bytes)
                 };
-                nv_win_core::rmapi::fill_gr_info_entries(ctx.adapter.identity, eslice);
+                nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
                 unsafe {
                     core::ptr::copy_nonoverlapping(eslice.as_ptr(), gr_uptr as *mut u8, bytes)
                 };
@@ -8200,22 +8317,28 @@ unsafe extern "system" fn dxgk_ddi_escape(
                             cnt * 8,
                         );
                     }
-                    let rm_st = {
-                        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-                        if !ctx.gsp_session.is_null() {
-                            let gsp = unsafe { &mut *ctx.gsp_session };
-                            gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
+                    let (rm_st, gpu_id) = {
+                        // Strict lock order: gsp_lock (PASSIVE) -> state_lock (DISPATCH) to
+                        // prevent AB-BA deadlock and acquiring gsp_lock at DISPATCH_LEVEL.
+                        let _gsp_guard =
+                            GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+                        let _state_guard =
+                            unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                        let mut bar0 =
+                            unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+                        let st = if !gsp_ptr.is_null() {
+                            let gsp = unsafe { &mut *gsp_ptr };
+                            gsp.forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
                                 .unwrap_or_else(|status| status)
                         } else {
                             nv_win_abi::NvStatus::NOT_SUPPORTED
-                        }
+                        };
+                        let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+                        (st, rm_server.gpu_id())
                     };
-                    let rm_st = nv_win_core::rmapi::controls::finish_bus_info(
-                        rm_st,
-                        ctx.rm_server.gpu_id(),
-                        vslice,
-                    );
+                    let rm_st =
+                        nv_win_core::rmapi::controls::finish_bus_info(rm_st, gpu_id, vslice);
                     if rm_st == nv_win_abi::NvStatus::OK {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -8231,7 +8354,9 @@ unsafe extern "system" fn dxgk_ddi_escape(
                     return NtStatus::SUCCESS.raw();
                 }
             }
-        } else if esc_cmd == 0x2080_1002 && !ctx.gsp_session.is_null() {
+        } else if esc_cmd == 0x2080_1002
+            && !unsafe { (&raw const (*ctx_ptr).gsp_session).read() }.is_null()
+        {
             let cnt = u32::from_le_bytes(hdr16[4..8].try_into().unwrap()) as usize;
             let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
             if cnt > 0 && cnt <= 32 && uptr >= 0x10000 && uptr < 0x0000_7fff_ffff_0000 {
@@ -8246,10 +8371,18 @@ unsafe extern "system" fn dxgk_ddi_escape(
                     vslice.fill(0);
                     vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
                     let rm_st = {
-                        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-                        let gsp = unsafe { &mut *ctx.gsp_session };
-                        gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1037, vslice)
-                            .unwrap_or_else(|status| status)
+                        let _gsp_guard =
+                            GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+                        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                        let mut bar0 =
+                            unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+                        if !gsp_ptr.is_null() {
+                            let gsp = unsafe { &mut *gsp_ptr };
+                            gsp.forward_rm_control_live(&mut bar0, 0x2080_1037, vslice)
+                                .unwrap_or_else(|status| status)
+                        } else {
+                            nv_win_abi::NvStatus::NOT_SUPPORTED
+                        }
                     };
                     if rm_st == nv_win_abi::NvStatus::OK {
                         let gpc_khz = u32::from_le_bytes(vslice[0x20..0x24].try_into().unwrap());
@@ -8324,20 +8457,19 @@ unsafe extern "system" fn dxgk_ddi_escape(
                     let res = {
                         // Strict lock order: gsp_lock (PASSIVE) -> state_lock (DISPATCH) to prevent
                         // AB-BA deadlock with dxgk_ddi_dpc_routine (which acquires state_lock at DPC).
-                        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                        if !ctx.gsp_session.is_null() {
-                            let gsp = unsafe { &mut *ctx.gsp_session };
-                            unsafe {
-                                gsp.dispatch_escape(
-                                    &mut ctx.bar0_map,
-                                    &mut ctx.rm_server,
-                                    ctx.adapter.identity,
-                                    bslice,
-                                )
-                            }
+                        let _gsp_guard =
+                            GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+                        let _guard =
+                            unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                        let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+                        if !gsp_ptr.is_null() {
+                            let gsp = unsafe { &mut *gsp_ptr };
+                            let mut bar0 =
+                                unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+                            unsafe { gsp.dispatch_escape(&mut bar0, rm_server, identity, bslice) }
                         } else {
-                            dispatch_escape(&mut ctx.rm_server, ctx.adapter.identity, bslice)
+                            dispatch_escape(rm_server, identity, bslice)
                         }
                     };
                     if psize > 0 {
@@ -8371,10 +8503,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
             }
         }
     }
-    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let resident = ctx.allocations.bytes.current;
-    ctx.rm_server.set_resident_bytes(resident);
+    let _gsp_guard = GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+    let _guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+    let resident = unsafe { (&raw const (*ctx_ptr).allocations.bytes.current).read() };
+    let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+    rm_server.set_resident_bytes(resident);
     let (esc_id, esc_sub) = if buf.len() >= 0x30 {
         // NvlEscapeHeader: +0x00 sig, +0x04 ver, +0x08 size, +0x0c client_sig, +0x10 escape_id
         let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
@@ -8395,16 +8528,15 @@ unsafe extern "system" fn dxgk_ddi_escape(
     };
     let caller = crate::process_exit::current_process();
     let res = {
-        if !ctx.gsp_session.is_null() {
-            let gsp = unsafe { &mut *ctx.gsp_session };
-            let bar0 = &mut ctx.bar0_map;
-            ctx.rm_server.with_caller(caller, |server| unsafe {
-                gsp.dispatch_escape(bar0, server, ctx.adapter.identity, buf)
+        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+        if !gsp_ptr.is_null() {
+            let gsp = unsafe { &mut *gsp_ptr };
+            let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+            rm_server.with_caller(caller, |server| unsafe {
+                gsp.dispatch_escape(&mut bar0, server, identity, buf)
             })
         } else {
-            ctx.rm_server.with_caller(caller, |server| {
-                dispatch_escape(server, ctx.adapter.identity, buf)
-            })
+            rm_server.with_caller(caller, |server| dispatch_escape(server, identity, buf))
         }
     };
     if let Err(nv_err) = res {

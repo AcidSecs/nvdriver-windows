@@ -132,23 +132,30 @@ pub const SYSTEM_FEATURES_UNLOCKED_MASK: u32 = (1 << 0) // Resizable BAR
 pub const NVENC_SESSIONS_UNLIMITED: u32 = 0xFFFF;
 
 #[derive(Clone, Copy, Debug)]
-struct ChipSpecs {
-    name: &'static [u8],
-    short_name: &'static [u8],
-    pci_device_id: u16,
-    vram_mb: u32,
-    bus_width_bits: u32,
-    sm_count: u32,
-    max_threads_per_sm: u32,
-    cc_major: u32,
-    pcie_gen: u32,
-    pcie_lanes: u32,
-    uses_gsp: bool,
+pub(super) struct ChipSpecs {
+    pub(super) name: &'static [u8],
+    pub(super) short_name: &'static [u8],
+    pub(super) pci_device_id: u16,
+    pub(super) vram_mb: u32,
+    pub(super) bus_width_bits: u32,
+    pub(super) sm_count: u32,
+    pub(super) max_threads_per_sm: u32,
+    pub(super) cc_major: u32,
+    pub(super) pcie_gen: u32,
+    pub(super) pcie_lanes: u32,
+    pub(super) uses_gsp: bool,
+    /// True only for the `ArchFamily::Blackwell2` row (the captured GB202
+    /// values), which is also the row used when no identity is given. The
+    /// handlers whose replies are per-row constants (BAR0 size, clocks,
+    /// power) test this, never `pci_device_id`: that field carries the probed
+    /// PCI ID, so an RTX 5090 D (`10de:2b87`) or a GB203/205/206/207 card,
+    /// which use this row, would otherwise drop to the other branch.
+    pub(super) gb202_row: bool,
 }
 
-fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
+pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    match family {
+    let mut specs = match family {
         ArchFamily::Blackwell2 => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
@@ -161,6 +168,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: true,
         },
         ArchFamily::Volta => ChipSpecs {
             name: b"NVIDIA Tesla V100-SXM2-32GB\0",
@@ -174,6 +182,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
+            gb202_row: false,
         },
         ArchFamily::Hopper => ChipSpecs {
             name: b"NVIDIA H100\0",
@@ -187,6 +196,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
         },
         ArchFamily::Blackwell1 => ChipSpecs {
             name: b"NVIDIA B200\0",
@@ -200,6 +210,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
         },
         ArchFamily::Ada => ChipSpecs {
             name: b"NVIDIA GeForce RTX 4090\0",
@@ -213,6 +224,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 4,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
         },
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 0) => {
             // Linux nvdriver PR #654: GA100 (A100 PCIe 40GB HBM2e, cc 8.0, 108 SMs, 5120-bit)
@@ -228,6 +240,61 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 pcie_gen: 4,
                 pcie_lanes: 16,
                 uses_gsp: true,
+                gb202_row: false,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA104 (RTX 3070 / 3070 Ti / 3060 Ti).
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3070 Ti\0",
+                short_name: b"GA104\0",
+                pci_device_id: 0x2482,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 256,
+                sm_count: 48,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gb202_row: false,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA106 (RTX 3060 / 3050).
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3060\0",
+                short_name: b"GA106\0",
+                pci_device_id: 0x2504,
+                vram_mb: 12 * 1024,
+                bus_width_bits: 192,
+                sm_count: 28,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gb202_row: false,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA107 (RTX 3050).
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3050\0",
+                short_name: b"GA107\0",
+                pci_device_id: 0x2582,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 128,
+                sm_count: 20,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 8,
+                uses_gsp: true,
+                gb202_row: false,
             }
         }
         ArchFamily::Ampere => ChipSpecs {
@@ -242,6 +309,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 4,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
         },
         ArchFamily::Turing => ChipSpecs {
             name: b"NVIDIA GeForce RTX 2080 Ti\0",
@@ -255,6 +323,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
         },
         ArchFamily::Pascal if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
             // Linux nvdriver PR #809: GP104 (Tesla P4, cc 6.1, 20 SMs, 256-bit GDDR5)
@@ -270,6 +339,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 pcie_gen: 3,
                 pcie_lanes: 16,
                 uses_gsp: false,
+                gb202_row: false,
             }
         }
         ArchFamily::Pascal => ChipSpecs {
@@ -284,6 +354,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
+            gb202_row: false,
         },
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
             name: b"NVIDIA GeForce GTX 980 Ti\0",
@@ -297,6 +368,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
+            gb202_row: false,
         },
         ArchFamily::Rubin => ChipSpecs {
             name: b"NVIDIA Rubin GR100\0",
@@ -310,8 +382,25 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_gen: 6,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
         },
+    };
+    if let Some(id) = identity {
+        if id.pci_device_id != 0 {
+            specs.pci_device_id = id.pci_device_id;
+            if let Some(name) = id.product_name() {
+                specs.name = name.as_bytes();
+            }
+            // Unverified offline estimate (unreachable live while start_gate admits Blackwell2 only):
+            // GA102 RTX 3080 Ti (0x2208) is 12 GiB / 80 SMs rather than the 24 GiB / 82 SM RTX 3090 row.
+            if id.pci_device_id == 0x2208 {
+                specs.vram_mb = 12 * 1024;
+                specs.sm_count = 80;
+            }
+        }
+        specs.short_name = id.chip_short_name().as_bytes();
     }
+    specs
 }
 
 #[inline(always)]
@@ -425,9 +514,10 @@ fn handle_gpu_name(specs: &ChipSpecs, short: bool, params: &mut [u8]) -> NvStatu
         (specs.name, 4)
     };
     params.fill(0);
-    let max_len = params.len().saturating_sub(dst_off);
-    let n = src.len().min(max_len);
-    params[dst_off..dst_off + n].copy_from_slice(&src[..n]);
+    let max_len = params.len().saturating_sub(dst_off).saturating_sub(1);
+    let trimmed = src.strip_suffix(b"\0").unwrap_or(src);
+    let n = trimmed.len().min(max_len);
+    params[dst_off..dst_off + n].copy_from_slice(&trimmed[..n]);
     NvStatus::OK
 }
 
@@ -529,11 +619,7 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
-    let bar0_mb: u32 = if specs.pci_device_id == 0x2b85 {
-        64
-    } else {
-        16
-    };
+    let bar0_mb: u32 = if specs.gb202_row { 64 } else { 16 };
     let bar0_bytes = u64::from(bar0_mb) << 20;
     let bar1_mb = specs.vram_mb;
     let bar1_bytes = u64::from(bar1_mb) << 20;
@@ -724,16 +810,12 @@ fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let sm_khz = if specs.pci_device_id == 0x2b85 {
+    let sm_khz = if specs.gb202_row {
         2_407_000
     } else {
         1_530_000
     };
-    let mem_khz = if specs.pci_device_id == 0x2b85 {
-        14_000_000
-    } else {
-        877_000
-    };
+    let mem_khz = if specs.gb202_row { 14_000_000 } else { 877_000 };
     // Preserve params[0x04..0x10] (clkInfoListSize + NvP64 clkInfoList) when called as
     // pointer-bearing NV2080_CTRL_CMD_CLK_GET_INFO (0x2080_1002); admin.rs marshals entries.
     if params.len() == 16 && rd32(params, 0x04) > 0 && rd32(params, 0x04) <= 32 {
@@ -750,7 +832,7 @@ fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let (draw_mw, limit_mw) = if specs.pci_device_id == 0x2b85 {
+    let (draw_mw, limit_mw) = if specs.gb202_row {
         (42_000, 575_000)
     } else {
         (38_000, 300_000)
