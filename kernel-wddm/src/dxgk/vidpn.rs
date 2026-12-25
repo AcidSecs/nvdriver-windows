@@ -8,7 +8,7 @@
 use super::*;
 use crate::screens::{Card, Screens, Want};
 use core::sync::atomic::AtomicPtr;
-use nv_win_core::gpu::display::evo::{self, HEADS};
+use nv_win_core::gpu::display::evo::{self, View, HEADS};
 use nv_win_core::gpu::display::pointer::Picture;
 use nv_win_core::gpu::display::timing::Timing;
 
@@ -309,6 +309,14 @@ struct VidPn {
 struct Path {
     source: u32,
     target: u32,
+    /// `D3DKMDT_VIDPN_PRESENT_PATH_SCALING`
+    scaling: u32,
+}
+
+impl Path {
+    fn view(&self, screens: &Screens, from: (u32, u32), whole: (u32, u32)) -> Option<View> {
+        View::new(from, whole, self.scaling, screens.widest)
+    }
 }
 
 /// Which of the two mode sets of a path.
@@ -379,8 +387,13 @@ impl VidPn {
             if status < 0 || at.is_null() || status != SUCCESS {
                 return status >= 0;
             }
-            let [source, target] = unsafe { at.cast::<[u32; 2]>().read_unaligned() };
-            job(Path { source, target }, topology, at, table);
+            let [source, target, _, scaling] = unsafe { at.cast::<[u32; 4]>().read_unaligned() };
+            let path = Path {
+                source,
+                target,
+                scaling,
+            };
+            job(path, topology, at, table);
             let mut next = null::<c_void>();
             status = unsafe { table.call2(NEXT, topology, at, (&raw mut next).cast()) };
             unsafe { table.call(RELEASE, topology, at) };
@@ -610,7 +623,10 @@ pub(super) fn modality(
             for (i, mode) in o.modes.all().iter().enumerate() {
                 let size = size_of_mode(mode);
                 let new = !o.modes.all()[..i].iter().any(|m| size_of_mode(m) == size);
-                if new && target.is_none_or(|t| t.size == size) && !set.add(|m| m.picture(size)) {
+                if new
+                    && target.is_none_or(|t| path.view(screens, size, t.size).is_some())
+                    && !set.add(|m| m.picture(size))
+                {
                     return FAILED;
                 }
             }
@@ -623,7 +639,8 @@ pub(super) fn modality(
                 return FAILED;
             };
             for (i, mode) in o.modes.all().iter().enumerate() {
-                let fits = source.is_none_or(|s| s.size == size_of_mode(mode));
+                let fits =
+                    source.is_none_or(|s| path.view(screens, s.size, size_of_mode(mode)).is_some());
                 if fits && !set.add(|m| m.target(mode, i == 0)) {
                     return FAILED;
                 }
@@ -633,21 +650,23 @@ pub(super) fn modality(
             }
         }
     }
-    // No scaling and no rotation, for every path.
+    // How the sizes go together, and no rotation, for every path.
     let mut fine = true;
-    vidpn.each_path(|_, topology, path, table| {
+    vidpn.each_path(|ends, topology, path, table| {
         const UPDATE_SUPPORT: usize = 7;
         const SCALING_SUPPORT: usize = 0x10;
         const ROTATION_SUPPORT: usize = 0x18;
-        const NO_SCALING: u32 = 1;
         // Identity, and an offset of 0 degrees: dxgkrnl stops the machine (bugcheck 0x113, 0x1c) when no offset is named.
         const NO_ROTATION: u32 = 1 | 1 << 4;
+        let size = |side, id| vidpn.pinned(side, id).map(|p| p.size);
+        let scaling = View::support(
+            size(Side::Source, ends.source),
+            size(Side::Target, ends.target),
+            screens.widest,
+        );
         // What Windows gives is not to be changed. `D3DKMDT_VIDPN_PRESENT_PATH` has 0x168 bytes.
         let mut copy = unsafe { path.cast::<[u32; 0x168 / 4]>().read() };
-        for (at, can) in [
-            (SCALING_SUPPORT, NO_SCALING),
-            (ROTATION_SUPPORT, NO_ROTATION),
-        ] {
+        for (at, can) in [(SCALING_SUPPORT, scaling), (ROTATION_SUPPORT, NO_ROTATION)] {
             copy[at / 4] = can;
         }
         let status = unsafe { table.call(UPDATE_SUPPORT, topology, copy.as_mut_ptr().cast()) };
@@ -725,6 +744,18 @@ fn wanted(vidpn: &VidPn, screens: &Screens) -> Option<[Option<Want>; HEADS]> {
             pinned.clock,
             u64::from(mode.is_some()),
         );
+        let from = vidpn
+            .pinned(Side::Source, path.source)
+            .map_or(pinned.size, |s| s.size);
+        let view = path.view(screens, from, pinned.size)?;
+        // `ScrView`: scaling, size of the desktop, size that it gets.
+        klog::record(
+            b"ScrView",
+            u64::from(path.scaling),
+            u64::from(from.0) << 32 | u64::from(from.1),
+            u64::from(view.to.0) << 32 | u64::from(view.to.1),
+            0,
+        );
         let same = now.iter().position(|n| n.is_some_and(|n| n.output == i));
         let free = || (0..HEADS).find(|&h| want[h].is_none() && now[h].is_none());
         let other = || (0..HEADS).find(|&h| want[h].is_none());
@@ -734,6 +765,7 @@ fn wanted(vidpn: &VidPn, screens: &Screens) -> Option<[Option<Want>; HEADS]> {
             source: path.source,
             target: path.target,
             mode: *mode?,
+            view,
         });
     }
     Some(want)
@@ -998,7 +1030,7 @@ impl Plane {
         let whole = [0, 0, shape.width as i32, shape.height as i32];
         let plain = (self.layer, self.flags & MIRRORED, self.blend, self.colours) == (0, 0, 0, 0);
         let same = [self.from, self.to, self.seen] == [whole; 3];
-        let fits = |want: &Want| size_of_mode(&want.mode) == (shape.width, shape.height);
+        let fits = |want: &Want| want.view.from == (shape.width, shape.height);
         let mut heads = screens
             .wants()
             .into_iter()

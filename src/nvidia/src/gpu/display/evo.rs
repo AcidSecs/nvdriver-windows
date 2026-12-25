@@ -161,8 +161,73 @@ fn half(value: u32) -> u32 {
     ((14 - less) << 10) + digits
 }
 
-/// Head `head` sends `t` to the display `id`, from its own window. `tables`: where [`table`] is.
-pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, tables: u64) {
+/// What a head can do after its composition (`NVC573_POSTCOMP_HEAD_HDR_CAPA`), and the pixels of a line that its scaler takes
+/// (`CAPD`).
+pub const fn scaler(head: usize) -> [u32; 2] {
+    let at = 0x64_0680 + head as u32 * 0x20;
+    [at, at + 0xc]
+}
+
+/// The widest picture that a head can scale with two lines, from the values of [`scaler`]. 0: it has no scaler.
+pub const fn widest([can, pixels]: [u32; 2]) -> u32 {
+    if can & 1 << 18 == 0 {
+        0
+    } else {
+        pixels & 0xffff
+    }
+}
+
+/// The size of a desktop, and the size that it gets in the middle of the picture of the monitor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct View {
+    pub from: (u32, u32),
+    pub to: (u32, u32),
+}
+
+impl View {
+    /// `D3DKMDT_VIDPN_PRESENT_PATH_SCALING`. As a bit of what a path supports, each one is `1 << (value - 1)`.
+    pub const IDENTITY: u32 = 1;
+    pub const CENTERED: u32 = 2;
+    pub const STRETCHED: u32 = 3;
+    pub const ASPECT: u32 = 4;
+
+    /// A desktop of `from` on a monitor of `whole`, or `None` when the head cannot do that: it only makes pictures larger, for
+    /// which its filter of two lines is enough, and only those up to `widest` ([`widest`]). A `scaling` that names nothing
+    /// keeps the shape of the picture.
+    pub fn new(from: (u32, u32), whole: (u32, u32), scaling: u32, widest: u32) -> Option<Self> {
+        let ((w, h), (width, height)) = (from, whole);
+        if from == whole {
+            return Some(Self { from, to: whole });
+        }
+        let larger = w != 0 && h != 0 && w <= width && h <= height;
+        if !larger || w > widest || scaling == Self::IDENTITY {
+            return None;
+        }
+        let to = match scaling {
+            Self::CENTERED => from,
+            Self::STRETCHED => whole,
+            // Even numbers, so that both borders are equal.
+            _ if width * h > height * w => ((height * w / h) & !1, height),
+            _ => (width, (width * h / w) & !1),
+        };
+        Some(Self { from, to })
+    }
+
+    /// The bits of what the path between these sizes supports. `None`: not known yet.
+    pub fn support(from: Option<(u32, u32)>, whole: Option<(u32, u32)>, widest: u32) -> u32 {
+        const SCALED: u32 = 0b1110;
+        match (from, whole) {
+            _ if widest == 0 => 1,
+            (Some(from), Some(whole)) if from == whole => 1,
+            (Some(_), Some(_)) => SCALED,
+            _ => SCALED | 1,
+        }
+    }
+}
+
+/// Head `head` sends `t` to the display `id`, from its own window, with the desktop as `view` says. `tables`: where [`table`]
+/// is.
+pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, view: &View, tables: u64) {
     let at = head as u32 * 0x400;
     let (h, v) = (&t.h, &t.v);
     let corner = |x: u32, y: u32| xy(x - 1, y - 1);
@@ -191,11 +256,12 @@ pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, tables: u64) {
     m.put(at + 0x2004, &[DEPTH | signs]);
     m.put(at + 0x2014, &[0x11]);
     m.put(at + 0x202c, &[0x0400_0400]);
-    // As the usage bounds: room for a pointer of 256 x 256.
+    // As the usage bounds: room for a pointer of 256 x 256, and larger pictures.
     m.put(at + 0x2030, &[0x1114]);
     m.put(at + 0x2048, &[0]);
-    m.put(at + 0x204c, &[xy(width, height)]);
-    m.put(at + 0x2058, &[xy(width, height)]);
+    m.put(at + 0x204c, &[xy(view.from.0, view.from.1)]);
+    // Its place is counted from the middle.
+    m.put(at + 0x2058, &[xy(view.to.0, view.to.1), 0]);
     m.put(at + 0x2218, &[0x1_0002]);
     let table = (tables + TABLE_BYTES as u64) >> 8;
     m.put(
@@ -447,6 +513,11 @@ mod tests {
     }
 
     /// Method and value of every word.
+    const WHOLE: View = View {
+        from: (2560, 1080),
+        to: (2560, 1080),
+    };
+
     fn values(m: &Methods) -> Vec<(u32, u32)> {
         let (mut out, mut words) = (Vec::new(), m.words().iter());
         while let Some(&head) = words.next() {
@@ -460,7 +531,7 @@ mod tests {
     #[test]
     fn a_mode_becomes_the_methods_of_its_head() {
         let mut m = Methods::new();
-        head_on(&mut m, 1, 0x2000, &at_200_hz(), 0);
+        head_on(&mut m, 1, 0x2000, &at_200_hz(), &WHOLE, 0);
         sor(&mut m, 1, Some(1), 9);
         core_update(&mut m, 11);
         let v = values(&m);
@@ -479,10 +550,37 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_desktop_grows() {
+        let (hd, wide) = ((1920, 1080), (2560, 1080));
+        let to = |from, whole, how| View::new(from, whole, how, 5120).map(|v| v.to);
+        assert_eq!(to(hd, wide, View::ASPECT), Some(hd));
+        assert_eq!(to(hd, wide, View::STRETCHED), Some(wide));
+        assert_eq!(
+            to((1280, 720), (2560, 1440), View::ASPECT),
+            Some((2560, 1440))
+        );
+        assert_eq!(to((1280, 1024), hd, View::ASPECT), Some((1350, 1080)));
+        assert_eq!(to((1920, 800), hd, View::ASPECT), Some((1920, 800)));
+        assert_eq!(to((800, 600), hd, View::CENTERED), Some((800, 600)));
+        assert_eq!(to((800, 600), hd, View::IDENTITY), None);
+        assert_eq!(to(wide, hd, View::STRETCHED), None);
+        assert_eq!(to(hd, hd, View::IDENTITY), Some(hd));
+        assert_eq!(View::support(Some(hd), Some(hd), 5120), 1);
+        assert_eq!(View::support(Some(hd), Some(wide), 5120), 0xe);
+        assert_eq!(View::support(None, Some(wide), 5120), 0xf);
+        // What the TU106 says, and a head without a scaler.
+        assert_eq!(widest([0x007f_01d0, 0x0a00_1400]), 5120);
+        assert_eq!(widest([0x007b_01d0, 0x0a00_1400]), 0);
+        assert_eq!(View::new(hd, wide, View::ASPECT, 0), None);
+        assert!(View::new(hd, hd, View::ASPECT, 0).is_some());
+        assert_eq!(View::support(Some(hd), Some(wide), 0), 1);
+    }
+
+    #[test]
     fn a_whole_update_of_two_heads_has_room() {
         let mut m = Methods::new();
         for head in 0..2 {
-            head_on(&mut m, head, 0x100, &at_200_hz(), 0);
+            head_on(&mut m, head, 0x100, &at_200_hz(), &WHOLE, 0);
             pointer(&mut m, head, Some((0, 0)));
             sor(&mut m, head as u32, Some(head), 1);
         }

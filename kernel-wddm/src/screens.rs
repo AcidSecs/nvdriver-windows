@@ -13,7 +13,7 @@ use crate::pci::MappedBar0;
 use core::mem::size_of;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
-use nv_win_core::gpu::display::evo::{self, Link, Memory, Methods, HEADS};
+use nv_win_core::gpu::display::evo::{self, Link, Memory, Methods, View, HEADS};
 use nv_win_core::gpu::display::pointer::{self, Picture};
 use nv_win_core::gpu::display::timing::{Modes, Timing};
 use nv_win_core::gpu::MmioAccess;
@@ -63,6 +63,7 @@ pub struct Want {
     /// What Windows calls the output.
     pub target: u32,
     pub mode: Timing,
+    pub view: View,
 }
 
 /// The flag of the processor that lets interrupts come.
@@ -155,6 +156,8 @@ pub struct Screens {
     done: u32,
     outputs: [Output; MAX_OUTPUTS],
     count: usize,
+    /// The widest desktop that the heads can scale. All heads of a Turing card are alike.
+    pub widest: u32,
     /// Tells Windows about changes one after the other.
     pub change: AtomicU64,
     /// The first surfaces that Windows wanted to show, for the log: a flip may not write into it.
@@ -287,7 +290,8 @@ impl Screens {
             &mut *raw
         };
         let step = s.start(card);
-        // `Screens`: the step that failed or 0, outputs, bits of those with a monitor.
+        s.widest = evo::widest(evo::scaler(0).map(|at| card.bar0.read32(at)));
+        // `Screens`: the step that failed or 0, outputs, bits of those with a monitor, widest desktop that can be scaled.
         let bits = s
             .outputs()
             .iter()
@@ -298,7 +302,7 @@ impl Screens {
             u64::from(step),
             s.count as u64,
             u64::from(bits),
-            0,
+            u64::from(s.widest),
         );
         if step == 0 && s.count != 0 {
             return raw;
@@ -595,7 +599,7 @@ impl Screens {
         }
         let (id, sor) = (o.id, o.sor);
         let mut m = Methods::new();
-        evo::head_on(&mut m, h, id, &want.mode, self.tables());
+        evo::head_on(&mut m, h, id, &want.mode, &want.view, self.tables());
         evo::sor(&mut m, sor.0, Some(h), sor.1);
         let shown = self.pointers.get(want.source as usize);
         evo::pointer(&mut m, h, shown.and_then(|p| p.picture));
