@@ -3465,8 +3465,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                                 .to_le_bytes(),
                         );
                         if !ctx.screens.is_empty() {
-                            // Windows draws the pointer, and the card is not only there to render for another one.
-                            out[0x18..0x24].fill(0);
+                            // MaxPointerWidth, MaxPointerHeight and PointerCaps, all three kinds as 621.47 says (14195e228);
+                            // and the card is not only there to render for another one.
+                            let most = nv_win_core::gpu::display::pointer::MOST.to_le_bytes();
+                            out[0x18..0x1c].copy_from_slice(&most);
+                            out[0x1c..0x20].copy_from_slice(&most);
+                            out[0x20..0x24].copy_from_slice(&7u32.to_le_bytes());
                             out[0x21f] = 0;
                             // FlipCaps: FlipOnVSyncMmIo, FlipImmediateMmIo, FlipIndependent and DdiPresentForIFlip; and SupportDirectFlip:
                             // the pictures of a program that fills the screen go there without a copy. 621.47 14195e2ee has
@@ -7479,14 +7483,20 @@ unsafe extern "system" fn dxgk_ddi_set_palette(_adapter: Pvoid, _args: Pvoid) ->
 }
 
 unsafe extern "system" fn dxgk_ddi_set_pointer_position(
-    _adapter: Pvoid,
-    _args: Pvoid,
+    context: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
+    if !context.is_null() && !args.is_null() {
+        unsafe { vidpn::pointer_place(&mut *context.cast(), &*args.cast()) };
+    }
     NtStatus::SUCCESS.raw()
 }
 
-unsafe extern "system" fn dxgk_ddi_set_pointer_shape(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
-    NtStatus::SUCCESS.raw()
+unsafe extern "system" fn dxgk_ddi_set_pointer_shape(context: Pvoid, args: Pvoid) -> NtStatusRaw {
+    if context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe { vidpn::pointer_shape(&mut *context.cast(), &*args.cast()) }
 }
 
 unsafe extern "system" fn dxgk_ddi_collect_dbg_info(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {

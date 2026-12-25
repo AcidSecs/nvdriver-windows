@@ -24,11 +24,33 @@ pub const fn window_user(window: usize) -> u32 {
 pub const fn window_armed(window: usize, method: u32) -> u32 {
     window_user(window) + 0x800 + method
 }
+/// The channel for the place of the pointer of head `head` has registers and no push buffer (`clc57a.h`).
+pub const POINTER_CLASS: u32 = 0xc57a;
+pub const fn pointer_user(head: usize) -> u32 {
+    0x006d_8000 + head as u32 * 0x1000
+}
+/// How many values it can take now, in the lowest six bits.
+pub const POINTER_FREE: u32 = 0x008;
+pub const POINTER_PLACE: u32 = 0x208;
+pub const POINTER_UPDATE: u32 = 0x200;
+
+/// Where the upper left corner of the pointer is, also a bit outside of the picture. `None`: nobody sees it.
+pub fn pointer_place(at: Option<(i32, i32)>) -> u32 {
+    const AWAY: i32 = -0x1000;
+    let (x, y) = at.unwrap_or((AWAY, AWAY));
+    let short = |v: i32| u32::from(v.clamp(-0x8000, 0x7fff) as u16);
+    xy(short(x), short(y))
+}
+
 /// `NV_PDISP_FE_EXCEPT(chn)`: a method that the engine has refused.
 pub const fn exception(channel: usize) -> u32 {
     0x0061_1020 + channel as u32 * 12
 }
 pub const EXCEPTION_RESTART: u32 = 0x9000_0000;
+/// Whether its channel waits for that. The highest bit stays after a restart, and a second one would stop the channel for good.
+pub const fn is_stopped(exception: u32) -> bool {
+    exception >> 28 == 1
+}
 /// The line that head `head` sends now.
 pub const fn raster_line(head: usize) -> u32 {
     0x0061_6330 + head as u32 * 0x800
@@ -109,8 +131,38 @@ pub fn core_update(m: &mut Methods) {
     m.put(0x200, &[1]);
 }
 
-/// Head `head` sends `t` to the display `id`, from its own window.
-pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing) {
+/// Two tables that change nothing. The composition, without which a head shows no pointer, needs one to turn the numbers of a
+/// surface into floating point ones for a window, and one after it to turn them back for a head.
+pub const TABLE_ENTRIES: usize = 4 + 1024 + 1;
+/// From one to the other, in bytes.
+pub const TABLE_BYTES: usize = 0x2100;
+/// `DIRECT10`: an entry for each value of ten bits. Four empty ones lead, and the last is there twice.
+const TABLE: u32 = (TABLE_ENTRIES as u32) << 8 | 2 << 2;
+
+/// Entry `i` of the table for a window, or for a head: red, green, blue.
+pub fn table(for_head: bool, i: usize) -> [u32; 2] {
+    let Some(value) = i.checked_sub(4) else {
+        return [0; 2];
+    };
+    let value = value.min(1023) as u32;
+    let entry = if for_head { value << 6 } else { half(value) };
+    [entry << 16 | entry, entry]
+}
+
+/// `value` / 1023 as a 16-bit floating point number.
+fn half(value: u32) -> u32 {
+    if value == 0 {
+        return 0;
+    }
+    // The value between 1 and 2 with 10 bits behind the point, rounded.
+    let less = (0..).find(|by| value << by >= 1023).unwrap_or(0);
+    let digits = ((value << less) * 2048 / 1023).div_ceil(2);
+    // A value that has become 2 goes on to the exponent.
+    ((14 - less) << 10) + digits
+}
+
+/// Head `head` sends `t` to the display `id`, from its own window. `tables`: where [`table`] is.
+pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, tables: u64) {
     let at = head as u32 * 0x400;
     let (h, v) = (&t.h, &t.v);
     let corner = |x: u32, y: u32| xy(x - 1, y - 1);
@@ -139,15 +191,41 @@ pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing) {
     m.put(at + 0x2004, &[DEPTH | signs]);
     m.put(at + 0x2014, &[0x11]);
     m.put(at + 0x202c, &[0x0400_0400]);
-    m.put(at + 0x2030, &[0x1110]);
+    // As the usage bounds: room for a pointer of 256 x 256.
+    m.put(at + 0x2030, &[0x1114]);
     m.put(at + 0x2048, &[0]);
     m.put(at + 0x204c, &[xy(width, height)]);
     m.put(at + 0x2058, &[xy(width, height)]);
     m.put(at + 0x2218, &[0x1_0002]);
+    let table = (tables + TABLE_BYTES as u64) >> 8;
+    m.put(
+        at + 0x2280,
+        &[TABLE | 1, u32::MAX, PITCH_MEMORY, table as u32],
+    );
     let window = 0x1000 + window_of(head) as u32 * 0x80;
     m.put(window, &[head as u32]);
     m.put(window + 4, &[0x3b7]);
     m.put(window + 0xc, &[0x0400_0400, 0x11_0000 | width]);
+}
+
+/// Head `head` lays this picture over its own: its address and the number of its square ([`super::pointer::square`]).
+pub fn pointer(m: &mut Methods, head: usize, picture: Option<(u64, u32)>) {
+    const A8R8G8B8: u32 = 0xcf;
+    const ENABLE: u32 = 1 << 31;
+    // With K1 = 255: the pointer as it is, for Windows has already multiplied it by its alpha, and what is below it times the
+    // rest.
+    const BLEND: u32 = 7 << 12 | 2 << 8 | 255;
+    let (memory, offset, control) = match picture {
+        Some((address, square)) => (
+            PITCH_MEMORY,
+            (address >> 8) as u32,
+            ENABLE | square << 8 | A8R8G8B8,
+        ),
+        None => (0, 0, A8R8G8B8),
+    };
+    let at = 0x2088 + head as u32 * 0x400;
+    // Memory and offset for the left and the right eye, one picture for both, then what it is.
+    m.put(at, &[memory, memory, offset, offset, 0, control, BLEND]);
 }
 
 pub fn head_off(m: &mut Methods, head: usize) {
@@ -174,7 +252,8 @@ pub fn shows(s: &Shape) -> Option<u32> {
 }
 
 /// The window shows the surface at `address` of the video memory, from the next picture on, or without `tearing` guard at once.
-pub fn flip(m: &mut Methods, s: &Shape, format: u32, address: u64, tearing: bool) {
+/// `tables`: where [`table`] is.
+pub fn flip(m: &mut Methods, s: &Shape, format: u32, address: u64, tables: u64, tearing: bool) {
     let size = xy(s.width, s.height);
     m.put(0x308, &[if tearing { 0x10 } else { 1 }]);
     let storage = if s.tiled { s.block[0] } else { 0x10 };
@@ -185,8 +264,12 @@ pub fn flip(m: &mut Methods, s: &Shape, format: u32, address: u64, tearing: bool
     m.put(0x290, &[0]);
     m.put(0x298, &[size]);
     m.put(0x2a4, &[size, 0x11]);
-    m.put(0x2ec, &[0x1_0000]);
-    m.put(0x2f4, &[1]);
+    // Without a key colour, far behind, and nothing of what is below.
+    m.put(0x2ec, &[0xff << 4, 0, 0x11]);
+    // The composition works with 16-bit floating point numbers. A surface that has them needs no table.
+    const RGBA16F: u32 = 0xca;
+    let table = if format == RGBA16F { 0 } else { PITCH_MEMORY };
+    m.put(0x440, &[TABLE, table, (tables >> 8) as u32]);
     window_update(m);
 }
 
@@ -378,7 +461,7 @@ mod tests {
     fn a_mode_becomes_the_methods_of_its_head() {
         let mut m = Methods::new();
         core_begin(&mut m);
-        head_on(&mut m, 1, 0x2000, &at_200_hz());
+        head_on(&mut m, 1, 0x2000, &at_200_hz(), 0);
         sor(&mut m, 1, Some(1), 9);
         core_update(&mut m);
         let v = values(&m);
@@ -400,11 +483,48 @@ mod tests {
         let mut m = Methods::new();
         core_begin(&mut m);
         for head in 0..2 {
-            head_on(&mut m, head, 0x100, &at_200_hz());
+            head_on(&mut m, head, 0x100, &at_200_hz(), 0);
+            pointer(&mut m, head, Some((0, 0)));
             sor(&mut m, head as u32, Some(head), 1);
         }
         core_update(&mut m);
         assert_eq!(values(&m).last(), Some(&(0x200, 1)));
+    }
+
+    #[test]
+    fn a_pointer_belongs_to_its_head() {
+        let mut m = Methods::new();
+        pointer(&mut m, 1, Some((0x1234_5600, 3)));
+        let v = values(&m);
+        assert_eq!(v[0], (0x2488, PITCH_MEMORY));
+        assert_eq!(v[2], (0x2490, 0x12_3456));
+        assert_eq!(v[5], (0x249c, 0x8000_03cf));
+        assert_eq!(v[6], (0x24a0, 0x72ff));
+        let mut m = Methods::new();
+        pointer(&mut m, 0, None);
+        assert_eq!(values(&m)[5], (0x209c, 0xcf));
+    }
+
+    #[test]
+    fn the_tables_change_nothing() {
+        let float = |value: usize| table(false, 4 + value)[1];
+        assert_eq!(table(false, 3), [0; 2]);
+        assert_eq!((float(0), float(1023), float(1024)), (0, 0x3c00, 0x3c00));
+        // 512 / 1023 is a bit more than a half.
+        assert_eq!(float(512), 0x3801);
+        let value = |f: u32| f64::from(1024 + (f & 0x3ff)) / f64::from(1 << (25 - (f >> 10)));
+        for i in 1..1024 {
+            let exact = i as f64 / 1023.0;
+            assert!((value(float(i)) - exact).abs() <= exact / 2047.0, "{i}");
+        }
+        assert_eq!(table(true, 4 + 1023), [0xffc0_ffc0, 0xffc0]);
+    }
+
+    #[test]
+    fn a_pointer_may_leave_the_picture() {
+        assert_eq!(pointer_place(Some((5, -3))), 0xfffd_0005);
+        assert_eq!(pointer_place(Some((1 << 20, 0))), 0x7fff);
+        assert_eq!(pointer_place(None), 0xf000_f000);
     }
 
     #[test]
@@ -420,14 +540,14 @@ mod tests {
         };
         let format = shows(&s).unwrap();
         let mut m = Methods::new();
-        flip(&mut m, &s, format, 0x1234_5600, false);
+        flip(&mut m, &s, format, 0x1234_5600, 0x8000, false);
         let v = values(&m);
         let of = |method| v.iter().find(|(m, _)| *m == method).unwrap().1;
         assert_eq!((of(0x228), of(0x22c), of(0x230)), (4, 0xcf, 160));
         assert_eq!((of(0x240), of(0x260)), (TILED_MEMORY, 0x12_3456));
         s.tiled = false;
         let mut m = Methods::new();
-        flip(&mut m, &s, format, 0, true);
+        flip(&mut m, &s, format, 0, 0, true);
         let v = values(&m);
         assert!(v.contains(&(0x228, 0x10)) && v.contains(&(0x240, PITCH_MEMORY)));
         assert!(v.contains(&(0x308, 0x10)));

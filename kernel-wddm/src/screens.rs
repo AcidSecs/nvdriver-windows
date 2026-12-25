@@ -14,6 +14,7 @@ use core::mem::size_of;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::display::evo::{self, Link, Memory, Methods, HEADS};
+use nv_win_core::gpu::display::pointer::{self, Picture};
 use nv_win_core::gpu::display::timing::{Modes, Timing};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::present::Shape;
@@ -25,13 +26,15 @@ const SUBDEVICE: u32 = 0xcaf0_d002;
 const COMMON: u32 = 0xcaf0_d003;
 const DISPLAY: u32 = 0xcaf0_d004;
 const CHANNEL: u32 = 0xcaf0_d100;
+const POINTER: u32 = 0xcaf0_d200;
 
 const PAGE: usize = 0x1000;
 /// Push buffers of the core channel and of one window for each head, then the notifier of the core channel.
 const SYSTEM_BYTES: usize = (HEADS + 2) * PAGE;
 const NOTIFIER_PAGE: usize = HEADS + 1;
-/// Instance memory: the hash table and what it leads to.
+/// Instance memory: the hash table and what it leads to. The tables for the colours come after it.
 const INSTANCE_BYTES: u64 = 0x1_0000;
+const ALL_BYTES: usize = INSTANCE_BYTES as usize + 2 * evo::TABLE_BYTES;
 
 pub const MAX_OUTPUTS: usize = 8;
 pub const EDID_BYTES: usize = 512;
@@ -113,6 +116,20 @@ impl Head {
     }
 }
 
+/// The pointer of a source.
+struct Pointer {
+    /// Room for two pictures: the new one is written while the head still shows the old one.
+    memory: Option<OwnVram>,
+    second: bool,
+    /// Address and square of the one to show.
+    picture: Option<(u64, u32)>,
+    /// [`evo::pointer_place`]
+    place: AtomicU32,
+}
+
+/// Bytes of the biggest picture of a pointer.
+const POINTER_BYTES: usize = (pointer::MOST * pointer::MOST * 4) as usize;
+
 struct Channel {
     user: u32,
     /// Where the next method goes.
@@ -126,6 +143,9 @@ pub struct Screens {
     slots: [u64; evo::HASH_SLOTS / 64],
     objects: u32,
     heads: [Head; HEADS],
+    pointers: [Pointer; HEADS],
+    /// The core channel has an update whose end nobody has waited for.
+    asked: bool,
     outputs: [Output; MAX_OUTPUTS],
     count: usize,
     /// Tells Windows about changes one after the other.
@@ -146,6 +166,7 @@ pub struct Screens {
 pub struct Card<'a> {
     pub gsp: &'a mut GspRuntimeSession,
     pub bar0: &'a mut MappedBar0,
+    pub own: &'a OwnMemory,
 }
 
 fn code(status: Result<NvStatus, NvStatus>) -> u32 {
@@ -218,6 +239,11 @@ impl Scratch {
     fn bytes(&mut self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.0, self.1) }
     }
+
+    fn words(&mut self) -> &mut [u32] {
+        // The pool gives memory on 16 bytes.
+        unsafe { core::slice::from_raw_parts_mut(self.0.cast(), self.1 / 4) }
+    }
 }
 
 impl Drop for Scratch {
@@ -230,7 +256,7 @@ impl Screens {
     /// Takes the display engine. `None`: the card has no outputs, or it did not work, and the driver goes on without monitors.
     /// PASSIVE_LEVEL. [`Screens::close`] ends it.
     #[inline(never)]
-    pub fn open(card: &mut Card<'_>, own: &OwnMemory) -> *mut Self {
+    pub fn open(card: &mut Card<'_>) -> *mut Self {
         let raw =
             unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size_of::<Self>(), NVWIN_POOL_TAG) }
                 .cast::<Self>();
@@ -243,10 +269,16 @@ impl Screens {
             (&raw mut (*raw).instance).write(None);
             for h in 0..HEADS {
                 (&raw mut (*raw).heads[h].now).write(None);
+                (&raw mut (*raw).pointers[h]).write(Pointer {
+                    memory: None,
+                    second: false,
+                    picture: None,
+                    place: AtomicU32::new(evo::pointer_place(None)),
+                });
             }
             &mut *raw
         };
-        let step = s.start(card, own);
+        let step = s.start(card);
         // `Screens`: the step that failed or 0, outputs, bits of those with a monitor.
         let bits = s
             .outputs()
@@ -267,7 +299,7 @@ impl Screens {
         core::ptr::null_mut()
     }
 
-    fn start(&mut self, card: &mut Card<'_>, own: &OwnMemory) -> u32 {
+    fn start(&mut self, card: &mut Card<'_>) -> u32 {
         let (made, last) = card.gsp.open_client(card.bar0, CLIENT, DEVICE, SUBDEVICE);
         if (code(made), code(last)) != (0, 0) {
             return 1;
@@ -284,11 +316,14 @@ impl Screens {
             return 0;
         }
         self.system = unsafe { DmaAllocation::alloc_coherent(SYSTEM_BYTES, DEFAULT_DMA_MAX_PHYS) };
-        self.instance = OwnVram::alloc(own, INSTANCE_BYTES as usize);
+        self.instance = OwnVram::alloc(card.own, ALL_BYTES);
         let (Some(system), Some(instance)) = (&self.system, &self.instance) else {
             return 4;
         };
         let (system, instance) = (system.phys_addr(), instance.address());
+        if !self.write_tables() {
+            return 4;
+        }
         let mut p = [0u8; 24];
         p[..8].copy_from_slice(&instance.to_le_bytes());
         p[8..16].copy_from_slice(&INSTANCE_BYTES.to_le_bytes());
@@ -317,13 +352,45 @@ impl Screens {
             let end = card.gsp.static_info.fb_length.max(1 << 20) - 1;
             if i == 0 {
                 self.bind(0, evo::NOTIFIER, Memory::System, at, at + PAGE as u64 - 1);
+                self.bind(0, evo::PITCH_MEMORY, Memory::Video, 0, end);
             } else {
                 let channel = 1 + window as u32;
                 self.bind(channel, evo::PITCH_MEMORY, Memory::Video, 0, end);
                 self.bind(channel, evo::TILED_MEMORY, Memory::VideoTiled, 0, end);
             }
         }
+        for h in 0..HEADS as u32 {
+            let mut p = [0u8; 16];
+            fill(&mut p, 0, &[h]);
+            if card.alloc(DISPLAY, POINTER + h, evo::POINTER_CLASS, &mut p) != 0 {
+                return 12 + h;
+            }
+        }
         0
+    }
+
+    #[inline(never)]
+    fn write_tables(&self) -> bool {
+        let (Some(instance), Some(mut scratch)) =
+            (&self.instance, Scratch::new(2 * evo::TABLE_BYTES))
+        else {
+            return false;
+        };
+        let halves = scratch.words().chunks_mut(evo::TABLE_BYTES / 4);
+        for (words, for_head) in halves.zip([false, true]) {
+            for (i, entry) in words.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                if i < evo::TABLE_ENTRIES {
+                    *entry = evo::table(for_head, i);
+                }
+            }
+        }
+        instance.write_words(INSTANCE_BYTES as usize, scratch.words());
+        true
+    }
+
+    /// Where [`evo::table`] is in the video memory.
+    fn tables(&self) -> u64 {
+        self.instance.as_ref().map_or(0, OwnVram::address) + INSTANCE_BYTES
     }
 
     /// Lets channel `channel` use memory under the name `handle`.
@@ -351,19 +418,49 @@ impl Screens {
         if s.is_null() {
             return;
         }
+        unsafe { (*s).settle(card.bar0) };
+        for h in 0..HEADS {
+            unsafe { (*s).turn_off(card, h) };
+        }
         for i in 0..=HEADS {
             // GSP-RM would wait a long time for a channel that has stopped at a method.
             let at = evo::exception(if i == 0 { 0 } else { 1 + evo::window_of(i - 1) });
-            if card.bar0.read32(at) >> 28 != 0 {
+            if evo::is_stopped(card.bar0.read32(at)) {
                 card.bar0.write32(at, evo::EXCEPTION_RESTART);
             }
         }
-        let status = code(card.gsp.forward_rm_free_live(card.bar0, CLIENT, 0, CLIENT));
-        klog::record(b"ScrClose", u64::from(status), 0, 0, 0);
+        let status = unsafe { (*s).give_back(card) };
+        klog::record(
+            b"ScrClose",
+            u64::from(status[2]),
+            u64::from(status[0]),
+            u64::from(status[1]),
+            0,
+        );
         unsafe {
             core::ptr::drop_in_place(s);
             ExFreePoolWithTag(s.cast(), NVWIN_POOL_TAG);
         }
+    }
+
+    /// The heads are off. Pointers and windows go before the core channel. When GSP-RM had to end lit heads with their pointers and
+    /// all channels at once, it did not open the core channel again after a sleep (0x56).
+    /// The first errors for the pointers and the windows, and the one of the rest.
+    fn give_back(&self, card: &mut Card<'_>) -> [u32; 3] {
+        let mut first = [0; 2];
+        let pointers = (0..HEADS as u32).map(|h| (0, POINTER + h));
+        let windows = (1..=HEADS as u32).map(|i| (1, CHANNEL + i));
+        for (kind, name) in pointers.chain(windows) {
+            let status = code(
+                card.gsp
+                    .forward_rm_free_live(card.bar0, CLIENT, DISPLAY, name),
+            );
+            if first[kind] == 0 {
+                first[kind] = status;
+            }
+        }
+        let rest = code(card.gsp.forward_rm_free_live(card.bar0, CLIENT, 0, CLIENT));
+        [first[0], first[1], rest]
     }
 
     pub fn outputs(&self) -> &[Output] {
@@ -478,6 +575,7 @@ impl Screens {
         let mut m = Methods::new();
         evo::core_begin(&mut m);
         evo::sor(&mut m, sor.0, None, sor.1);
+        evo::pointer(&mut m, h, None);
         evo::head_off(&mut m, h);
         self.update(card, b"HeadOff", h, &mut m)
     }
@@ -491,8 +589,10 @@ impl Screens {
         let (id, sor) = (o.id, o.sor);
         let mut m = Methods::new();
         evo::core_begin(&mut m);
-        evo::head_on(&mut m, h, id, &want.mode);
+        evo::head_on(&mut m, h, id, &want.mode, self.tables());
         evo::sor(&mut m, sor.0, Some(h), sor.1);
+        let shown = self.pointers.get(want.source as usize);
+        evo::pointer(&mut m, h, shown.and_then(|p| p.picture));
         if !self.update(card, b"HeadOn", h, &mut m) {
             return false;
         }
@@ -505,26 +605,13 @@ impl Screens {
             card.bar0.write32(evo::timing_event(h), evo::LAST_DATA);
             card.bar0.write32(evo::timing_enable(h), evo::LAST_DATA);
         }
+        self.move_pointer(card.bar0, h, want.source);
         true
     }
 
     /// Ends the methods of the core channel with an update, and waits for it.
     fn update(&mut self, card: &mut Card<'_>, tag: &[u8], h: usize, m: &mut Methods) -> bool {
-        evo::core_update(m);
-        let Some(system) = &mut self.system else {
-            return false;
-        };
-        let note = unsafe { system.as_mut_ptr().add(NOTIFIER_PAGE * PAGE) }.cast::<u32>();
-        unsafe { note.write_volatile(0) };
-        let sent = self.push(card.bar0, 0, m);
-        let mut done = false;
-        for _ in 0..200 {
-            done = unsafe { note.read_volatile() } >> 31 != 0;
-            if done || !sent {
-                break;
-            }
-            pause(5);
-        }
+        let done = self.send(card.bar0, m) && self.settle(card.bar0);
         // `HeadOn`, `HeadOff`: head, whether it is done, exception of the core channel and its method.
         klog::record(
             tag,
@@ -534,6 +621,131 @@ impl Screens {
             u64::from(card.bar0.read32(evo::raster_line(h))),
         );
         done
+    }
+
+    fn note_of_core(&mut self) -> Option<*mut u32> {
+        let system = self.system.as_mut()?;
+        Some(unsafe { system.as_mut_ptr().add(NOTIFIER_PAGE * PAGE) }.cast())
+    }
+
+    /// Ends the methods of the core channel with an update. The end of the one before it comes first.
+    fn send(&mut self, bar0: &mut MappedBar0, m: &mut Methods) -> bool {
+        self.settle(bar0);
+        let Some(note) = self.note_of_core() else {
+            return false;
+        };
+        unsafe { note.write_volatile(0) };
+        evo::core_update(m);
+        self.asked = self.push(bar0, 0, m);
+        self.asked
+    }
+
+    /// Waits for the last update of the core channel. False when it did not come to its end.
+    fn settle(&mut self, bar0: &mut MappedBar0) -> bool {
+        if !core::mem::take(&mut self.asked) {
+            return true;
+        }
+        let Some(note) = self.note_of_core() else {
+            return false;
+        };
+        for _ in 0..200 {
+            if unsafe { note.read_volatile() } >> 31 != 0 {
+                return true;
+            }
+            pause(5);
+        }
+        // The engine has refused something. It takes nothing more before it goes on, and no update as long as what it does not
+        // want is there: a pointer, which comes and goes as Windows likes. GSP-RM would wait for ever for such a channel.
+        let why = [0, 4, 8].map(|i| u64::from(bar0.read32(evo::exception(0) + i)));
+        klog::record(b"ScrCore", why[0], why[1], why[2], 0);
+        if evo::is_stopped(why[0] as u32) {
+            bar0.write32(evo::exception(0), evo::EXCEPTION_RESTART);
+            let mut m = Methods::new();
+            for (h, p) in self.pointers.iter_mut().enumerate() {
+                p.picture = None;
+                evo::pointer(&mut m, h, None);
+            }
+            evo::core_update(&mut m);
+            self.push(bar0, 0, &m);
+            pause(20);
+        }
+        false
+    }
+
+    /// The heads of `source` show this pointer from the next picture on. False when they cannot: then they show none.
+    #[inline(never)]
+    pub fn set_pointer(&mut self, card: &mut Card<'_>, source: u32, picture: &Picture<'_>) -> bool {
+        let Some(slot) = self.pointers.get(source as usize) else {
+            return false;
+        };
+        let (had, second) = (slot.picture, !slot.second);
+        // Before the end of the last update the head may still read the place where the new one goes.
+        let new = if self.settle(card.bar0) {
+            self.draw(card.own, source as usize, second, picture)
+        } else {
+            None
+        };
+        self.pointers[source as usize].picture = new;
+        if (had, new) == (None, None) {
+            return false;
+        }
+        let mut m = Methods::new();
+        evo::core_begin(&mut m);
+        let mut heads = 0;
+        for (h, _) in self.of_source(source) {
+            evo::pointer(&mut m, h, new);
+            heads += 1;
+        }
+        (heads == 0 || self.send(card.bar0, &mut m)) && new.is_some()
+    }
+
+    /// Writes the picture into one of the two places of the source.
+    fn draw(
+        &mut self,
+        own: &OwnMemory,
+        source: usize,
+        second: bool,
+        picture: &Picture<'_>,
+    ) -> Option<(u64, u32)> {
+        let (number, side) = pointer::square(picture.width, picture.height)?;
+        let mut scratch = Scratch::new((side * side * 4) as usize)?;
+        if !picture.draw(side, scratch.words()) {
+            return None;
+        }
+        let p = &mut self.pointers[source];
+        if p.memory.is_none() {
+            p.memory = OwnVram::alloc(own, 2 * POINTER_BYTES);
+        }
+        let memory = p.memory.as_ref()?;
+        let at = usize::from(second) * POINTER_BYTES;
+        memory.write_words(at, scratch.words());
+        p.second = second;
+        Some((memory.address() + at as u64, number))
+    }
+
+    /// Moves the pointer of `source`, or takes it away. PASSIVE_LEVEL up to DISPATCH_LEVEL.
+    pub fn place_pointer(&self, bar0: &mut MappedBar0, source: u32, at: Option<(i32, i32)>) {
+        if let Some(p) = self.pointers.get(source as usize) {
+            p.place.store(evo::pointer_place(at), Ordering::Relaxed);
+            for (h, _) in self.of_source(source) {
+                self.move_pointer(bar0, h, source);
+            }
+        }
+    }
+
+    fn move_pointer(&self, bar0: &mut MappedBar0, h: usize, source: u32) {
+        let Some(p) = self.pointers.get(source as usize) else {
+            return;
+        };
+        let user = evo::pointer_user(h);
+        let place = p.place.load(Ordering::Relaxed);
+        for (method, value) in [(evo::POINTER_PLACE, place), (evo::POINTER_UPDATE, 0)] {
+            // Reading the register takes about a microsecond. The engine is ready at once but for a moment after a move.
+            if !(0..200).any(|_| bar0.read32(user + evo::POINTER_FREE) & 0x3f != 0) {
+                return;
+            }
+            bar0.write32(user + method, value);
+        }
     }
 
     /// Waits until a channel has read all its methods.
@@ -624,7 +836,7 @@ impl Screens {
             return;
         };
         let mut m = Methods::new();
-        evo::flip(&mut m, &shape, format, address, now);
+        evo::flip(&mut m, &shape, format, address, self.tables(), now);
         let full = !self.push(bar0, 1 + h, &m);
         if full {
             head.late.fetch_add(1, Ordering::Relaxed);

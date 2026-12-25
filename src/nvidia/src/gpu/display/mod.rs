@@ -6,6 +6,7 @@ pub mod dcb;
 pub mod dp_aux;
 pub mod evo;
 pub mod hdcp;
+pub mod pointer;
 pub mod timing;
 pub mod vrr_gsync;
 

@@ -9,6 +9,7 @@ use super::*;
 use crate::screens::{Card, Screens, Want};
 use core::sync::atomic::AtomicPtr;
 use nv_win_core::gpu::display::evo::{self, HEADS};
+use nv_win_core::gpu::display::pointer::Picture;
 use nv_win_core::gpu::display::timing::Timing;
 
 /// The first target. Output `i` is target `TARGETS + i`.
@@ -61,8 +62,8 @@ fn with<T>(
     let _owner = GspLockGuard::acquire(&ctx.gsp_lock);
     let screens = unsafe { ctx.screens.get() }?;
     let gsp = unsafe { ctx.gsp_session.as_mut() }.filter(|gsp| gsp.ready)?;
-    let bar0 = &mut ctx.bar0_map;
-    Some(job(screens, &mut Card { gsp, bar0 }))
+    let (bar0, own) = (&mut ctx.bar0_map, &ctx.shared.own);
+    Some(job(screens, &mut Card { gsp, bar0, own }))
 }
 
 /// Takes the monitors, when GSP-RM runs on a Turing card. PASSIVE_LEVEL.
@@ -79,8 +80,8 @@ pub(super) fn open(ctx: &mut WddmAdapterContext) {
     let Some(gsp) = (unsafe { ctx.gsp_session.as_mut() }).filter(|gsp| gsp.ready) else {
         return;
     };
-    let bar0 = &mut ctx.bar0_map;
-    let screens = Screens::open(&mut Card { gsp, bar0 }, &ctx.shared.own);
+    let (bar0, own) = (&mut ctx.bar0_map, &ctx.shared.own);
+    let screens = Screens::open(&mut Card { gsp, bar0, own });
     ctx.screens.0.store(screens, Ordering::Release);
 }
 
@@ -89,8 +90,8 @@ pub(super) fn close(ctx: &mut WddmAdapterContext) {
     let _owner = GspLockGuard::acquire(&ctx.gsp_lock);
     let screens = ctx.screens.0.swap(null(), Ordering::AcqRel);
     if let Some(gsp) = unsafe { ctx.gsp_session.as_mut() } {
-        let bar0 = &mut ctx.bar0_map;
-        unsafe { Screens::close(screens, &mut Card { gsp, bar0 }) };
+        let (bar0, own) = (&mut ctx.bar0_map, &ctx.shared.own);
+        unsafe { Screens::close(screens, &mut Card { gsp, bar0, own }) };
     }
 }
 
@@ -864,6 +865,83 @@ fn flip(
         return false;
     };
     screens.flip(bar0, source, &shape, address, name, now)
+}
+
+/// `DXGKARG_SETPOINTERSHAPE`
+#[repr(C)]
+pub struct PointerShape {
+    kind: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    source: u32,
+    pixels: *const u8,
+    /// Where it points to. The places that Windows gives are for the upper left corner.
+    hot: [u32; 2],
+}
+
+/// `DXGKARG_SETPOINTERPOSITION`
+#[repr(C)]
+pub struct PointerPlace {
+    source: u32,
+    x: i32,
+    y: i32,
+    /// Bit 0: visible.
+    flags: u32,
+}
+
+/// `DxgkDdiSetPointerShape`. After `STATUS_NO_MEMORY`, the answer of 621.47 to all that it cannot do (141895bb1), Windows
+/// draws the pointer itself.
+///
+/// # Safety
+/// `shape` as Windows gives it, at PASSIVE_LEVEL.
+pub(super) unsafe fn pointer_shape(
+    ctx: &mut WddmAdapterContext,
+    shape: &PointerShape,
+) -> NtStatusRaw {
+    const NO_MEMORY: NtStatusRaw = 0xc000_0017_u32 as i32;
+    if ctx.screens.is_empty() {
+        return SUCCESS;
+    }
+    const MOST: u32 = nv_win_core::gpu::display::pointer::MOST;
+    let sane = shape.width.max(shape.height) <= MOST && shape.pitch <= 4 * MOST;
+    let done = sane && !shape.pixels.is_null() && {
+        let size = Picture::size(shape.kind, shape.height, shape.pitch);
+        let picture = Picture {
+            kind: shape.kind,
+            width: shape.width,
+            height: shape.height,
+            pitch: shape.pitch,
+            bytes: unsafe { core::slice::from_raw_parts(shape.pixels, size) },
+        };
+        with(ctx, |screens, card| {
+            screens.set_pointer(card, shape.source, &picture)
+        }) == Some(true)
+    };
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    if ASKED.fetch_add(1, Ordering::Relaxed) < 32 {
+        // `Pointer`: source << 32 | kind, size, pitch, whether the card shows it.
+        klog::record(
+            b"Pointer",
+            u64::from(shape.source) << 32 | u64::from(shape.kind),
+            u64::from(shape.width) << 32 | u64::from(shape.height),
+            u64::from(shape.pitch),
+            u64::from(done),
+        );
+    }
+    if done {
+        SUCCESS
+    } else {
+        NO_MEMORY
+    }
+}
+
+/// `DxgkDdiSetPointerPosition`
+pub(super) fn pointer_place(ctx: &mut WddmAdapterContext, place: &PointerPlace) {
+    if let Some(screens) = unsafe { ctx.screens.get() } {
+        let at = (place.flags & 1 != 0).then_some((place.x, place.y));
+        screens.place_pointer(&mut ctx.bar0_map, place.source, at);
+    }
 }
 
 /// `DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3`
