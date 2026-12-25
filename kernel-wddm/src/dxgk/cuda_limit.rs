@@ -42,6 +42,18 @@ pub(super) unsafe fn device_gone(ctx: *mut WddmAdapterContext, wishes: &Wishes) 
     }
 }
 
+/// GSP-RM has started again and knows nothing of the limit, but programs from before may still want it.
+///
+/// # Safety
+/// PASSIVE_LEVEL, without `gsp_lock`.
+pub(super) unsafe fn start_over(ctx: *mut WddmAdapterContext) {
+    unsafe {
+        let _gsp = GspLockGuard::acquire(&(*ctx).gsp_lock);
+        (*ctx).cuda_limit.told(false);
+        tell(ctx);
+    }
+}
+
 /// # Safety
 /// PASSIVE_LEVEL. The caller owns `gsp_lock`.
 unsafe fn tell(ctx: *mut WddmAdapterContext) -> NvStatus {
