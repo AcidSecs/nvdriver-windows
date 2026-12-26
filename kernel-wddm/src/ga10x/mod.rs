@@ -221,6 +221,18 @@ impl Ga10xLive {
         unsafe { &mut *self.gsp }.rpc_inplace(function, buf, tx_len)
     }
 
+    /// The session, for [`crate::dxgk`] to let it sleep.
+    pub(crate) fn gsp(&mut self) -> Option<&mut gsp::Ga10xGsp> {
+        unsafe { self.gsp.as_mut() }
+    }
+
+    /// Stops the thread that watches the temperature. PASSIVE_LEVEL.
+    pub fn stop_monitor(&self) {
+        if let Some(os) = unsafe { self.os.as_ref() } {
+            unsafe { os.monitor.stop(os.card.pci_bus) };
+        }
+    }
+
     /// Handles the events GSP-RM has queued (Xid text, RC, MMU fault go to the klog as `G10t` / `G10ERR`).
     pub fn drain_events(&mut self) -> usize {
         if self.gsp.is_null() {
@@ -268,9 +280,7 @@ impl Ga10xLive {
     /// # Safety
     /// Called once, at PASSIVE_LEVEL, with no RPC in flight.
     pub unsafe fn shutdown(&mut self) {
-        if let Some(os) = unsafe { self.os.as_ref() } {
-            unsafe { os.monitor.stop(os.card.pci_bus) };
-        }
+        self.stop_monitor();
         let this = core::mem::replace(self, Self::NONE);
         let Some(mut g) = (unsafe { gsp::Heap::from_raw(this.gsp) }) else {
             return;
