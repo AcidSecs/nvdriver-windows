@@ -28,6 +28,15 @@ Branch `fix/oc-watchdog-hold`. Hardware run of main `a47e2fe` (build 20.0.16.262
 - A back off is held at least 10 s (`MIN_BACK_OFF_MS`, `Limits::hold_ms`); `Trial\OcHoldMs` replaces it inside 2 to 60 s with the test bit. Measured without it: 4 back offs / 4 restores in 6.3 s under a bursty compute load (55.4, 49.0, 55.2, 51.5 ... C at a 55 C threshold). The stop threshold, the still-rising comparison and a lost sensor are unchanged during the hold.
 - `Trial\OcForce` 8 (test value, as merged to main by #352 `FORCE_SKIP_STEP1_BLOCK`): step 1 reported done without refusing, the refusal begins when step 2 begins, in the same tick as the channel teardown. Reason: `OcStopCh a=0` in 5 stops out of 5, so step 2's channel teardown has never run on the card.
 - [V] offline only. To check on the card: the bursty client of job nx gives one back off per 10 s at most; `OcForce`=8 with thresholds below the load temperature gives `OcStopCh` 1 (or 2 / 5), `TdrHung`/`TdrRebld`, what Windows does next, and submissions refused afterwards (`blocked`=1) until the resume.
+## 2026-12-26 · Issue 277 diagnostic, second pass: the recovery event whole, raw events after a fault notice (trial build 20.0.16.2629, host work only)
+
+Branch `diag/gsp-rc-payload`. Diagnostic only: no consumer changes its course, nothing is written to the card.
+
+- MEASURED (main `a47e2fe`, build 20.0.16.2626, 11 `nowait` hangs): the fault notice has size 0; GET = PUT, one more per hang; the address / instance / info registers (`GspMmuA`, and c/d of `GspMmuR`) read 0x7_8c400000 / 0x7_efd70000 / 0x00100800 before the first hang of a boot and after every hang. They do not describe the fault. `GspRc` followed the notice by about 3.7 s in 8 of 9 rounds.
+- `GspMmuA` is dropped. `GspMmuR` stays (GET, PUT, status, info).
+- New records at `RC_TRIGGERED`: `GspRcA` (payload bytes, words 0 to 2) and `GspRcW` (index of its first word, three words) for the rest up to 66 words, beside the existing `GspRc` (engine, channel, exception, sequence) and `GspFlt` (exception 31 only).
+- For 10 s after a fault notice, at most 16 events: `GspEvRaw` (RPC event id, payload bytes, words 0 and 1) for an event no decoder reads (not the firmware print and record streams), `GspGmcRaw` (command, size, words 0 and 1) for any other unsolicited GMCAPI message.
+- [V] offline only. To read on the card after a `nowait` round: the channel and exception of `GspRc`/`GspRcA`/`GspRcW` against the test's compute channel, and whether any `GspEvRaw` / `GspGmcRaw` arrives between the notice and the recovery event.
 
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 
