@@ -76,6 +76,9 @@ const BUCKETS: usize = 256;
 pub(super) struct Store {
     pub(super) bytes: accounting::Counters,
     buckets: [*mut Backing; BUCKETS],
+    /// Retired allocations whose resident charge is still active while open handles retain them.
+    /// Linked via `Backing::next` under `state_lock`; unlinked in `Pin::drop` before `finalize`.
+    retired_resident: *mut Backing,
     pub count: usize,
     devices: *mut WddmDeviceWrapper,
 }
@@ -118,13 +121,17 @@ pub(super) struct Backing {
     metadata: model::Metadata,
     residency: residency::Resident,
     charge: accounting::Charge,
+    /// Owning Windows process ID recorded at `DxgkDdiCreateAllocation` registration
+    /// (immutable once linked into `Store::buckets`).
+    owner_pid: u32,
     rows: u32,
     /// 621.47 B+7c..7e and the 1400a6710 predicate. Written once before
     /// the allocation is published to VidMm.
     kinds: model::kinds::PteKinds,
-    // state_lock protects next. The resident mutex protects the
+    // state_lock protects next and retired_prev. The resident mutex protects the
     // per-allocation list and retirement against a pinned concurrent Open.
     next: *mut Backing,
+    retired_prev: *mut *mut Backing,
     mutex: crate::sync::DispatchMutex,
     retired: bool,
     first: *mut Opening,
@@ -227,6 +234,7 @@ pub(super) unsafe fn register(
         addr_of_mut!((*a).input).write(input);
         addr_of_mut!((*a).entry).write(entry);
         addr_of_mut!((*a).charge).write(accounting::Charge::default());
+        (*a).owner_pid = u32::try_from(crate::process_exit::current_process()).unwrap_or(0);
         addr_of_mut!((*a).residency).write((*a).metadata.initial_residency());
         (*a).rows = u32::from_le_bytes(p[0x6a..0x6e].try_into().unwrap());
         (*a).metadata.publish(&(*a).input, p);
@@ -235,11 +243,54 @@ pub(super) unsafe fn register(
         let retained = (*a).refs.retain();
         debug_assert!(retained);
         let _guard = (*ctx).state_lock.lock_raise_to_dpc();
+        (*ctx)
+            .rm_server
+            .set_pid_vram_source(ctx as usize, Some(visit_resident_vram));
         let store = &mut (*ctx).allocations;
         let head = &mut store.buckets[bucket(a.cast())];
         (*a).next = *head;
         *head = a;
         store.count += 1;
+    }
+}
+
+/// Enumerates live resident WDDM VidMm allocations for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`.
+///
+/// Called synchronously from `(*ctx).rm_server.dispatch_control_params` while the caller already
+/// holds `(*ctx).state_lock` at `DISPATCH_LEVEL`. Every live `Backing` in `Store::buckets` has
+/// immutable `owner_pid` and `input.size`, and its `charge.active` and `next` link are serialized
+/// by `state_lock`.
+fn visit_resident_vram(
+    ctx_addr: usize,
+    visit: &mut dyn FnMut(u32, u64, nv_win_core::rmapi::pid_info::VideoShare),
+) {
+    if ctx_addr == 0 {
+        return;
+    }
+    let ctx = ctx_addr as *const WddmAdapterContext;
+    // SAFETY: `ctx` is registered on `(*ctx).rm_server` in `register()` and cleared in `drain()`,
+    // and RM control dispatch runs while `(*ctx).state_lock` is held.
+    unsafe {
+        let mut emit = |mut a: *mut Backing| {
+            while !a.is_null() {
+                if (*a).charge.active {
+                    let bytes = (*a).input.size;
+                    let pid = (*a).owner_pid;
+                    if pid != 0 && bytes != 0 {
+                        visit(
+                            pid,
+                            bytes,
+                            nv_win_core::rmapi::pid_info::VideoShare::Private,
+                        );
+                    }
+                }
+                a = (*a).next;
+            }
+        };
+        for &head in &(*ctx).allocations.buckets {
+            emit(head);
+        }
+        emit((*ctx).allocations.retired_resident);
     }
 }
 
@@ -256,9 +307,20 @@ impl Drop for Pin {
                 // the owning callback or device for this entire scope.
                 if (*self.0).charge.active {
                     let _guard = (*self.1).state_lock.lock_raise_to_dpc();
+                    let store = &mut (*self.1).allocations;
+                    let prev = (*self.0).retired_prev;
+                    if !prev.is_null() {
+                        let next = (*self.0).next;
+                        *prev = next;
+                        if !next.is_null() {
+                            (*next).retired_prev = prev;
+                        }
+                        (*self.0).retired_prev = null_mut();
+                        (*self.0).next = null_mut();
+                    }
                     (*self.0)
                         .charge
-                        .finalize((*self.0).input.size, &mut (*self.1).allocations.bytes);
+                        .finalize((*self.0).input.size, &mut store.bytes);
                 }
                 free(self.0);
             }
@@ -498,6 +560,18 @@ pub(super) unsafe fn retire(ctx: *mut WddmAdapterContext, value: Pvoid) {
                 pos = &mut (**pos).next;
             }
             *pos = (*a).next;
+            if (*a).charge.active {
+                let head = store.retired_resident;
+                (*a).next = head;
+                (*a).retired_prev = &raw mut store.retired_resident;
+                if !head.is_null() {
+                    (*head).retired_prev = &raw mut (*a).next;
+                }
+                store.retired_resident = a;
+            } else {
+                (*a).next = null_mut();
+                (*a).retired_prev = null_mut();
+            }
             store.count -= 1;
         }
         // This thread still holds the temporary lookup pin.
@@ -699,6 +773,10 @@ pub(super) unsafe fn remove_device(d: *mut WddmDeviceWrapper) -> bool {
 // normal destroy semantics even if VidMm left residual records.
 pub(super) unsafe fn drain(ctx: *mut WddmAdapterContext) {
     unsafe {
+        {
+            let _guard = (*ctx).state_lock.lock_raise_to_dpc();
+            (*ctx).rm_server.set_pid_vram_source(0, None);
+        }
         while !(*ctx).allocations.devices.is_null() {
             let d = (*ctx).allocations.devices;
             dxgk_ddi_destroy_device(d.cast());
