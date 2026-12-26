@@ -4081,9 +4081,19 @@ impl GspRuntimeSession {
         params: &mut [u8],
         uptime_s: u32,
     ) -> Option<NvStatus> {
-        use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
+        use nv_win_core::rmapi::gpu_info::{host_pass, pdi_registers, Outcome, Static, BOOT_0};
         let mut config = Static::read(self.config.as_bytes());
         config.uptime_s = uptime_s;
+        // Indices 0x23 / 0x24 are two register reads in host RM (#157). Only on a chip
+        // whose register pair is known; a word that reads as a bus error pattern is not
+        // an identifier, so the pair then goes to the firmware as before.
+        config.pdi = pdi_registers(bar0.read32(BOOT_0)).and_then(|[lo, hi]| {
+            let words = [bar0.read32(lo), bar0.read32(hi)];
+            words
+                .iter()
+                .all(|&w| w != u32::MAX && w >> 16 != 0xbadf)
+                .then_some(words)
+        });
         let outcome = host_pass(params, config, |cmd, word| {
             self.forward_rm_control_live(bar0, cmd, word)
                 .unwrap_or_else(|e| e)

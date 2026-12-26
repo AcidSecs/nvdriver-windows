@@ -7149,3 +7149,52 @@ fn gpc_clk_max_failed_companion_reset_remains_retryable() {
     assert_eq!(s.clock_override_state(), (0, 0, 0));
     assert_eq!(s.rpc_seq, 8);
 }
+
+/// #157: on GB202 the two words of the device identifier (`GPU_GET_INFO_V2` indices 0x23
+/// and 0x24) are read from the chip's register pair and nothing is sent to the firmware.
+/// Any other chip, and a pair that reads as a bus error, leaves both to the firmware.
+#[test]
+fn gpu_info_pdi_words_are_read_from_the_gb202_register_pair() {
+    use nv_win_core::rmapi::gpu_info::{PHYSICAL, SIZE};
+    let rd = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+    let list = |indices: &[u32]| {
+        let mut p = std::vec![0u8; SIZE];
+        p[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+        for (i, index) in indices.iter().enumerate() {
+            p[4 + i * 8..8 + i * 8].copy_from_slice(&index.to_le_bytes());
+        }
+        p
+    };
+    let mut f = Fixture::with_bar(0x82_1000);
+    let s = unsafe { &mut *f.session };
+
+    // MEASURED on the RTX 5090: boot word and the two register values stock returns.
+    f.bar.write32(0, 0x1b20_00a1);
+    f.bar.write32(0x82_0344, 0x876b_b717);
+    f.bar.write32(0x82_0348, 0x4396_bf1b);
+    let mut p = list(&[0x23, 0x24, 0x1c]);
+    assert_eq!(
+        s.gpu_info_host_pass(&mut f.bar, &mut p, 9),
+        Some(NvStatus::OK)
+    );
+    assert_eq!((rd(&p, 4), rd(&p, 8)), (0x23, 0x876b_b717));
+    assert_eq!((rd(&p, 12), rd(&p, 16)), (0x24, 0x4396_bf1b));
+    assert_eq!((rd(&p, 20), rd(&p, 24)), (0x1c, 9));
+    assert_eq!(s.rpc_seq, 0, "no request to the firmware");
+
+    // A pair that cannot be read is not an identifier: the firmware, as before.
+    f.bar.write32(0x82_0348, 0xbadf_1100);
+    let mut p = list(&[0x23, 0x24]);
+    assert_eq!(s.gpu_info_host_pass(&mut f.bar, &mut p, 9), None);
+    assert_eq!(rd(&p, 4), 0x23 | PHYSICAL);
+    assert_eq!(rd(&p, 12), 0x24 | PHYSICAL);
+
+    // Another chip (GB203) with the same register contents: unchanged behaviour.
+    f.bar.write32(0x82_0348, 0x4396_bf1b);
+    f.bar.write32(0, 0x1b30_00a1);
+    let mut p = list(&[0x23, 0x24]);
+    assert_eq!(s.gpu_info_host_pass(&mut f.bar, &mut p, 9), None);
+    assert_eq!(rd(&p, 4), 0x23 | PHYSICAL);
+    assert_eq!(rd(&p, 12), 0x24 | PHYSICAL);
+    assert_eq!(s.rpc_seq, 0);
+}

@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · GPU PDI: `GPU_GET_INFO_V2` indices 0x23 / 0x24 from the GB202 register pair (issue #157, trial build 20.0.16.2633, host work only)
+
+- **Symptom [T]:** `nvidia-smi -q` prints "GPU PDI: Invalid Argument" on nvdriver; the firmware answers the whole control with 0x1f when the list names 0x23 / 0x24. Stock returns `0x876bb717` / `0x4396bf1b` on this card.
+- **Stock [D]:** 621.47 cases `1404ad242` / `1404ad322` read one 32-bit register each (block offsets 0x344 / 0x348) in host RM and send nothing to the firmware.
+- **Measured [T]:** on the RTX 5090 (chip 0x1b2) BAR0 `0x820344` = `0x876bb717`, `0x820348` = `0x4396bf1b` (read from the host through the VM monitor with nvdriver loaded); `0x21344` / `0x21348` are not readable.
+- **Change [V]:** `rmapi/gpu_info.rs` answers both indices from the pair when the caller supplies it; `gsp_session.rs::gpu_info_host_pass` reads the pair only when `NV_PMC_BOOT_0` names chip 0x1b2 and neither word is a bus error pattern. Every other chip, an index with a selector field, and an unreadable pair go to the firmware as before.
+- **Not run on hardware.** Check on the card: `nvidia-smi -q` "GPU PDI" equals stock's `0x4396bf1b876bb717`.
+
 ## 2026-12-26 · CUDA / OpenCL / NVDEC contexts refused since #313: kernel-issued handles (issue #385, trial build 20.0.16.2631, host work only)
 
 Branch `fix/cuda-fixed-handles` on main `ca23e0a`.
