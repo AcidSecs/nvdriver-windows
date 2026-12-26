@@ -2888,6 +2888,25 @@ unsafe fn start_runtime(
                     gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
                 });
             }
+            // GB202's ZCULL slot in the private reply is the stock capture. Any
+            // other chip has none: ask its firmware, as stock does for the slot
+            // (NV2080_CTRL_CMD_GR_GET_ZCULL_INFO, ten dwords). A refusal leaves
+            // the placeholder in place and is logged.
+            if identity.boot_id.chip_id != 0x1b2 {
+                let mut reply = [0u8; 40];
+                match gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1206, &mut reply) {
+                    Ok(nv_win_abi::NvStatus::OK) => {
+                        let mut words = [0u32; 10];
+                        for (word, bytes) in words.iter_mut().zip(reply.chunks_exact(4)) {
+                            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        }
+                        ctx.rm_server.set_zcull_info(Some(words));
+                    }
+                    Ok(refused) | Err(refused) => {
+                        klog::record(b"ZcullQry", u64::from(refused.0), 0, 0, 0);
+                    }
+                }
+            }
             gsp.r620_engines = Some(ctx.rm_server.engines);
             if intr::on() {
                 unsafe { map_intr_vectors(gsp, &mut ctx.bar0_map, &ctx.gsp_lock.intr) };

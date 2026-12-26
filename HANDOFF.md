@@ -5,6 +5,11 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 ---
 
 
+## 2026-12-25: GB202 captures taken off the other chips (#203, build 20.0.16.2612, host tests only)
+
+- Change `[V]`: the captured RTX 5090 values in the host-built replies now belong to chip `0x1b2` (and the missing identity) instead of to the Blackwell2 family or to the match fallback. GB206 has its own observed row (#141 / #142). GB203 / GB205 / GB207 have no capture and report zero (not reported) for counts, clocks and power; on a started adapter their VRAM is the framebuffer length the firmware reported. Pascal, Maxwell, Blackwell1 and Rubin no longer fall through to the 5090 device ID, class list, shader ISA, RAM type and L2 size.
+- GB202 bytes: `src/nvidia/tests/gb202_replies_pinned.rs` digests the three private layouts and every control of the stateless dispatcher; the digests are identical on main abe030c and on this change.
+- Not run on Windows or the card. Check on the 5090: private reply and NVML / nvidia-smi / CUDA device properties byte-identical to the previous build.
 ## 2026-12-25: the rest of stock's host-side conversion table is kept off the firmware (#205; build 20.0.16.2611, not yet run)
 
 - READ in 621.47 (`nvlddmkm.sys`, table bytes): 50 entries of `{u32 cmd, u32 0, u64 handler}` from `140ed5210`, each with a host handler that builds a different flat control from the caller's block. 8 were already in `POINTER_CONTROLS`; 3 P-state ones were added earlier; this change adds the other 19 `0x2080` ones and the 20 class-0 ones (`WIN_HOST_CONVERTED_2080`, `WIN_HOST_CONVERTED_LEGACY`).
