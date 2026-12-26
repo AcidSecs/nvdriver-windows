@@ -13,6 +13,7 @@ pub mod hypervisor;
 pub mod le;
 pub mod mmu;
 pub mod note;
+pub mod nvkms;
 pub mod paging;
 pub mod resources;
 pub mod rmapi;
