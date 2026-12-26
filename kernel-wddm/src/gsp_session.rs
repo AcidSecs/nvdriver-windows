@@ -331,6 +331,10 @@ pub struct GspRuntimeSession {
     /// Startup snapshot for GR discovery on this internal subdevice.
     pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
     pub internal_subdevice: u32,
+    /// Recovery events (`RC_TRIGGERED`) received since the session was
+    /// allocated, wrapping. The firmware answers the requests it left
+    /// unanswered for a hung channel after this event.
+    pub rc_events: u32,
     /// Power limit range the firmware reported, once a query of the policy table succeeded.
     power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
     pub shm_dma: Option<DmaAllocation>,
@@ -401,15 +405,18 @@ impl GspRuntimeSession {
         gone.store(true, core::sync::atomic::Ordering::Release);
     }
 
-    /// A request went unanswered. The third in a row marks GSP-RM fatal.
+    /// A request went unanswered. The third in a row marks GSP-RM fatal,
+    /// except for requests to a channel known hung (`expect_silence`),
+    /// which are recorded with d = 1 and not counted.
     #[inline(never)]
     fn wait_expired(&mut self, function: u32, sequence: u32) -> NvStatus {
+        let expected = self.health.silence_expected();
         klog::record(
             b"GspTmo",
             u64::from(function),
             u64::from(sequence),
-            u64::from(self.health.unanswered()) + 1,
-            0,
+            u64::from(self.health.unanswered()) + u64::from(!expected),
+            u64::from(expected),
         );
         if self.health.timed_out() {
             klog::record(b"GspFatal", 2, u64::from(function), u64::from(sequence), 0);
@@ -673,6 +680,7 @@ impl GspRuntimeSession {
                     }
                     match RecoveryEvent::decode(&rpc, body) {
                         Ok(Some(fault)) => {
+                            self.rc_events = self.rc_events.wrapping_add(1);
                             klog::record(
                                 b"GspRc",
                                 u64::from(fault.engine),
