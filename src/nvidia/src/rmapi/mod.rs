@@ -2701,7 +2701,6 @@ pub fn dispatch_nvl_escape_with_gsp(
     Ok(written)
 }
 
-/// Top-level WDDM `DxgkDdiEscape` dispatcher with optional live GSP-RM RPC forwarding.
 /// The header of a packet and the size of the whole, which the buffer has.
 fn escape_header(buf: &[u8]) -> Result<(NvlEscapeHeader, usize), NvStatus> {
     let head = buf
@@ -2749,6 +2748,7 @@ pub fn answer_at_once(
     }))
 }
 
+/// Top-level WDDM `DxgkDdiEscape` dispatcher with optional live GSP-RM RPC forwarding.
 pub fn dispatch_escape_with_gsp(
     server: &mut RmServer,
     identity: Option<ProbedIdentity>,
@@ -2847,7 +2847,6 @@ mod tests {
         srv.with_caller(Caller { process, device }, |s| s.alloc_root(0))
     }
 
-    /// The first request of NVAPI, with the words of a recording on 621.47.
     #[test]
     fn some_packets_need_no_server() {
         let ask = |id, size: usize| {
@@ -2871,6 +2870,7 @@ mod tests {
         assert_eq!(answer_at_once(None, 0x100, &mut [0; 8]), None);
     }
 
+    /// The first request of NVAPI, with the words of a recording on 621.47.
     #[test]
     fn nvapi_makes_its_client_with_a_longer_header() {
         let mut srv = std::boxed::Box::new(RmServer::new());
