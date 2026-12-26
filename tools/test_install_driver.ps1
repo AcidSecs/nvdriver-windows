@@ -170,4 +170,71 @@ Assert-Eq $r.Outcome 'Partial' 'binding-other-plus-unknown'
 Assert-Eq $r.OtherDevices.Count 1 'binding-other-plus-unknown-other'
 Assert-Eq $r.UnknownDevices.Count 1 'binding-other-plus-unknown-unknown'
 
-Write-Host 'PASS install_driver bind/start decision, retry and package-binding tests (18 cases)'
+# 19. Get-NvInfDeviceIds: NVIDIA device ids of the INF, upper case, once each.
+$inf = @"
+[NVIDIA.NTamd64.10.0...22000]
+%NVIDIA_DEV.2B85% = nvdriver_wddm, PCI\VEN_10DE&DEV_2B85
+%NVIDIA_DEV.2b87% = nvdriver_wddm, PCI\VEN_10DE&DEV_2b87&SUBSYS_00001458
+%NVIDIA_DEV.2B85.ALT% = nvdriver_wddm, PCI\VEN_10DE&DEV_2B85&REV_A1
+"@
+$ids = @(Get-NvInfDeviceIds -InfText $inf)
+Assert-Eq $ids.Count 2 'inf-ids-count'
+Assert-Eq ($ids -contains 'VEN_10DE&DEV_2B85') $true 'inf-ids-2b85'
+Assert-Eq ($ids -contains 'VEN_10DE&DEV_2B87') $true 'inf-ids-2b87-upper'
+Assert-Eq (@(Get-NvInfDeviceIds -InfText '')).Count 0 'inf-ids-empty'
+
+# 20. Find-NvPresentInfDevices: an eGPU enclosure that is switched off leaves no listed GPU
+# present (other NVIDIA functions and other GPUs do not count); a present listed GPU does.
+$off = @('PCI\VEN_1002&DEV_13C0&SUBSYS_00000000\0', 'PCI\VEN_1002&DEV_7550\4&1', 'USB\VID_046D&PID_C52B\5')
+Assert-Eq (@(Find-NvPresentInfDevices -PresentInstanceIds $off -InfDeviceIds $ids)).Count 0 'absent-enclosure-off'
+$audio = @('PCI\VEN_10DE&DEV_22E8&SUBSYS_41B61458\6&1')
+Assert-Eq (@(Find-NvPresentInfDevices -PresentInstanceIds ($off + $audio) -InfDeviceIds $ids)).Count 0 'absent-other-nvidia-function'
+$on = $off + @('PCI\VEN_10DE&DEV_2B85&SUBSYS_41B61458&REV_A1\6&2')
+$hit = @(Find-NvPresentInfDevices -PresentInstanceIds $on -InfDeviceIds $ids)
+Assert-Eq $hit.Count 1 'present-enclosure-on'
+Assert-Eq $hit[0] 'PCI\VEN_10DE&DEV_2B85&SUBSYS_41B61458&REV_A1\6&2' 'present-instance-id'
+
+# 21. Incomplete evidence must never authorize staging-only success.
+foreach ($case in @(
+    @{ PresentInstanceIds = $null; InfDeviceIds = $ids }
+    @{ PresentInstanceIds = @(); InfDeviceIds = $ids }
+    @{ PresentInstanceIds = $off + @(' '); InfDeviceIds = $ids }
+    @{ PresentInstanceIds = $on; InfDeviceIds = @() }
+)) {
+    $failed = $false
+    try { Find-NvPresentInfDevices @case | Out-Null }
+    catch { $failed = $_.Exception.Message -like 'Cannot determine GPU presence:*' }
+    Assert-Eq $failed $true 'reject-unknown-presence'
+}
+
+# 22. Both providers can report a nonterminating error even after returning unrelated devices.
+& {
+    $ErrorActionPreference = 'Continue'
+    function Get-Command { param($Name, $ErrorAction) $usePnp }
+    function Get-PnpDevice {
+        [CmdletBinding()] param([switch]$PresentOnly)
+        if ($partial) { [pscustomobject]@{ InstanceId = $off[0] } }
+        Write-Error 'PnP failed'
+    }
+    function Get-CimInstance {
+        [CmdletBinding()] param($ClassName, $Filter)
+        if ($partial) { [pscustomobject]@{ PNPDeviceID = $off[0] } }
+        Write-Error 'CIM failed'
+    }
+    $writes = [System.Collections.ArrayList]::new()
+    function Set-NvUmdRegistryValues { [void]$writes.Add($args) }
+    foreach ($usePnp in $true, $false) {
+        $expected = if ($usePnp) { 'PnP failed' } else { 'CIM failed' }
+        foreach ($partial in $true, $false) {
+            $failure = $null
+            $absent = $null
+            try { $absent = Test-NvInfGpuAbsent -InfText $inf }
+            catch { $failure = $_.Exception.Message }
+            Assert-Eq $failure $expected "provider-pnp-$usePnp-partial-$partial"
+            Assert-Eq $absent $null 'provider-error-no-staging-verdict'
+            Assert-Eq $writes.Count 0 'provider-error-no-registry-write'
+        }
+    }
+}
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding and absent-GPU tests (22 cases)'
