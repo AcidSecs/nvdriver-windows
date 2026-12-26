@@ -218,6 +218,11 @@ pub struct RmServer {
     control_storage: Option<ControlStorage>,
     /// System time in nanoseconds since 1970, from the kernel owner.
     time_source: Option<fn() -> u64>,
+    /// Reading of the time source when it was set: the load time of this RM.
+    load_unix_ns: Option<u64>,
+    /// Elapsed time in nanoseconds from a clock that setting the system time does not
+    /// move, and its reading when it was set.
+    elapsed_source: Option<(fn() -> u64, u64)>,
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
     base_private: Option<BasePrivateFields>,
@@ -259,6 +264,8 @@ impl RmServer {
             registration: identity::Registration::active(0x0100),
             control_storage: Some(Self::standalone_storage),
             time_source: None,
+            load_unix_ns: None,
+            elapsed_source: None,
             clocks: None,
             wide_memory: None,
             base_private: None,
@@ -301,6 +308,21 @@ impl RmServer {
     /// Set once for the lifetime of a kernel owner. Answers `TIMER_GET_TIME` on the host.
     pub fn set_time_source(&mut self, now_unix_ns: fn() -> u64) {
         self.time_source = Some(now_unix_ns);
+        self.load_unix_ns = Some(now_unix_ns());
+    }
+
+    /// Set once when the kernel owner starts the adapter. `elapsed_ns` must not follow
+    /// changes of the system clock.
+    pub fn set_elapsed_source(&mut self, elapsed_ns: fn() -> u64) {
+        self.elapsed_source = Some((elapsed_ns, elapsed_ns()));
+    }
+
+    /// Whole seconds since the elapsed-time source was set, which the kernel owner does
+    /// when it starts the adapter. `GPU_UPTIME` of `GPU_GET_INFO_V2` (#235). 0 without one.
+    pub fn uptime_seconds(&self) -> u32 {
+        self.elapsed_source.map_or(0, |(now, started)| {
+            u32::try_from(now().saturating_sub(started) / 1_000_000_000).unwrap_or(u32::MAX)
+        })
     }
 
     /// Supply a standalone active identity for wire-only callers.
@@ -1101,15 +1123,17 @@ impl RmServer {
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
         }
-        // Host answers measured on stock 621.47 (accounting, timer, test-only controls).
-        if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620)
-            && (stock_local::keeps_local(cmd) || cmd >> 16 == 0)
-        {
-            let now = match cmd {
-                stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
-                _ => None,
+        // Host answers of stock 621.47 (see `stock_local`). Only the time queries read the clock.
+        if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620) {
+            let host = stock_local::Host {
+                now_unix_ns: match cmd {
+                    stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
+                    _ => None,
+                },
+                load_unix_us: self.load_unix_ns.map(|ns| ns / 1_000),
+                gb202: capabilities::gb202(identity),
             };
-            if let Some(status) = stock_local::answer(cmd, params, now) {
+            if let Some(status) = stock_local::answer_with(cmd, params, host) {
                 return status;
             }
         }
