@@ -1427,29 +1427,11 @@ impl RmServer {
         identity: Option<ProbedIdentity>,
         buf: &mut [u8],
     ) -> Result<usize, NvStatus> {
-        if buf.len() < NVL_ESC_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
+        if let Some(answered) = answer_at_once(identity, self.gpu_id, buf) {
+            return answered;
         }
-        let hdr = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        if !hdr.is_valid_signature() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let total_size = hdr.size as usize;
-        if total_size < NVL_ESC_HEADER_BYTES || total_size > buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-
+        let (hdr, total_size) = escape_header(buf)?;
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
-        let card = stock_answers::Card {
-            gpu_id: self.gpu_id,
-            professional: controls::is_professional(identity),
-        };
-        if let Some(answer) = stock_answers::answer(hdr.escape_id, card, payload) {
-            let code = answer?;
-            buf[0x2c..0x30].copy_from_slice(&code.to_le_bytes());
-            return Ok(total_size);
-        }
         match hdr.escape_id {
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::KMD_GET_REGISTRY_DWORD => {
@@ -2719,6 +2701,53 @@ pub fn dispatch_nvl_escape_with_gsp(
     Ok(written)
 }
 
+/// The header of a packet and the size of the whole, which the buffer has.
+fn escape_header(buf: &[u8]) -> Result<(NvlEscapeHeader, usize), NvStatus> {
+    let head = buf
+        .get(..NVL_ESC_HEADER_BYTES)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let hdr = NvlEscapeHeader::decode(head).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    let size = hdr.size as usize;
+    if !hdr.is_valid_signature() || size < NVL_ESC_HEADER_BYTES || size > buf.len() {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok((hdr, size))
+}
+
+/// Answers a packet that needs neither GSP-RM nor the [`RmServer`]. `None`: it needs them.
+///
+/// A program sends some of these for each picture. They must not wait for a call to GSP-RM that another program has made:
+/// `nvidia-smi` asks for 400 KiB several times, and each takes 15 ms.
+pub fn answer_at_once(
+    identity: Option<ProbedIdentity>,
+    gpu_id: u32,
+    buf: &mut [u8],
+) -> Option<Result<usize, NvStatus>> {
+    let (hdr, size) = escape_header(buf).ok()?;
+    let card = stock_answers::Card {
+        gpu_id,
+        professional: controls::is_professional(identity),
+    };
+    let payload = &mut buf[NVL_ESC_HEADER_BYTES..size];
+    let answer = match stock_answers::answer(hdr.escape_id, card, payload) {
+        Some(answer) => answer,
+        // This driver knows nothing to do for these: the packet stays as it is.
+        None if hdr.escape_id >> 24 == 7 || hdr.escape_id == 0x0100_007e => {
+            let least = escape_table::lookup_stock_escape(hdr.escape_id)?.min_size;
+            if size < least as usize {
+                Err(NvStatus::INVALID_ARGUMENT)
+            } else {
+                Ok(NVL_ESC_STATUS_SUCCESS.cast_signed())
+            }
+        }
+        None => return None,
+    };
+    Some(answer.map(|code| {
+        buf[0x2c..0x30].copy_from_slice(&code.to_le_bytes());
+        size
+    }))
+}
+
 /// Top-level WDDM `DxgkDdiEscape` dispatcher with optional live GSP-RM RPC forwarding.
 pub fn dispatch_escape_with_gsp(
     server: &mut RmServer,
@@ -2816,6 +2845,29 @@ mod tests {
     /// A new client of `process`, made through `device`.
     fn made_by(srv: &mut RmServer, process: u64, device: u64) -> Result<u32, NvStatus> {
         srv.with_caller(Caller { process, device }, |s| s.alloc_root(0))
+    }
+
+    #[test]
+    fn some_packets_need_no_server() {
+        let ask = |id, size: usize| {
+            let mut buf = vec![7u8; size];
+            make_nvl_hdr(id, size as u32)
+                .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+                .unwrap();
+            let answer = answer_at_once(None, 0x100, &mut buf);
+            (answer, buf)
+        };
+        let (answer, buf) = ask(0x0100_007e, 0x40);
+        assert_eq!(answer, Some(Ok(0x40)));
+        assert_eq!(buf[0x2c..0x30], NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        assert_eq!(buf[0x30..], [7; 0x10]);
+        let refused = Some(Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(ask(0x0100_007e, 0x38).0, refused);
+        assert_eq!(ask(0x0700_0143, 0x38).0, Some(Ok(0x38)));
+        assert_eq!(ask(0x07ff_ffff, 0x38).0, None);
+        assert_eq!(ask(esc_id::KMD_GET_GPU_ID, 0x34).1[0x30..], [0, 1, 0, 0]);
+        assert_eq!(ask(esc_id::RM_CONTROL_INLINE, 0x54).0, None);
+        assert_eq!(answer_at_once(None, 0x100, &mut [0; 8]), None);
     }
 
     /// The first request of NVAPI, with the words of a recording on 621.47.
