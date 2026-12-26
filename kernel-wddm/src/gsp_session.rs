@@ -14,9 +14,11 @@ use crate::nt::{
 use crate::pci::MappedBar0;
 use core::mem::size_of;
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::fault_notice;
 use nv_win_core::gpu::fsp::{self, COT_PACKET_BYTES, FRTS_BYTES};
 use nv_win_core::gpu::ga10x_gsp::{
     align_up, parse_riscv_bootloader, write_libos3_rmargs_r620_full, LibosR620InitArgs, Queues,
@@ -37,12 +39,13 @@ use nv_win_core::gpu::gsp_queue::{
 };
 use nv_win_core::gpu::gsp_rpc::{
     event, func, gmcapi_cmd, pack_gmcapi_620, pack_message_620, pack_rpc_chunk_620, unpack_raw_620,
-    BootPhase, Error as RpcError, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, InitEffect,
-    R620Interfaces, R620StaticConfig, RecoveryEvent, RpcHeader, GMCAPI_HEADER_BYTES,
+    BootPhase, Error as RpcError, EventAction, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo,
+    InitEffect, R620Interfaces, R620StaticConfig, RecoveryEvent, RpcHeader, GMCAPI_HEADER_BYTES,
     MCTP_MAGIC_SEEN, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
     NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
     RPC_HEADER_BYTES,
 };
+use nv_win_core::gpu::reply_wait::{ReplyWait, Step as ReplyStep, REPLY_PAUSES};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
@@ -61,6 +64,10 @@ const MAX_UCODES_RUNS: usize = 64;
 const IMAGE_RUN_BYTES: usize = 0x10_0000;
 /// Maximum single R620 RPC element size staged in NonPagedPool scratch (64 KiB = 16 pages).
 const SCRATCH_BYTES: usize = 16 * MSG_PAGE_BYTES;
+/// Polling time of a reply wait before its first sleep, in microseconds.
+/// `Trial\ReplySpinUs` at device start replaces the default.
+pub static REPLY_SPIN_US: AtomicU32 = AtomicU32::new(nv_win_core::gpu::reply_wait::REPLY_SPIN_US);
+
 /// IRQL-safe microsecond delay: uses `ntoskrnl.exe!KeDelayExecutionThread` at `PASSIVE_LEVEL`
 /// and a bounded timestamp spin-wait at `>= DISPATCH_LEVEL`.
 #[inline(never)]
@@ -84,6 +91,26 @@ fn sleep_us(us: u64) {
 #[inline]
 fn now_us() -> u64 {
     unsafe { KeQueryUnbiasedInterruptTime() / 10 }
+}
+
+/// Microseconds of the performance counter: the clock of a reply wait's
+/// polling time. The interrupt time behind `now_us` advances at timer
+/// ticks, which can be longer than the polling time itself.
+#[inline]
+fn spin_clock_us() -> Option<u64> {
+    static HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let mut hz = HZ.load(Ordering::Relaxed);
+    // SAFETY: callable at any IRQL; the frequency is a resident local.
+    let count = if hz == 0 {
+        let mut reported = 0i64;
+        let count = unsafe { crate::nt::KeQueryPerformanceCounter(&mut reported) };
+        hz = reported.max(0) as u64;
+        HZ.store(hz, Ordering::Relaxed);
+        count
+    } else {
+        unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) }
+    };
+    nv_win_core::gpu::reply_wait::counter_us(count.max(0) as u64, hz)
 }
 
 /// Volatile byte copy to coherent DMA memory (avoids SIMD/CRT memcpy).
@@ -199,6 +226,42 @@ impl PageWait for SlotTimer {
     }
 }
 
+/// Where the temperatures of a firmware session come from.
+#[derive(Clone, Copy)]
+pub enum ThermalSource {
+    /// Not decided yet.
+    Unprobed,
+    Channels(nv_win_core::gpu::thermal_channels::ThermalChannelMap),
+    /// The single read only.
+    Single,
+}
+
+impl ThermalSource {
+    /// The firmware this driver starts on the supported cards is the 620 one.
+    const LAYOUT: nv_win_core::gpu::thermal_channels::ChannelLayout =
+        nv_win_core::gpu::thermal_channels::ChannelLayout::R620;
+    /// Size of the buffer [`GspRuntimeSession::poll_thermal`] needs.
+    pub const BUFFER: usize = Self::LAYOUT.buffer_size();
+    /// Time all requests of one [`GspRuntimeSession::poll_thermal`] may take together.
+    /// Half of the 500 ms after which the watchdog counts the sensor as lost, so that a
+    /// silent firmware is seen as missing readings and not as a stalled thread. The time
+    /// a healthy firmware takes for the channel requests is not measured yet.
+    pub const POLL_BUDGET_US: u64 = 250_000;
+}
+
+/// One poll of the temperatures.
+#[derive(Clone, Copy, Default)]
+pub struct ThermalSample {
+    pub reading: nv_win_core::gpu::thermal_channels::ThermalReading,
+    /// [`Self::CHANNELS`], [`Self::SINGLE`] or 0 when nothing could be read.
+    pub source: u8,
+}
+
+impl ThermalSample {
+    pub const CHANNELS: u8 = 1;
+    pub const SINGLE: u8 = 2;
+}
+
 /// Volatile zero-fill (avoids SIMD/CRT memset).
 #[inline(never)]
 fn zero_bytes(buf: &mut [u8]) {
@@ -216,6 +279,91 @@ const INIT_REPLY_CAPACITY: u32 = 0xc000;
 enum Msg620 {
     Rpc(RpcHeader, usize),
     GmcApi(GmcApiHeader, usize),
+}
+
+/// What the session keeps from an event.
+enum Kept {
+    Nothing,
+    Lockdown(bool),
+    Recovery(u32, bool),
+    Hotplug { data: u32 },
+}
+
+/// Records an event the way the 621.47 dispatcher (1401b1e70) treats it,
+/// in whatever receive consumed it: a reply wait or the drain. Stock
+/// dispatches from both; the Xid text of OS_ERROR_LOG used to be recorded
+/// by the drain only, so one that arrived during a reply wait was lost.
+///
+/// TRIGGER_BUGCHECK and FECS_ERROR are recorded and not acted on: what
+/// stock's handlers (1400e84e0, work item 1401b3660) do was not read.
+#[inline(never)]
+fn note_event(rpc: &RpcHeader, payload: &[u8]) -> Kept {
+    use nv_win_core::gpu::gsp_event::{decode_620, Event620, NV2080_NOTIFIERS_HOTPLUG};
+    let function = u64::from(rpc.function);
+    match decode_620(rpc.function, payload) {
+        Event620::PostEvent {
+            client,
+            event,
+            notify_index,
+            data,
+            info16,
+            status,
+            ..
+        } => {
+            klog::record(
+                b"GspPost",
+                u64::from(client) | (u64::from(event) << 32),
+                u64::from(notify_index),
+                u64::from(data) | (u64::from(info16) << 32),
+                u64::from(status),
+            );
+            if notify_index == NV2080_NOTIFIERS_HOTPLUG {
+                Kept::Hotplug { data }
+            } else {
+                Kept::Nothing
+            }
+        }
+        Event620::OsErrorLog {
+            exception,
+            previous,
+            words,
+            text,
+        } => {
+            klog::record(
+                b"GspXid",
+                u64::from(exception),
+                u64::from(words[0]),
+                u64::from(words[1]),
+                u64::from(previous),
+            );
+            klog::record_str(b"GspErr", text);
+            Kept::Nothing
+        }
+        Event620::Lockdown { engaging } => {
+            klog::record(
+                b"GspLock",
+                u64::from(engaging),
+                u64::from(rpc.sequence),
+                0,
+                0,
+            );
+            Kept::Lockdown(engaging)
+        }
+        Event620::RecoveryAction { kind, value } => Kept::Recovery(kind, value),
+        Event620::TriggerBugcheck { code } => {
+            klog::record(b"GspBugCk", u64::from(code), u64::from(rpc.sequence), 0, 0);
+            Kept::Nothing
+        }
+        Event620::FecsError { gr, kind } => {
+            klog::record(b"GspFecs", u64::from(gr), u64::from(kind), 0, 0);
+            Kept::Nothing
+        }
+        Event620::Truncated => {
+            klog::record(b"GspEvShort", function, payload.len() as u64, 0, 0);
+            Kept::Nothing
+        }
+        Event620::Other => Kept::Nothing,
+    }
 }
 
 /// Evidence about the candidate handle on our delegated transport.
@@ -247,6 +395,21 @@ pub struct GspRuntimeSession {
     commands: CommandQueue,
     messages: MessageCursor,
     pub rpc_seq: u32,
+    /// Unanswered requests and the fatal state of this GSP-RM.
+    pub health: nv_win_core::gpu::gsp_rpc::SessionHealth,
+    /// Set by the surprise-removal notification, read by every wait.
+    pub gone: core::sync::atomic::AtomicBool,
+    /// ECC acknowledgements not yet published: the command ring was full
+    /// when the event arrived. Sent, without a wait, from the next receive.
+    pub ecc_acks_owed: u8,
+    /// What RECOVERY_ACTION events have asked for since GSP-RM started.
+    pub recovery: nv_win_core::gpu::gsp_event::RecoveryFlags,
+    /// The last GSP_LOCKDOWN_NOTICE (621.47 keeps the same byte).
+    pub lockdown: bool,
+    /// Sample the live switch once per request, including all its wait slices.
+    reply_spin: bool,
+    /// Zero also covers an opted-in request with no usable counter.
+    reply_spin_until_us: u64,
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
@@ -257,6 +420,49 @@ pub struct GspRuntimeSession {
     /// Startup snapshot for GR discovery on this internal subdevice.
     pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
     pub internal_subdevice: u32,
+    /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x007e`) handle allocated under
+    /// `(internal_client, internal_subdevice)` for `NV2080_NOTIFIERS_HOTPLUG` (`#250`).
+    pub hotplug_event_handle: u32,
+    hotplug_event_unresolved: bool,
+    /// True once `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (`ACTION_REPEAT`) succeeded for hotplug.
+    pub hotplug_registered: bool,
+    /// Display hotplug `POST_EVENT` (`NV2080_NOTIFIERS_HOTPLUG`) notices received, wrapping.
+    pub hotplug_events: u32,
+    /// `data` (`info32`) word carried by the most recent hotplug `POST_EVENT`.
+    pub last_hotplug_data: u32,
+    /// Lazily allocated `NV04_DISPLAY_COMMON` (`0x0073`) handle under `(internal_client, internal_device)`.
+    pub internal_disp_common: u32,
+    /// Set when `NV04_DISPLAY_COMMON` allocation went unresolved so the single-instance class
+    /// is not allocated a second time on the same firmware session.
+    disp_common_unresolved: bool,
+    /// Recovery events (`RC_TRIGGERED`) received since the session was
+    /// allocated, wrapping. The firmware answers the requests it left
+    /// unanswered for a hung channel after this event.
+    pub rc_events: u32,
+    /// Power limit range the firmware reported, once a query of the policy table succeeded.
+    power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
+    /// The default power limit the policy table of this firmware session reports (the
+    /// table's value does not follow a set: measured on the RTX 5090).
+    power_default_mw: Option<u32>,
+    /// A power limit set passed the range check since the start of the firmware.
+    power_set_seen: bool,
+    /// The power limit may be above the default: the last set the firmware accepted was,
+    /// or a set above it went unanswered since. Only then does a back off send the
+    /// default: it never raises a limit.
+    power_raised: bool,
+    /// Whether the power limit set that passed the range check last, and whose outcome has
+    /// not been noted yet, asks for more than the default.
+    power_pending_raises: Option<bool>,
+    /// Longest time one thermal poll took in this firmware session, in microseconds.
+    thermal_poll_max_us: u32,
+    /// Where the temperatures of this firmware session come from.
+    thermal: ThermalSource,
+    thermal_misses: u8,
+    /// While non-zero: no live control waits for its reply past this time (microseconds
+    /// of unbiased interrupt time), and none is sent after it. Set only for the span of
+    /// one thermal poll, so that a firmware that stopped answering cannot hold the
+    /// completion thread for a full reply wait per request.
+    control_deadline_us: u64,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
     pub rmargs_shared_page_dma: Option<DmaAllocation>,
@@ -301,6 +507,49 @@ impl GspRuntimeSession {
         }
     }
 
+    /// 621.47 1401ba91d refuses a send to a GSP-RM marked fatal, and
+    /// 1401ba10e..86 ends a wait on a GPU that is gone. `None` while
+    /// requests may be sent.
+    pub(crate) fn refusal(&self) -> Option<NvStatus> {
+        if self.gone.load(core::sync::atomic::Ordering::Acquire) {
+            return Some(NvStatus::GPU_IS_LOST);
+        }
+        self.health.gate().err()
+    }
+
+    /// From `DxgkDdiNotifySurpriseRemoval`, without the session lock: a
+    /// wait in progress reads it on its next pass.
+    ///
+    /// Takes a pointer and touches only the atomic: the waiter holds an
+    /// exclusive reference to the session, so no reference to the whole
+    /// of it may be formed here.
+    ///
+    /// # Safety
+    /// `session` points to a live session.
+    pub(crate) unsafe fn mark_gone(session: *const Self) {
+        let gone = unsafe { &*core::ptr::addr_of!((*session).gone) };
+        gone.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// A request went unanswered. The third in a row marks GSP-RM fatal,
+    /// except for requests to a channel known hung (`expect_silence`),
+    /// which are recorded with d = 1 and not counted.
+    #[inline(never)]
+    fn wait_expired(&mut self, function: u32, sequence: u32) -> NvStatus {
+        let expected = self.health.silence_expected();
+        klog::record(
+            b"GspTmo",
+            u64::from(function),
+            u64::from(sequence),
+            u64::from(self.health.unanswered()) + u64::from(!expected),
+            u64::from(expected),
+        );
+        if self.health.timed_out() {
+            klog::record(b"GspFatal", 2, u64::from(function), u64::from(sequence), 0);
+        }
+        NvStatus::TIMEOUT
+    }
+
     /// Allocates and zero-initializes a `GspRuntimeSession` in NonPagedPool.
     #[inline(never)]
     pub unsafe fn alloc_uninit() -> *mut Self {
@@ -314,6 +563,22 @@ impl GspRuntimeSession {
             ptr::write_bytes(ptr, 0, 1);
             (*ptr).phase = BootPhase::Reset;
             (*ptr).r620_engines = None;
+            (*ptr).hotplug_event_handle = 0;
+            (*ptr).hotplug_event_unresolved = false;
+            (*ptr).hotplug_registered = false;
+            (*ptr).hotplug_events = 0;
+            (*ptr).last_hotplug_data = 0;
+            (*ptr).internal_disp_common = 0;
+            (*ptr).disp_common_unresolved = false;
+            (*ptr).power_range = None;
+            (*ptr).power_default_mw = None;
+            (*ptr).power_set_seen = false;
+            (*ptr).power_raised = false;
+            (*ptr).power_pending_raises = None;
+            (*ptr).thermal_poll_max_us = 0;
+            (*ptr).thermal = ThermalSource::Unprobed;
+            (*ptr).thermal_misses = 0;
+            (*ptr).control_deadline_us = 0;
             let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
             (*ptr).commands = CommandQueue::new(queues.command_count);
@@ -370,6 +635,29 @@ impl GspRuntimeSession {
         total: usize,
         pages: u32,
     ) -> Result<(), NvStatus> {
+        // A failed send or a one-way ECC acknowledgement cannot renew this wait.
+        self.enqueue_scratch_cmdq_timed(bar0, total, pages, true)?;
+        self.reply_spin = crate::hw_exec::wait_trial(crate::hw_exec::EXP_REPLY_SPIN);
+        self.reply_spin_until_us = if self.reply_spin {
+            nv_win_core::gpu::reply_wait::spin_until(
+                spin_clock_us(),
+                REPLY_SPIN_US.load(Ordering::Relaxed),
+            )
+        } else {
+            0
+        };
+        Ok(())
+    }
+
+    /// `wait` false: a full ring is reported at once instead of after the
+    /// one-second slot timer.
+    fn enqueue_scratch_cmdq_timed(
+        &mut self,
+        bar0: Option<&mut MappedBar0>,
+        total: usize,
+        pages: u32,
+        wait: bool,
+    ) -> Result<(), NvStatus> {
         if pages == 0 || total.div_ceil(MSG_PAGE_BYTES) != pages as usize {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -385,9 +673,17 @@ impl GspRuntimeSession {
             layout: self.queues,
         };
         let mut port = Registers::commands(bar0, 0)?;
-        let result = self
-            .commands
-            .send(&mut port, &mut dma, frame, &mut SlotTimer::default());
+        let result = if wait {
+            self.commands
+                .send(&mut port, &mut dma, frame, &mut SlotTimer::default())
+        } else {
+            self.commands.send(
+                &mut port,
+                &mut dma,
+                frame,
+                &mut nv_win_core::gpu::gsp_queue::NoWait,
+            )
+        };
         if result == Err(NvStatus(3)) && self.commands.failures() == 1 {
             klog::record(
                 b"GspTxWait",
@@ -426,6 +722,39 @@ impl GspRuntimeSession {
         Ok(seq)
     }
 
+    /// Publish the ECC acknowledgements that are owed (621.47 1401b1f84 ->
+    /// 1402fe090: function 0xCA, empty, no reply wait), one per event.
+    /// Nothing is sent to a GSP-RM that is fatal or to a GPU that is gone:
+    /// what is owed is dropped. The send never waits for a slot, so a receive
+    /// with a zero or short timeout keeps its bound; with the ring full
+    /// the acknowledgement stays owed and the next receive tries again.
+    /// Uses the scratch page: call only when nothing in it is still read.
+    #[inline(never)]
+    fn flush_ecc_acks(&mut self, bar0: &mut MappedBar0) {
+        while self.ecc_acks_owed != 0 {
+            if self.refusal().is_some() {
+                klog::record(b"GspEccDrop", u64::from(self.ecc_acks_owed), 0, 0, 0);
+                self.ecc_acks_owed = 0;
+                return;
+            }
+            let seq = self.rpc_seq;
+            let rpc = RpcHeader::request(func::ECC_NOTIFIER_WRITE_ACK, 0, seq, 0);
+            let sent =
+                pack_message_620(&mut self.scratch, NVDM_TYPE_RM_RPC, &rpc, &[], false, None)
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+                    .and_then(|(total, pages)| {
+                        self.enqueue_scratch_cmdq_timed(Some(bar0), total, pages, false)
+                    });
+            if sent.is_err() {
+                // Not published: the sequence number is not spent.
+                return;
+            }
+            self.rpc_seq = seq.wrapping_add(1);
+            self.ecc_acks_owed -= 1;
+            klog::record(b"GspEccAck", u64::from(seq), 1, 0, 0);
+        }
+    }
+
     /// Receives one R620 MCTP+NVDM message (`NVDM_TYPE_RM_RPC` or `NVDM_TYPE_GMCAPI`) from `shm`
     /// `msgq` into `self.scratch`.
     #[inline(never)]
@@ -434,8 +763,14 @@ impl GspRuntimeSession {
         bar0: &mut MappedBar0,
         timeout_us: u64,
     ) -> Result<Option<Msg620>, NvStatus> {
-        let deadline = now_us().saturating_add(timeout_us);
+        // Before anything is received into the scratch page.
+        if self.ecc_acks_owed != 0 {
+            self.flush_ecc_acks(bar0);
+        }
         let mut spun_us = 0u32;
+        // The polling time belongs to the request, not to this slice of
+        // its wait: callers wait in slices of at most 25 ms.
+        let wait = ReplyWait::slice(now_us(), timeout_us, self.reply_spin_until_us);
         let mut dma = QueueDma {
             shm: self
                 .shm_dma
@@ -457,7 +792,7 @@ impl GspRuntimeSession {
                 // 1401b2670 continues after an unhandled subtype. The page
                 // is already consumed, including on later decode failures.
                 Ok(_) => {
-                    if now_us() >= deadline {
+                    if wait.expired(now_us()) {
                         return Ok(None);
                     }
                     continue;
@@ -465,14 +800,34 @@ impl GspRuntimeSession {
                 Err(NO_MESSAGE) => {}
                 Err(status) => return Err(status),
             }
-            if now_us() >= deadline {
+            if !self.reply_spin {
+                // Default: 2 ms of 5 us stalls, then 1 ms sleeps.
+                if wait.expired(now_us()) {
+                    return Ok(None);
+                }
+                if spun_us < 2000 {
+                    unsafe { crate::nt::KeStallExecutionProcessor(5) };
+                    spun_us += 5;
+                } else {
+                    sleep_us(1000);
+                }
+                continue;
+            }
+            if timeout_us == 0 {
                 return Ok(None);
             }
-            if spun_us < 2000 {
-                unsafe { crate::nt::KeStallExecutionProcessor(5) };
-                spun_us += 5;
-            } else {
-                sleep_us(1000);
+            match wait.step_at(now_us(), spin_clock_us().unwrap_or(u64::MAX)) {
+                ReplyStep::Expired => return Ok(None),
+                ReplyStep::Spin => {
+                    // 1401b9f40: 1401c8122 (20 PAUSE), then 14011a300 before re-poll.
+                    for _ in 0..REPLY_PAUSES {
+                        core::hint::spin_loop();
+                    }
+                    if wait.expired(now_us()) {
+                        return Ok(None);
+                    }
+                }
+                ReplyStep::Sleep => sleep_us(1000),
             }
         };
         let msg = match unpack_raw_620(&self.scratch[..length], false) {
@@ -499,6 +854,7 @@ impl GspRuntimeSession {
                     }
                     match RecoveryEvent::decode(&rpc, body) {
                         Ok(Some(fault)) => {
+                            self.rc_events = self.rc_events.wrapping_add(1);
                             klog::record(
                                 b"GspRc",
                                 u64::from(fault.engine),
@@ -524,11 +880,56 @@ impl GspRuntimeSession {
                             0,
                         ),
                         Ok(None) if rpc.function == event::MMU_FAULT_QUEUED => {
-                            klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0)
+                            klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0);
+                            log_fault_registers(bar0);
                         }
                         Ok(None) => {}
                     }
-                    Msg620::Rpc(rpc, plen)
+                    let kept = note_event(&rpc, &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen]);
+                    match kept {
+                        Kept::Lockdown(on) => self.lockdown = on,
+                        Kept::Recovery(kind, value) => {
+                            let known = self.recovery.apply(kind, value);
+                            klog::record(
+                                b"GspRecov",
+                                u64::from(kind),
+                                u64::from(value),
+                                u64::from(self.recovery.action()),
+                                u64::from(known),
+                            );
+                        }
+                        Kept::Hotplug { data } => {
+                            self.hotplug_events = self.hotplug_events.wrapping_add(1);
+                            self.last_hotplug_data = data;
+                        }
+                        Kept::Nothing => {}
+                    }
+                    match nv_win_core::gpu::gsp_rpc::event_action(rpc.function) {
+                        EventAction::None => Msg620::Rpc(rpc, plen),
+                        EventAction::Fatal => {
+                            if !self.health.fatal() {
+                                klog::record(
+                                    b"GspFatal",
+                                    1,
+                                    u64::from(rpc.function),
+                                    u64::from(rpc.sequence),
+                                    0,
+                                );
+                            }
+                            self.health.set_fatal();
+                            Msg620::Rpc(rpc, plen)
+                        }
+                        EventAction::AckEcc => {
+                            // One acknowledgement per event, published
+                            // from within the receive path with no reply
+                            // wait and no wait for a ring slot. The send
+                            // reuses the scratch page, so the event is
+                            // returned without its payload.
+                            self.ecc_acks_owed = self.ecc_acks_owed.saturating_add(1);
+                            self.flush_ecc_acks(bar0);
+                            Msg620::Rpc(rpc, 0)
+                        }
+                    }
                 }
                 Err(_) => {
                     klog::record(b"GspRpcEr", body.len() as u64, 0, 0, 0);
@@ -539,6 +940,32 @@ impl GspRuntimeSession {
                 Ok(hdr) => {
                     let plen =
                         (hdr.size as usize).min(body.len().saturating_sub(GMCAPI_HEADER_BYTES));
+                    // Diagnostic only (issue 277): what the fault notice
+                    // carried and what the fault registers hold. Nothing
+                    // is written and no consumer changes its course.
+                    if let Some(notice) = fault_notice::decode(
+                        hdr.command_id(),
+                        hdr.is_response(),
+                        hdr.size,
+                        &body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + plen],
+                    ) {
+                        let w = notice.words;
+                        klog::record(
+                            b"GspMmuQ",
+                            u64::from(notice.size),
+                            u64::from(w[0]),
+                            u64::from(w[1]),
+                            u64::from(w[2]),
+                        );
+                        klog::record(
+                            b"GspMmuQ2",
+                            u64::from(w[3]),
+                            u64::from(w[4]),
+                            u64::from(w[5]),
+                            u64::from(w[6]),
+                        );
+                        log_fault_registers(bar0);
+                    }
                     Msg620::GmcApi(hdr, plen)
                 }
                 Err(_) => {
@@ -748,8 +1175,18 @@ impl GspRuntimeSession {
             self.release_dma();
             return;
         }
-        let gsp_active = (bar0.read32(NV_PGSP_RISCV_CPUCTL) & RISCV_CPUCTL_ACTIVE) != 0;
-        if self.ready || (self.fsp_sent && self.shm_dma.is_some() && gsp_active) {
+        let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
+        let gsp_active = cpuctl != u32::MAX && (cpuctl & RISCV_CPUCTL_ACTIVE) != 0;
+        let refused = self.refusal();
+        if let Some(status) = refused {
+            // Nothing is sent to a GSP-RM marked fatal or to a GPU that
+            // is gone; the halt check below still decides about the DMA.
+            klog::record(b"GspUnlSkip", u64::from(status.0), 0, 0, 0);
+            self.ready = false;
+        }
+        if refused.is_none()
+            && (self.ready || (self.fsp_sent && self.shm_dma.is_some() && gsp_active))
+        {
             // R620 (`621.01` `0x1401ba4eb`): `GMCAPI_CMD_GSP_UNLOAD (0x0001_0004)` with 8-byte
             // `0u64` flags payload cleanly shuts down GSP-RM, tears down WPR2, and halts RISC-V.
             zero_bytes(&mut self.wire_buf[..8]);
@@ -792,7 +1229,14 @@ impl GspRuntimeSession {
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_LO)),
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)),
         );
+        self.ecc_acks_owed = 0;
         if halted {
+            // The next start boots GSP-RM again and begins a new count.
+            // A processor that did not stop is still the same firmware:
+            // its fatal state stays, so nothing more is sent to it.
+            self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+            self.recovery = nv_win_core::gpu::gsp_event::RecoveryFlags::new();
+            self.lockdown = false;
             fsp::program_sysmem_flush(bar0, 0);
             self.fsp_sent = false;
             self.release_dma();
@@ -801,6 +1245,70 @@ impl GspRuntimeSession {
             klog::record(b"GspLeakDm", 1, 0, 0, 0);
             self.phase = BootPhase::Reset;
         }
+    }
+
+    /// GSP-RM unload for a shutdown or restart (621.47 140123820 ->
+    /// 1401badc0 with mode 0): `GSP_UNLOAD` with flags 8 is sent and no
+    /// reply is waited for; the only wait is for the processor to report
+    /// itself suspended (mailbox 0 bit 31, 14096fff0) or halted, and it is
+    /// bounded. A failure is recorded and never returned: the power DDI
+    /// succeeds whatever GSP-RM does. The DMA stays allocated; a later
+    /// StopDevice releases it through `stop_live` once the halt is seen.
+    #[inline(never)]
+    pub unsafe fn shutdown_unload(&mut self, bar0: &mut MappedBar0) {
+        const SUSPENDED: u32 = 1 << 31;
+        const WAIT_US: u64 = 3_000_000;
+        if !self.ready {
+            return;
+        }
+        // From here nothing else is sent to this GSP-RM.
+        self.ready = false;
+        if !bar0.contains32(0) {
+            return;
+        }
+        if bar0.read32(0) == u32::MAX {
+            unsafe { Self::mark_gone(self) };
+        }
+        if let Some(status) = self.refusal() {
+            klog::record(b"GspShutSkip", u64::from(status.0), 0, 0, 0);
+            return;
+        }
+        let before = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
+        let flags = nv_win_core::gpu::gsp_rpc::gmcapi_cmd::UNLOAD_SHUTDOWN;
+        self.wire_buf[..8].copy_from_slice(&flags.to_le_bytes());
+        let sent = self.push_wire_gmcapi(Some(bar0), gmcapi_cmd::GSP_UNLOAD, 8, 0);
+        let start = now_us();
+        let dl = start.saturating_add(WAIT_US);
+        let mut done = 0u64;
+        while sent.is_ok() && now_us() < dl {
+            // Events keep arriving until the processor stops; reading
+            // them keeps the ring from filling.
+            let _ = self.recv_msg_620(bar0, 2000);
+            let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
+            let mailbox = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
+            if cpuctl == u32::MAX && mailbox == u32::MAX {
+                done = 3;
+                break;
+            }
+            if cpuctl != u32::MAX && cpuctl & RISCV_CPUCTL_HALTED != 0 {
+                done = 2;
+                break;
+            }
+            // A value that was already set before the request proves
+            // nothing about this unload.
+            if mailbox != u32::MAX && mailbox & SUSPENDED != 0 && before & SUSPENDED == 0 {
+                done = 1;
+                break;
+            }
+            sleep_us(2_000);
+        }
+        klog::record(
+            b"GspShut",
+            done | (u64::from(sent.is_err()) << 8),
+            u64::from(bar0.read32(NV_PGSP_RISCV_CPUCTL)),
+            (u64::from(before) << 32) | u64::from(bar0.read32(NV_PGSP_FALCON_MAILBOX0)),
+            now_us().saturating_sub(start),
+        );
     }
 
     /// Releases the temporary `ucodes_ga10x.bin` Radix3 DMA buffers (freed right after
@@ -833,10 +1341,18 @@ impl GspRuntimeSession {
     #[inline(never)]
     fn release_dma(&mut self) {
         self.ready = false;
+        self.forget_session_facts();
         self.fsp_sent = false;
         self.phase = BootPhase::Reset;
         self.static_info = GspStaticConfigInfo::default();
         self.internal_subdevice = 0;
+        self.hotplug_event_handle = 0;
+        self.hotplug_event_unresolved = false;
+        self.hotplug_registered = false;
+        self.hotplug_events = 0;
+        self.last_hotplug_data = 0;
+        self.internal_disp_common = 0;
+        self.disp_common_unresolved = false;
         self.r620_engines = None;
         self.config.clear();
         self.commands = CommandQueue::new(0);
@@ -948,6 +1464,14 @@ impl GspRuntimeSession {
             return Err(NvStatus::STATE_IN_USE);
         }
         self.release_dma();
+        self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        self.reply_spin = false;
+        self.reply_spin_until_us = 0;
+        self.ecc_acks_owed = 0;
+        self.recovery = nv_win_core::gpu::gsp_event::RecoveryFlags::new();
+        self.lockdown = false;
+        self.gone
+            .store(false, core::sync::atomic::Ordering::Release);
 
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
         // already locked from an abnormal prior shutdown, FSP will refuse a second CoT.
@@ -1469,6 +1993,7 @@ impl GspRuntimeSession {
             is_passthru: board.passthrough,
             link_cap: 0,
             host_page_size: 0x1000,
+            ..GspSystemInfo::default()
         };
         // R620 (`621.01` `0x1401b9d66` -> `0x1401272e6`) boots GSP-RM with `NVDM_TYPE_GMCAPI`
         // (`0x26`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`, `max_response_size = 0xc000`) carrying
@@ -1722,7 +2247,7 @@ impl GspRuntimeSession {
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)),
             u64::from(bar0.read32(NV_PGSP_FALCON_HWCFG2)),
         );
-        if (cpuctl & RISCV_CPUCTL_ACTIVE) == 0 {
+        if cpuctl == u32::MAX || (cpuctl & RISCV_CPUCTL_ACTIVE) == 0 {
             return Err(NvStatus::INVALID_DATA);
         }
 
@@ -1747,6 +2272,7 @@ impl GspRuntimeSession {
         timeout_us: u64,
     ) -> Result<(), NvStatus> {
         self.ready = false;
+        self.forget_session_facts();
         let deadline = now_us().saturating_add(timeout_us);
         let mut nocat = 0u64;
         loop {
@@ -1816,6 +2342,8 @@ impl GspRuntimeSession {
         self.static_info = self.config.info();
         self.internal_subdevice = self.static_info.internal_subdevice;
         self.phase = BootPhase::Ready;
+        // Bounds of an earlier start are not trusted: read them from this firmware instance.
+        self.forget_session_facts();
         self.ready = true;
         self.release_ucodes_dma();
         klog::record(
@@ -1901,6 +2429,9 @@ impl GspRuntimeSession {
         if !self.ready || self.shm_dma.is_none() {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
         let seq = self.push_rpc(Some(bar0), function, payload)?;
         let dl = now_us().saturating_add(timeout_us);
         while now_us() < dl {
@@ -1913,12 +2444,16 @@ impl GspRuntimeSession {
                     if pstart + n <= self.scratch.len() {
                         payload[..n].copy_from_slice(&self.scratch[pstart..pstart + n]);
                     }
+                    self.health.answered();
                     return Ok(NvStatus(rpc.rpc_result));
                 }
                 _ => {}
             }
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
         }
-        Err(NvStatus::TIMEOUT)
+        Err(self.wait_expired(function, seq))
     }
 
     /// Forwards one flat RM control live to RTX 5090 GSP-RM targeting an arbitrary `(client, object)`.
@@ -1935,18 +2470,29 @@ impl GspRuntimeSession {
         if !self.ready || client == 0 || object == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
         let total = RM_CONTROL_HEADER_BYTES
             .checked_add(params.len())
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         if total > self.wire_buf.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        // A caller's budget that is already spent: nothing is sent.
+        let budget = self.control_deadline_us;
+        if budget != 0 && now_us() >= budget {
+            return Err(NvStatus::TIMEOUT);
+        }
         let req_hdr = RmControlHeader::request(client, object, cmd, params.len() as u32, 0);
         let encoded_len = req_hdr
             .encode(params, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
-        let dl = now_us().saturating_add(500_000);
+        let mut dl = now_us().saturating_add(500_000);
+        if budget != 0 {
+            dl = dl.min(budget);
+        }
         use nv_win_core::gpu::gsp_rpc::{rpc_status, ContinuationAssembler, RPC_MAX_LENGTH_620};
         let fragmented = total > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
         let mut parts = ContinuationAssembler::new(func::GSP_RM_CONTROL, seq, total);
@@ -1954,6 +2500,7 @@ impl GspRuntimeSession {
             let left = dl.saturating_sub(now_us());
             match self.recv_msg_620(bar0, left.min(25_000))? {
                 Some(Msg620::Rpc(rpc, plen)) if parts.matches(&rpc) => {
+                    self.health.answered();
                     let start = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
                     let data = self
                         .scratch
@@ -1996,12 +2543,22 @@ impl GspRuntimeSession {
                 }
                 _ => {}
             }
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
         }
-        Err(NvStatus::TIMEOUT)
+        Err(self.wait_expired(func::GSP_RM_CONTROL, seq))
     }
 
-    /// Forwards one flat `NV0080` or `NV2080` RM control live to RTX 5090 GSP-RM using the
-    /// internal GSP shadow handles `(internal_client, internal_device / internal_subdevice)`.
+    /// Class ID of `NV04_DISPLAY_COMMON` (`0x0073`), allocated once per internal device
+    /// for forwarding flat `0x0073_xxxx` display controls live to GSP-RM (`#280`).
+    pub const INTERNAL_DISP_COMMON_CLASS: u32 = 0x0073;
+    /// Dedicated internal handle for `NV04_DISPLAY_COMMON` under `(internal_client, internal_device)`,
+    /// disjoint from `hw_exec`'s `0x7700_0001..` dynamic handle range.
+    pub const INTERNAL_DISP_COMMON_HANDLE: u32 = 0x0073_0001;
+
+    /// Forwards one flat `NV0073`, `NV0080`, or `NV2080` RM control live to RTX 5090 GSP-RM using
+    /// the internal GSP shadow handles `(internal_client, internal_disp_common / internal_device / internal_subdevice)`.
     #[inline(never)]
     pub fn forward_rm_control_live(
         &mut self,
@@ -2012,7 +2569,25 @@ impl GspRuntimeSession {
         if cmd == 0x2080_9004 && params.len() >= 8 {
             return self.query_clocks_9004_via_1037(bar0, params);
         }
+        if cmd == nv_win_core::rmapi::kernel_graphics::CMD_GET_SM_ISSUE_THROTTLE_CTRL {
+            return self.query_sm_issue_throttle_ctrl(bar0, params);
+        }
+        if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2 {
+            return self.query_ce_caps_v2(bar0, params);
+        }
         let target_obj = match cmd >> 16 {
+            0x0073 => {
+                let total = nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES
+                    .checked_add(params.len())
+                    .ok_or(NvStatus::INVALID_ARGUMENT)?;
+                if total > self.wire_buf.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                match self.ensure_internal_disp_common(bar0)? {
+                    Ok(handle) => handle,
+                    Err(rm_status) => return Ok(rm_status),
+                }
+            }
             0x0080 => self.static_info.internal_device,
             0x2080 => self.internal_subdevice,
             _ => return Err(NvStatus::NOT_SUPPORTED),
@@ -2024,6 +2599,234 @@ impl GspRuntimeSession {
             cmd,
             params,
         )
+    }
+
+    /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B):
+    /// CPU-RM validates the copy-engine type, normalizes `COMP_DECOMP_COPY*` to
+    /// `NV2080_ENGINE_TYPE_COPY*`, and queries GSP-RM's `NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS`
+    /// (`0x2080_2a07`) with the same 8-byte layout (`kernel_ce.c:557-579`, `#280`).
+    #[inline(never)]
+    fn query_ce_caps_v2(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::rmapi::controls::{
+            cmd, normalize_ce_engine_type, NV2080_CTRL_CE_GET_CAPS_V2_BYTES,
+        };
+        if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if params.len() != NV2080_CTRL_CE_GET_CAPS_V2_BYTES {
+            return Ok(NvStatus(0x3a));
+        }
+        let ce_engine = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+        let Some(phys_engine) = normalize_ce_engine_type(ce_engine) else {
+            return Ok(NvStatus::NOT_SUPPORTED);
+        };
+        params[4] = 0;
+        params[5] = 0;
+        let mut physical_caps = [0u8; NV2080_CTRL_CE_GET_CAPS_V2_BYTES];
+        physical_caps[0..4].copy_from_slice(&phys_engine.to_le_bytes());
+        let st = self.forward_rm_control_obj_live(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS,
+            &mut physical_caps,
+        )?;
+        if st == NvStatus::OK {
+            params[4] = physical_caps[4];
+            params[5] = physical_caps[5];
+        }
+        Ok(st)
+    }
+
+    /// Dedicated internal handle for `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x007e`) under
+    /// `(internal_client, internal_subdevice)` for display hotplug notifications (`#250`),
+    /// disjoint from `hw_exec`'s `0x7700_0001..` dynamic handle range.
+    pub const INTERNAL_HOTPLUG_EVENT_HANDLE: u32 = 0x007e_0001;
+
+    /// Registers `NV2080_NOTIFIERS_HOTPLUG` (1) on GSP-RM by allocating
+    /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x007e`) below `internal_subdevice` and enabling
+    /// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (`0x2080_0301`) with `ACTION_REPEAT` (2),
+    /// matching `nvkms-rm.c` / `nvdriver/nvdriver@27e8a7b7` (`#250`).
+    #[inline(never)]
+    pub fn register_hotplug_event_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::gsp_event::{
+            encode_event_alloc_params, encode_event_set_notification, EVENT_ACTION_REPEAT,
+            NV01_EVENT_KERNEL_CALLBACK_EX, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+            NV2080_NOTIFIERS_HOTPLUG,
+        };
+        if self.hotplug_registered {
+            return Ok(NvStatus::OK);
+        }
+        let client = self.static_info.internal_client;
+        let subdevice = self.internal_subdevice;
+        if !self.ready || client == 0 || subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if self.hotplug_event_handle == 0 {
+            if self.hotplug_event_unresolved {
+                return Err(NvStatus(0x40));
+            }
+            let mut alloc_params = encode_event_alloc_params(
+                client,
+                0,
+                NV01_EVENT_KERNEL_CALLBACK_EX,
+                NV2080_NOTIFIERS_HOTPLUG,
+                0,
+            );
+            match self.forward_rm_alloc_live(
+                bar0,
+                client,
+                subdevice,
+                Self::INTERNAL_HOTPLUG_EVENT_HANDLE,
+                NV01_EVENT_KERNEL_CALLBACK_EX,
+                &mut alloc_params,
+            ) {
+                AllocReceipt::Accepted => {
+                    self.hotplug_event_handle = Self::INTERNAL_HOTPLUG_EVENT_HANDLE;
+                }
+                AllocReceipt::Absent(st) => {
+                    if let Some(refusal) = self.refusal() {
+                        return Err(refusal);
+                    }
+                    return Ok(st);
+                }
+                AllocReceipt::Unresolved(e) => {
+                    self.hotplug_event_unresolved = true;
+                    return Err(e);
+                }
+            }
+        }
+        let mut notify_params = encode_event_set_notification(
+            NV2080_NOTIFIERS_HOTPLUG,
+            EVENT_ACTION_REPEAT,
+            false,
+            0,
+            0,
+        );
+        let st = self.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+            &mut notify_params,
+        )?;
+        if st == NvStatus::OK {
+            self.hotplug_registered = true;
+        }
+        Ok(st)
+    }
+
+    /// Lazily allocates one `NV04_DISPLAY_COMMON` (`0x0073`) object under
+    /// `(internal_client, internal_device)` with 0-byte params and caches its handle for the
+    /// lifetime of the current GSP-RM session (`#280`).
+    #[inline(never)]
+    fn ensure_internal_disp_common(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Result<Result<u32, NvStatus>, NvStatus> {
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready || client == 0 || device == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.internal_disp_common != 0 {
+            return Ok(Ok(self.internal_disp_common));
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if self.disp_common_unresolved {
+            return Err(NvStatus(0x40));
+        }
+        if self.control_deadline_us != 0 && now_us() >= self.control_deadline_us {
+            return Err(NvStatus::TIMEOUT);
+        }
+        match self.forward_rm_alloc_live(
+            bar0,
+            client,
+            device,
+            Self::INTERNAL_DISP_COMMON_HANDLE,
+            Self::INTERNAL_DISP_COMMON_CLASS,
+            &mut [],
+        ) {
+            AllocReceipt::Accepted => {
+                self.internal_disp_common = Self::INTERNAL_DISP_COMMON_HANDLE;
+                Ok(Ok(Self::INTERNAL_DISP_COMMON_HANDLE))
+            }
+            AllocReceipt::Absent(st) => {
+                if let Some(refusal) = self.refusal() {
+                    Err(refusal)
+                } else {
+                    Ok(Err(st))
+                }
+            }
+            AllocReceipt::Unresolved(e) => {
+                self.disp_common_unresolved = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2,044 B):
+    /// CPU-RM answers from the GR0 static list returned by internal GSP-RM control
+    /// `0x2080_0b05` (`kgraphicsLoadStaticInfo_KERNEL`, #209 / `nvdriver/nvdriver#2836`).
+    #[inline(never)]
+    fn query_sm_issue_throttle_ctrl(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::rmapi::kernel_graphics as kgr;
+        if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if params.len() != kgr::SM_ISSUE_THROTTLE_LIST_BYTES {
+            return Ok(NvStatus(0x3a));
+        }
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES,
+                NVWIN_POOL_TAG,
+            )
+        };
+        if raw.is_null() {
+            return Ok(NvStatus(0x51));
+        }
+        let table = unsafe {
+            core::slice::from_raw_parts_mut(
+                raw.cast::<u8>(),
+                kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES,
+            )
+        };
+        zero_bytes(table);
+        let reply = self.forward_rm_control_obj_live(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+            table,
+        );
+        let st = match reply {
+            Ok(NvStatus::OK) => {
+                let gr0 = &table[..kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+                kgr::sm_issue_throttle_ctrl(params, Some(gr0))
+            }
+            Ok(NvStatus::NOT_SUPPORTED) => kgr::sm_issue_throttle_ctrl(params, None),
+            _ => NvStatus(0x40),
+        };
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        Ok(st)
     }
 
     /// Translates `0x2080_9004` (`NV2080_CTRL_CMD_CLK_GET_INFO_V2`, stride `0x30`) to
@@ -2089,6 +2892,9 @@ impl GspRuntimeSession {
         if !self.ready || client == 0 {
             return AllocReceipt::Absent(NvStatus::NOT_SUPPORTED);
         }
+        if let Some(status) = self.refusal() {
+            return AllocReceipt::Absent(status);
+        }
         let req = RmAllocHeader {
             client,
             parent,
@@ -2134,8 +2940,21 @@ impl GspRuntimeSession {
                     if rpc.function == func::GSP_RM_ALLOC && rpc.sequence == seq =>
                 {
                     let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    self.health.answered();
                     if rpc.rpc_result != 0 {
-                        return Err(rpc_status(rpc.rpc_result, false));
+                        // The reply to this request, carrying a refusal:
+                        // the object does not exist, as after a status in
+                        // the reply's own header. The control and FREE
+                        // paths return this word as their status too.
+                        // Build 2560 took it for a request without a known
+                        // outcome, which kept the channel of a refused
+                        // sibling or object from ever being released.
+                        let status = rpc_status(rpc.rpc_result, false);
+                        return if status == NvStatus::OK {
+                            Err(NvStatus::INVALID_DATA)
+                        } else {
+                            Ok(status)
+                        };
                     }
                     if plen < RM_ALLOC_HEADER_BYTES || pstart + plen > self.scratch.len() {
                         return Err(NvStatus::INVALID_DATA);
@@ -2158,8 +2977,11 @@ impl GspRuntimeSession {
                 }
                 _ => {}
             }
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
         }
-        Err(NvStatus::TIMEOUT)
+        Err(self.wait_expired(func::GSP_RM_ALLOC, seq))
     }
 
     /// Frees an RM object live on RTX 5090 GSP-RM (`func::FREE = 0x0a`, `FreePayload`).
@@ -2174,6 +2996,9 @@ impl GspRuntimeSession {
         use nv_win_core::gpu::gsp_rpc::{FreePayload, FREE_PAYLOAD_BYTES};
         if !self.ready || client == 0 || object == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
         }
         let req = FreePayload {
             client,
@@ -2194,12 +3019,16 @@ impl GspRuntimeSession {
                     // 1402fa1c2 and 1402fe2b4 preserve the common
                     // synchronous result, including on a header-only
                     // response. P+0c at 1402fe2cf is diagnostic only.
+                    self.health.answered();
                     return Ok(nv_win_core::gpu::gsp_rpc::rpc_status(rpc.rpc_result, false));
                 }
                 _ => {}
             }
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
         }
-        Err(NvStatus::TIMEOUT)
+        Err(self.wait_expired(func::FREE, seq))
     }
 
     /// Queries live GPU temperature in deci-Celsius (`1 = 0.1 C`, matching `DXGK_ADAPTER_PERFDATA`)
@@ -2232,6 +3061,245 @@ impl GspRuntimeSession {
                 Some(deci_c)
             }
             _ => None,
+        }
+    }
+
+    /// What is known only for one start of the firmware: the power limit range and default,
+    /// and the thermal channel map.
+    fn forget_session_facts(&mut self) {
+        self.hotplug_event_handle = 0;
+        self.hotplug_event_unresolved = false;
+        self.hotplug_registered = false;
+        self.hotplug_events = 0;
+        self.last_hotplug_data = 0;
+        self.internal_disp_common = 0;
+        self.disp_common_unresolved = false;
+        self.power_range = None;
+        self.power_default_mw = None;
+        self.power_set_seen = false;
+        self.power_raised = false;
+        self.power_pending_raises = None;
+        self.thermal_poll_max_us = 0;
+        self.thermal = ThermalSource::Unprobed;
+        self.thermal_misses = 0;
+    }
+
+    /// The default power limit, whether a set was forwarded since the start of the
+    /// firmware, and whether the limit may be above the default now.
+    pub fn power_default(&self) -> (Option<u32>, bool, bool) {
+        (
+            self.power_default_mw,
+            self.power_set_seen,
+            self.power_raised,
+        )
+    }
+
+    /// Longest time one [`Self::poll_thermal`] took in this firmware session, microseconds.
+    pub fn thermal_poll_max_us(&self) -> u32 {
+        self.thermal_poll_max_us
+    }
+
+    /// GPU, hotspot and memory junction temperature in one request (`0x2080_853b`), or the
+    /// single read (`0x2080_852b`) when the firmware refuses the channels, their list does not
+    /// have the known layout, or the GPU channel disagrees with the single read.
+    ///
+    /// The record layout of `0x2080_853b` on this firmware is INFERRED (see
+    /// `nv_win_core::gpu::thermal_channels`). The channels are therefore used only after their
+    /// GPU temperature agreed with the single read once (klog `ThermMap`, `ThermRaw`), and are
+    /// given up after three replies in a row without a plausible GPU temperature (`ThermSrc`).
+    ///
+    /// All requests of one poll share one deadline of [`ThermalSource::POLL_BUDGET_US`]: a
+    /// request is not sent after it and no reply is awaited past it, so a firmware that
+    /// stopped answering costs the caller at most that long per poll and the reading is
+    /// reported missing (klog `ThermSlow`: time spent in microseconds, source state).
+    ///
+    /// `buf` is non-paged and at least `ThermalSource::BUFFER` bytes. PASSIVE_LEVEL, GSP owner held.
+    #[inline(never)]
+    pub unsafe fn poll_thermal(&mut self, bar0: &mut MappedBar0, buf: &mut [u8]) -> ThermalSample {
+        if !self.ready || buf.len() < ThermalSource::BUFFER {
+            return ThermalSample::default();
+        }
+        let start = now_us();
+        self.control_deadline_us = start.saturating_add(ThermalSource::POLL_BUDGET_US).max(1);
+        let sample = unsafe { self.poll_thermal_within(bar0, buf) };
+        let end = self.control_deadline_us;
+        self.control_deadline_us = 0;
+        let now = now_us();
+        let spent = u32::try_from(now.saturating_sub(start)).unwrap_or(u32::MAX);
+        self.thermal_poll_max_us = self.thermal_poll_max_us.max(spent);
+        if sample.reading.gpu_mc.is_none() && now >= end {
+            klog::record(
+                b"ThermSlow",
+                now.saturating_sub(start),
+                u64::from(matches!(self.thermal, ThermalSource::Channels(_))),
+                0,
+                0,
+            );
+        }
+        sample
+    }
+
+    /// The requests of [`Self::poll_thermal`], under the deadline it set.
+    #[inline(never)]
+    unsafe fn poll_thermal_within(
+        &mut self,
+        bar0: &mut MappedBar0,
+        buf: &mut [u8],
+    ) -> ThermalSample {
+        let mut sample = ThermalSample::default();
+        if matches!(self.thermal, ThermalSource::Unprobed) {
+            let verdict = unsafe { self.probe_thermal_channels(bar0, buf) };
+            if now_us() >= self.control_deadline_us {
+                // The budget ended inside the probe: its verdict says nothing about the
+                // channels. Ask again on the next poll, three times at most, then keep
+                // to the single read (klog `ThermSrc` 3).
+                self.thermal_misses = self.thermal_misses.saturating_add(1);
+                if self.thermal_misses >= 3 {
+                    self.thermal = ThermalSource::Single;
+                    self.thermal_misses = 0;
+                    klog::record(b"ThermSrc", 3, 0, 0, 0);
+                }
+                return sample;
+            }
+            self.thermal = verdict;
+            self.thermal_misses = 0;
+        }
+        if let ThermalSource::Channels(map) = self.thermal {
+            let reading = self.read_thermal_channels(bar0, &map, buf);
+            if reading.gpu_mc.is_some() {
+                self.thermal_misses = 0;
+                sample.reading = reading;
+                sample.source = ThermalSample::CHANNELS;
+                return sample;
+            }
+            self.thermal_misses = self.thermal_misses.saturating_add(1);
+            if self.thermal_misses >= 3 {
+                self.thermal = ThermalSource::Single;
+                klog::record(b"ThermSrc", 2, u64::from(self.thermal_misses), 0, 0);
+            }
+        }
+        if let Some(deci_c) = unsafe { self.query_live_temp_deci_c(bar0, buf) } {
+            sample.reading.gpu_mc = Some(deci_c as i32 * 100);
+            sample.source = ThermalSample::SINGLE;
+        }
+        sample
+    }
+
+    #[inline(never)]
+    fn read_thermal_channels(
+        &mut self,
+        bar0: &mut MappedBar0,
+        map: &nv_win_core::gpu::thermal_channels::ThermalChannelMap,
+        buf: &mut [u8],
+    ) -> nv_win_core::gpu::thermal_channels::ThermalReading {
+        use nv_win_core::gpu::thermal_channels as tc;
+        if !map.encode_status_request(&ThermalSource::LAYOUT, buf) {
+            return tc::ThermalReading::default();
+        }
+        let request = &mut buf[..ThermalSource::LAYOUT.status_size];
+        match self.forward_rm_control_live(bar0, tc::CMD_THERMAL_CHANNEL_GET_STATUS, request) {
+            Ok(NvStatus::OK) => map.decode_status(&ThermalSource::LAYOUT, request),
+            _ => tc::ThermalReading::default(),
+        }
+    }
+
+    /// Decides once per firmware session whether the channels can be trusted.
+    /// klog `ThermMap`: verdict (1 channels, 2 single read) and the step that decided
+    /// (1 list refused, 2 list not understood, 3 no GPU temperature, 4 no single read,
+    /// 5 disagreement, 0 agreed); channel indices (`0xff` absent); GPU temperature of the
+    /// channel and of the single read in millidegrees. `ThermRaw`: the GPU status record.
+    #[inline(never)]
+    unsafe fn probe_thermal_channels(
+        &mut self,
+        bar0: &mut MappedBar0,
+        buf: &mut [u8],
+    ) -> ThermalSource {
+        use nv_win_core::gpu::thermal_channels as tc;
+        let layout = &ThermalSource::LAYOUT;
+        let single = |why: u64, indices: u64, gpu: Option<i32>, other: Option<i32>| {
+            klog::record(
+                b"ThermMap",
+                2 | why << 8,
+                indices,
+                gpu.map_or(u64::MAX, |mc| mc as u32 as u64),
+                other.map_or(u64::MAX, |mc| mc as u32 as u64),
+            );
+            ThermalSource::Single
+        };
+        let list = &mut buf[..layout.info_size];
+        zero_bytes(list);
+        if self.forward_rm_control_live(bar0, tc::CMD_THERMAL_CHANNEL_GET_INFO, list)
+            != Ok(NvStatus::OK)
+        {
+            return single(1, 0, None, None);
+        }
+        let Some(map) = tc::ThermalChannelMap::from_info(layout, list) else {
+            return single(2, 0, None, None);
+        };
+        let index = |ch: Option<tc::Channel>| ch.map_or(0xff, |ch| u64::from(ch.index));
+        let indices = index(Some(map.gpu)) | index(map.hotspot) << 8 | index(map.memory) << 16;
+        let reading = self.read_thermal_channels(bar0, &map, buf);
+        if let Some(raw) = map.gpu_record(layout, buf) {
+            klog::record(
+                b"ThermRaw",
+                u64::from(raw[0]),
+                u64::from(raw[1]),
+                u64::from(raw[2]),
+                u64::from(raw[3]),
+            );
+        }
+        let Some(gpu_mc) = reading.gpu_mc else {
+            return single(3, indices, None, None);
+        };
+        let Some(deci_c) = (unsafe { self.query_live_temp_deci_c(bar0, buf) }) else {
+            return single(4, indices, Some(gpu_mc), None);
+        };
+        let other_mc = deci_c as i32 * 100;
+        if !tc::agrees(gpu_mc, other_mc) {
+            return single(5, indices, Some(gpu_mc), Some(other_mc));
+        }
+        klog::record(
+            b"ThermMap",
+            1,
+            indices,
+            u64::from(gpu_mc as u32),
+            u64::from(other_mc as u32),
+        );
+        ThermalSource::Channels(map)
+    }
+
+    /// Restores the power limit to the default of this firmware session through the same
+    /// range check as any other set. Nothing is sent unless the limit may be ABOVE the
+    /// default ([`Self::note_set_result`]): a limit the user lowered stays where it is, because a back off must never raise a limit (measured on
+    /// the RTX 5090: 500 W restored to 575 W heated the card into a stop).
+    /// klog `OcPwrDef`: milliwatts, status.
+    /// PASSIVE_LEVEL, GSP owner held.
+    #[inline(never)]
+    pub fn restore_power_default(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> nv_win_core::gpu::oc_watchdog::Restored {
+        use nv_win_core::gpu::oc_watchdog::Restored;
+        use nv_win_core::rmapi::set_gate;
+        let (Some(mw), true) = (self.power_default_mw, self.power_raised) else {
+            return Restored::NothingToRestore;
+        };
+        let mut request = set_gate::power_limit_request(mw);
+        let sent = self
+            .vet_set_control(bar0, set_gate::POWER_LIMIT_SET, &request)
+            .and_then(|()| {
+                self.forward_rm_control_live(bar0, set_gate::POWER_LIMIT_SET, &mut request)
+            });
+        // The request is the default, so an accepted one clears `power_raised`.
+        self.note_set_result(set_gate::POWER_LIMIT_SET, &sent);
+        let status = match sent {
+            Ok(st) | Err(st) => st,
+        };
+        klog::record(b"OcPwrDef", u64::from(mw), u64::from(status.0), 0, 0);
+        if sent == Ok(NvStatus::OK) {
+            Restored::Done
+        } else {
+            Restored::Failed
         }
     }
 
@@ -2294,12 +3362,6 @@ impl GspRuntimeSession {
                             }
                         }
                     }
-                    if rpc.function == event::OS_ERROR_LOG
-                        && plen > 0x10
-                        && pstart + plen <= self.scratch.len()
-                    {
-                        klog::record_str(b"GspErr", &self.scratch[pstart + 0x10..pstart + plen]);
-                    }
                 }
                 Ok(Some(Msg620::GmcApi(hdr, plen))) => {
                     klog::record(
@@ -2314,6 +3376,106 @@ impl GspRuntimeSession {
             }
             n += 1;
         }
+    }
+
+    /// The outcome of forwarding a set that [`Self::vet_set_control`] admitted; call it after
+    /// every such forward. Tracks whether the power limit may be above its default:
+    ///
+    /// - accepted by the firmware: the limit is what was asked for, so a lower request after
+    ///   a raised one leaves nothing to take back;
+    /// - refused or unanswered: a request above the default may have taken effect, a request
+    ///   at or below it changes nothing that is known.
+    pub fn note_set_result(&mut self, cmd: u32, sent: &Result<NvStatus, NvStatus>) {
+        if cmd != nv_win_core::rmapi::set_gate::POWER_LIMIT_SET {
+            return;
+        }
+        let Some(raises) = self.power_pending_raises.take() else {
+            return;
+        };
+        if *sent == Ok(NvStatus::OK) {
+            self.power_raised = raises;
+        } else {
+            self.power_raised |= raises;
+        }
+    }
+
+    /// Host half of `GPU_GET_INFO_V2` (`1404ad0d0`): the final status when host RM answers
+    /// the whole list, `None` when the list has to go to the firmware (its entries are then
+    /// marked) or names a case that is not derived. Shared by the KMT escape and the
+    /// `NvAdminDevice` path. IRQL <= `DISPATCH_LEVEL`.
+    #[inline(never)]
+    pub fn gpu_info_host_pass(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+        uptime_s: u32,
+    ) -> Option<NvStatus> {
+        use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
+        let mut config = Static::read(self.config.as_bytes());
+        config.uptime_s = uptime_s;
+        let outcome = host_pass(params, config, |cmd, word| {
+            self.forward_rm_control_live(bar0, cmd, word)
+                .unwrap_or_else(|e| e)
+        });
+        match outcome {
+            Outcome::Done(st) => Some(st),
+            Outcome::Physical | Outcome::Undecoded => None,
+        }
+    }
+
+    /// Host check of a set control before it is forwarded (issue #204). Only the power limit
+    /// set has one: its value must lie inside the range the firmware reports in the power
+    /// policy table. The table is read once per start of the firmware. IRQL <= `DISPATCH_LEVEL`.
+    #[inline(never)]
+    pub fn vet_set_control(
+        &mut self,
+        bar0: &mut MappedBar0,
+        cmd: u32,
+        params: &[u8],
+    ) -> Result<(), NvStatus> {
+        use nv_win_core::rmapi::set_gate;
+        if cmd != set_gate::POWER_LIMIT_SET {
+            return Ok(());
+        }
+        if self.power_range.is_none() {
+            let size = set_gate::POWER_POLICY_TABLE_SIZE;
+            // SAFETY: plain non-paged allocation, freed below.
+            let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size, NVWIN_POOL_TAG) };
+            if !raw.is_null() {
+                // SAFETY: `raw` is `size` zeroed bytes owned by this function.
+                let table = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), size) };
+                if self.forward_rm_control_live(bar0, set_gate::POWER_POLICY_TABLE, table)
+                    == Ok(NvStatus::OK)
+                {
+                    self.power_range = set_gate::PowerRange::from_table(table);
+                    self.power_default_mw = set_gate::power_default_in_table(table);
+                }
+                // SAFETY: allocated above with the same tag.
+                unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+            }
+        }
+        let vetted = set_gate::check_power_limit(params, self.power_range);
+        self.power_set_seen |= vetted.is_ok();
+        // Judged here, before the request is sent: the reply may overwrite the block.
+        self.power_pending_raises = vetted
+            .is_ok()
+            .then(|| set_gate::power_limit_raises(params, self.power_default_mw));
+        if let Err(st) = vetted {
+            let mw = params
+                .get(4..8)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let (min_mw, max_mw) = self
+                .power_range
+                .map_or((0, 0), |range| (range.min_mw, range.max_mw));
+            klog::record(
+                b"SetRange",
+                u64::from(cmd),
+                u64::from(mw),
+                (u64::from(max_mw) << 32) | u64::from(min_mw),
+                u64::from(st.0),
+            );
+        }
+        vetted
     }
 
     /// Dispatches a WDDM escape through `RmServer`, forwarding flat `NV0080`/`NV2080`
@@ -2347,6 +3509,12 @@ impl GspRuntimeSession {
                     if let Ok(mut ch) =
                         RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
                     {
+                        if let Err(st) = rm_server.check_control_handles(ch.h_client, ch.h_object) {
+                            ch.status = st.0;
+                            let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
+                            buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                            return Ok(total_size);
+                        }
                         let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
                         let is_cpu_local = matches!(
                             ch.cmd,
@@ -2360,14 +3528,9 @@ impl GspRuntimeSession {
                         // 1404ad0d0 walks the list in host RM. Only a list holding
                         // firmware-owned entries reaches GSP, with those marked.
                         if ch.cmd == nv_win_core::rmapi::gpu_info::CMD && need <= payload.len() {
-                            use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            let config = Static::read(self.config.as_bytes());
-                            let outcome = host_pass(params, config, |cmd, word| {
-                                self.forward_rm_control_live(bar0, cmd, word)
-                                    .unwrap_or_else(|e| e)
-                            });
-                            if let Outcome::Done(st) = outcome {
+                            let uptime_s = rm_server.uptime_seconds();
+                            if let Some(st) = self.gpu_info_host_pass(bar0, params, uptime_s) {
                                 ch.status = st.0;
                                 let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                                 buf[0x2c..0x30]
@@ -2378,9 +3541,15 @@ impl GspRuntimeSession {
                         if !is_cpu_local
                             && need <= payload.len()
                             && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
+                            && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            match self.forward_rm_control_live(bar0, ch.cmd, params) {
+                            nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
+                            let vetted = self.vet_set_control(bar0, ch.cmd, params);
+                            let sent = vetted
+                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params));
+                            self.note_set_result(ch.cmd, &sent);
+                            match sent {
                                 Ok(st) => {
                                     let st = if ch.cmd == 0x2080_1823 {
                                         nv_win_core::rmapi::controls::finish_bus_info(
@@ -2411,8 +3580,31 @@ impl GspRuntimeSession {
                 }
             }
         }
+        rm_server.set_recovery_action(self.recovery.action());
         dispatch_escape_with_gsp(rm_server, identity, None, buf)
     }
+}
+
+/// The non-replayable fault buffer's pointers and the fault snapshot, as two
+/// records. Reads only: none of these registers clears on read. `GspMmuR`
+/// is GET, PUT, status, info; `GspMmuA` is the address and the instance.
+#[inline(never)]
+fn log_fault_registers(bar0: &MappedBar0) {
+    let r = fault_notice::Registers::vf_window();
+    klog::record(
+        b"GspMmuR",
+        u64::from(bar0.read32(r.get)),
+        u64::from(bar0.read32(r.put)),
+        u64::from(bar0.read32(r.status)),
+        u64::from(bar0.read32(r.info)),
+    );
+    klog::record(
+        b"GspMmuA",
+        u64::from(bar0.read32(r.addr_lo)),
+        u64::from(bar0.read32(r.addr_hi)),
+        u64::from(bar0.read32(r.inst_lo)),
+        u64::from(bar0.read32(r.inst_hi)),
+    );
 }
 
 #[cfg(test)]

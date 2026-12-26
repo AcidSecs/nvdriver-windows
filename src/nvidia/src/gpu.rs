@@ -4,12 +4,17 @@
 pub mod ada_tensor_unlock;
 pub mod chip_arch;
 pub mod clock;
+pub mod cuda_limit;
 pub mod display;
 pub mod fan_cooler;
+pub mod fault_notice;
+pub mod fb_heap_gmc;
 pub mod firmware_pack;
 pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gsp_boot;
+pub mod gsp_clk_offset;
+pub mod gsp_event;
 pub mod gsp_image;
 pub mod gsp_live;
 pub mod gsp_pointer_controls;
@@ -18,19 +23,28 @@ pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
+pub mod gsp_transport_r580;
+pub mod hwmon_12vhpwr;
 pub mod interrupts;
+pub mod intr_table;
 pub mod inventory;
 pub mod nvlink;
+pub mod oc_watchdog;
 pub mod ofa_nvjpg;
 pub mod pci_cfg;
 pub mod pci_inventory;
 pub mod pre_gsp;
+pub mod prom_vbios;
+pub mod rc_notify;
 pub mod rc_watchdog;
 pub mod registers;
+pub mod reply_wait;
 pub mod rtd3_pm;
 pub mod start_gate;
 pub mod startup;
 pub mod sync_timeline;
+pub mod thermal_channels;
+pub mod thermal_sensor;
 pub mod video_falcon;
 
 use crate::hardware;
@@ -63,6 +77,56 @@ pub struct ProbedIdentity {
     pub arch_family: ArchFamily,
     pub gsp_abi: GspAbiVersion,
     pub gsp_firmware: Option<&'static str>,
+    /// Probed PCI device ID (`0` when probed without a PCI configuration header).
+    pub pci_device_id: u16,
+    /// Probed PCI subsystem ID (`(subsys_device << 16) | subsys_vendor`, `0` when unknown).
+    pub pci_subsys_id: u32,
+}
+
+impl ProbedIdentity {
+    /// Looks up the exact NVIDIA marketing name from the probed PCI device ID.
+    pub fn product_name(&self) -> Option<&'static str> {
+        if self.pci_device_id == 0 {
+            return None;
+        }
+        hardware::admit_pci_device(hardware::NVIDIA_PCI_VENDOR_ID, self.pci_device_id)
+            .map(|p| p.name)
+    }
+
+    /// Marketing product name derived from PCI device ID, falling back to the family representative.
+    pub fn display_name(&self) -> &'static str {
+        if let Some(name) = self.product_name() {
+            return name;
+        }
+        match self.arch_family {
+            // Only GB202 is the RTX 5090. Another Blackwell2 die without a
+            // probed PCI ID has no known product name.
+            ArchFamily::Blackwell2 if self.boot_id.chip_id == 0x1b2 => "NVIDIA GeForce RTX 5090",
+            ArchFamily::Blackwell2 if self.boot_id.chip_id == 0x1b6 => "NVIDIA GeForce RTX 5060",
+            ArchFamily::Blackwell2 => "NVIDIA Graphics Device",
+            ArchFamily::Blackwell1 => "NVIDIA B200",
+            ArchFamily::Hopper => "NVIDIA H100",
+            ArchFamily::Ada => "NVIDIA GeForce RTX 4090",
+            ArchFamily::Ampere if self.boot_id.implementation == 0 => "NVIDIA A100-PCIE-40GB",
+            ArchFamily::Ampere => "NVIDIA GeForce RTX 3090",
+            ArchFamily::Turing => "NVIDIA GeForce RTX 2080 Ti",
+            ArchFamily::Volta => "NVIDIA Tesla V100-SXM2-32GB",
+            ArchFamily::Pascal if self.boot_id.implementation == 4 => "NVIDIA Tesla P4",
+            ArchFamily::Pascal => "NVIDIA GeForce GTX 1080 Ti",
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => "NVIDIA GeForce GTX 980 Ti",
+            ArchFamily::Rubin => "NVIDIA Rubin GR100",
+        }
+    }
+
+    /// Short silicon codename matching stock RM `GET_SHORT_NAME_STRING`
+    /// (`[O]` stock `621.47`: `"GB202-A"` on RTX 5090, `"GB206-A"` on RTX 5060 per #142).
+    pub fn chip_short_name(&self) -> &'static str {
+        match self.boot_id.chip_id {
+            0x1b2 => "GB202-A",
+            0x1b6 => "GB206-A",
+            chip => start_gate::chip_codename(chip).unwrap_or("NVIDIA"),
+        }
+    }
 }
 
 /// Core per-GPU adapter state owned by `kernel-wddm`'s WDDM miniport context.
@@ -75,6 +139,7 @@ pub struct GpuAdapter {
     pub pci_device_id: u16,
     pub boot_probe: Option<BootProbe>,
     pub identity: Option<ProbedIdentity>,
+    pub vbios_version: Option<prom_vbios::VbiosVersion>,
 }
 
 impl GpuAdapter {
@@ -102,7 +167,18 @@ impl GpuAdapter {
             pci_device_id: 0,
             boot_probe: None,
             identity: None,
+            vbios_version: None,
         }
+    }
+
+    /// Reads the live VBIOS version from BAR0 PROM (`0x0030_0000`) when BAR0 covers the PROM
+    /// window (`#236`). Reads only; leaves `vbios_version` as `None` if PROM is unavailable.
+    pub fn probe_vbios_version(&mut self, mmio: &impl MmioAccess) {
+        self.vbios_version = if self.bar0.size >= prom_vbios::PROM_MIN_BAR0_BYTES {
+            prom_vbios::VbiosVersion::read_from_mmio(mmio)
+        } else {
+            None
+        };
     }
 
     /// For callers without a PCI snapshot. Leave the device ID unknown.
@@ -142,13 +218,17 @@ impl GpuAdapter {
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         }
 
-        let mut pci_dev_id = 0;
+        let mut pci_dev_id = 0u16;
+        let mut pci_subsys_id = 0u32;
         if let Some(header) = header {
-            let vendor = u16::from_le_bytes([header[0], header[1]]);
+            let (vendor, _dev, sub_vendor, sub_device) = hardware::pci_config_header_ids(header);
             let device = PciIdentity::from_header(header).device;
             if vendor == hardware::NVIDIA_PCI_VENDOR_ID && device != 0 {
                 hardware::admit_pci_device(vendor, device).ok_or(NvStatus::NOT_SUPPORTED)?;
                 pci_dev_id = device;
+                if sub_vendor != 0 || sub_device != 0 {
+                    pci_subsys_id = (u32::from(sub_device) << 16) | u32::from(sub_vendor);
+                }
             }
         }
 
@@ -161,6 +241,8 @@ impl GpuAdapter {
             arch_family,
             gsp_abi: DEFAULT_GSP_ABI,
             gsp_firmware: driver_store_gsp_filename(arch_family),
+            pci_device_id: pci_dev_id,
+            pci_subsys_id,
         };
 
         self.bar0 = bar0;
@@ -169,6 +251,7 @@ impl GpuAdapter {
         self.pci_device_id = pci_dev_id;
         self.boot_probe = Some(probe);
         self.identity = Some(identity);
+        self.vbios_version = None;
         self.lifecycle = AdapterLifecycle::Started;
         Ok(identity)
     }
@@ -187,6 +270,7 @@ impl GpuAdapter {
         if self.lifecycle == AdapterLifecycle::Started {
             self.lifecycle = AdapterLifecycle::Stopped;
         }
+        self.vbios_version = None;
     }
 
     pub fn remove(&mut self) {

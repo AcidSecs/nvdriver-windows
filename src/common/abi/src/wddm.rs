@@ -268,6 +268,8 @@ pub mod esc_id {
     pub const KMD_D3D_QUERY_06B: u32 = 0x0100_006b;
     /// KMD NVENC session caps (`0x34` bytes, `nvapi64_impl.dll` `0x18004c217`).
     pub const KMD_QUERY_NVENC_CAPS: u32 = 0x0100_010e;
+    /// KMD NVAPI handshake (`0x3c` bytes, `nvapi64_impl.dll`).
+    pub const KMD_NVAPI_NOP_2D: u32 = 0x0100_002d;
     /// CUDA KMD unified virtual address (UVA) range query (`0x45` bytes, `nvcuda64.dll` `0x1804c5b75`).
     pub const KMD_CUDA_QUERY_UVA_RANGE: u32 = 0x0100_0113;
     /// KMD WDDM caps query (`0x34` bytes, `nvcuda64.dll` `0x1804c74bf`).
@@ -308,6 +310,22 @@ pub mod esc_id {
     pub const KMD_CUDA_RELEASE_CONTEXT: u32 = 0x0100_016d;
     /// CUDA KMD query context ID (`0x34` bytes, `nvcuda64.dll` `0x1804c6e05`).
     pub const KMD_CUDA_QUERY_CTX_ID: u32 = 0x0100_0170;
+    /// NVAPI attached physical GPU list (`0x238` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_ATTACHED_GPUS: u32 = 0x0700_0002;
+    /// NVAPI unattached physical GPU list (`0x238` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_UNATTACHED_GPUS: u32 = 0x0700_0003;
+    /// NVAPI logical (SLI) GPU table (`0x8538` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_LOGICAL_GPUS: u32 = 0x0700_0004;
+    /// NVAPI physical GPU ID -> logical GPU handle (`0x38` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_GPU_TO_LOGICAL: u32 = 0x0700_0005;
+    /// NVAPI logical GPU handle -> physical GPU ID list (`0x138` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_LOGICAL_TO_GPUS: u32 = 0x0700_0006;
+    /// NVAPI display/topology probe (`0xd038` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_QUERY_TOPOLOGY_12: u32 = 0x0700_0012;
+    /// NVAPI physical GPU ID -> primary GPU ID of its logical GPU (`0x38` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_GPU_TO_PRIMARY: u32 = 0x0700_0016;
+    /// NVAPI adapter capability query (`0x3c` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_QUERY_CAPS_AD: u32 = 0x0700_00ad;
     /// CUDA KMD set context param (`0x34` bytes, `nvcuda64.dll` `0x1804c6f7b`).
     pub const KMD_CUDA_SET_CTX_PARAM: u32 = 0x0100_0171;
     /// NVML KMD query power state (`0x36` bytes, `nvml.dll` `0x18016d046`).
@@ -448,15 +466,21 @@ impl Wire for RmDupObject {
     }
 }
 
-/// 24-byte `NVOS57_PARAMETERS` (`RM_SHARE = 0x0500002C`) payload at `+0x30`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 24-byte `NVOS57_PARAMETERS` (`RM_SHARE = 0x0500002C`) payload at `+0x30`:
+/// `hClient` (+0x00), `hObject` (+0x04), inline 12-byte `RS_SHARE_POLICY`
+/// (`target` +0x08, `accessMask` +0x0c, `type` +0x10, `action` +0x12, pad +0x13),
+/// and `status` (+0x14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct RmShare {
     pub h_client: u32,
     pub h_object: u32,
-    pub share_policy: u64,
+    pub target: u32,
+    pub access_mask: u32,
+    pub share_type: u16,
+    pub action: u8,
+    pub _pad: u8,
     pub status: u32,
-    pub _pad: u32,
 }
 
 impl Wire for RmShare {
@@ -467,9 +491,12 @@ impl Wire for RmShare {
         Ok(Self {
             h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
             h_object: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            share_policy: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
-            _pad: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+            target: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            access_mask: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            share_type: u16::from_le_bytes(bytes[16..18].try_into().unwrap()),
+            action: bytes[18],
+            _pad: bytes[19],
+            status: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
         })
     }
 
@@ -478,9 +505,12 @@ impl Wire for RmShare {
         bytes.fill(0);
         bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.h_object.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.share_policy.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.status.to_le_bytes());
-        bytes[20..24].copy_from_slice(&self._pad.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.target.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.access_mask.to_le_bytes());
+        bytes[16..18].copy_from_slice(&self.share_type.to_le_bytes());
+        bytes[18] = self.action;
+        bytes[19] = self._pad;
+        bytes[20..24].copy_from_slice(&self.status.to_le_bytes());
         Ok(())
     }
 }
@@ -1642,6 +1672,30 @@ mod tests {
         let mut b64 = [0u8; RmMapMemoryDma::SIZE];
         dma.encode(&mut b64).unwrap();
         assert_eq!(RmMapMemoryDma::decode(&b64).unwrap(), dma);
+
+        assert_eq!(size_of::<RmShare>(), 24);
+        assert_eq!(offset_of!(RmShare, h_client), 0x00);
+        assert_eq!(offset_of!(RmShare, h_object), 0x04);
+        assert_eq!(offset_of!(RmShare, target), 0x08);
+        assert_eq!(offset_of!(RmShare, access_mask), 0x0c);
+        assert_eq!(offset_of!(RmShare, share_type), 0x10);
+        assert_eq!(offset_of!(RmShare, action), 0x12);
+        assert_eq!(offset_of!(RmShare, status), 0x14);
+
+        let share = RmShare {
+            h_client: 0xc1d0_0001,
+            h_object: 0x3001,
+            target: 0xc1d0_0002,
+            access_mask: 1,
+            share_type: 3,
+            action: 4,
+            _pad: 0,
+            status: 0x1f,
+        };
+        let mut b24 = [0u8; RmShare::SIZE];
+        share.encode(&mut b24).unwrap();
+        assert_eq!(RmShare::decode(&b24).unwrap(), share);
+        assert_eq!(u32::from_le_bytes(b24[20..24].try_into().unwrap()), 0x1f);
 
         let inline_ctrl = RmControlInlineHeader {
             h_client: 0xc1d0_0001,
