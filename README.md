@@ -298,6 +298,7 @@ The maintainers' test card is an RTX 5090 in a VFIO guest. What this repository 
 
 - **[@AcidSecs](https://github.com/AcidSecs)** — bare-metal runs on an RTX PRO 4000 Blackwell (GB203) on an Intel host, which found that system-memory pages were mapped non-coherent ([#184](https://github.com/nvdriver/nvdriver-windows/pull/184)); a VFIO guest does not show that fault.
 - **[@jolbol1](https://github.com/jolbol1)** — the RTX 3070 Ti (GA104) report against stock 621.47 in a VFIO guest ([`reports/rtx3070ti-ga104-vfio-2026-12-22.md`](reports/rtx3070ti-ga104-vfio-2026-12-22.md), [#188](https://github.com/nvdriver/nvdriver-windows/pull/188)).
+- **[@VChernomorski](https://github.com/VChernomorski)**: bare-metal runs on an RTX 5090 in a USB4/Thunderbolt 5 eGPU enclosure, compared with stock on the same machine ([`reports/egpu-usb4-rtx5090-2026-12-14.md`](reports/egpu-usb4-rtx5090-2026-12-14.md), [#77](https://github.com/nvdriver/nvdriver-windows/pull/77)). They found that behind such an enclosure `pci.sys` leaves PCI memory decoding off when the I/O BAR gets no resource ([#61](https://github.com/nvdriver/nvdriver-windows/pull/61)), and that the timeout reset refused, with bugcheck 0x116, when nothing GPU-visible was left ([#124](https://github.com/nvdriver/nvdriver-windows/pull/124)).
 
 A report like these, with what was run and what was not, is as welcome as code.
 
