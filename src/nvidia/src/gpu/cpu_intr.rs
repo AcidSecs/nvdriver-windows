@@ -72,6 +72,13 @@ impl Notifications {
         (found.top != 0).then_some(found)
     }
 
+    /// With the vector `bit` of leaf `leaf`.
+    pub fn with(mut self, (leaf, bit): (usize, u32)) -> Self {
+        self.leaves[leaf] |= bit;
+        self.top |= 1 << (leaf / 2);
+        self
+    }
+
     /// The leaves with a bit in here, of the subtrees that are set in `top`.
     pub fn leaves_of(&self, top: u32) -> impl Iterator<Item = (usize, u32)> + '_ {
         self.leaves
@@ -121,6 +128,8 @@ mod tests {
         assert_eq!(of(1), [(0, 0x21), (1, 2)]);
         assert_eq!(of(1 << 2), [(4, 4)]);
         assert_eq!(of(1 << 1), []);
+        let more = n.with((3, 1 << 26));
+        assert_eq!((more.leaves[3], more.top), (1 << 26, 0b111));
     }
 
     #[test]
