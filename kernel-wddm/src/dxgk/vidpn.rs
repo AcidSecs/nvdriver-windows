@@ -25,8 +25,10 @@ const NO_MORE_EDID: NtStatusRaw = 0xc01d_0008_u32 as i32;
 const FAILED: NtStatusRaw = NtStatus::UNSUCCESSFUL.raw();
 const SUCCESS: NtStatusRaw = NtStatus::SUCCESS.raw();
 
-/// `D3DDDIFMT_A8R8G8B8`, `D3DKMDT_CB_SCRGB`, `D3DKMDT_PVAM_DIRECT`.
-const A8R8G8B8: u32 = 21;
+/// What a desktop can be made of: `D3DDDIFMT_A8R8G8B8`, `D3DDDIFMT_A8B8G8R8` and `D3DDDIFMT_A2B10G10R10`, all of 4 bytes. DXGI
+/// lists no display mode at all for a format that is not here, and a full-screen program that asks for one gives up.
+const FORMATS: [u32; 3] = [21, 32, 31];
+/// `D3DKMDT_CB_SCRGB`, `D3DKMDT_PVAM_DIRECT`.
 const COLOURS: u32 = 3;
 const DIRECT: u32 = 1;
 
@@ -545,13 +547,13 @@ impl ModeWords {
     }
 
     /// `D3DKMDT_VIDPN_SOURCE_MODE`
-    fn picture(&self, (width, height): (u32, u32)) {
+    fn picture(&self, (width, height): (u32, u32), format: u32) {
         const GRAPHICS: u32 = 1;
         let stride = width * 4;
         self.put(
             4,
             &[
-                GRAPHICS, width, height, width, height, stride, A8R8G8B8, COLOURS, DIRECT,
+                GRAPHICS, width, height, width, height, stride, format, COLOURS, DIRECT,
             ],
         );
     }
@@ -626,7 +628,7 @@ pub(super) fn modality(
                 let new = !o.modes.all()[..i].iter().any(|m| size_of_mode(m) == size);
                 if new
                     && target.is_none_or(|t| path.view(screens, size, t.size).is_some())
-                    && !set.add(|m| m.picture(size))
+                    && !FORMATS.iter().all(|&f| set.add(|m| m.picture(size, f)))
                 {
                     return FAILED;
                 }
