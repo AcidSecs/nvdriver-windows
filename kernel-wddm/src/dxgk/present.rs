@@ -54,6 +54,7 @@ const SOURCE: usize = 1;
 const TARGET: usize = 2;
 
 const BLT: u32 = 1;
+const COLOR_FILL: u32 = 2;
 const LINEAR_TO_SRGB: u32 = 1 << 6;
 
 /// STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER: Windows runs this buffer and calls again with an empty one.
@@ -69,6 +70,10 @@ pub(super) const MARK: [u32; 4] = [6, u32::from_le_bytes(*b"Blt2"), 0, 0];
 /// The arguments of `DxgkDdiPresent`, at PASSIVE_LEVEL.
 pub(super) unsafe fn present(context: Pvoid, args: Pvoid) -> NtStatusRaw {
     let a = unsafe { &mut *args.cast::<Present>() };
+    // 621.47 14189057c..590: contextless Blt and ColorFill fail before DMA setup.
+    if context.is_null() && a.flags & (BLT | COLOR_FILL) != 0 {
+        return NtStatus::INVALID_HANDLE.raw();
+    }
     let room = a.dma_size as usize / 4;
     if a.dma_buffer.is_null() || room < LEAST_WORDS {
         return GOES_ON;

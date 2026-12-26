@@ -4873,9 +4873,8 @@ unsafe extern "system" fn dxgk_ddi_render(h_context: Pvoid, args: Pvoid) -> NtSt
 }
 
 unsafe extern "system" fn dxgk_ddi_present(h_context: Pvoid, args: Pvoid) -> NtStatusRaw {
-    // Stock nvlddmkm.sys 0x14188357c: h_context may be NULL when SupportContextlessPresent == 1.
     if args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
+        return NtStatus::INVALID_HANDLE.raw();
     }
     unsafe { present::present(h_context, args) }
 }

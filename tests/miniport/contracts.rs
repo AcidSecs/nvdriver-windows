@@ -4,6 +4,38 @@ use super::*;
 use core::ptr::{from_mut, null_mut};
 use std::boxed::Box;
 
+#[test]
+fn contextless_blt_and_color_fill_fail_before_dma_setup() {
+    let invalid_handle = 0xc000_0008u32 as i32;
+    let mut dma = [0xfeed_faceu32; 128];
+    for flags in [1u64, 2, 3, 0x41] {
+        for size in [512, 0] {
+            // DXGKARG_PRESENT through Flags (+0x6c), with a nonzero multipass offset.
+            let mut args = [0u64; 14];
+            args[0] = dma.as_mut_ptr() as u64;
+            args[1] = size;
+            args[6] = 4 << 32;
+            args[13] = flags << 32;
+            let before = args;
+            let status = unsafe { dxgk_ddi_present(null_mut(), args.as_mut_ptr().cast()) };
+            assert_eq!(status, invalid_handle, "flags={flags:#x}, size={size}");
+            assert_eq!(args, before);
+            assert_eq!(dma, [0xfeed_face; 128]);
+        }
+    }
+    assert_eq!(
+        unsafe { dxgk_ddi_present(null_mut(), null_mut()) },
+        invalid_handle
+    );
+    // A contextless flip still reaches the existing buffer-size check.
+    let mut flip = [0u64; 14];
+    flip[13] = 4 << 32;
+    assert_eq!(
+        unsafe { dxgk_ddi_present(null_mut(), flip.as_mut_ptr().cast()) },
+        0xc01e_0001u32 as i32
+    );
+}
+
 // Keep the large per-adapter tables out of the ordinary test stack. The
 // fixture has no physical device, hardware executor or GSP connection.
 fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
