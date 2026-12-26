@@ -42,14 +42,78 @@ at `0x1419ccd99`, `0x1419ccda3` and `0x1419ccdc9`. A zero result leads to
 another call through object slot `+0x18` at `0x14191855c`. For the table
 `0x140ec0c80` installed by `0x1419cc090`, that slot jumps via `0x1419d8150`
 to `0x1419cd320`, which stores `0x04000000` through R9 and returns zero.
-The same table's `+0xa0` entry (`0x1419d8570`) alone cannot establish
-which copy engine or command sequence this Present uses.
+The branch below can reach that table's 2D copy method through two slots.
 
 On the cursor update path (`0x1419185e0–0x141918611`), the method advances
 `pDmaBuffer`, subtracts the byte delta from `DmaSize`, adds it to record
 `+4` when present, and publishes `pPatchLocationListOut` (`+0x28`).
-The exact allocation checks, packet selection and partial-copy retry
-conditions still need verification.
+
+## Conditional 2D copy selection [A]
+
+In `0x1419cc120`, R15 holds the encoder and R12 points to an internal
+request built by `0x1419117d0` at `0x141918013`. The offsets below refer
+to that request and the dispatcher's stack frame. Applying them directly
+to `DXGKARG_PRESENT` would read different fields.
+
+At `0x1419ccd57`, a clear DIL branches to `0x1419ccdd3`, bypassing the
+three direct calls above. The subsequent checks include a possible
+dispatch through `+0x58` (`0x1419ccf38`). **Only if execution reaches
+`0x1419ccf45`**, the following tests apply in order:
+
+1. A nonzero dword at either `rsp+0x58` or `rsp+0x64` selects `+0x40`
+   at `0x1419cd08c`. The first includes a width or height difference
+   between the rectangles at request `+0x44` and `+0x54`
+   (`0x1419cc572–0x1419cc5b5`).
+2. With both `rsp+0x38` and `rsp+0x68` nonzero, select `+0x38` at
+   `0x1419ccf82` if any of these holds: request byte `+0x28` has mask
+   `4` set, dword `rsp+0x6c` is nonzero, or dword `rbp+0x80` is 1 or 2.
+3. Otherwise `0x1419ccf8e` continues testing. Later paths can still
+   select `+0x40` (`0x1419cd04c`) or `+0x30` (`0x1419cd086`).
+
+On `0x140ec0c80`, **both `+0x38` and `+0x40` resolve to `0x1419d5a10`**.
+That wrapper forwards the four register arguments through `+0xa0` to
+`0x1419d8570`. At `0x1419cd0a6` these are the encoder, internal request,
+address of the record at `rbp-0x50` and the writer from `[rsp+0x50]+0x10`.
+Slot `+0x30` instead points to `0x1419d8fe0`. Allocation properties, earlier
+branches and the actual encoder table still determine which path runs.
+
+## MultipassOffset [A]
+
+The dispatcher stores the caller's pointer at `rsp+0x40` and record
+`+0x10` (`0x1419cc17b`, `0x1419cc1c0`). The 2D method reads the low
+17 bits as the rectangle index (`0x1419d8bec`). On a short rectangle
+batch it replaces just those bits and returns `0xc01e0001`
+(`0x1419d8e5c–0x1419d8e82`). The earlier capacity failure at
+`0x1419d8689` leaves the index alone.
+
+| Field | Dispatcher behavior |
+| --- | --- |
+| Bits 0–16 | Cleared after a successful inner pass at `0x1419cd0cf–0x1419cd0db`. |
+| Bit 17 | With byte `rsp+0x31` set, an existing bit skips to `0x1419cd132`. Set before `0x1419cd640`, cleared on outer advance at `0x1419cd1e5`. |
+| Bit 25 | Outer index loaded at `0x1419cc4d7–0x1419cc51a`; saved on insufficient space at `0x1419cd26c`, cleared on success at `0x1419cd25d`. |
+| Bit 28 | Inner index consumed and cleared at `0x1419cc7aa–0x1419cc7b9`; saved on insufficient space at `0x1419cd0f3`. |
+
+After both loops succeed, the caller's `+0x18` method replaces the
+entire offset with `0x04000000`. A partial batch skips that call
+(`0x141918540–0x141918542`). Finishing the rectangles alone therefore
+does not authorize publishing the final offset or completing a GPU fence.
+
+## Dispatch and retry probes [E]
+
+Unicorn 2.1.4, same image and table as above. Start at `0x1419ccf45`
+with RSI = R12 + `0x28`. Cross the five stack dwords above (0/1),
+request byte `+0x28` (0/4) and `rbp+0x80` (0 through 4). Of 320 cases,
+240 took `+0x40` directly, 17 took `+0x38`, and 63 reached the next
+test at `0x1419ccf8e`. For both direct branches check the registers at
+`0x1419cd0a6` and the resolved target at `0x1419d5a1e`.
+
+Separately, start at `0x1419cd0b5` on the last iteration with the optional
+bit-17 path disabled. Cross each index (0/1), low field (0, 1, 2, `0x1ffff`),
+upper bits (zero, all set, `0x84280000`) and status (0/`0xc01e0001`).
+All 96 cases matched the field updates through `0x1419cd290`; the 48
+successes also matched the separate `+0x18` call. These are isolated
+branch inputs. They establish neither runtime frequencies nor which
+inputs a particular GPU or application supplies.
 
 ## SignalMonitoredFence [A]
 
