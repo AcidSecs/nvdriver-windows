@@ -7300,6 +7300,7 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
         // only, as Dxgkrnl passes it to concurrent callbacks.
         let adapter = from_mut(ctx) as usize;
         let ptr = adapter as *const WddmAdapterContext;
+        let health = unsafe { &raw mut (*session).health };
         let issued = || unsafe {
             (
                 (&raw const (*session).rpc_seq).read(),
@@ -7318,6 +7319,10 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
             alone.1.wrapping_sub(before.1),
         );
         assert!(step.0 != 0 && step.1 != 0, "the control was not issued");
+        // That was one unanswered request. Three more in a row would mark
+        // this firmware fatal before the last reader sends, so the run
+        // starts again here; this test is about the lock, not that rule.
+        unsafe { health.write(nv_win_core::gpu::gsp_rpc::SessionHealth::new()) };
 
         let finished = AtomicU32::new(0);
         let guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });
@@ -7362,4 +7367,16 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
         ctx.gsp_session = null_mut();
         assert_eq!(crate::host::pool_balance(), base);
     });
+}
+
+/// A stop must be able to finish when GSP-RM is fatal or the GPU is gone: no request can
+/// release the channels then, on this attempt or a later one. A working GSP-RM that
+/// refuses a release still fails the stop, as before.
+#[test]
+fn a_stop_finishes_when_the_firmware_can_no_longer_release_channels() {
+    use crate::dxgk::{stop_teardown, StopTeardown};
+    assert_eq!(stop_teardown(true, false), StopTeardown::Freed);
+    assert_eq!(stop_teardown(true, true), StopTeardown::Freed);
+    assert_eq!(stop_teardown(false, false), StopTeardown::Held);
+    assert_eq!(stop_teardown(false, true), StopTeardown::Abandoned);
 }

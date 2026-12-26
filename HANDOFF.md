@@ -4,6 +4,31 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · GSP-RM events are handled in the receive that consumed them (20.0.16.2615, offline only)
+
+Issues #261, #259. Branch `fix/gsp-events-and-rc-notifier`, stacked on `fix/shutdown-unload-and-fatal-wait` (PR #281). Nothing here has run on Windows or on a card.
+
+- READ (stock 621.47, static, dispatcher 1401b1e70): every event is dispatched from whatever drained the queue, a reply wait or the interrupt-side drain. OS_ERROR_LOG (1006h) goes to the Xid logger with the text at payload +10h; GSP_LOCKDOWN_NOTICE (101Ch) stores payload byte 0; RECOVERY_ACTION (1022h) switches on a type 0 to 4; TRIGGER_BUGCHECK (1023h) and FECS_ERROR (1021h) call handlers that were not read.
+- READ in this tree: only the event drain recorded the OS_ERROR_LOG text, so an Xid line that arrived while a request waited for its reply was consumed and lost; lockdown, recovery, bugcheck and FECS events were recorded only as a generic `GspEvt` and only from the drain.
+- New: `recv_msg_620` records these events itself, so the reply waits and the drain behave the same. The session keeps the lockdown byte and the recovery flags until GSP-RM is stopped or started again. TRIGGER_BUGCHECK and FECS_ERROR are recorded and not acted on.
+- INFERRED: the meaning of the five RECOVERY_ACTION types (refresh, drain P2P, OS reboot, system reboot, bus reset) is taken from the Linux driver's R620-line layout; stock 621.47 was read only as far as "type 0 to 4, five handlers". Nothing consumes the flags yet (#208 would).
+- #259, no change: every channel this driver creates carries the "no error notifier" internal flag (as stock's own channel creation does, 1402b63cd), no notifier memory is described to GSP-RM, and the stock capture shows no user-mode client allocating a channel or an event object through the RM escape. There is no notifier a client could read, so none is written.
+- klog kinds: `GspXid` (exception, two words, previous), `GspErr` (text, now from every receive), `GspLock`, `GspRecov` (type, value, resulting action, known), `GspBugCk`, `GspFecs`, `GspEvShort`.
+- [V] offline on Linux: fmt, clippy `-D warnings`, workspace tests, miniport tests (counts in the PR).
+- The hardware run must show: a forced hang still recovers and its Xid text appears as `GspErr` once (not twice, not zero); no `GspEvShort`; `GspLock` / `GspRecov` / `GspBugCk` counts in normal operation and across a forced hang (expected 0, not known).
+
+## 2026-12-25 · GSP-RM unload at shutdown; a fatal firmware state ends waits (20.0.16.2601, offline only)
+
+Issues #196, #217, #220, #239, #242, #249. Branch `fix/shutdown-unload-and-fatal-wait`. Nothing here has run on Windows or on a card: the Windows build, the stack and PE gates, the restart series and the forced-hang gate are still to do.
+
+- READ (stock 621.47, static): `DxgkDdiSetPowerState` to D3 on the adapter (uid FFFFFFFFh) with action 4, 5 or 6 unloads GSP-RM: message 10004h in function 26h with flags 8, no reply wait, then a wait for mailbox 0 bit 31 bounded by 1.5 times the RM default timeout (that value is not known statically); the DDI returns success whatever happens and a later D0 does nothing in RM.
+- READ in this tree: until now that DDI only recorded the state, so the card went into a restart with GSP-RM running. StopDevice sends the same message with flags 0, waits up to 5 s for a reply and tests `RISCV_CPUCTL` HALTED; it is not changed. Stock's unload does not wait for a reply on any path; what flags stock uses at StopDevice was not read.
+- New: D3 with a shutdown action runs the StopDevice order up to the channels (adapter withdrawn, users drained, completion thread joined, interrupt tree masked, channels freed), then sends the unload with flags 8 and waits at most 3 s for mailbox 0 bit 31 newly set, or HALTED. The session is left not ready, the DMA stays for a later StopDevice. Sleep and hibernate are as before (state recorded only). `Trial\Exp` bit 100_0000h restores the old behaviour.
+- READ (stock): PMU_HALTED (1029h) and FORCED_DRIVER_SHUTDOWN (1025h) set a fatal byte; a wait leaves and a send is refused with 62h; ECC_POSSIBLE_ERR_FAST_PATH (102Ah) is answered from the receive path with function CAh, empty, no reply wait; a third unanswered request since boot is fatal (same count in the Linux driver, `RPC_TIMEOUT_RESET_THRESHOLD`).
+- New: the same, with one deliberate difference: only three unanswered requests in a row count, because the waits here are 500 ms and stock's are its much longer default. Surprise removal marks the session gone (0Fh, no further request). The state is cleared by StopDevice and at the next start, not by an engine reset.
+- klog kinds: `GspFatal` (1 = event, 2 = third timeout), `GspTmo`, `GspEccAck`, `GspGone`, `GspShut` (1 suspended, 2 halted, 3 gone, 0 gave up; mailbox before and after; microseconds), `GspShutSkip`, `GspUnlSkip`, `PwrShut`.
+- [V] offline on Linux: fmt, clippy `-D warnings`, workspace tests, miniport tests (counts in the PR).
+- The hardware run must show: `GspShut` with 1 or 2 on a restart and its time; mailbox 0 bit 31 clear in normal operation (the wait ignores a bit that was already set); the restart series of #196 with and without the trial bit; shutdown, sleep and hibernate each once; the forced-hang gate with no `GspFatal`; no `GspTmo` during a benchmark.
 
 ## 2026-12-25: GB202 captures taken off the other chips (#203, build 20.0.16.2612, host tests only)
 
