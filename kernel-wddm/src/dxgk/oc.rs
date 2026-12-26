@@ -5,7 +5,8 @@
 //! only while a setting is away from its default. No interface of this build can move a
 //! setting above its default, so today that is the test bit alone: `Trial\Exp` bit
 //! [`crate::hw_exec::EXP_OC_WATCHDOG_TEST`], with thresholds from `Trial\OcBackOffC` and
-//! `Trial\OcStopC` (whole degrees, lowering only) and fault injection from `Trial\OcForce`.
+//! `Trial\OcStopC` (whole degrees, lowering only), the hold of a back off from `Trial\OcHoldMs`
+//! (2 to 60 s) and fault injection from `Trial\OcForce`.
 //!
 //! What each stop load step does here:
 //!
@@ -53,6 +54,7 @@ pub(crate) const FORCE_SKIP_STEP1_BLOCK: u32 = 8;
 static TEST_BACK_OFF_C: AtomicU32 = AtomicU32::new(0);
 static TEST_STOP_C: AtomicU32 = AtomicU32::new(0);
 static TEST_FORCE: AtomicU32 = AtomicU32::new(0);
+static TEST_HOLD_MS: AtomicU32 = AtomicU32::new(0);
 
 /// Words of the state report (`IOCTL_NV_ADMIN_OC_STATE`), all `u32`, little endian.
 pub(crate) const STATE_WORDS: usize = 21;
@@ -144,7 +146,13 @@ impl Shared {
 }
 
 /// StartDevice: the test thresholds and the fault injection of this start.
-pub(super) fn configure(back_off_c: Option<u32>, stop_c: Option<u32>, force: Option<u32>) {
+pub(super) fn configure(
+    back_off_c: Option<u32>,
+    stop_c: Option<u32>,
+    force: Option<u32>,
+    hold_ms: Option<u32>,
+) {
+    TEST_HOLD_MS.store(hold_ms.unwrap_or(0), Ordering::Relaxed);
     TEST_BACK_OFF_C.store(back_off_c.unwrap_or(0), Ordering::Relaxed);
     TEST_STOP_C.store(stop_c.unwrap_or(0), Ordering::Relaxed);
     TEST_FORCE.store(force.unwrap_or(0), Ordering::Relaxed);
@@ -153,7 +161,7 @@ pub(super) fn configure(back_off_c: Option<u32>, stop_c: Option<u32>, force: Opt
         u64::from(back_off_c.unwrap_or(0)),
         u64::from(stop_c.unwrap_or(0)),
         u64::from(force.unwrap_or(0)),
-        0,
+        u64::from(hold_ms.unwrap_or(0)),
     );
 }
 
@@ -176,7 +184,8 @@ impl Arming {
         let degrees = |word: &AtomicU32| Some(word.load(Ordering::Relaxed)).filter(|&c| c != 0);
         Self {
             armed: true,
-            limits: Limits::stricter(degrees(&TEST_BACK_OFF_C), degrees(&TEST_STOP_C)),
+            limits: Limits::stricter(degrees(&TEST_BACK_OFF_C), degrees(&TEST_STOP_C))
+                .with_hold_ms(degrees(&TEST_HOLD_MS)),
             force: TEST_FORCE.load(Ordering::Relaxed),
         }
     }
@@ -371,8 +380,14 @@ impl Runtime {
             }
             // NOT AVAILABLE, see the head of this file. The state machine goes on to the
             // next step, and from step 4 to step 5.
-            Action::AdapterReset | Action::BusReset => StepResult::NotAvailable,
+            Action::AdapterReset | Action::BusReset => {
+                // Submissions are refused since step 2 at the latest; kept here so that these
+                // states never depend on an earlier step having run.
+                ctx.oc.blocked.store(1, Ordering::Release);
+                StepResult::NotAvailable
+            }
             Action::DeclareUnknown => {
+                ctx.oc.blocked.store(1, Ordering::Release);
                 klog::record(
                     b"OcUnknown",
                     u64::from(self.watchdog.reason() as u8),
