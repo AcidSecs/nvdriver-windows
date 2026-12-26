@@ -169,7 +169,9 @@ fn release_adapter_client(
         let pending_before = (*ctx).rm_server.pending_cuda_limit_disable_count();
         let released = (*ctx).rm_server.release_process_client(pid);
         let pending_after = (*ctx).rm_server.pending_cuda_limit_disable_count();
-        let guard = if released && pending_after > pending_before {
+        // A process that only used the kernel-issued CUDA handles (#385) has no client to release,
+        // yet its exit can queue a disable; an unrelated exit never raises the count (#392).
+        let guard = if pending_after > pending_before {
             (*ctx)
                 .cuda_limit_disable_pending
                 .store(true, Ordering::Release);

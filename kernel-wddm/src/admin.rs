@@ -1081,13 +1081,19 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                     } else if req.cmd
                         == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
                     {
-                        match gsp.set_cuda_limit_for_caller(
-                            &mut bar0,
-                            rm_server,
-                            req.h_client,
-                            req.h_object,
-                            params_slice,
-                        ) {
+                        // The count on the kernel-issued device belongs to the
+                        // requesting process (#385), as on the escape path.
+                        let caller = crate::process_exit::current_process();
+                        let sent = rm_server.with_caller(caller, |server| {
+                            gsp.set_cuda_limit_for_caller(
+                                &mut bar0,
+                                server,
+                                req.h_client,
+                                req.h_object,
+                                params_slice,
+                            )
+                        });
+                        match sent {
                             Ok(st) | Err(st) => st,
                         }
                     } else {

@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · CUDA / OpenCL / NVDEC contexts refused since #313: kernel-issued handles (issue #385, trial build 20.0.16.2631, host work only)
+
+Branch `fix/cuda-fixed-handles` on main `ca23e0a`.
+
+- MEASURED on the RTX 5090 (VFIO guest), main `3cefe46` and `551f1b6`: escape `0x0500002B`, client `0xFF028010`, object `0xFF020010`, control `0x00801909` (1 byte) returns RM status `0x23`; `cuCtxCreate_v2` 400, `clCreateContext` -30. Build 2626 (main `a47e2fe`) and stock 621.47 return 0 for the same handles. The handles appear in no earlier escape of the process on either driver.
+- READ: #313's `RmServer::check_control_handles` refuses a client that is not in the server's table; #359's `cuda_limit_plan` does the same. `a47e2fe` had neither check and forwarded the control flat.
+- Change: client `0xFF02xxxx` with object `0xFF020010` or `0xFF1FE002` (the two measured in job sd's capture of 95 processes) passes the handle check when no client of this server has that handle. `0x00801909` on `0xFF020010` keeps one count per calling process (64 slots) with #359's translation to `0x00802009` / `0x00802004`; process exit gives the count back. Every other client that is not in the table stays refused.
+- Not changed: a second process naming another process's client handle is still accepted (#278, MEASURED on `3cefe46`). The clients record their owner, but the escape paths that check handles do not all run under the caller's id, and a refusal there has no hardware run behind it.
+- [V] offline only: workspace tests, miniport tests (escape-level test with values 1 and 0, and process exit). Not run on the card.
+
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 
 Branch `feat/oc-watchdog`, merged with main `068c667`. Hardware run of head `a8313f7`: `docs/OVERCLOCK_DESIGN.md` 4.1.2.

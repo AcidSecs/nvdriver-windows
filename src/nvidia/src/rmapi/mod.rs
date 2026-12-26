@@ -82,6 +82,34 @@ pub mod rm_class {
 
 const MAX_CLIENTS: usize = 128;
 const MAX_OBJECTS: usize = 1024;
+
+/// Processes whose CUDA limit on the kernel-issued device is tracked at once.
+const MAX_KERNEL_CUDA_SLOTS: usize = 64;
+
+/// High half of the per-process client handle the user-mode drivers take from
+/// the kernel driver, not from the RM alloc escape. Measured on GB202: the CUDA
+/// library sends `0xFF02_8010`; other processes send other low halves.
+pub const KERNEL_ISSUED_CLIENT_HIGH: u32 = 0xff02;
+/// Device object named under a kernel-issued client (measured with 621.47).
+pub const KERNEL_ISSUED_DEVICE: u32 = 0xff02_0010;
+/// Second object named under a kernel-issued client (measured with 621.47).
+pub const KERNEL_ISSUED_OBJECT: u32 = 0xff1f_e002;
+
+/// CUDA limit count of one process on the kernel-issued device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelCudaSlot {
+    pid: u64,
+    used: bool,
+    limit: crate::gpu::cuda_limit::DeviceCudaLimit,
+}
+
+impl KernelCudaSlot {
+    const EMPTY: Self = Self {
+        pid: 0,
+        used: false,
+        limit: crate::gpu::cuda_limit::DeviceCudaLimit::EMPTY,
+    };
+}
 /// Cursor for the separate legacy KMD query paths. Never a mapping authority.
 const GPU_VA_BASE: u64 = 0x0000_0001_0000_0000;
 /// Default reported VRAM size when identity is GB202 (RTX 5090 = 32 GiB).
@@ -265,6 +293,8 @@ pub struct RmServer {
     cuda_limit_active_devices: u32,
     /// Queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations from freed devices (`#253`).
     cuda_limit_pending_disables: crate::gpu::cuda_limit::PendingCudaLimitDisables,
+    /// CUDA limit counts of processes that name the kernel-issued device (#385).
+    kernel_cuda: [KernelCudaSlot; MAX_KERNEL_CUDA_SLOTS],
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
     base_private: Option<BasePrivateFields>,
@@ -314,6 +344,7 @@ impl RmServer {
             recovery_action: 0,
             cuda_limit_active_devices: 0,
             cuda_limit_pending_disables: crate::gpu::cuda_limit::PendingCudaLimitDisables::new(),
+            kernel_cuda: [KernelCudaSlot::EMPTY; MAX_KERNEL_CUDA_SLOTS],
             clocks: None,
             wide_memory: None,
             base_private: None,
@@ -353,6 +384,7 @@ impl RmServer {
         self.recovery_action = 0;
         self.cuda_limit_active_devices = 0;
         self.cuda_limit_pending_disables = crate::gpu::cuda_limit::PendingCudaLimitDisables::new();
+        self.kernel_cuda = [KernelCudaSlot::EMPTY; MAX_KERNEL_CUDA_SLOTS];
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
@@ -683,6 +715,9 @@ impl RmServer {
         if pid == 0 {
             return false;
         }
+        // The count on the kernel-issued device belongs to the process, not to
+        // any client it allocated, so it is given back whether or not one exists.
+        self.release_kernel_cuda(pid);
         let Some(client) = self
             .clients
             .iter()
@@ -899,57 +934,74 @@ impl RmServer {
         params: &[u8],
     ) -> Result<CudaLimitPlan, NvStatus> {
         use crate::gpu::cuda_limit::SetControlPlan;
-        if h_client == 0 || !self.has_client(h_client) {
-            return Err(NvStatus::INVALID_CLIENT);
-        }
-        let index = self
-            .object_index(h_client, h_object)
-            .map_err(|_| NvStatus::OBJECT_NOT_FOUND)?;
-        if self.objects[index].class_id != rm_class::NV01_DEVICE_0 {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
-        let was_confirmed_active =
-            self.objects[index].cuda_limit.refcnt > 0 && !self.objects[index].cuda_limit.desynced;
-        match self.objects[index]
-            .cuda_limit
-            .plan_set_control(params, false)
-        {
-            SetControlPlan::CompleteLocally(st) => Ok(CudaLimitPlan::CompleteLocally(st)),
+        let index = if self.is_kernel_issued(h_client, h_object) {
+            if h_object != KERNEL_ISSUED_DEVICE {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            if params.len() != crate::gpu::cuda_limit::CUDA_LIMIT_SET_CONTROL_BYTES {
+                return Ok(CudaLimitPlan::CompleteLocally(NvStatus::INVALID_ARGUMENT));
+            }
+            match self.kernel_cuda_slot(self.caller) {
+                Some(slot) => MAX_OBJECTS + slot,
+                // No slot left, or no process to own the count (its exit could
+                // never give it back): the request is answered as stock answers
+                // it, without a count and without a firmware request.
+                None => return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK)),
+            }
+        } else {
+            if h_client == 0 || !self.has_client(h_client) {
+                return Err(NvStatus::INVALID_CLIENT);
+            }
+            let index = self
+                .object_index(h_client, h_object)
+                .map_err(|_| NvStatus::OBJECT_NOT_FOUND)?;
+            if self.objects[index].class_id != rm_class::NV01_DEVICE_0 {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            index
+        };
+        let active = self.cuda_limit_active_devices;
+        let Some(lim) = self.cuda_limit_at(index) else {
+            return Err(NvStatus::OBJECT_NOT_FOUND);
+        };
+        let was_confirmed_active = lim.refcnt > 0 && !lim.desynced;
+        match lim.plan_set_control(params, false) {
+            SetControlPlan::CompleteLocally(st) => {
+                if index >= MAX_OBJECTS {
+                    self.trim_kernel_cuda(index - MAX_OBJECTS);
+                }
+                Ok(CudaLimitPlan::CompleteLocally(st))
+            }
             SetControlPlan::Forward { wire_cmd, rollback } => {
                 // Another caller already holds a confirmed firmware limit on the shared internal
                 // device: never forward a desynced caller's disable (which would drop the active
                 // caller's limit) or a duplicate enable.
-                if rollback.is_none() && self.cuda_limit_active_devices > 0 {
-                    let lim = &mut self.objects[index].cuda_limit;
+                if rollback.is_none() && active > 0 {
                     if params[0] == 0 {
                         lim.clear();
                     } else {
                         lim.in_flight = false;
                         lim.desynced = false;
                         lim.refcnt = lim.refcnt.saturating_add(1);
-                        self.cuda_limit_active_devices =
-                            self.cuda_limit_active_devices.saturating_add(1);
+                        self.cuda_limit_active_devices = active.saturating_add(1);
                     }
                     return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
                 }
                 // Becoming active while another caller already holds a confirmed firmware limit:
                 // record this caller's active count locally without a duplicate 0x0080_2009 [1].
-                if rollback == Some(0) && self.cuda_limit_active_devices > 0 {
-                    self.objects[index]
-                        .cuda_limit
-                        .reconcile_set_control(rollback, Ok(NvStatus::OK));
-                    self.cuda_limit_active_devices =
-                        self.cuda_limit_active_devices.saturating_add(1);
+                if rollback == Some(0) && active > 0 {
+                    lim.reconcile_set_control(rollback, Ok(NvStatus::OK));
+                    self.cuda_limit_active_devices = active.saturating_add(1);
                     return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
                 }
                 // Becoming inactive while another caller still holds a confirmed firmware limit:
                 // keep the firmware limit on for the remaining caller(s).
-                if rollback == Some(1) && self.cuda_limit_active_devices > 1 {
-                    self.objects[index]
-                        .cuda_limit
-                        .reconcile_set_control(rollback, Ok(NvStatus::OK));
-                    self.cuda_limit_active_devices =
-                        self.cuda_limit_active_devices.saturating_sub(1);
+                if rollback == Some(1) && active > 1 {
+                    lim.reconcile_set_control(rollback, Ok(NvStatus::OK));
+                    self.cuda_limit_active_devices = active.saturating_sub(1);
+                    if index >= MAX_OBJECTS {
+                        self.trim_kernel_cuda(index - MAX_OBJECTS);
+                    }
                     return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
                 }
                 Ok(CudaLimitPlan::Forward {
@@ -962,6 +1014,75 @@ impl RmServer {
         }
     }
 
+    /// True for the handles the user-mode drivers take from the kernel driver
+    /// rather than from the RM alloc escape (#385). Measured with 621.47 on GB202:
+    /// client `0xFF02_xxxx` with object `0xFF02_0010` or `0xFF1F_E002`; the same
+    /// values are sent to, and accepted by, stock. A client that is in this
+    /// server's table is never one of them.
+    pub fn is_kernel_issued(&self, h_client: u32, h_object: u32) -> bool {
+        h_client >> 16 == KERNEL_ISSUED_CLIENT_HIGH
+            && matches!(h_object, KERNEL_ISSUED_DEVICE | KERNEL_ISSUED_OBJECT)
+            && !self.has_client(h_client)
+    }
+
+    fn kernel_cuda_slot(&mut self, pid: u64) -> Option<usize> {
+        if pid == 0 {
+            return None;
+        }
+        if let Some(i) = self.kernel_cuda.iter().position(|s| s.used && s.pid == pid) {
+            return Some(i);
+        }
+        let i = self.kernel_cuda.iter().position(|s| !s.used)?;
+        self.kernel_cuda[i] = KernelCudaSlot {
+            pid,
+            used: true,
+            limit: crate::gpu::cuda_limit::DeviceCudaLimit::EMPTY,
+        };
+        Some(i)
+    }
+
+    /// Frees a slot that holds nothing any more.
+    fn trim_kernel_cuda(&mut self, slot: usize) {
+        if let Some(s) = self.kernel_cuda.get_mut(slot) {
+            if s.used && !s.limit.needs_disable() && !s.limit.in_flight {
+                *s = KernelCudaSlot::EMPTY;
+            }
+        }
+    }
+
+    /// The limit state behind a plan index: an object, or a process's slot on
+    /// the kernel-issued device (`MAX_OBJECTS + slot`).
+    fn cuda_limit_at(
+        &mut self,
+        index: usize,
+    ) -> Option<&mut crate::gpu::cuda_limit::DeviceCudaLimit> {
+        if index < MAX_OBJECTS {
+            let entry = &mut self.objects[index];
+            entry.in_use.then_some(&mut entry.cuda_limit)
+        } else {
+            let slot = self.kernel_cuda.get_mut(index - MAX_OBJECTS)?;
+            slot.used.then_some(&mut slot.limit)
+        }
+    }
+
+    /// Process exit: what the process still holds on the kernel-issued device is
+    /// given back, as the free of a caller's own device does it.
+    fn release_kernel_cuda(&mut self, pid: u64) {
+        let Some(i) = self.kernel_cuda.iter().position(|s| s.used && s.pid == pid) else {
+            return;
+        };
+        let lim = &mut self.kernel_cuda[i].limit;
+        let was_confirmed = lim.refcnt > 0 && !lim.desynced;
+        let needed = lim.needs_disable();
+        if was_confirmed {
+            self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_sub(1);
+        }
+        if needed && self.cuda_limit_active_devices == 0 {
+            self.cuda_limit_pending_disables.stash_from_device(lim);
+        }
+        self.kernel_cuda[i] = KernelCudaSlot::EMPTY;
+    }
+
     /// Reconciles per-device and active-device CUDA Force-P2 state after a forwarded
     /// `0x0080_2009` RPC settles (`#253`).
     pub fn cuda_limit_reconcile(
@@ -971,14 +1092,11 @@ impl RmServer {
         was_confirmed_active: bool,
         result: Result<NvStatus, crate::gpu::cuda_limit::TransportFailure>,
     ) {
-        let Some(entry) = self.objects.get_mut(object_index) else {
+        let Some(lim) = self.cuda_limit_at(object_index) else {
             return;
         };
-        if !entry.in_use {
-            return;
-        }
-        entry.cuda_limit.reconcile_set_control(rollback, result);
-        let now_confirmed_active = entry.cuda_limit.refcnt > 0 && !entry.cuda_limit.desynced;
+        lim.reconcile_set_control(rollback, result);
+        let now_confirmed_active = lim.refcnt > 0 && !lim.desynced;
         match (was_confirmed_active, now_confirmed_active) {
             (false, true) => {
                 self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_add(1);
@@ -987,6 +1105,9 @@ impl RmServer {
                 self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_sub(1);
             }
             _ => {}
+        }
+        if object_index >= MAX_OBJECTS {
+            self.trim_kernel_cuda(object_index - MAX_OBJECTS);
         }
     }
 
@@ -1010,6 +1131,10 @@ impl RmServer {
                 .objects
                 .iter()
                 .any(|o| o.in_use && o.cuda_limit.needs_disable())
+            || self
+                .kernel_cuda
+                .iter()
+                .any(|s| s.used && s.limit.needs_disable())
     }
 
     /// Pops one pending `0x0080_2004` disable obligation so the kernel can drop `state_lock`
@@ -1069,6 +1194,12 @@ impl RmServer {
                 }
             }
         }
+        for slot in &mut self.kernel_cuda {
+            if slot.used && slot.limit.needs_disable() {
+                any_live = true;
+            }
+            *slot = KernelCudaSlot::EMPTY;
+        }
         self.cuda_limit_active_devices = 0;
         if any_live && self.cuda_limit_pending_disables.count() == 0 {
             let mut synthetic = crate::gpu::cuda_limit::DeviceCudaLimit {
@@ -1086,6 +1217,7 @@ impl RmServer {
         for obj in &mut self.objects {
             obj.cuda_limit.clear();
         }
+        self.kernel_cuda = [KernelCudaSlot::EMPTY; MAX_KERNEL_CUDA_SLOTS];
         self.cuda_limit_active_devices = 0;
         self.cuda_limit_pending_disables = crate::gpu::cuda_limit::PendingCudaLimitDisables::new();
     }
@@ -1220,9 +1352,15 @@ impl RmServer {
     /// Validates that a control request's `(h_client, h_object)` pair belongs to
     /// the calling client (#278). `h_client == 0` is the KMT miniport-private path;
     /// any non-zero `h_client` must be live (`INVALID_CLIENT` `0x22`) and must own
-    /// `h_object` (`OBJECT_NOT_FOUND` `0x57`).
+    /// `h_object` (`OBJECT_NOT_FOUND` `0x57`). The one exception is the
+    /// kernel-issued pair of [`Self::is_kernel_issued`].
     pub fn check_control_handles(&self, h_client: u32, h_object: u32) -> Result<(), NvStatus> {
         if h_client != 0 {
+            // Handles the user-mode drivers take from the kernel driver are in
+            // no client's table; stock accepts them (#385).
+            if self.is_kernel_issued(h_client, h_object) {
+                return Ok(());
+            }
             if !self.has_client(h_client) {
                 return Err(NvStatus::INVALID_CLIENT);
             }
@@ -8125,6 +8263,217 @@ pub(crate) mod tests {
         assert_eq!(
             u32::from_le_bytes(attached[0x34..0x38].try_into().unwrap()),
             0
+        );
+    }
+
+    // Issue #385: the CUDA library names client 0xFF02_8010 / device 0xFF02_0010
+    // without allocating them; stock 621.47 answers 0x0080_1909 on them with 0.
+    #[test]
+    fn kernel_issued_pair_passes_the_handle_check() {
+        let mut srv = RmServer::new();
+        assert_eq!(srv.check_control_handles(0xff02_8010, 0xff02_0010), Ok(()));
+        assert_eq!(srv.check_control_handles(0xff02_1234, 0xff1f_e002), Ok(()));
+        // Any other object under such a client, and any other unknown client.
+        assert_eq!(
+            srv.check_control_handles(0xff02_8010, 0xff03_0000),
+            Err(NvStatus::INVALID_CLIENT)
+        );
+        assert_eq!(
+            srv.check_control_handles(0xff03_8010, 0xff02_0010),
+            Err(NvStatus::INVALID_CLIENT)
+        );
+        assert_eq!(
+            srv.check_control_handles(0xc1d0_0001, 0xff02_0010),
+            Err(NvStatus::INVALID_CLIENT)
+        );
+        // A client of this server with the same handle value is an ordinary client.
+        let real = srv
+            .alloc_object(0, 0, 0xff02_8010, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        assert_eq!(real, 0xff02_8010);
+        assert!(!srv.is_kernel_issued(real, 0xff02_0010));
+        assert_eq!(
+            srv.check_control_handles(real, 0xff02_0010),
+            Err(NvStatus::OBJECT_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn cuda_limit_on_the_kernel_issued_device_counts_per_process() {
+        use crate::gpu::cuda_limit::CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL as WIRE;
+        let mut srv = RmServer::new();
+        let (client, device) = (0xff02_8010, 0xff02_0010);
+
+        // Wrong size and the second object are answered without a slot.
+        assert_eq!(
+            srv.with_caller(7, |s| s.cuda_limit_plan(client, device, &[1, 0])),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::INVALID_ARGUMENT))
+        );
+        assert_eq!(
+            srv.with_caller(7, |s| s.cuda_limit_plan(client, 0xff1f_e002, &[1])),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(!srv.has_active_cuda_limit());
+
+        // Process 7 switches the limit on: one firmware request, status 0 after it.
+        let plan = srv
+            .with_caller(7, |s| s.cuda_limit_plan(client, device, &[1]))
+            .unwrap();
+        let CudaLimitPlan::Forward {
+            object_index,
+            wire_cmd,
+            rollback,
+            was_confirmed_active,
+        } = plan
+        else {
+            panic!("first enable must reach the firmware: {plan:?}");
+        };
+        assert_eq!(wire_cmd, WIRE);
+        srv.cuda_limit_reconcile(
+            object_index,
+            rollback,
+            was_confirmed_active,
+            Ok(NvStatus::OK),
+        );
+        assert!(srv.has_active_cuda_limit());
+
+        // Process 9 names the same handles: its own count, no second request.
+        assert_eq!(
+            srv.with_caller(9, |s| s.cuda_limit_plan(client, device, &[1])),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK))
+        );
+        // Process 9 switching off leaves process 7's limit in the firmware.
+        assert_eq!(
+            srv.with_caller(9, |s| s.cuda_limit_plan(client, device, &[0])),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK))
+        );
+        // A process that holds nothing cannot take another's count down.
+        assert_eq!(
+            srv.with_caller(11, |s| s.cuda_limit_plan(client, device, &[0])),
+            Ok(CudaLimitPlan::CompleteLocally(
+                crate::gpu::cuda_limit::NV_ERR_INVALID_REQUEST
+            ))
+        );
+        assert!(srv.kernel_cuda.iter().filter(|s| s.used).count() == 1);
+
+        // Process 7 switches off at teardown: the firmware request, then nothing is held.
+        let plan = srv
+            .with_caller(7, |s| s.cuda_limit_plan(client, device, &[0]))
+            .unwrap();
+        let CudaLimitPlan::Forward {
+            object_index,
+            rollback,
+            was_confirmed_active,
+            ..
+        } = plan
+        else {
+            panic!("last disable must reach the firmware: {plan:?}");
+        };
+        srv.cuda_limit_reconcile(
+            object_index,
+            rollback,
+            was_confirmed_active,
+            Ok(NvStatus::OK),
+        );
+        assert!(!srv.has_active_cuda_limit());
+        assert!(srv.kernel_cuda.iter().all(|s| !s.used));
+    }
+
+    #[test]
+    fn process_exit_gives_back_the_kernel_issued_cuda_limit() {
+        let mut srv = RmServer::new();
+        let (client, device) = (0xff02_8010, 0xff02_0010);
+        let plan = srv
+            .with_caller(7, |s| s.cuda_limit_plan(client, device, &[1]))
+            .unwrap();
+        let CudaLimitPlan::Forward {
+            object_index,
+            rollback,
+            was_confirmed_active,
+            ..
+        } = plan
+        else {
+            panic!("{plan:?}");
+        };
+        srv.cuda_limit_reconcile(
+            object_index,
+            rollback,
+            was_confirmed_active,
+            Ok(NvStatus::OK),
+        );
+        // Another process exiting changes nothing.
+        assert!(!srv.release_process_client(8));
+        assert!(!srv.has_pending_cuda_limit_disables());
+        // The holder exits without the teardown call: one disable is owed.
+        assert!(!srv.release_process_client(7));
+        assert!(srv.has_pending_cuda_limit_disables());
+        assert!(srv.kernel_cuda.iter().all(|s| !s.used));
+    }
+
+    #[test]
+    fn process_exit_gives_back_the_kernel_issued_cuda_limit_beside_an_own_client() {
+        let mut srv = RmServer::new();
+        let (client, device) = (0xff02_8010, 0xff02_0010);
+        // A CUDA process also allocates a root client of its own.
+        let own = srv
+            .with_caller(7, |s| s.alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT))
+            .unwrap();
+        assert_ne!(own, 0);
+        let plan = srv
+            .with_caller(7, |s| s.cuda_limit_plan(client, device, &[1]))
+            .unwrap();
+        let CudaLimitPlan::Forward {
+            object_index,
+            rollback,
+            was_confirmed_active,
+            ..
+        } = plan
+        else {
+            panic!("{plan:?}");
+        };
+        srv.cuda_limit_reconcile(
+            object_index,
+            rollback,
+            was_confirmed_active,
+            Ok(NvStatus::OK),
+        );
+        // Exit releases the client and the count on the kernel-issued device.
+        assert!(srv.release_process_client(7));
+        assert!(srv.has_pending_cuda_limit_disables());
+        assert!(srv.kernel_cuda.iter().all(|s| !s.used));
+    }
+
+    #[test]
+    fn kernel_issued_cuda_limit_without_a_calling_process_keeps_no_count() {
+        let mut srv = RmServer::new();
+        let (client, device) = (0xff02_8010, 0xff02_0010);
+        assert_eq!(
+            srv.cuda_limit_plan(client, device, &[1]),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK))
+        );
+        assert_eq!(
+            srv.cuda_limit_plan(client, device, &[]),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::INVALID_ARGUMENT))
+        );
+        assert!(srv.kernel_cuda.iter().all(|s| !s.used));
+        assert!(!srv.has_active_cuda_limit());
+    }
+
+    #[test]
+    fn kernel_issued_cuda_limit_without_a_free_slot_is_answered_without_a_count() {
+        let mut srv = RmServer::new();
+        let (client, device) = (0xff02_8010, 0xff02_0010);
+        for slot in &mut srv.kernel_cuda {
+            slot.used = true;
+            slot.pid = 1_000_000;
+        }
+        assert_eq!(
+            srv.with_caller(7, |s| s.cuda_limit_plan(client, device, &[1])),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK))
+        );
+        assert_eq!(
+            srv.with_caller(7, |s| s.cuda_limit_plan(client, device, &[0])),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK))
         );
     }
 
