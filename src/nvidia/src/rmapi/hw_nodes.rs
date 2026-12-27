@@ -22,7 +22,7 @@ pub fn metadata(node: u32, out: &mut [u8]) {
     }
 }
 
-/// `UMDRIVERPRIVATE`, when all the rest is in it: the node table (`+0x08` takes hardware queues, `+0x10` how many jobs) and two
+/// `UMDRIVERPRIVATE`, when all the rest is in it: the node table (`+0x08` takes hardware queues, `+0x14` how many jobs) and two
 /// words that stock sets in this mode only.
 pub fn private_data(out: &mut [u8]) {
     if out.len() != UMDRIVERPRIVATE_SIZE_621 {
@@ -34,7 +34,7 @@ pub fn private_data(out: &mut [u8]) {
     let row = 0x7327 + NODE as usize * 0x28;
     for (at, value) in [
         (row + 0x08, 1),
-        (row + 0x10, IN_FLIGHT),
+        (row + 0x14, IN_FLIGHT),
         (0xccd4, 1),
         (0xccd8, 1),
     ] {
@@ -76,7 +76,7 @@ mod tests {
                 u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
             })
         };
-        assert_eq!(row(&out, 0), [1, 1, 1, 1, 12, 4, 1]);
+        assert_eq!(row(&out, 0), [1, 1, 1, 1, 0, 12, 1]);
         for node in LEFT_OUT {
             assert_eq!(row(&out, node), cuda::ABSENT_ROW);
         }
