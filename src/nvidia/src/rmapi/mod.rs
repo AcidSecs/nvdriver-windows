@@ -1990,7 +1990,11 @@ impl RmServer {
                 }
                 // Live-verified [O] on RTX 5090 stock 621.01 (KiB counters):
                 let total_kb = (self.vram_total >> 10) as u32;
-                let reserved_kb = 420u32 * 1024;
+                let reserved_kb = if controls::specs_are_gb202(identity) {
+                    420u32 * 1024
+                } else {
+                    0
+                };
                 let usable_kb = total_kb.saturating_sub(reserved_kb);
                 // 621.47 1418cb608..1418cb62a: usable minus the resident WDDM allocations.
                 // RM heap objects are not part of it.
@@ -6213,11 +6217,23 @@ pub(crate) mod tests {
         make_nvl_hdr(esc_id::KMD_GET_VRAM_MEMORY_INFO, 0x54)
             .encode(&mut mem_pkt[..0x30])
             .unwrap();
-        srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
-        let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
-        assert_eq!(mem.total_vram_kb, 32 * 1024 * 1024);
-        assert!(mem.usable_vram_kb < mem.total_vram_kb);
-        assert_eq!(mem.free_vram_kb, mem.usable_vram_kb);
+        let gb203_boot42 = (0x1b3 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb203 = ProbedIdentity {
+            boot42: gb203_boot42,
+            boot_id: BootId::decode(0, gb203_boot42),
+            ..gb202
+        };
+        for (identity, reserved_kb) in [
+            (Some(gb203), 0),
+            (Some(gb202), 420 * 1024),
+            (None, 420 * 1024),
+        ] {
+            srv.dispatch_nvl_escape(identity, &mut mem_pkt).unwrap();
+            let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
+            assert_eq!(mem.total_vram_kb, 32 * 1024 * 1024);
+            assert_eq!(mem.total_vram_kb - mem.usable_vram_kb, reserved_kb);
+            assert_eq!(mem.free_vram_kb, mem.usable_vram_kb);
+        }
         // The values of a stock RTX 2060 SUPER capture: 0x7d1800 - 0x6d832c KiB in use.
         srv.set_resident_bytes(0xf_94d4 << 10);
         srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
