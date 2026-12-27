@@ -35,7 +35,7 @@ use crate::rmapi::memory::table::{self as memory, Backing, OsMemory, OsToken};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::vaspace::VaSpace;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 
 pub const CLASS_GROUP: u32 = 0xa06c;
@@ -656,6 +656,11 @@ pub trait Engine {
     fn start_sm_errors(&mut self, _gpu: u32, _instance: u64) -> u64 {
         0
     }
+
+    /// The group of the channel that has this instance block starts again after a confirmed stop of the
+    /// channel. Each MMU fault of it that still waits for its recovery is from before the stop: it stops no
+    /// channel, and has a report or a line in the log.
+    fn end_mmu_faults(&mut self, _gpu: u32, _instance: u64) {}
 
     /// Hands out the errors that the interrupt found on the shader processors (SM) for the channel
     /// that has this instance block since `start_sm_errors` returned `since`, and forgets them.
@@ -2092,6 +2097,52 @@ struct XidNotification {
     engine_type: u16,
 }
 
+/// Parameters for gating a fault delivery against prior confirmed stops, pending cancelled
+/// replayable MMU faults, and channel restarts since the hardware error was captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultRecoveryRequest {
+    pub gpu: u32,
+    pub instance_address: u64,
+    pub xid_code: u32,
+    pub fault_word: u32,
+    pub engine_type: u16,
+    pub captured_restarts: u64,
+    pub deferred: bool,
+    pub mmu_already_cancelled: bool,
+    pub volta_nack_chip: bool,
+}
+
+/// Decision for delivering a fault after checking confirmed-stop, cancelled-MMU, and
+/// restart boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultRecoveryDisposition {
+    /// Proceed with `rc_recover_by_instance`.
+    Recover,
+    /// Secondary `MMU_NACK` arrived while a cancelled MMU fault of the same group is
+    /// still waiting for recovery; defer and retry once the cancelled fault lands.
+    DeferForCancelledMmuFault,
+    /// Fault belongs to an already-stopped run or a run before the latest restart; skip
+    /// recovery and emit no additional Xid.
+    Skip { second_mmu_fault: bool },
+}
+
+/// Result of [`Table::rc_recover_fault_by_instance`] and
+/// [`Table::rc_recover_pgraph_summary_by_instance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultRecoveryOutcome {
+    Recovered {
+        fault_chid: u32,
+        group_id: u32,
+        runlist: u32,
+        notified: u32,
+    },
+    DeferredForCancelledMmuFault,
+    Skipped {
+        second_mmu_fault: bool,
+    },
+    NoLiveChannel,
+}
+
 impl XidNotification {
     fn writes(self) -> [(u64, u32, usize); 5] {
         image::notification(0, self.time, self.code, self.engine_type, 0xffff)
@@ -2150,6 +2201,14 @@ pub struct Channel {
     pub(crate) roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
+    /// A recovery turned the channel off and confirmed that its whole group left the hardware, and
+    /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
+    /// it first.
+    pub stop_confirmed: bool,
+    /// That stop came with the Xid 31 of this channel. Another one is of the same run.
+    pub stopped_by_mmu_fault: bool,
+    /// Number of the last start after a confirmed stop, of [`restarts`]. 0: no such start.
+    pub restart: u64,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
@@ -2226,11 +2285,35 @@ pub struct Channel {
     pub fault_rc_queued: Option<u32>,
 }
 
+static RESTARTS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the starts of channels after a confirmed stop, of all GPUs. An interrupt reads it without the
+/// RMAPI lock, after it has read the registers of an error and before it queues the error. A recovery
+/// waits for that interrupt to end before it stops a channel, so an error from before the stop always
+/// has a lower number than the [`Channel::restart`] after it, and an error of the new run never has.
+pub fn restarts() -> u64 {
+    RESTARTS.load(Ordering::Acquire)
+}
+
 impl Channel {
     /// Records that the channel was switched on or off. Either way no enable is owed any more.
-    fn set_enabled(&mut self, enabled: bool) {
+    /// A confirmed stop of the time before a start says nothing about the channel after it.
+    pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.enable_owed = false;
+        self.stop_confirmed &= !enabled;
+        self.stopped_by_mmu_fault &= !enabled;
+    }
+
+    /// Before the channel is switched on: after a confirmed stop this start gets its number. The channel can
+    /// run, and fail, before the call that switches it on returns, also if that call returns an error. So the
+    /// stop ends here: only the number tells an error of the old run from one of the new run.
+    pub fn number_start(&mut self) {
+        if self.stop_confirmed {
+            self.restart = RESTARTS.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+        self.stop_confirmed = false;
+        self.stopped_by_mmu_fault = false;
     }
 }
 
@@ -3727,6 +3810,9 @@ impl<A: RmAlloc> Table<A> {
             roots,
             notifier,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
             internal_userd: userd_memory == 0,
@@ -3812,8 +3898,11 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
+        // As before the start of a group: an MMU fault from before this start must not stop the channel.
+        engine.end_mmu_faults(channel.gpu, channel.instance.address);
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.flag_3b0 = false;
+            channel.number_start();
         }
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
@@ -4977,6 +5066,10 @@ impl<A: RmAlloc> Table<A> {
             // does not set it again.
             channel.flag_3b0 = false;
         }
+        // Also for a member that does not start here: its MMU fault would stop the ones that do.
+        for channel in self.members(client, handle).filter(|ch| ch.stop_confirmed) {
+            engine.end_mmu_faults(channel.gpu, channel.instance.address);
+        }
         // Internal control 0xa06c0201 (`_nv039891rm` -> `_nv028266rm` -> `_nv028267rm`):
         // per channel in list order bind, enable and runlist membership; one flush for
         // the whole group. On a retry after `schedule_pending`, already-staged members keep
@@ -5044,6 +5137,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 channel.disables = channel.disables.saturating_sub(1);
                 if channel.disables == 0 {
+                    channel.number_start();
                     let result = engine.enable(channel.gpu, channel.id);
                     if result != status::OK {
                         touched += 1;
@@ -5758,6 +5852,42 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// [`Channel::stop_confirmed`] of the live channel with this instance block.
+    pub fn stop_confirmed(&self, gpu: u32, instance_address: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
+    }
+
+    /// The live channel with this instance block started again after a confirmed stop, and after
+    /// [`restarts`] gave `restarts`.
+    pub fn restarted_since(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.restart > restarts)
+    }
+
+    /// An error of the live channel with this instance block, with the number that [`restarts`] gave, is from
+    /// before a confirmed stop and must not stop the group: a start of the channel has a later number, also one
+    /// that failed, or the channel does not run since the stop and its group runs now.
+    pub fn error_of_ended_run(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .is_some_and(|ch| {
+                ch.restart > restarts
+                    || (ch.stop_confirmed
+                        && self
+                            .members(ch.client, ch.group)
+                            .any(|member| member.enabled))
+            })
+    }
+
+    /// The live channel with this instance block does not run since the confirmed stop that its own Xid 31
+    /// gave: another MMU fault of it is of the same run and gets no Xid 31.
+    pub fn stopped_by_mmu_fault(&self, gpu: u32, instance_address: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .is_some_and(|ch| ch.stopped_by_mmu_fault)
+    }
+
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
     /// live channel with this instance block. The recovery does this again after it has cleared the
     /// engine, because that can find more errors.
@@ -5947,10 +6077,17 @@ impl<A: RmAlloc> Table<A> {
             engine_type,
         };
         let mut notified = 0u32;
+        let stop_confirmed = self
+            .group(client, group_handle)
+            .is_some_and(|group| !self.recovery_unconfirmed(&group));
         for ch in self.channels.iter_mut().flatten() {
             if ch.retire_pending || ch.client != client || ch.group != group_handle {
                 continue;
             }
+            ch.stop_confirmed |= stop_confirmed;
+            ch.stopped_by_mmu_fault |= stop_confirmed
+                && ch.id == fault_chid
+                && xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
             let Some(notifier) = ch.notifier else {
                 continue;
             };
@@ -5981,6 +6118,128 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         Some((fault_chid, group_id, runlist, notified))
+    }
+
+    /// Evaluates whether a fault delivery should recover the faulting group, defer for a
+    /// pending cancelled MMU fault of the same group, or be skipped because the channel's
+    /// run has already ended.
+    pub fn classify_fault_recovery(
+        &self,
+        req: &FaultRecoveryRequest,
+        has_cancelled_for_group: impl FnOnce(&dyn Fn(u64) -> bool) -> bool,
+    ) -> FaultRecoveryDisposition {
+        if req.deferred
+            && req.xid_code == crate::gpu::rc_recovery::xid::GR_EXCEPTION
+            && crate::gpu::gv100_irq_service::is_mmu_nack(req.fault_word)
+            && req.volta_nack_chip
+        {
+            let drop = !self.has_live_instance(req.gpu, req.instance_address)
+                || self.stop_confirmed(req.gpu, req.instance_address)
+                || self.restarted_since(req.gpu, req.instance_address, req.captured_restarts);
+            if drop {
+                return FaultRecoveryDisposition::Skip {
+                    second_mmu_fault: false,
+                };
+            }
+            let member = |inst| self.same_group_instance(req.gpu, inst, req.instance_address);
+            if has_cancelled_for_group(&member) {
+                return FaultRecoveryDisposition::DeferForCancelledMmuFault;
+            }
+        }
+        if (req.deferred || req.mmu_already_cancelled)
+            && req.xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT
+        {
+            let second = self.stopped_by_mmu_fault(req.gpu, req.instance_address);
+            if second
+                || (req.deferred
+                    && self.error_of_ended_run(
+                        req.gpu,
+                        req.instance_address,
+                        req.captured_restarts,
+                    ))
+            {
+                return FaultRecoveryDisposition::Skip {
+                    second_mmu_fault: second,
+                };
+            }
+        }
+        FaultRecoveryDisposition::Recover
+    }
+
+    /// Gates fault recovery through [`Self::classify_fault_recovery`] so secondary
+    /// `MMU_NACK`s, duplicate MMU faults of an already-stopped run, and stale deferred
+    /// faults from before a restart do not re-enter [`Self::rc_recover_by_instance`],
+    /// double-increment `disables`, or overwrite the original Xid notification.
+    pub fn rc_recover_fault_by_instance(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        req: &FaultRecoveryRequest,
+        has_cancelled_for_group: impl FnOnce(&dyn Fn(u64) -> bool) -> bool,
+    ) -> FaultRecoveryOutcome {
+        match self.classify_fault_recovery(req, has_cancelled_for_group) {
+            FaultRecoveryDisposition::DeferForCancelledMmuFault => {
+                FaultRecoveryOutcome::DeferredForCancelledMmuFault
+            }
+            FaultRecoveryDisposition::Skip { second_mmu_fault } => {
+                FaultRecoveryOutcome::Skipped { second_mmu_fault }
+            }
+            FaultRecoveryDisposition::Recover => {
+                match self.rc_recover_by_instance(
+                    engine,
+                    os,
+                    req.gpu,
+                    req.instance_address,
+                    req.xid_code,
+                    req.engine_type,
+                ) {
+                    Some((fault_chid, group_id, runlist, notified)) => {
+                        FaultRecoveryOutcome::Recovered {
+                            fault_chid,
+                            group_id,
+                            runlist,
+                            notified,
+                        }
+                    }
+                    None => FaultRecoveryOutcome::NoLiveChannel,
+                }
+            }
+        }
+    }
+
+    /// Delivers a captured [`crate::gpu::gv100_irq_service::PgraphExceptionSummary`]
+    /// through [`Self::rc_recover_fault_by_instance`], using
+    /// [`crate::gpu::gv100_irq_service::PgraphExceptionSummary::requested_warp_esr`] so a
+    /// Volta `MMU_NACK` is deferred/dropped only when it is the sole error in the snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rc_recover_pgraph_summary_by_instance(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        summary: &crate::gpu::gv100_irq_service::PgraphExceptionSummary,
+        engine_type: u16,
+        captured_restarts: u64,
+        deferred: bool,
+        has_cancelled_for_group: impl FnOnce(&dyn Fn(u64) -> bool) -> bool,
+    ) -> FaultRecoveryOutcome {
+        let (Some(xid_code), Some(instance_address)) =
+            (summary.fatal_xid_code(), summary.faulting_inst_ptr())
+        else {
+            return FaultRecoveryOutcome::NoLiveChannel;
+        };
+        let req = FaultRecoveryRequest {
+            gpu,
+            instance_address,
+            xid_code,
+            fault_word: summary.requested_warp_esr(),
+            engine_type,
+            captured_restarts,
+            deferred,
+            mmu_already_cancelled: false,
+            volta_nack_chip: summary.mmu_nack_chip,
+        };
+        self.rc_recover_fault_by_instance(engine, os, &req, has_cancelled_for_group)
     }
 
     pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {
@@ -7443,6 +7702,9 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                stop_confirmed: false,
+                stopped_by_mmu_fault: false,
+                restart: 0,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: false,
@@ -7811,6 +8073,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -8145,6 +8410,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -8386,6 +8654,9 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                stop_confirmed: false,
+                stopped_by_mmu_fault: false,
+                restart: 0,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: true,
@@ -8639,6 +8910,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8723,6 +8997,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -9082,6 +9359,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -9131,6 +9411,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -9260,6 +9543,9 @@ mod unit_tests {
                     entries: 16,
                     notifier: None,
                     pending_xid: None,
+                    stop_confirmed: false,
+                    stopped_by_mmu_fault: false,
+                    restart: 0,
                     token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                     disables: 0,
                     bound: true,
