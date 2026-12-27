@@ -20,6 +20,7 @@ use nv_win_core::gpu::display::pointer::{self, Picture};
 use nv_win_core::gpu::display::timing::{Modes, Timing};
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::present::Shape;
+use nv_win_core::rmapi::monitors;
 
 const CLIENT: u32 = 0xc1e0_0d15;
 const DEVICE: u32 = 0xcaf0_d001;
@@ -630,6 +631,23 @@ impl Screens {
 
     pub fn wants(&self) -> [Option<Want>; HEADS] {
         [0, 1, 2, 3].map(|h: usize| self.heads[h].now)
+    }
+
+    /// What the monitors show, for the questions of NVIDIA's libraries.
+    pub fn lit(&self) -> monitors::Heads {
+        [0, 1, 2, 3].map(|h: usize| {
+            let head = &self.heads[h];
+            let now = head.now?;
+            let [size, layout] = [0, 1].map(|i: usize| head.last[i].load(Ordering::Relaxed));
+            Some(monitors::Lit {
+                source: now.source,
+                head: h as u32,
+                display: self.outputs[now.output].id,
+                desktop: now.view.from,
+                mode: now.mode,
+                surface: (size != 0).then(|| unpack(size, layout)),
+            })
+        })
     }
 
     #[inline(never)]

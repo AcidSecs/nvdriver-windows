@@ -96,7 +96,8 @@ use nv_win_core::mmu::{wddm_leaf_entries, Aperture, Protection, Pte, Reservation
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4_at,
-    fill_umdriver_private_with_vram, lists, load, private_facts, stock_answers, Caller, RmServer,
+    fill_umdriver_private_with_vram, lists, load, monitors, private_facts, stock_answers, Caller,
+    RmServer,
 };
 use nv_win_core::wddm_state::{publish_cuda_allocation, WddmState};
 
@@ -7059,6 +7060,7 @@ unsafe fn run_packet(miniport_device_context: Pvoid, escape: *const DxgkArgEscap
             || answer_list(ctx, buf)
             || pstates::answer(ctx, buf)
             || cuda_limit::answer(ctx, esc, buf)
+            || monitors::answer(buf, || Some(ctx.screens.get()?.lit()))
     } {
         return NtStatus::SUCCESS.raw();
     }
