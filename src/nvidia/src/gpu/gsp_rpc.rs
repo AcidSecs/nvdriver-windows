@@ -5,6 +5,7 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation wire codecs for
 //! Turing–Blackwell (`GB202` RTX 5090)–Rubin.
 
+use crate::le::idx::{copy as copy_slice, zero as zero_slice};
 use nv_win_abi::NvStatus;
 
 #[path = "gsp_init.rs"]
@@ -252,7 +253,7 @@ impl RmControlHeader {
         {
             field.copy_from_slice(&value.to_le_bytes());
         }
-        out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
+        copy_slice(&mut out[RM_CONTROL_HEADER_BYTES..total], params);
         Ok(total)
     }
 
@@ -300,7 +301,7 @@ impl RmControlHeader {
             let data = body[RM_CONTROL_HEADER_BYTES..]
                 .get(..out.len())
                 .ok_or(Error::BufferTooSmall)?;
-            out.copy_from_slice(data);
+            copy_slice(out, data);
         }
         Ok(NvStatus(result.status))
     }
@@ -949,7 +950,7 @@ pub fn pack_message_620(
         frame[0x10..0x14].copy_from_slice(&(rpc_len as u32).to_le_bytes());
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
-    frame[hdr_bytes + RPC_HEADER_BYTES..total].copy_from_slice(payload);
+    copy_slice(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
     Ok((total, elem_count))
 }
 
@@ -1104,18 +1105,6 @@ impl QueueRing {
                 self.read_ptr = self.read_ptr.wrapping_add(elem_pages);
             }
         }
-    }
-}
-
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-fn copy_slice(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(s);
     }
 }
 
