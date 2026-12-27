@@ -22,6 +22,23 @@ pub const GSP_FW_WPR_META_FLAG_BOOST_CLOCKS: u8 = 1 << 0;
 pub const GSP_FW_WPR_META_FLAG_SRIOV_ENABLED: u8 = 1 << 2;
 pub const GSP_FW_WPR_META_FLAG_MULTI_GPU_NVLE: u8 = 1 << 3;
 
+/// Registry key that turns [`boots_with_boost_clocks`] off with the value `0`
+/// (`NV_REG_STR_RM_BOOT_GSPRM_WITH_BOOST_CLOCKS`, `nvrm_registry.h`).
+pub const BOOST_CLOCKS_REGKEY: &[u8] = b"RmBootGspRmWithBoostClocks";
+
+/// `bBootGspRmWithBoostClocks` for a Booter boot (`kgspPopulateWprMeta_TU102`, identical across
+/// R580, R615, and R620; ports `nvdriver/nvdriver` `ee52b180`, issue `#234`):
+/// enabled for Turing, Ampere, and Ada chips unless the registry key is `0` or the board is
+/// `10de:20bb` with subsystem `10de:14a1`. IDs are packed as `device << 16 | vendor`.
+/// FMC boots (Hopper and later) never set the flag.
+pub const fn boots_with_boost_clocks(
+    regkey: Option<u32>,
+    pci_id: u32,
+    pci_subsystem_id: u32,
+) -> bool {
+    !matches!(regkey, Some(0)) && !(pci_id == 0x20bb_10de && pci_subsystem_id == 0x14a1_10de)
+}
+
 pub const DEFAULT_VGA_WORKSPACE_SIZE: u64 = 0x10_0000;
 pub const GH100_VGA_WORKSPACE_SIZE: u64 = 0x2_0000;
 pub const WPR2_META_GUARD_SIZE: u64 = 0x10_0000;
@@ -181,6 +198,27 @@ impl GspFwWprMeta {
         self.magic == GSP_FW_WPR_META_MAGIC
             && self.revision == GSP_FW_WPR_META_REVISION
             && self.verified == GSP_FW_WPR_META_VERIFIED
+    }
+
+    /// Updates `GSP_FW_WPR_META_FLAG_BOOST_CLOCKS` for Booter chips (`Turing`, `Ampere`, `Ada`)
+    /// using [`boots_with_boost_clocks`]; FMC boots (`Hopper`, `Blackwell1`, `Blackwell2`, `Rubin`)
+    /// and pre-GSP architectures always clear the bit (`#234`).
+    pub fn apply_booter_boost_clocks(
+        &mut self,
+        family: ArchFamily,
+        regkey: Option<u32>,
+        pci_id: u32,
+        pci_subsystem_id: u32,
+    ) {
+        let is_booter = matches!(
+            family,
+            ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada
+        );
+        if is_booter && boots_with_boost_clocks(regkey, pci_id, pci_subsystem_id) {
+            self.flags |= GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        } else {
+            self.flags &= !GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        }
     }
 
     pub fn write_le_bytes(&self, out: &mut [u8]) -> Option<usize> {
@@ -428,6 +466,98 @@ pub enum LibosMemoryRegionLoc {
     Fb = 2,
 }
 
+/// Exact `nv_firmware_chip_family_t` enum from `common/inc/nv-firmware.h`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspFirmwareChipFamily {
+    Null = 0,
+    Tu10x = 1,
+    Tu11x = 2,
+    Ga100 = 3,
+    Ga10x = 4,
+    Ad10x = 5,
+    Gh100 = 6,
+    Gb10x = 8,
+    Gb20x = 9,
+    Gb10y = 11,
+    Gb20y = 12,
+}
+
+/// Hardware boot mechanism used by a GSP-RM chip family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspBootMode {
+    /// VBIOS PROM FWSEC-FRTS + SEC2 Booter Load + RISC-V bootloader (Turing, Ampere, Ada).
+    FwsecBooter,
+    /// Direct RISC-V FMC BootROM handshake (Hopper, Blackwell).
+    Fmc,
+}
+
+impl GspFirmwareChipFamily {
+    /// Returns the hardware boot mechanism for this GSP-RM family, or `None` for `Null`.
+    pub const fn boot_mode(self) -> Option<GspBootMode> {
+        match self {
+            Self::Null => None,
+            Self::Tu10x | Self::Tu11x | Self::Ga100 | Self::Ga10x | Self::Ad10x => {
+                Some(GspBootMode::FwsecBooter)
+            }
+            Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y => {
+                Some(GspBootMode::Fmc)
+            }
+        }
+    }
+
+    /// GH100+ base RM size arm of `fwHeapParamBaseSize`.
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self,
+            Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y
+        )
+    }
+
+    /// `bScrubberUcodeSupported` (`g_kernel_gsp_nvoc.c`): AD102–AD107 only in 580/615/620.
+    pub const fn scrubber_ucode(self) -> bool {
+        matches!(self, Self::Ad10x)
+    }
+
+    /// Resolves `nv_firmware_chip_family_t` from a decoded [`super::chip_arch::BootId`].
+    pub const fn from_boot_id(boot: &super::chip_arch::BootId) -> Self {
+        use super::chip_arch::ArchFamily;
+        let Some(family) = boot.arch_family() else {
+            return Self::Null;
+        };
+        match (family, boot.implementation) {
+            (ArchFamily::Turing, 7 | 8) => Self::Tu11x,
+            (ArchFamily::Turing, _) => Self::Tu10x,
+            (ArchFamily::Ampere, 0) => Self::Ga100,
+            (ArchFamily::Ampere, _) => Self::Ga10x,
+            (ArchFamily::Ada, _) => Self::Ad10x,
+            (ArchFamily::Hopper, _) => Self::Gh100,
+            (ArchFamily::Blackwell1, 0xb) => Self::Gb10y,
+            (ArchFamily::Blackwell1, _) => Self::Gb10x,
+            (ArchFamily::Blackwell2, 0xb | 0xc) => Self::Gb20y,
+            (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => Self::Gb20x,
+            _ => Self::Null,
+        }
+    }
+
+    /// Matches `nv_firmware_chip_family_to_string()` in `nv-firmware.h`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "",
+            Self::Tu10x => "tu10x",
+            Self::Tu11x => "tu11x",
+            Self::Ga100 => "ga100",
+            Self::Ga10x => "ga10x",
+            Self::Ad10x => "ad10x",
+            Self::Gh100 => "gh100",
+            Self::Gb10x => "gb10x",
+            Self::Gb20x => "gb20x",
+            Self::Gb10y => "gb10y",
+            Self::Gb20y => "gb20y",
+        }
+    }
+}
+
 /// 32-byte `LibosMemoryRegionInitArgument` passed to GSP LIBOS at boot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,5 +706,39 @@ mod tests {
         // Bus drop (`u32::MAX`) must not falsely trigger WPR2-up guard
         io.wpr2_hi = u32::MAX;
         assert!(!is_wpr2_up(&io));
+    }
+
+    #[test]
+    fn boost_clocks_policy_matches_booter_and_fmc_rules() {
+        assert_eq!(BOOST_CLOCKS_REGKEY, b"RmBootGspRmWithBoostClocks");
+        assert!(boots_with_boost_clocks(None, 0x1e87_10de, 0x12a4_10de));
+        assert!(boots_with_boost_clocks(Some(1), 0x1e87_10de, 0x12a4_10de));
+        assert!(!boots_with_boost_clocks(Some(0), 0x1e87_10de, 0x12a4_10de));
+        assert!(!boots_with_boost_clocks(None, 0x20bb_10de, 0x14a1_10de));
+        assert!(boots_with_boost_clocks(None, 0x20bb_10de, 0x1450_10de));
+
+        let mut meta = GspFwWprMeta::zeroed();
+        for booter_fam in [ArchFamily::Turing, ArchFamily::Ampere, ArchFamily::Ada] {
+            meta.apply_booter_boost_clocks(booter_fam, None, 0x1e87_10de, 0x12a4_10de);
+            assert_eq!(meta.flags, GSP_FW_WPR_META_FLAG_BOOST_CLOCKS);
+            meta.apply_booter_boost_clocks(booter_fam, Some(0), 0x1e87_10de, 0x12a4_10de);
+            assert_eq!(meta.flags, 0);
+            meta.apply_booter_boost_clocks(booter_fam, Some(1), 0x20bb_10de, 0x14a1_10de);
+            assert_eq!(meta.flags, 0);
+        }
+        // FMC chips (Hopper/Blackwell/Rubin) and pre-GSP chips never set BOOST_CLOCKS.
+        for non_booter_fam in [
+            ArchFamily::Maxwell1,
+            ArchFamily::Pascal,
+            ArchFamily::Volta,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Blackwell2,
+            ArchFamily::Rubin,
+        ] {
+            meta.flags = GSP_FW_WPR_META_FLAG_BOOST_CLOCKS | GSP_FW_WPR_META_FLAG_SRIOV_ENABLED;
+            meta.apply_booter_boost_clocks(non_booter_fam, None, 0x2b85_10de, 0x1234_10de);
+            assert_eq!(meta.flags, GSP_FW_WPR_META_FLAG_SRIOV_ENABLED);
+        }
     }
 }

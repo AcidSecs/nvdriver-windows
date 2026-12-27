@@ -6,6 +6,25 @@
 
 use crate::gpu::chip_arch::ArchFamily;
 
+#[rustfmt::skip]
+mod chips;
+#[rustfmt::skip]
+mod device_names;
+#[cfg(test)]
+#[rustfmt::skip]
+mod device_name_vectors;
+#[cfg(test)]
+mod device_name_tests;
+
+pub use chips::CHIPS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChipTuple {
+    pub architecture: u32,
+    pub implementation: u32,
+    pub soc: u32,
+}
+
 pub const NVIDIA_PCI_VENDOR_ID: u16 = 0x10de;
 pub const PCI_CLASS_DISPLAY: u8 = 0x03;
 
@@ -723,6 +742,13 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Blackwell2,
         Route::FirmwarePolicy,
     ),
+    // R620 GB205 RTX 5060 (`arch 0x1b, impl 0x0a`, ports nvdriver/nvdriver 0d12f7f1, #273).
+    p(
+        0x2f06,
+        "NVIDIA GeForce RTX 5060",
+        ArchFamily::Blackwell2,
+        Route::FirmwarePolicy,
+    ),
     p(
         0x2d04,
         "NVIDIA GeForce RTX 5060 Ti",
@@ -868,6 +894,65 @@ pub fn pci_admitted(class: u8, subclass: u8, vendor: u16, device: u16) -> bool {
     admit_pci_device(vendor, device).is_some()
 }
 
+/// Exact `rm_get_device_name` PCI `(device, subvendor, subdevice)` product name lookup.
+/// Matches the pinned 580.178.04 table in `device_names::DEVICE_NAMES`, falling back to
+/// post-580 SKUs (`0x2f06` RTX 5060 and DGX Spark `0x2e12` with subsystem `10de:0000`).
+pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str {
+    let mut name = None;
+    for &(row_device, row_subvendor, row_subdevice, row_name) in &device_names::DEVICE_NAMES {
+        if row_device != device {
+            continue;
+        }
+        if row_subvendor == 0 && row_subdevice == 0 {
+            name = Some(row_name);
+        } else if row_subvendor == subvendor && row_subdevice == subdevice {
+            name = Some(row_name);
+            break;
+        }
+    }
+    if let Some(name) = name
+        .and_then(|index| device_names::NAMES.get(usize::from(index)))
+        .copied()
+    {
+        return name;
+    }
+    if device == 0x2f06 {
+        return "NVIDIA GeForce RTX 5060";
+    }
+    if device == 0x2e12 && subvendor == NVIDIA_PCI_VENDOR_ID && subdevice == 0 {
+        return "NVIDIA GB10";
+    }
+    "Unknown"
+}
+
+/// Extracts the SoC key from `PMC_BOOT_0` (matching the 580.178.04 `CHIPS` matcher).
+pub const fn soc_key(boot0: u32) -> u32 {
+    let a = (boot0 >> 8) & 255;
+    let mut b = (boot0 >> 4) & 15;
+    if a == 0x23 && b == 10 {
+        b = 4;
+    }
+    (a << 4) | b
+}
+
+/// Exact 113-tuple 580.178.04 factory chip dispatch gate.
+pub fn chip_dispatch(boot0: u32, boot42: u32, factory_slots: &[bool; 113]) -> Option<usize> {
+    CHIPS
+        .iter()
+        .enumerate()
+        .find(|(i, t)| {
+            factory_slots[*i]
+                && if t.soc == 0 {
+                    boot42 != 0
+                        && t.architecture == (boot42 >> 24) & 63
+                        && t.implementation == (boot42 >> 20) & 15
+                } else {
+                    t.soc == soc_key(boot0)
+                }
+        })
+        .map(|(i, _)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,6 +980,7 @@ mod tests {
             (0x2705, "NVIDIA GeForce RTX 4070 Ti SUPER", ArchFamily::Ada),
             (0x2783, "NVIDIA GeForce RTX 4070 SUPER", ArchFamily::Ada),
             (0x2d05, "NVIDIA GeForce RTX 5060", ArchFamily::Blackwell2),
+            (0x2f06, "NVIDIA GeForce RTX 5060", ArchFamily::Blackwell2),
             (0x1f06, "NVIDIA GeForce RTX 2060 SUPER", ArchFamily::Turing),
         ] {
             let prod = admit_pci_device(0x10de, dev).expect("GPU must be admitted");
@@ -917,6 +1003,7 @@ mod tests {
             (0x2187, ArchFamily::Turing, Route::BothGsp),
             (0x2b85, ArchFamily::Blackwell2, Route::FirmwarePolicy),
             (0x2f04, ArchFamily::Blackwell2, Route::FirmwarePolicy),
+            (0x2f06, ArchFamily::Blackwell2, Route::FirmwarePolicy),
             (0x3000, ArchFamily::Rubin, Route::GspOnly),
             (0x1db8, ArchFamily::Volta, Route::PreGsp), // CMP 100-210 unlocked
             (0x20b9, ArchFamily::Ampere, Route::BothGsp), // CMP 170HX unlocked
