@@ -749,6 +749,76 @@ pub(crate) unsafe fn admin_gpu_get_engines_v1(
     NvStatus::OK
 }
 
+/// Validates `(h_client, h_object)` ownership and translates the 7 pointer-bearing v1
+/// `*_GET_CAPS` controls (`0x0080_1102`, `0x0080_1301`, `0x0080_1401`, `0x0080_1701`,
+/// `0x0080_1b01`, `0x0080_1c01`, `0x2080_2a01`) into their flat V2 counterparts at
+/// `PASSIVE_LEVEL`, copying `capsTbl` out via `copy_out` AFTER dropping every lock (#280).
+#[inline(never)]
+pub(crate) unsafe fn admin_caps_v1(
+    ctx_ptr: *mut WddmAdapterContext,
+    h_client: u32,
+    h_object: u32,
+    cmd: u32,
+    params: &[u8],
+    copy_out: impl FnOnce(u64, &[u8]) -> bool,
+) -> Option<NvStatus> {
+    use nv_win_core::gpu::gsp_pointer_controls;
+    use nv_win_core::gpu::gsp_rpc::GspAbiVersion;
+    use nv_win_core::rmapi::caps_v1;
+
+    caps_v1::execute_caps_v1(
+        cmd,
+        params,
+        |v2_cmd, v2_params| {
+            if !ctx_ptr.is_null() {
+                let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
+                let _gsp_guard = crate::dxgk::GspLockGuard::acquire(unsafe {
+                    &*(&raw const (*ctx_ptr).gsp_lock)
+                });
+                let _state_guard =
+                    unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+                if let Err(st) = rm_server.check_control_handles(h_client, h_object) {
+                    return st;
+                }
+                if !gsp_ptr.is_null()
+                    && gsp_pointer_controls::forwards_flat(GspAbiVersion::R620, v2_cmd)
+                    && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, v2_cmd)
+                {
+                    let gsp = unsafe { &mut *gsp_ptr };
+                    if gsp.ready {
+                        let mut bar0 = unsafe {
+                            crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map)
+                        };
+                        match gsp.forward_rm_control_live(&mut bar0, v2_cmd, v2_params) {
+                            Ok(st) => return st,
+                            Err(st) if gsp.refusal().is_some() || st != NvStatus::NOT_SUPPORTED => {
+                                return st;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                rm_server.dispatch_control_params(identity, h_client, h_object, v2_cmd, v2_params)
+            } else {
+                let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+                if srv_ptr.is_null() {
+                    NvStatus::INVALID_CLIENT
+                } else {
+                    let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+                    let srv = unsafe { &mut *srv_ptr };
+                    if let Err(st) = srv.check_control_handles(h_client, h_object) {
+                        return st;
+                    }
+                    srv.dispatch_control_params(None, h_client, h_object, v2_cmd, v2_params)
+                }
+            }
+        },
+        copy_out,
+    )
+}
+
 /// Marshals `NVOS54_PARAMETERS` (`RM_CONTROL = 0x05000024`) over `\\.\NvAdminDevice` at
 /// `PASSIVE_LEVEL`, safely copying user-mode `params` in/out via `MmCopyVirtualMemory` outside
 /// any spinlock so `nvml.dll` / `nvidia-smi` controls execute without IRQL or SEH hazards.
@@ -869,6 +939,36 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         return Ok(total);
     }
+    // Handle the 7 pointer-bearing v1 `*_GET_CAPS` controls (including `0x0080_1b01` NVENC,
+    // `0x0080_1c01` NVDEC, and `0x2080_2a01` CE) at PASSIVE_LEVEL (#280).
+    if let Some(spec) = nv_win_core::rmapi::caps_v1::lookup_caps_v1(req.cmd) {
+        let st_caps = if psize != spec.v1_size {
+            nv_win_core::rmapi::caps_v1::INVALID_PARAM_STRUCT
+        } else if bounce_raw.is_null() {
+            NvStatus::INVALID_ARGUMENT
+        } else {
+            let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
+            unsafe {
+                admin_caps_v1(
+                    ctx_ptr,
+                    req.h_client,
+                    req.h_object,
+                    req.cmd,
+                    bslice,
+                    |va, src| copy_to_user(va, src),
+                )
+            }
+            .unwrap_or(NvStatus::NOT_SUPPORTED)
+        };
+        if !bounce_raw.is_null() {
+            unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
+        }
+        req.status = st_caps.0;
+        let _ = req.encode(&mut buf[payload_off..payload_off + RmControl::SIZE]);
+        buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+            .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return Ok(total);
+    }
     let mut clk_v2_raw: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut clk_v2_len: usize = 0;
     let mut clk_info_user_ptr: u64 = 0;
@@ -978,6 +1078,24 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                     };
                     if let Some(st) = host_done {
                         st
+                    } else if req.cmd
+                        == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
+                    {
+                        // The count on the kernel-issued device belongs to the
+                        // requesting process (#385), as on the escape path.
+                        let caller = crate::process_exit::current_process();
+                        let sent = rm_server.with_caller(caller, |server| {
+                            gsp.set_cuda_limit_for_caller(
+                                &mut bar0,
+                                server,
+                                req.h_client,
+                                req.h_object,
+                                params_slice,
+                            )
+                        });
+                        match sent {
+                            Ok(st) | Err(st) => st,
+                        }
                     } else {
                         nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
                         // The host range check applies to administrators as well (#204).
@@ -1357,23 +1475,41 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         // Field-scoped raw-pointer access avoids aliasing UB with concurrent
         // WDDM DDIs or other `\Device\NvAdmin` IOCTLs (issue #181).
         let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
-        let _gsp_guard =
-            crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
-        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-        let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
-        rm_server.set_recovery_action(if gsp_ptr.is_null() {
-            0
-        } else {
-            unsafe { (*gsp_ptr).recovery.action() }
-        });
-        if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
-            rm_server.dispatch_admin_enum_adapters(buf)
-        } else {
-            rm_server.with_caller_priv(process_exit::current_process(), caller_admin, |server| {
-                server.dispatch_admin_mode(identity, buf, mode)
-            })
+        let (r, needs_cuda_drain) = {
+            let _gsp_guard =
+                crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+            let _state_guard =
+                unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+            let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+            let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+            rm_server.set_recovery_action(if gsp_ptr.is_null() {
+                0
+            } else {
+                unsafe { (*gsp_ptr).recovery.action() }
+            });
+            if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
+                (rm_server.dispatch_admin_enum_adapters(buf), false)
+            } else {
+                let r = rm_server.with_caller_priv(
+                    process_exit::current_process(),
+                    caller_admin,
+                    |server| server.dispatch_admin_mode(identity, buf, mode),
+                );
+                let pending = rm_server.has_pending_cuda_limit_disables();
+                if pending {
+                    unsafe {
+                        (*ctx_ptr)
+                            .cuda_limit_disable_pending
+                            .store(true, Ordering::Release);
+                    }
+                }
+                (r, pending)
+            }
+        };
+        if needs_cuda_drain {
+            unsafe { crate::dxgk::drain_pending_cuda_limit_disables_with_retry(ctx_ptr) };
         }
+        r
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
         if srv_ptr.is_null() {

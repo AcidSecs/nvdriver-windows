@@ -385,6 +385,16 @@ impl AllocReceipt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalClockControl {
+    None,
+    Offsets {
+        gpc_delta: Option<i32>,
+        mem_delta: Option<i32>,
+    },
+    CeilingReset,
+}
+
 /// NonPagedPool-allocated coherent DMA state for an active live `GB202` GSP-RM session.
 /// Kept strictly off the kernel stack to preserve `largest_stack <= 1024`.
 pub struct GspRuntimeSession {
@@ -439,6 +449,9 @@ pub struct GspRuntimeSession {
     /// allocated, wrapping. The firmware answers the requests it left
     /// unanswered for a hung channel after this event.
     pub rc_events: u32,
+    /// Open for a while after a fault notice: events without a decoder are
+    /// logged raw in it (issue 277). Zero-valid.
+    fault_window: nv_win_core::gpu::fault_notice::EventWindow,
     /// Power limit range the firmware reported, once a query of the policy table succeeded.
     power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
     /// The default power limit the policy table of this firmware session reports (the
@@ -453,6 +466,20 @@ pub struct GspRuntimeSession {
     /// Whether the power limit set that passed the range check last, and whose outcome has
     /// not been noted yet, asks for more than the default.
     power_pending_raises: Option<bool>,
+    /// Cached programmable GPCCLK/MCLK ranges discovered via `0x2080_9029` (`#266`).
+    clk_domains: Option<nv_win_core::gpu::gsp_clk_offset::ProgDomains>,
+    /// Host-owned GPCCLK offset tracker (`0x2080_9030` -> `0x2080_d031`, zero-valid).
+    clk_gpc_tracker: nv_win_core::gpu::gsp_clk_offset::ClkDomainTracker,
+    /// Host-owned MCLK offset tracker (`0x2080_9030` -> `0x2080_d031`, zero-valid).
+    clk_mem_tracker: nv_win_core::gpu::gsp_clk_offset::ClkDomainTracker,
+    /// Confirmed host-applied GPCCLK ceiling (`0x2080_e0af`, MHz; `0` = cleared).
+    applied_gpc_max_mhz: u32,
+    /// Set when a `0x2080_e0af`/`0x2080_206f` RPC ended ambiguously so clear-to-zero retries.
+    gpc_max_uncertain: bool,
+    /// Monotonic count of RPC chunks actually published into the device-visible `cmdq` ring.
+    /// Unlike `rpc_seq` (which increments before enqueue), this only advances on `Ok(())` from
+    /// `enqueue_scratch_cmdq_timed`.
+    cmdq_published_chunks: u64,
     /// Longest time one thermal poll took in this firmware session, in microseconds.
     thermal_poll_max_us: u32,
     /// Where the temperatures of this firmware session come from.
@@ -579,6 +606,14 @@ impl GspRuntimeSession {
             (*ptr).thermal = ThermalSource::Unprobed;
             (*ptr).thermal_misses = 0;
             (*ptr).control_deadline_us = 0;
+            ptr::addr_of_mut!((*ptr).clk_domains).write(None);
+            ptr::addr_of_mut!((*ptr).clk_gpc_tracker)
+                .write(nv_win_core::gpu::gsp_clk_offset::ClkDomainTracker::default());
+            ptr::addr_of_mut!((*ptr).clk_mem_tracker)
+                .write(nv_win_core::gpu::gsp_clk_offset::ClkDomainTracker::default());
+            (*ptr).applied_gpc_max_mhz = 0;
+            (*ptr).gpc_max_uncertain = false;
+            (*ptr).cmdq_published_chunks = 0;
             let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
             (*ptr).commands = CommandQueue::new(queues.command_count);
@@ -637,6 +672,7 @@ impl GspRuntimeSession {
     ) -> Result<(), NvStatus> {
         // A failed send or a one-way ECC acknowledgement cannot renew this wait.
         self.enqueue_scratch_cmdq_timed(bar0, total, pages, true)?;
+        self.cmdq_published_chunks = self.cmdq_published_chunks.wrapping_add(1);
         self.reply_spin = crate::hw_exec::wait_trial(crate::hw_exec::EXP_REPLY_SPIN);
         self.reply_spin_until_us = if self.reply_spin {
             nv_win_core::gpu::reply_wait::spin_until(
@@ -862,6 +898,35 @@ impl GspRuntimeSession {
                                 u64::from(fault.exception),
                                 u64::from(rpc.sequence),
                             );
+                            // The whole event, raw: which channel the
+                            // firmware blamed, for which error, and the
+                            // fault block where it carries one (issue 277).
+                            let payload = &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen];
+                            let w: [u32; 3] = fault_notice::words(payload);
+                            klog::record(
+                                b"GspRcA",
+                                plen as u64,
+                                u64::from(w[0]),
+                                u64::from(w[1]),
+                                u64::from(w[2]),
+                            );
+                            // The rest, three words a record: `GspRcW`
+                            // with the index of its first word.
+                            for (n, chunk) in payload
+                                .chunks(12)
+                                .enumerate()
+                                .skip(1)
+                                .take(fault_notice::RC_EXTRA_RECORDS)
+                            {
+                                let w: [u32; 3] = fault_notice::words(chunk);
+                                klog::record(
+                                    b"GspRcW",
+                                    n as u64 * 3,
+                                    u64::from(w[0]),
+                                    u64::from(w[1]),
+                                    u64::from(w[2]),
+                                );
+                            }
                             if fault.exception == 31 {
                                 klog::record(
                                     b"GspFlt",
@@ -882,10 +947,32 @@ impl GspRuntimeSession {
                         Ok(None) if rpc.function == event::MMU_FAULT_QUEUED => {
                             klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0);
                             log_fault_registers(bar0);
+                            self.fault_window.open(now_us());
                         }
                         Ok(None) => {}
                     }
-                    let kept = note_event(&rpc, &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen]);
+                    let payload = &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen];
+                    // An event no decoder reads, soon after a fault notice
+                    // (issue 277): its id and first words, a bounded number.
+                    if rpc.function != event::RC_TRIGGERED
+                        && rpc.function != event::MMU_FAULT_QUEUED
+                        && fault_notice::raw_worthy(rpc.function)
+                        && matches!(
+                            nv_win_core::gpu::gsp_event::decode_620(rpc.function, payload),
+                            nv_win_core::gpu::gsp_event::Event620::Other
+                        )
+                        && self.fault_window.take(now_us())
+                    {
+                        let w: [u32; 2] = fault_notice::words(payload);
+                        klog::record(
+                            b"GspEvRaw",
+                            u64::from(rpc.function),
+                            plen as u64,
+                            u64::from(w[0]),
+                            u64::from(w[1]),
+                        );
+                    }
+                    let kept = note_event(&rpc, payload);
                     match kept {
                         Kept::Lockdown(on) => self.lockdown = on,
                         Kept::Recovery(kind, value) => {
@@ -965,6 +1052,19 @@ impl GspRuntimeSession {
                             u64::from(w[6]),
                         );
                         log_fault_registers(bar0);
+                        self.fault_window.open(now_us());
+                    } else if !hdr.is_response() && self.fault_window.take(now_us()) {
+                        // Any other unsolicited GMCAPI message in the window.
+                        let w: [u32; 2] = fault_notice::words(
+                            &body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + plen],
+                        );
+                        klog::record(
+                            b"GspGmcRaw",
+                            u64::from(hdr.command_id()),
+                            u64::from(hdr.size),
+                            u64::from(w[0]),
+                            u64::from(w[1]),
+                        );
                     }
                     Msg620::GmcApi(hdr, plen)
                 }
@@ -2575,6 +2675,11 @@ impl GspRuntimeSession {
         if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2 {
             return self.query_ce_caps_v2(bar0, params);
         }
+        if cmd == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL {
+            // Caller-owned 0x0080 refcounting requires `(h_client, h_object)` via
+            // `set_cuda_limit_for_caller`; never forward untranslated 0x0080_1909 flat.
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         let target_obj = match cmd >> 16 {
             0x0073 => {
                 let total = nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES
@@ -2592,13 +2697,205 @@ impl GspRuntimeSession {
             0x2080 => self.internal_subdevice,
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
-        self.forward_rm_control_obj_live(
+        let ext_clock = self.classify_external_clock_control(cmd, params);
+        let published_before = self.cmdq_published_chunks;
+        let res = self.forward_rm_control_obj_live(
             bar0,
             self.static_info.internal_client,
             target_obj,
             cmd,
             params,
-        )
+        );
+        self.reconcile_external_clock_control(
+            ext_clock,
+            &res,
+            self.cmdq_published_chunks != published_before,
+        );
+        res
+    }
+
+    /// Sends one single-chunk, input-only flat RM control (such as `0x0080_2009` or `0x0080_2004`),
+    /// distinguishing pre-publication errors (`NotPublished`) from post-publication outcomes
+    /// (`Published`) and accepting header-only `NV_OK` replies without parameter echo-back (`#253`).
+    #[inline(never)]
+    fn forward_input_only_control_staged(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &[u8],
+    ) -> Result<NvStatus, nv_win_core::gpu::cuda_limit::TransportFailure> {
+        use nv_win_core::gpu::cuda_limit::TransportFailure;
+        use nv_win_core::gpu::gsp_rpc::{
+            rpc_status, RmControlHeader, RM_CONTROL_HEADER_BYTES, RPC_MAX_LENGTH_620,
+        };
+        if !self.ready || client == 0 || object == 0 {
+            return Err(TransportFailure::NotPublished(NvStatus::NOT_SUPPORTED));
+        }
+        if let Some(status) = self.refusal() {
+            return Err(TransportFailure::NotPublished(status));
+        }
+        let total = RM_CONTROL_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or(TransportFailure::NotPublished(NvStatus::INVALID_ARGUMENT))?;
+        if total > self.wire_buf.len() || total > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES {
+            return Err(TransportFailure::NotPublished(NvStatus::INVALID_ARGUMENT));
+        }
+        let budget = self.control_deadline_us;
+        if budget != 0 && now_us() >= budget {
+            return Err(TransportFailure::NotPublished(NvStatus::TIMEOUT));
+        }
+        let req_hdr = RmControlHeader::request(client, object, cmd, params.len() as u32, 0);
+        let encoded_len = req_hdr
+            .encode(params, &mut self.wire_buf)
+            .map_err(|_| TransportFailure::NotPublished(NvStatus::INVALID_ARGUMENT))?;
+        let seq = self
+            .push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)
+            .map_err(TransportFailure::NotPublished)?;
+        let mut dl = now_us().saturating_add(500_000);
+        if budget != 0 {
+            dl = dl.min(budget);
+        }
+        while now_us() < dl {
+            let left = dl.saturating_sub(now_us());
+            match self
+                .recv_msg_620(bar0, left.min(25_000))
+                .map_err(TransportFailure::Published)?
+            {
+                Some(Msg620::Rpc(rpc, plen))
+                    if rpc.function == func::GSP_RM_CONTROL && rpc.sequence == seq =>
+                {
+                    self.health.answered();
+                    let start = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let data = self
+                        .scratch
+                        .get(start..start + plen)
+                        .ok_or(TransportFailure::Published(NvStatus::INVALID_DATA))?;
+                    let status = rpc_status(rpc.rpc_result, false);
+                    return RmControlHeader::finish_input_only(status, data)
+                        .map_err(|_| TransportFailure::Published(NvStatus::INVALID_DATA));
+                }
+                _ => {}
+            }
+            if let Some(status) = self.refusal() {
+                return Err(TransportFailure::Published(status));
+            }
+        }
+        Err(TransportFailure::Published(
+            self.wait_expired(func::GSP_RM_CONTROL, seq),
+        ))
+    }
+
+    /// `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`, 1 B):
+    /// host-refcounts `bCudaLimit` on the caller's own `NV01_DEVICE_0` (`0x0080`) object in
+    /// `rm_server`, checks `refusal()` before local completion, drains any queued teardown
+    /// disables, and translates `0 <-> 1` GPU-wide transitions into
+    /// `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_2009`) on
+    /// `(internal_client, internal_device)` (`kern_cuda_limit.c`, `#253`).
+    #[inline(never)]
+    pub fn set_cuda_limit_for_caller(
+        &mut self,
+        bar0: &mut MappedBar0,
+        rm_server: &mut RmServer,
+        h_client: u32,
+        h_object: u32,
+        params: &[u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::cuda_limit::TransportFailure;
+        use nv_win_core::rmapi::CudaLimitPlan;
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready || client == 0 || device == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if rm_server.has_pending_cuda_limit_disables() {
+            self.drain_cuda_limit_disables_live(bar0, rm_server);
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
+        }
+        let plan = match rm_server.cuda_limit_plan(h_client, h_object, params) {
+            Ok(plan) => plan,
+            Err(st) => return Ok(st),
+        };
+        match plan {
+            CudaLimitPlan::CompleteLocally(st) => Ok(st),
+            CudaLimitPlan::Forward {
+                object_index,
+                wire_cmd,
+                rollback,
+                was_confirmed_active,
+            } => {
+                let staged =
+                    self.forward_input_only_control_staged(bar0, client, device, wire_cmd, params);
+                rm_server.cuda_limit_reconcile(
+                    object_index,
+                    rollback,
+                    was_confirmed_active,
+                    staged,
+                );
+                staged.map_err(|err| match err {
+                    TransportFailure::NotPublished(st) | TransportFailure::Published(st) => st,
+                })
+            }
+        }
+    }
+
+    /// Issues a single `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`0x0080_2004`, 0 B)
+    /// RPC on `(internal_client, internal_device)` without borrowing `RmServer`, so kernel
+    /// callers can drop `state_lock` and run the GSP wait at `PASSIVE_LEVEL`.
+    #[inline(never)]
+    pub fn send_cuda_limit_disable_rpc(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Option<Result<NvStatus, nv_win_core::gpu::cuda_limit::TransportFailure>> {
+        use nv_win_core::gpu::cuda_limit::CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE;
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready || client == 0 || device == 0 || self.refusal().is_some() {
+            return None;
+        }
+        Some(self.forward_input_only_control_staged(
+            bar0,
+            client,
+            device,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            &[],
+        ))
+    }
+
+    /// Drains any queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`, 0 B) obligations
+    /// left by freed or exited caller `0x0080` devices (`#253`).
+    #[inline(never)]
+    pub fn drain_cuda_limit_disables_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        rm_server: &mut RmServer,
+    ) {
+        use nv_win_core::gpu::cuda_limit::CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE;
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready
+            || client == 0
+            || device == 0
+            || self.refusal().is_some()
+            || !rm_server.has_pending_cuda_limit_disables()
+        {
+            return;
+        }
+        rm_server.drain_cuda_limit_disables(client, device, |c, d| {
+            self.forward_input_only_control_staged(
+                bar0,
+                c,
+                d,
+                CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+                &[],
+            )
+        });
     }
 
     /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B):
@@ -3079,6 +3376,11 @@ impl GspRuntimeSession {
         self.power_set_seen = false;
         self.power_raised = false;
         self.power_pending_raises = None;
+        self.clk_domains = None;
+        self.clk_gpc_tracker = nv_win_core::gpu::gsp_clk_offset::ClkDomainTracker::default();
+        self.clk_mem_tracker = nv_win_core::gpu::gsp_clk_offset::ClkDomainTracker::default();
+        self.applied_gpc_max_mhz = 0;
+        self.gpc_max_uncertain = false;
         self.thermal_poll_max_us = 0;
         self.thermal = ThermalSource::Unprobed;
         self.thermal_misses = 0;
@@ -3303,6 +3605,442 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Snapshot of host-owned clock override state `(gpc_offset_mhz, mem_offset_mhz, gpc_max_mhz)`.
+    pub fn clock_override_state(&self) -> (i32, i32, u32) {
+        (
+            self.clk_gpc_tracker.applied_mhz,
+            self.clk_mem_tracker.applied_mhz,
+            self.applied_gpc_max_mhz,
+        )
+    }
+
+    fn classify_external_clock_control(&self, cmd: u32, params: &[u8]) -> ExternalClockControl {
+        use nv_win_core::gpu::gsp_clk_offset as co;
+        match cmd {
+            co::CMD_PERF_LIMITS_SET_STATUS_V2 => {
+                if co::perf_limits_mentions_gpc_max(params) {
+                    ExternalClockControl::CeilingReset
+                } else {
+                    ExternalClockControl::None
+                }
+            }
+            co::CMD_PERF_LOCKED_CLOCKS_RESET => {
+                if co::is_nvml_locked_clocks_control(params) {
+                    ExternalClockControl::CeilingReset
+                } else {
+                    ExternalClockControl::None
+                }
+            }
+            co::CMD_CLK_DOMAINS_SET_CONTROL => {
+                let Some(domains) = self.clk_domains else {
+                    return ExternalClockControl::None;
+                };
+                let gpc_delta = domains
+                    .gpc
+                    .and_then(|d| co::read_control_domain_delta_khz(params, d.index));
+                let mem_delta = domains
+                    .mclk
+                    .and_then(|d| co::read_control_domain_delta_khz(params, d.index));
+                if gpc_delta.is_some() || mem_delta.is_some() {
+                    ExternalClockControl::Offsets {
+                        gpc_delta,
+                        mem_delta,
+                    }
+                } else {
+                    ExternalClockControl::None
+                }
+            }
+            _ => ExternalClockControl::None,
+        }
+    }
+
+    fn reconcile_external_clock_control(
+        &mut self,
+        ext: ExternalClockControl,
+        res: &Result<NvStatus, NvStatus>,
+        published: bool,
+    ) {
+        use nv_win_core::gpu::gsp_clk_offset::ExternalDeltaMatch;
+        match ext {
+            ExternalClockControl::None => {}
+            ExternalClockControl::CeilingReset => match res {
+                Ok(NvStatus::OK) => {
+                    self.applied_gpc_max_mhz = 0;
+                    self.gpc_max_uncertain = false;
+                }
+                Ok(_) => {}
+                Err(_) if published => {
+                    if self.applied_gpc_max_mhz != 0 {
+                        self.gpc_max_uncertain = true;
+                    }
+                }
+                Err(_) => {}
+            },
+            ExternalClockControl::Offsets {
+                gpc_delta,
+                mem_delta,
+            } => match res {
+                Ok(NvStatus::OK) => {
+                    if let Some(khz) = gpc_delta {
+                        match self.clk_gpc_tracker.classify_external_delta(khz, 0) {
+                            ExternalDeltaMatch::Changed => self.clk_gpc_tracker.yield_ownership(),
+                            ExternalDeltaMatch::Inconclusive => {
+                                self.clk_gpc_tracker.mark_external_ambiguous_delta(khz);
+                            }
+                            ExternalDeltaMatch::Unchanged => {}
+                        }
+                    }
+                    if let Some(khz) = mem_delta {
+                        match self.clk_mem_tracker.classify_external_delta(khz, 0) {
+                            ExternalDeltaMatch::Changed => self.clk_mem_tracker.yield_ownership(),
+                            ExternalDeltaMatch::Inconclusive => {
+                                self.clk_mem_tracker.mark_external_ambiguous_delta(khz);
+                            }
+                            ExternalDeltaMatch::Unchanged => {}
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) if published => {
+                    if let Some(khz) = gpc_delta {
+                        self.clk_gpc_tracker.mark_external_ambiguous_delta(khz);
+                    }
+                    if let Some(khz) = mem_delta {
+                        self.clk_mem_tracker.mark_external_ambiguous_delta(khz);
+                    }
+                }
+                Err(_) => {}
+            },
+        }
+    }
+
+    /// Applies opt-in `GPCCLK` / `MCLK` offsets (MHz) via GSP-RM's `0x2080_9029` (`GET_INFO`) ->
+    /// `0x2080_9030` (`GET_CONTROL`) -> `0x2080_d031` (`SET_CONTROL`) sequence, clamped to VBIOS
+    /// bounds (`#266`). Uses NonPagedPool scratch to stay well below the 1 KiB kernel stack budget.
+    /// `PASSIVE_LEVEL`, GSP owner held.
+    #[inline(never)]
+    pub fn apply_clock_offsets_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        gpc_mhz: i32,
+        mem_mhz: i32,
+    ) -> Result<nv_win_core::gpu::gsp_clk_offset::AppliedOffsets, NvStatus> {
+        self.apply_clock_offsets_filtered(bar0, gpc_mhz, mem_mhz, true, true)
+    }
+
+    #[inline(never)]
+    fn apply_clock_offsets_filtered(
+        &mut self,
+        bar0: &mut MappedBar0,
+        gpc_mhz: i32,
+        mem_mhz: i32,
+        allow_gpc: bool,
+        allow_mem: bool,
+    ) -> Result<nv_win_core::gpu::gsp_clk_offset::AppliedOffsets, NvStatus> {
+        use nv_win_core::gpu::gsp_clk_offset as co;
+
+        if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if allow_gpc {
+            self.clk_gpc_tracker
+                .clear_suppression_if_target_changed(gpc_mhz);
+        }
+        if allow_mem {
+            self.clk_mem_tracker
+                .clear_suppression_if_target_changed(mem_mhz);
+        }
+        let need_gpc = allow_gpc && self.clk_gpc_tracker.needs_sync(gpc_mhz);
+        let need_mem = allow_mem && self.clk_mem_tracker.needs_sync(mem_mhz);
+        if !need_gpc && !need_mem {
+            return Ok(co::AppliedOffsets::default());
+        }
+
+        let raw =
+            unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, co::CONTROL_BYTES, NVWIN_POOL_TAG) };
+        if raw.is_null() {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        let result = (|| -> Result<co::AppliedOffsets, NvStatus> {
+            let buf =
+                unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), co::CONTROL_BYTES) };
+            let client = self.static_info.internal_client;
+            let subdev = self.internal_subdevice;
+
+            let domains = match self.clk_domains {
+                Some(d) => d,
+                None => {
+                    zero_bytes(&mut buf[..co::GET_INFO_BYTES]);
+                    let st = self.forward_rm_control_obj_live(
+                        bar0,
+                        client,
+                        subdev,
+                        co::CMD_CLK_DOMAINS_GET_INFO,
+                        &mut buf[..co::GET_INFO_BYTES],
+                    )?;
+                    if st != NvStatus::OK {
+                        return Err(st);
+                    }
+                    let parsed = co::parse_prog_domains(&buf[..co::GET_INFO_BYTES])
+                        .ok_or(NvStatus::NOT_SUPPORTED)?;
+                    self.clk_domains = Some(parsed);
+                    parsed
+                }
+            };
+
+            if need_gpc && domains.gpc.is_none() {
+                self.clk_gpc_tracker.yield_ownership();
+            }
+            if need_mem && domains.mclk.is_none() {
+                self.clk_mem_tracker.yield_ownership();
+            }
+            let eff_gpc = need_gpc && domains.gpc.is_some();
+            let eff_mem = need_mem && domains.mclk.is_some();
+            if !eff_gpc && !eff_mem {
+                return Ok(co::AppliedOffsets::default());
+            }
+
+            co::prepare_get_control(&domains, buf);
+            let get_st = self.forward_rm_control_obj_live(
+                bar0,
+                client,
+                subdev,
+                co::CMD_CLK_DOMAINS_GET_CONTROL,
+                buf,
+            )?;
+            if get_st != NvStatus::OK {
+                return Err(get_st);
+            }
+
+            let req_gpc = if eff_gpc { gpc_mhz } else { 0 };
+            let req_mem = if eff_mem { mem_mhz } else { 0 };
+            let force_gpc_zero = eff_gpc && gpc_mhz == 0;
+            let force_mem_zero = eff_mem && mem_mhz == 0;
+            let applied = co::patch_control_offsets_with_reset(
+                &domains,
+                buf,
+                req_gpc,
+                req_mem,
+                force_gpc_zero,
+                force_mem_zero,
+            );
+            if applied.patched_mask == 0 {
+                if eff_gpc && !force_gpc_zero {
+                    self.clk_gpc_tracker.clear_uncertain();
+                }
+                if eff_mem && !force_mem_zero {
+                    self.clk_mem_tracker.clear_uncertain();
+                }
+                return Ok(applied);
+            }
+
+            let published_before = self.cmdq_published_chunks;
+            let set_res = self.forward_rm_control_obj_live(
+                bar0,
+                client,
+                subdev,
+                co::CMD_CLK_DOMAINS_SET_CONTROL,
+                buf,
+            );
+            match set_res {
+                Ok(NvStatus::OK) => {
+                    if (applied.patched_mask & 1) != 0 {
+                        self.clk_gpc_tracker
+                            .record_confirmed(gpc_mhz, applied.gpc_khz);
+                    }
+                    if (applied.patched_mask & 2) != 0 {
+                        self.clk_mem_tracker
+                            .record_confirmed(mem_mhz, applied.mclk_khz);
+                    }
+                    klog::record(
+                        b"OcClkOff",
+                        u64::from(applied.gpc_khz as u32),
+                        u64::from(applied.mclk_khz as u32),
+                        u64::from(applied.patched_mask),
+                        0,
+                    );
+                    Ok(applied)
+                }
+                Ok(rm_err) => {
+                    klog::record(
+                        b"OcClkOff",
+                        u64::from(applied.gpc_khz as u32),
+                        u64::from(applied.mclk_khz as u32),
+                        u64::from(applied.patched_mask),
+                        u64::from(rm_err.0),
+                    );
+                    Err(rm_err)
+                }
+                Err(transport_err) => {
+                    if self.cmdq_published_chunks != published_before {
+                        if (applied.patched_mask & 1) != 0 {
+                            self.clk_gpc_tracker.record_ambiguous(applied.gpc_khz);
+                        }
+                        if (applied.patched_mask & 2) != 0 {
+                            self.clk_mem_tracker.record_ambiguous(applied.mclk_khz);
+                        }
+                    }
+                    Err(transport_err)
+                }
+            }
+        })();
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        result
+    }
+
+    /// Applies or clears a host `GPCCLK` frequency ceiling (MHz) via `0x2080_e0af`
+    /// (`PERF_LIMITS_SET_STATUS_V2`, 80,904 B) and companion `0x2080_206f`
+    /// (`PERF_LOCKED_CLOCKS_RESET`, 12 B) when clearing back to `0` (`#266`).
+    /// `PASSIVE_LEVEL`, GSP owner held.
+    #[inline(never)]
+    pub fn apply_gpc_clk_max_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        max_mhz: u32,
+    ) -> Result<u32, NvStatus> {
+        use nv_win_core::gpu::gsp_clk_offset as co;
+
+        if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        let target = co::clamp_gpc_clk_max_mhz(max_mhz);
+        if target == self.applied_gpc_max_mhz && !self.gpc_max_uncertain {
+            return Ok(target.saturating_mul(1_000));
+        }
+
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                co::PERF_LIMITS_SET_STATUS_V2_BYTES,
+                NVWIN_POOL_TAG,
+            )
+        };
+        if raw.is_null() {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(raw.cast::<u8>(), co::PERF_LIMITS_SET_STATUS_V2_BYTES)
+        };
+        let Some(freq_khz) = co::encode_gpc_clk_max_ceiling(buf, target) else {
+            unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+            return Err(NvStatus::INVALID_ARGUMENT);
+        };
+        let client = self.static_info.internal_client;
+        let subdev = self.internal_subdevice;
+        let published_before = self.cmdq_published_chunks;
+        let res = self.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdev,
+            co::CMD_PERF_LIMITS_SET_STATUS_V2,
+            buf,
+        );
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+
+        match res {
+            Ok(NvStatus::OK) => {
+                if target == 0 {
+                    let mut rst = [0u8; co::PERF_LOCKED_CLOCKS_RESET_BYTES];
+                    co::encode_gpc_clk_lock_reset(&mut rst);
+                    match self.forward_rm_control_obj_live(
+                        bar0,
+                        client,
+                        subdev,
+                        co::CMD_PERF_LOCKED_CLOCKS_RESET,
+                        &mut rst,
+                    ) {
+                        Ok(NvStatus::OK) => {}
+                        Ok(rm_err) => {
+                            self.gpc_max_uncertain = true;
+                            klog::record(
+                                b"OcClkMax",
+                                u64::from(target),
+                                u64::from(freq_khz),
+                                0,
+                                u64::from(rm_err.0),
+                            );
+                            return Err(rm_err);
+                        }
+                        Err(transport_err) => {
+                            self.gpc_max_uncertain = true;
+                            klog::record(
+                                b"OcClkMax",
+                                u64::from(target),
+                                u64::from(freq_khz),
+                                0,
+                                u64::from(transport_err.0),
+                            );
+                            return Err(transport_err);
+                        }
+                    }
+                }
+                self.applied_gpc_max_mhz = target;
+                self.gpc_max_uncertain = false;
+                klog::record(b"OcClkMax", u64::from(target), u64::from(freq_khz), 0, 0);
+                Ok(freq_khz)
+            }
+            Ok(rm_err) => {
+                klog::record(
+                    b"OcClkMax",
+                    u64::from(target),
+                    u64::from(freq_khz),
+                    u64::from(rm_err.0),
+                    0,
+                );
+                Err(rm_err)
+            }
+            Err(transport_err) => {
+                if self.cmdq_published_chunks != published_before {
+                    self.gpc_max_uncertain = true;
+                }
+                Err(transport_err)
+            }
+        }
+    }
+
+    /// Restores raised or possibly-raised host clock offsets back to `0` during a watchdog
+    /// back-off. Never raises a confirmed negative underclock or clears a lowered GPC frequency
+    /// ceiling (matching `docs/OVERCLOCK_DESIGN.md` 4.1 "a back off never raises anything").
+    /// `PASSIVE_LEVEL`, GSP owner held.
+    #[inline(never)]
+    pub fn restore_clocks_default(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> nv_win_core::gpu::oc_watchdog::Restored {
+        use nv_win_core::gpu::oc_watchdog::Restored;
+
+        let need_gpc = self.clk_gpc_tracker.may_be_raised();
+        let need_mem = self.clk_mem_tracker.may_be_raised();
+        if !need_gpc && !need_mem {
+            return Restored::NothingToRestore;
+        }
+        let res = self.apply_clock_offsets_filtered(bar0, 0, 0, need_gpc, need_mem);
+        let status = match res {
+            Ok(_) => NvStatus::OK,
+            Err(st) => st,
+        };
+        let still_raised =
+            self.clk_gpc_tracker.may_be_raised() || self.clk_mem_tracker.may_be_raised();
+        klog::record(
+            b"OcClkDef",
+            u64::from(need_gpc) | (u64::from(need_mem) << 1),
+            u64::from(status.0),
+            u64::from(still_raised),
+            0,
+        );
+        if res.is_ok() && !still_raised {
+            Restored::Done
+        } else {
+            Restored::Failed
+        }
+    }
+
     /// Drains any pending asynchronous GSP-RM events from `msgq` and logs them to `klog`
     /// (exposes `MMU_FAULT_QUEUED 0x1005`, `RC_TRIGGERED 0x1004`, `OS_ERROR_LOG 0x1006`).
     #[inline(never)]
@@ -3410,9 +4148,19 @@ impl GspRuntimeSession {
         params: &mut [u8],
         uptime_s: u32,
     ) -> Option<NvStatus> {
-        use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
+        use nv_win_core::rmapi::gpu_info::{host_pass, pdi_registers, Outcome, Static, BOOT_0};
         let mut config = Static::read(self.config.as_bytes());
         config.uptime_s = uptime_s;
+        // Indices 0x23 / 0x24 are two register reads in host RM (#157). Only on a chip
+        // whose register pair is known; a word that reads as a bus error pattern is not
+        // an identifier, so the pair then goes to the firmware as before.
+        config.pdi = pdi_registers(bar0.read32(BOOT_0)).and_then(|[lo, hi]| {
+            let words = [bar0.read32(lo), bar0.read32(hi)];
+            words
+                .iter()
+                .all(|&w| w != u32::MAX && w >> 16 != 0xbadf)
+                .then_some(words)
+        });
         let outcome = host_pass(params, config, |cmd, word| {
             self.forward_rm_control_live(bar0, cmd, word)
                 .unwrap_or_else(|e| e)
@@ -3544,11 +4292,25 @@ impl GspRuntimeSession {
                             && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
-                            let vetted = self.vet_set_control(bar0, ch.cmd, params);
-                            let sent = vetted
-                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params));
-                            self.note_set_result(ch.cmd, &sent);
+                            let sent = if ch.cmd
+                                == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
+                            {
+                                self.set_cuda_limit_for_caller(
+                                    bar0,
+                                    rm_server,
+                                    ch.h_client,
+                                    ch.h_object,
+                                    params,
+                                )
+                            } else {
+                                nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
+                                let vetted = self.vet_set_control(bar0, ch.cmd, params);
+                                let sent = vetted.and_then(|()| {
+                                    self.forward_rm_control_live(bar0, ch.cmd, params)
+                                });
+                                self.note_set_result(ch.cmd, &sent);
+                                sent
+                            };
                             match sent {
                                 Ok(st) => {
                                     let st = if ch.cmd == 0x2080_1823 {
@@ -3581,13 +4343,19 @@ impl GspRuntimeSession {
             }
         }
         rm_server.set_recovery_action(self.recovery.action());
-        dispatch_escape_with_gsp(rm_server, identity, None, buf)
+        let res = dispatch_escape_with_gsp(rm_server, identity, None, buf);
+        if self.ready && rm_server.has_pending_cuda_limit_disables() {
+            self.drain_cuda_limit_disables_live(bar0, rm_server);
+        }
+        res
     }
 }
 
-/// The non-replayable fault buffer's pointers and the fault snapshot, as two
-/// records. Reads only: none of these registers clears on read. `GspMmuR`
-/// is GET, PUT, status, info; `GspMmuA` is the address and the instance.
+/// The non-replayable fault buffer's pointers, as one record. Reads only:
+/// none of these registers clears on read. `GspMmuR` is GET, PUT, status,
+/// info. The address and instance registers are not logged any more
+/// (`GspMmuA` until build 20.0.16.2627): measured on the RTX 5090 they hold
+/// the same values before the first fault of a boot and after each one.
 #[inline(never)]
 fn log_fault_registers(bar0: &MappedBar0) {
     let r = fault_notice::Registers::vf_window();
@@ -3597,13 +4365,6 @@ fn log_fault_registers(bar0: &MappedBar0) {
         u64::from(bar0.read32(r.put)),
         u64::from(bar0.read32(r.status)),
         u64::from(bar0.read32(r.info)),
-    );
-    klog::record(
-        b"GspMmuA",
-        u64::from(bar0.read32(r.addr_lo)),
-        u64::from(bar0.read32(r.addr_hi)),
-        u64::from(bar0.read32(r.inst_lo)),
-        u64::from(bar0.read32(r.inst_hi)),
     );
 }
 

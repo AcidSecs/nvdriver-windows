@@ -98,6 +98,15 @@ pub mod gmcapi_cmd {
     pub const UNLOAD_SHUTDOWN: u64 = 8;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
+    // Category 0x03: SCHED
+    pub const SCHED_CONTROL: u32 = 0x0003_0001;
+    pub const SCHED_RC_DONE: u32 = 0x0003_0002;
+    pub const SCHED_RC_RECOVER_RUNLIST: u32 = 0x0003_0003;
+    // Category 0x04: MEMORY_MGMT
+    pub const MMU_FAULT_QUEUED: u32 = 0x0004_0001;
+    // Category 0x05: GR (620+)
+    pub const GR_GET_GOLDEN_CTX_IMAGE_INFO: u32 = 0x0005_0001;
+    pub const GR_COPY_GOLDEN_CTX_IMAGE: u32 = 0x0005_0002;
 }
 
 #[inline]
@@ -293,6 +302,19 @@ impl RmControlHeader {
         }
         Ok(NvStatus(result.status))
     }
+
+    /// Finishes an input-only flat RM control reply (such as `0x0080_2009` or `0x0080_2004`).
+    ///
+    /// Requires the full [`RM_CONTROL_HEADER_BYTES`]-byte [`RmControlHeader`] prefix so
+    /// truncated or headerless replies return `Err(Error::BufferTooSmall)`, while accepting
+    /// header-only `NV_OK` replies that do not echo back input parameters.
+    pub fn finish_input_only(transport: NvStatus, body: &[u8]) -> Result<NvStatus, Error> {
+        if transport.0 != 0 {
+            return Ok(transport);
+        }
+        let result = Self::read_prefix(body)?;
+        Ok(NvStatus(result.status))
+    }
 }
 
 /// Exact 32-byte `rpc_gsp_rm_alloc_v03_00` header (`nvdriver` `[A]`).
@@ -417,6 +439,7 @@ pub mod event {
     pub const GSP_LOAD_EXEC_HS_BINARY: u32 = 0x1027;
     pub const PMU_HALTED: u32 = 0x1029;
     pub const ECC_POSSIBLE_ERR_FAST_PATH: u32 = 0x102a;
+    pub const NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE: u32 = 0x102d;
     pub const NUM_EVENTS_620: u32 = 0x102e;
 }
 
@@ -2455,5 +2478,32 @@ mod tests {
         assert!(!asm.is_complete());
         assert_eq!(asm.received_bytes(), 4);
         assert_eq!(&out, b"ABCD");
+    }
+
+    #[test]
+    fn finish_input_only_accepts_header_only_and_rejects_truncated_prefix() {
+        // Transport-level error returns immediately without requiring a control header.
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::TIMEOUT, &[]),
+            Ok(NvStatus::TIMEOUT)
+        );
+        // Headerless / truncated reply fails with Error::BufferTooSmall.
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &[0u8; RM_CONTROL_HEADER_BYTES - 1]),
+            Err(Error::BufferTooSmall)
+        );
+        // Header-only NV_OK reply (0 echoed param bytes) succeeds.
+        let mut hdr_only = [0u8; RM_CONTROL_HEADER_BYTES];
+        hdr_only[8..12].copy_from_slice(&0x0080_2009u32.to_le_bytes());
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &hdr_only),
+            Ok(NvStatus::OK)
+        );
+        // Non-zero RM status in header is returned verbatim.
+        hdr_only[12..16].copy_from_slice(&NvStatus::NOT_SUPPORTED.0.to_le_bytes());
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &hdr_only),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
     }
 }

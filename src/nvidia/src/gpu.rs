@@ -1,51 +1,295 @@
 //! OS-agnostic GPU adapter lifecycle and MMIO probing boundary.
 //! Mirrors `nvdriver/src/nvidia/src/gpu.rs` for Windows WDDM miniport states.
 
+pub mod acpi_nbci;
+pub mod acr_image;
+pub mod acr_inputs;
+pub mod acr_load;
+pub mod acr_load_bar2;
+pub mod acr_unload;
+pub mod acr_wpr_region;
 pub mod ada_tensor_unlock;
+pub mod balance_guard;
+pub mod bar0_poll;
+pub mod base_load;
+pub mod base_post_load;
+pub mod base_pre_init;
+pub mod bringup;
+pub mod bus_stage;
+pub mod capability_contract;
+pub mod cbc_compbit;
+pub mod channel_idle;
 pub mod chip_arch;
+pub mod cilp_preempt;
+pub mod class_db_580;
+pub mod class_list_gmc;
 pub mod clock;
+pub mod clock_cache;
+pub mod clock_factory;
+pub mod clock_gating;
+pub mod clock_gating_feature_tables;
+pub mod clock_gating_gm200_tables;
+#[cfg(test)]
+mod clock_gating_gm200_tests;
+pub mod clock_gating_providers;
+pub mod clock_gating_tables;
+pub mod clock_objects;
+pub mod clock_owned;
+pub mod clock_pool;
+pub mod clock_preinit;
+pub mod clock_resources;
+pub mod cpu_rm_info;
+pub mod crashcat;
+pub mod ctxsw_dump;
 pub mod cuda_limit;
+pub mod dcb_gpio;
 pub mod display;
+pub mod dp_aux;
+pub mod dp_dsc;
+pub mod ecc_poison;
+pub mod edp_power;
+pub mod engine_bodies;
+pub mod engine_bodies_more;
+pub mod engine_construct;
+#[cfg(test)]
+mod engine_live_support;
+pub mod engine_set;
+pub mod engine_set_tables;
+pub mod falcon_boot;
+pub mod falcon_imem;
+pub mod falcon_ls_start;
 pub mod fan_cooler;
 pub mod fault_notice;
+pub mod fault_stop;
 pub mod fb_heap_gmc;
+pub mod fecs_mailbox;
 pub mod firmware_pack;
+pub mod firmware_signature;
+pub mod firmware_unpack;
 pub mod fsp;
 pub mod ga10x_gsp;
+pub mod gddr5x_timings;
+pub mod gm107_clock;
+pub mod gm107_p0_boost;
+pub mod gmmu_fault_buffer_size;
+pub mod gp100_acr;
+pub mod gp100_clock_domains;
+pub mod gp100_clock_plan;
+pub mod gp100_clock_tables;
+pub mod gp100_cold_devinit;
+pub mod gp100_cold_devinit_pio;
+pub mod gp100_cold_fb;
+pub mod gp100_cold_post;
+pub mod gp100_gr_init;
+pub mod gp100_inforom;
+pub mod gp100_operating_point;
+pub mod gp100_perf_tables;
+#[cfg(test)]
+mod gp100_rails_rom_tests;
+pub mod gp100_vbios_devinit;
+#[cfg(test)]
+mod gp100_vbios_rom_tests;
+pub mod gp100_vbios_tables;
+pub mod gp100_voltage;
+pub mod gp102_nonstall;
+pub mod gp104_framebuffer;
+pub mod gp104_gr_boot;
+pub mod gp104_pmu_init;
+pub mod gp104_sec2;
+pub mod gp106_acr;
+pub mod gp106_acr_verify;
+pub mod gp106_early;
+pub mod gp106_gr_init;
+pub mod gp106_mclk;
+pub mod gp106_sec2_boot;
+pub mod gp106_sec2_control;
+pub mod gp106_sec2_inputs;
+pub mod gp106_sec2_run;
+pub mod gp106_sec2_tlb;
+pub mod gp106_upload;
+pub mod gp106_wpr;
+pub mod gpu_arch;
+pub mod gr_fecs_start;
+pub mod gr_global_buffers;
+pub mod gr_golden;
+pub mod gr_images;
+pub mod gr_init;
+pub mod gr_level;
+pub mod gr_load;
+pub mod gr_load_sequence;
+pub mod gr_netlist;
+pub mod gr_unload;
+pub mod gr_zbc;
 pub mod gsp_boot;
 pub mod gsp_clk_offset;
+pub mod gsp_device_info;
+pub mod gsp_engine_topology;
 pub mod gsp_event;
+pub mod gsp_event_base;
+pub mod gsp_gmc;
+pub mod gsp_hs_falcon;
 pub mod gsp_image;
 pub mod gsp_live;
 pub mod gsp_pointer_controls;
 pub mod gsp_queue;
+pub mod gsp_resource_profile;
 pub mod gsp_rpc;
+pub mod gsp_rpc_codec;
 pub mod gsp_sequencer;
+pub mod gsp_sleep;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod gsp_transport_r580;
+pub mod gsp_xid;
+pub mod gv100_adc_fuses;
+pub mod gv100_p0_boost;
+pub mod gv100_pmu_tables;
+pub mod gv11b_acr;
+pub mod gv11b_bringup;
+pub mod gv11b_fb;
+pub mod gv11b_fw;
+pub mod gv11b_gr;
+pub mod hbm_clock;
+pub mod hbm_precharge;
+pub mod hbm_temperature;
+pub mod hdcp;
+pub mod host_time;
 pub mod hwmon_12vhpwr;
+pub mod hwpm;
+pub mod inforom;
+pub mod inforom_locate;
+pub mod inforom_spi;
+pub mod instances;
 pub mod interrupts;
+pub mod intr_init;
 pub mod intr_table;
 pub mod inventory;
+pub mod kchan;
+pub mod kepler_clk_1371c0;
+pub mod kepler_clk_137da4;
+pub mod kepler_flag_bits;
+pub mod kepler_gr_bundle;
+pub mod kepler_gr_idle;
+#[allow(clippy::too_many_arguments)]
+pub mod kepler_hal_slot_map;
+#[cfg(test)]
+mod kepler_hal_slot_map_tests;
+pub mod kepler_mmio_rmw_8c;
+pub mod kepler_pclock_1371c4;
+pub mod kepler_reg_13780c;
+pub mod kepler_reg_writeback;
+pub mod kernel_mc;
+pub mod l2_cache;
+pub mod legacy_hal;
+pub mod level_guard;
+pub mod lpwr_pg;
+pub mod lsf_entry;
+pub mod lsf_image;
+pub mod lsfm_mask;
+pub mod maxwell_clock;
+pub mod maxwell_cstep_boost;
+pub mod mc_init;
+pub mod mc_load;
+pub mod mc_reset;
+pub mod mem_scrub;
+pub mod memsys_zbc;
+pub mod mig_fabric;
+pub mod mig_partitions;
+pub mod msgq_gmc;
+pub mod nafll_clock;
+pub mod nvdec_hs_inputs;
+pub mod nvdec_hs_run;
+pub mod nvkv;
 pub mod nvlink;
+pub mod nvlink_c2c;
+pub mod nvlink_telemetry;
+pub mod nvls_multicast;
 pub mod oc_watchdog;
 pub mod ofa_nvjpg;
+pub mod pascal_mmu_fault;
+pub mod pascal_sm_order;
 pub mod pci_cfg;
 pub mod pci_inventory;
+pub mod pcie_bif;
+pub mod pmgr_i2c;
+pub mod pmu_bar2;
+pub mod pmu_clk_groups;
+pub mod pmu_clk_vf_status;
+pub mod pmu_command_memory;
+pub mod pmu_deferred;
+pub mod pmu_dmem;
+pub mod pmu_events;
+pub mod pmu_fbq;
+pub mod pmu_i2c;
+pub mod pmu_init;
+pub mod pmu_irq;
+pub mod pmu_irq_service;
+pub mod pmu_level;
+pub mod pmu_ls_start;
+pub mod pmu_pmgr;
+pub mod pmu_post_init;
+pub mod pmu_queue;
+pub mod pmu_reply;
+pub mod pmu_reset;
+pub mod pmu_sample_rings;
+pub mod pmu_sequence;
+pub mod pmu_surface_size;
+pub mod pmu_task_stack;
+pub mod pmu_unload;
+pub mod pmu_vfe;
+pub mod pmu_volt;
+pub mod pmu_wait;
 pub mod pre_gsp;
 pub mod prom_vbios;
+pub mod pstate40_table;
 pub mod rc_notify;
+pub mod rc_recovery;
 pub mod rc_watchdog;
+pub mod register_aperture;
 pub mod registers;
+pub mod registry_options;
 pub mod reply_wait;
+pub mod rm_ctrl_cache;
+pub mod rom;
+pub mod rom_acpi;
+pub mod rom_acquire;
+pub mod rom_bit;
+pub mod rom_cache;
+pub mod rom_dcb;
+pub mod rom_dcb_factory;
+pub mod rom_descriptors;
+pub mod rom_fw;
+pub mod rom_patch;
+pub mod rom_prom;
+pub mod rom_source;
+pub mod rom_tail;
+pub mod rom_transform;
+pub mod rom_validate;
 pub mod rtd3_pm;
+pub mod sriov_vgpu;
+pub mod stage;
 pub mod start_gate;
 pub mod startup;
 pub mod sync_timeline;
+pub mod telemetry_validity;
+#[cfg(test)]
+pub mod test_mmio;
 pub mod thermal_channels;
+pub mod thermal_power;
 pub mod thermal_sensor;
+pub mod thermal_vbios_table;
+pub mod thread_timeout;
+pub mod timeout;
+pub mod timer;
+pub mod uvm_kchan;
+pub mod uvm_push;
+pub mod vbios_devinit;
+pub mod vbios_voltage_map;
+pub mod vbios_voltage_map_eval;
 pub mod video_falcon;
+pub mod vrr_gsync;
+pub mod wpr_blob;
+pub mod wpr_shadow;
 
 use crate::hardware;
 use chip_arch::{ArchFamily, BootId};
@@ -67,6 +311,38 @@ pub enum AdapterLifecycle {
     Started,
     Stopped,
     Removed,
+}
+
+/// GPU runtime execution variant used by HAL dispatch tables (`Vf`, `PfKernelOnly`, `PfMonolithic`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RuntimeVariant {
+    Vf = 1,
+    PfKernelOnly = 2,
+    PfMonolithic = 3,
+}
+
+impl RuntimeVariant {
+    pub const fn hal_index(self) -> u16 {
+        match self {
+            Self::Vf => 0,
+            Self::PfKernelOnly => 1,
+            Self::PfMonolithic => 2,
+        }
+    }
+}
+
+impl TryFrom<u32> for RuntimeVariant {
+    type Error = NvStatus;
+
+    fn try_from(value: u32) -> Result<Self, NvStatus> {
+        match value {
+            1 => Ok(Self::Vf),
+            2 => Ok(Self::PfKernelOnly),
+            3 => Ok(Self::PfMonolithic),
+            _ => Err(NvStatus::NOT_SUPPORTED),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

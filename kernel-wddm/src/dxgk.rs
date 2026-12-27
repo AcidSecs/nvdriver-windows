@@ -554,6 +554,24 @@ pub struct WddmAdapterContext {
     /// start at PASSIVE_LEVEL. State 0 is not read, 1 valid, 2 refused.
     memsys_state: AtomicU32,
     memsys: [u8; 0x28],
+    /// Set when a freed or exited caller `0x0080` device queued a `0x0080_2004`
+    /// CUDA Force-P2 disable (`#253`).
+    pub(crate) cuda_limit_disable_pending: AtomicBool,
+    /// Count of active `PASSIVE_LEVEL` CUDA-limit drain callers (`on_process_notify` or
+    /// `schedule_cuda_limit_retry`) pinning this adapter so `remove_adapter`/`stop_runtime_for`
+    /// wait only for this adapter and never block another GPU's stop.
+    pub(crate) cuda_limit_drain_users: AtomicU32,
+    /// Set on `StopDevice`/`remove_adapter` so the fallback retry worker exits promptly and no
+    /// new retry worker starts during teardown.
+    pub(crate) cuda_limit_retry_stop: AtomicBool,
+    /// Ensures at most one fallback retry worker is started per `StartDevice`..`StopDevice` cycle.
+    cuda_limit_retry_started: AtomicBool,
+    /// Notification event signaled whenever fallback retry work is queued for this adapter.
+    cuda_limit_retry_wake: core::cell::UnsafeCell<KEvent>,
+    /// Lifecycle-managed system thread (`PsCreateSystemThread` + `KeWaitForSingleObject` join +
+    /// `ZwClose`) for prolonged `NV_ERR_BUSY_RETRY` disables so the worker cannot outlive
+    /// `StopDevice` or driver unload.
+    cuda_limit_retry_worker: poller::Worker,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -2179,6 +2197,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         (&raw mut c.bar1).write(crate::bar1::Bar1::new());
         c.bar1_mutex.init();
         c.paging_events.init();
+        KeInitializeEvent(c.cuda_limit_retry_wake.get(), 0, 0);
         c.bar0_map = MappedBar0::unmapped();
         c.resources = DeviceResources::empty();
         c.bar1_pa = 0;
@@ -2566,6 +2585,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         unsafe { driver_settings::trial_dword("OcBackOffC") },
         unsafe { driver_settings::trial_dword("OcStopC") },
         unsafe { driver_settings::trial_dword("OcForce") },
+        unsafe { driver_settings::trial_dword("OcHoldMs") },
     );
     unsafe { (*ptr).oc.reset() };
     // Completion by interrupt (issue #153); absent on an installed system.
@@ -2621,6 +2641,11 @@ unsafe fn finish_start(
         *number_of_video_present_sources = 1;
         *number_of_children = 1;
         (*ptr).access.bind();
+        (*ptr).cuda_limit_retry_stop.store(false, Ordering::Release);
+        (*ptr)
+            .cuda_limit_retry_started
+            .store(false, Ordering::Release);
+        KeInitializeEvent((*ptr).cuda_limit_retry_wake.get(), 0, 0);
     }
     set_active_adapter_ctx(ptr);
     unsafe { klog::flush_to_file() };
@@ -3153,10 +3178,19 @@ pub(crate) const fn stop_teardown(freed: bool, session_refuses: bool) -> StopTea
 #[inline(never)]
 unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> NtStatusRaw {
     unsafe { (*ctx_ptr).access.unbind() };
+    unsafe {
+        (*ctx_ptr)
+            .cuda_limit_retry_stop
+            .store(true, Ordering::SeqCst);
+    }
     clear_active_adapter_ctx(ctx_ptr);
     // Requests of the control device that read the context before it was
     // withdrawn finish before BAR0 is unmapped or the context is freed.
     unsafe { crate::admin::drain_adapter_users() };
+    crate::process_exit::wait_for_drain_users(ctx_ptr);
+    // Join any fallback CUDA-limit retry worker via `KeWaitForSingleObject(thread)` before
+    // `ZwClose(handle)` so the thread cannot outlive `StopDevice` or driver unload.
+    let retry_status = unsafe { stop_cuda_limit_retry_worker(ctx_ptr) };
     let status = unsafe { (*ctx_ptr).poller.stop() };
     // Only the completion thread enables the interrupt tree, so the mask
     // comes after its join: a thread that had passed the publication check
@@ -3172,6 +3206,9 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     }
     if status != 0 {
         return status;
+    }
+    if retry_status != 0 {
+        return retry_status;
     }
     let ctx = unsafe { &mut *ctx_ptr };
     // Preserve the queried progress until StartDevice resets this adapter.
@@ -3243,8 +3280,16 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
         ctx.bar1.stop(&mut ctx.bar0_map);
     }
     if !ctx.gsp_session.is_null() {
-        unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        if ctx.rm_server.has_active_cuda_limit() {
+            ctx.rm_server.prepare_all_cuda_limit_disable();
+            gsp.drain_cuda_limit_disables_live(&mut ctx.bar0_map, &mut ctx.rm_server);
+        }
+        unsafe { gsp.stop_live(&mut ctx.bar0_map) };
     }
+    ctx.rm_server.reset_cuda_limits();
+    ctx.cuda_limit_disable_pending
+        .store(false, Ordering::Release);
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
@@ -5379,6 +5424,245 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     }
     unsafe { watchdog.release() };
     unsafe { PsTerminateSystemThread(0) };
+}
+
+/// Drains queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations at `PASSIVE_LEVEL`
+/// while the caller already holds `gsp_lock` and does NOT hold `state_lock`.
+///
+/// Acquires `state_lock` only long enough to pop/settle the counter so the GSP-RM RPC wait
+/// never holds a spinlock at `DISPATCH_LEVEL` (`#253`).
+#[inline(never)]
+pub(crate) unsafe fn drain_pending_cuda_limit_disables_locked(ptr: *mut WddmAdapterContext) {
+    use nv_win_core::gpu::cuda_limit::{
+        classify_disable_reply, CudaLimitDisableOutcome, TransportFailure,
+    };
+    let session = unsafe { (&raw const (*ptr).gsp_session).read() };
+    if session.is_null() {
+        return;
+    }
+    let gsp = unsafe { &mut *session };
+    if gsp.refusal().is_some() {
+        unsafe {
+            (*ptr)
+                .cuda_limit_disable_pending
+                .store(false, Ordering::Release);
+        }
+        return;
+    }
+    if !gsp.ready || gsp.static_info.internal_client == 0 || gsp.static_info.internal_device == 0 {
+        return;
+    }
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ptr).bar0_map) };
+    while unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) } {
+        let owed = {
+            let _state = unsafe { (&*(&raw const (*ptr).state_lock)).lock_raise_to_dpc() };
+            let rm = unsafe { &mut *(&raw mut (*ptr).rm_server) };
+            let popped = rm.take_pending_cuda_limit_disable();
+            if !popped {
+                unsafe {
+                    (*ptr)
+                        .cuda_limit_disable_pending
+                        .store(false, Ordering::Release);
+                }
+            }
+            popped
+        };
+        if !owed {
+            break;
+        }
+        // `state_lock` is dropped here: execute the GSP-RM RPC wait at PASSIVE_LEVEL.
+        let rpc_res = gsp.send_cuda_limit_disable_rpc(&mut bar0);
+        let res = rpc_res.unwrap_or(Err(TransportFailure::NotPublished(
+            nv_win_abi::NvStatus::NOT_SUPPORTED,
+        )));
+        let still_pending = {
+            let _state = unsafe { (&*(&raw const (*ptr).state_lock)).lock_raise_to_dpc() };
+            let rm = unsafe { &mut *(&raw mut (*ptr).rm_server) };
+            if gsp.refusal().is_some() {
+                rm.settle_pending_cuda_limit_disable(Ok(nv_win_abi::NvStatus::OK));
+                unsafe {
+                    (*ptr)
+                        .cuda_limit_disable_pending
+                        .store(false, Ordering::Release);
+                }
+                false
+            } else {
+                rm.settle_pending_cuda_limit_disable(res);
+                let more = rm.has_pending_cuda_limit_disables();
+                unsafe {
+                    (*ptr)
+                        .cuda_limit_disable_pending
+                        .store(more, Ordering::Release);
+                }
+                more
+            }
+        };
+        if !still_pending
+            || !matches!(
+                classify_disable_reply(res),
+                CudaLimitDisableOutcome::Confirmed
+            )
+        {
+            break;
+        }
+    }
+}
+
+/// Drains queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations at `PASSIVE_LEVEL`
+/// without holding any lock on entry, retrying `Retryable` failures (such as `NV_ERR_BUSY_RETRY`)
+/// with a bounded 5 ms backoff while releasing `gsp_lock` between attempts (`#253`).
+///
+/// The caller must guarantee `ptr` remains pinned for the duration (e.g., `process_exit::DrainGuard`
+/// or `admin::AdapterUse`).
+#[inline(never)]
+pub(crate) unsafe fn drain_pending_cuda_limit_disables_with_retry(ptr: *mut WddmAdapterContext) {
+    const MAX_RETRIES: u32 = 8;
+    const RETRY_DELAY_100NS: i64 = -50_000; // 5 ms relative
+    for attempt in 0..=MAX_RETRIES {
+        {
+            let _gsp = GspLockGuard::acquire(unsafe { &*(&raw const (*ptr).gsp_lock) });
+            unsafe { drain_pending_cuda_limit_disables_locked(ptr) };
+        }
+        if !unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) }
+            || unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::Acquire) }
+        {
+            return;
+        }
+        if attempt == MAX_RETRIES {
+            break;
+        }
+        if crate::sync::SpinLock::current_irql() == crate::nt::PASSIVE_LEVEL {
+            unsafe { KeDelayExecutionThread(0, 0, &RETRY_DELAY_100NS) };
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    // Still pending after 9 immediate attempts: hand off to a dedicated PASSIVE_LEVEL retry
+    // system thread off the completion poller so prolonged NV_ERR_BUSY_RETRY still completes.
+    unsafe { schedule_cuda_limit_retry(ptr) };
+}
+
+/// Joins and closes the adapter's fallback CUDA-limit retry worker thread via
+/// `KeWaitForSingleObject(thread)` before `ZwClose(handle)` (`PASSIVE_LEVEL`).
+/// Must be called after `cuda_limit_retry_stop` is set and `wait_for_drain_users(ptr)` returns.
+#[inline(never)]
+pub(crate) unsafe fn stop_cuda_limit_retry_worker(ptr: *mut WddmAdapterContext) -> NtStatusRaw {
+    let status = unsafe { (*ptr).cuda_limit_retry_worker.stop() };
+    if status == 0 {
+        unsafe {
+            (*ptr)
+                .cuda_limit_retry_started
+                .store(false, Ordering::Release);
+        }
+    }
+    status
+}
+
+/// Body of the dedicated `PASSIVE_LEVEL` fallback retry worker for queued `0x0080_2004` disables.
+/// Managed by `WddmAdapterContext::cuda_limit_retry_worker` (`poller::Worker`), which keeps the
+/// executive thread handle open until `stop_runtime_for` joins the thread (`#253`).
+#[inline(never)]
+unsafe fn cuda_limit_retry_thread_body(ptr: *mut WddmAdapterContext) {
+    const CHUNK_DELAY_100NS: i64 = -50_000; // 5 ms chunk so StopDevice wakes quickly
+    const CHUNKS_PER_ATTEMPT: u32 = 10; // 50 ms cadence
+    let should_stop = || unsafe {
+        (*ptr).cuda_limit_retry_worker.stopping()
+            || (*ptr).cuda_limit_retry_stop.load(Ordering::Acquire)
+    };
+
+    while !should_stop() {
+        // Clear the wake event BEFORE reading `cuda_limit_disable_pending` so a concurrent
+        // `schedule_cuda_limit_retry` that sets pending + signals `wake` never loses a wakeup.
+        unsafe { crate::nt::KeClearEvent((*ptr).cuda_limit_retry_wake.get()) };
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        while unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) } && !should_stop()
+        {
+            for _ in 0..CHUNKS_PER_ATTEMPT {
+                if !unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) }
+                    || should_stop()
+                {
+                    break;
+                }
+                if crate::sync::SpinLock::current_irql() == crate::nt::PASSIVE_LEVEL {
+                    unsafe { KeDelayExecutionThread(0, 0, &CHUNK_DELAY_100NS) };
+                } else {
+                    core::hint::spin_loop();
+                    break;
+                }
+            }
+            if !unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) }
+                || should_stop()
+            {
+                break;
+            }
+            {
+                let _gsp = GspLockGuard::acquire(unsafe { &*(&raw const (*ptr).gsp_lock) });
+                unsafe { drain_pending_cuda_limit_disables_locked(ptr) };
+            }
+        }
+
+        if should_stop() {
+            break;
+        }
+        if unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) } {
+            continue;
+        }
+        // Park at zero CPU until `Worker::stop` sets `stop` or `schedule_cuda_limit_retry`
+        // sets `cuda_limit_retry_wake`.
+        if unsafe {
+            (*ptr)
+                .cuda_limit_retry_worker
+                .wait_stop_or_wake((*ptr).cuda_limit_retry_wake.get())
+        } {
+            break;
+        }
+    }
+}
+
+unsafe extern "system" fn cuda_limit_retry_thread(arg: Pvoid) {
+    let ptr = arg.cast::<WddmAdapterContext>();
+    // Publish `PsGetCurrentThread()` and signal `ready` so `Worker::start` completes and
+    // `Worker::stop` can always join this thread via `KeWaitForSingleObject`.
+    unsafe { (*ptr).cuda_limit_retry_worker.arrive(true) };
+    unsafe { cuda_limit_retry_thread_body(ptr) };
+    unsafe { PsTerminateSystemThread(0) };
+}
+
+/// Wakes (and lazily starts at most once per `StartDevice`..`StopDevice` lifecycle) the
+/// per-adapter `PASSIVE_LEVEL` fallback retry worker for `ptr`. Pins `(*ptr).cuda_limit_drain_users`
+/// across worker creation so `stop_runtime_for(ptr)` waits for `Worker::start` to finish before
+/// calling `Worker::stop` to join the thread and close its handle.
+#[inline(never)]
+unsafe fn schedule_cuda_limit_retry(ptr: *mut WddmAdapterContext) {
+    if unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::SeqCst) } {
+        return;
+    }
+    unsafe { crate::process_exit::pin_drain_user(ptr) };
+    if unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::SeqCst) } {
+        unsafe { crate::process_exit::unpin_drain_user(ptr) };
+        return;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    unsafe { crate::nt::KeSetEvent((*ptr).cuda_limit_retry_wake.get(), 0, 0) };
+    if !unsafe { (*ptr).cuda_limit_retry_started.swap(true, Ordering::AcqRel) } {
+        let status = unsafe {
+            (*ptr)
+                .cuda_limit_retry_worker
+                .start(ptr.cast(), cuda_limit_retry_thread)
+        };
+        // If `PsCreateSystemThread` itself failed (no handle stored), allow a future retry
+        // attempt to start the worker. If a handle was stored, keep `started == true` so
+        // `stop_runtime_for` always calls `Worker::stop()` to join and close it.
+        if status < 0 && !unsafe { (*ptr).cuda_limit_retry_worker.owned() } {
+            unsafe {
+                (*ptr)
+                    .cuda_limit_retry_started
+                    .store(false, Ordering::Release);
+            }
+        }
+    }
+    unsafe { crate::process_exit::unpin_drain_user(ptr) };
 }
 
 /// One read-side interval per pass. 140E00760 and 1418B2390
@@ -8466,6 +8750,72 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt(
     }
 }
 
+/// Dispatches the 7 pointer-bearing v1 `*_GET_CAPS` controls at `PASSIVE_LEVEL` for both
+/// `RM_CONTROL_INLINE` (`0x0500_002b`) and `RM_CONTROL` (`0x0500_0024`) escapes (#280).
+///
+/// Kept `#[inline(never)]` so `dxgk_ddi_escape`'s stack frame does not grow.
+#[inline(never)]
+unsafe fn dxgk_try_caps_v1(ctx_ptr: *mut WddmAdapterContext, buf: &mut [u8]) -> Option<i32> {
+    use nv_win_core::rmapi::caps_v1;
+    if buf.len() < 0x44 {
+        return None;
+    }
+    let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+    let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+    let spec = caps_v1::lookup_caps_v1(cmd)?;
+    let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+    let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+    if eid == 0x0500_002b {
+        let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+        let rm_st = if psize != spec.v1_size || 0x44usize.saturating_add(psize) > buf.len() {
+            caps_v1::INVALID_PARAM_STRUCT
+        } else {
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    h_client,
+                    h_object,
+                    cmd,
+                    &buf[0x44..0x44 + psize],
+                    |va, src| crate::nt::copy_to_user(va, src),
+                )
+            }
+            .unwrap_or(nv_win_abi::NvStatus::NOT_SUPPORTED)
+        };
+        buf[0x40..0x44].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    if eid == 0x0500_0024 && buf.len() >= 0x50 {
+        let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
+        let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+        let rm_st = if psize != spec.v1_size || psize > 24 {
+            caps_v1::INVALID_PARAM_STRUCT
+        } else {
+            let mut pbuf = [0u8; 24];
+            if unsafe { crate::nt::copy_from_user(params_uptr, &mut pbuf[..psize]) } {
+                unsafe {
+                    crate::admin::admin_caps_v1(
+                        ctx_ptr,
+                        h_client,
+                        h_object,
+                        cmd,
+                        &pbuf[..psize],
+                        |va, src| crate::nt::copy_to_user(va, src),
+                    )
+                }
+                .unwrap_or(nv_win_abi::NvStatus::NOT_SUPPORTED)
+            } else {
+                nv_win_abi::NvStatus::INVALID_ARGUMENT
+            }
+        };
+        buf[0x4c..0x50].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    None
+}
+
 unsafe extern "system" fn dxgk_ddi_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
@@ -8662,6 +9012,12 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 }
             }
         }
+    }
+    // Handle the 7 pointer-bearing v1 `*_GET_CAPS` controls (including `0x0080_1b01` NVENC,
+    // `0x0080_1c01` NVDEC, and `0x2080_2a01` CE) at PASSIVE_LEVEL before raising to
+    // DISPATCH_LEVEL (both 0x0500_002b inline and 0x0500_0024 out-of-line, #280).
+    if let Some(nt) = unsafe { dxgk_try_caps_v1(ctx_ptr, buf) } {
+        return nt;
     }
     // Handle pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`) and
     // `NV2080_CTRL_CMD_CLK_GET_INFO` (`0x2080_1002`) at PASSIVE_LEVEL for D3DKMTEscape callers

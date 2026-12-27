@@ -172,6 +172,26 @@ fn forced_step_two_failure_walks_steps_three_and_four_to_five() {
     });
 }
 
+/// `Trial\OcHoldMs` replaces the hold of a back off inside its bounds, with the test bit only.
+#[test]
+fn test_hold_reaches_the_limits_only_with_the_test_bit() {
+    use crate::hw_exec::{EXP_GIVEN, EXP_OC_WATCHDOG_TEST};
+    use nv_win_core::gpu::oc_watchdog::{HOLD_MAX_MS, MIN_BACK_OFF_MS};
+    configure(Some(40), Some(45), None, Some(u32::MAX));
+    EXP_GIVEN.set(Some(0));
+    let arming = Arming::current();
+    assert!(!arming.armed);
+    assert_eq!(arming.limits, Limits::DEFAULT);
+    EXP_GIVEN.set(Some(EXP_OC_WATCHDOG_TEST));
+    let arming = Arming::current();
+    assert!(arming.armed);
+    assert_eq!(arming.limits.hold_ms, HOLD_MAX_MS);
+    configure(Some(40), Some(45), None, None);
+    assert_eq!(Arming::current().limits.hold_ms, MIN_BACK_OFF_MS);
+    configure(None, None, None, None);
+    EXP_GIVEN.set(None);
+}
+
 #[test]
 fn refused_submissions_are_counted() {
     with_adapter(|ctx| {

@@ -4,6 +4,40 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · GPU PDI: `GPU_GET_INFO_V2` indices 0x23 / 0x24 from the GB202 register pair (issue #157, trial build 20.0.16.2633, host work only)
+
+- **Symptom [T]:** `nvidia-smi -q` prints "GPU PDI: Invalid Argument" on nvdriver; the firmware answers the whole control with 0x1f when the list names 0x23 / 0x24. Stock returns `0x876bb717` / `0x4396bf1b` on this card.
+- **Stock [D]:** 621.47 cases `1404ad242` / `1404ad322` read one 32-bit register each (block offsets 0x344 / 0x348) in host RM and send nothing to the firmware.
+- **Measured [T]:** on the RTX 5090 (chip 0x1b2) BAR0 `0x820344` = `0x876bb717`, `0x820348` = `0x4396bf1b` (read from the host through the VM monitor with nvdriver loaded); `0x21344` / `0x21348` are not readable.
+- **Change [V]:** `rmapi/gpu_info.rs` answers both indices from the pair when the caller supplies it; `gsp_session.rs::gpu_info_host_pass` reads the pair only when `NV_PMC_BOOT_0` names chip 0x1b2 and neither word is a bus error pattern. Every other chip, an index with a selector field, and an unreadable pair go to the firmware as before.
+- **Not run on hardware.** Check on the card: `nvidia-smi -q` "GPU PDI" equals stock's `0x4396bf1b876bb717`.
+
+## 2026-12-26 · CUDA / OpenCL / NVDEC contexts refused since #313: kernel-issued handles (issue #385, trial build 20.0.16.2631, host work only)
+
+Branch `fix/cuda-fixed-handles` on main `ca23e0a`.
+
+- MEASURED on the RTX 5090 (VFIO guest), main `3cefe46` and `551f1b6`: escape `0x0500002B`, client `0xFF028010`, object `0xFF020010`, control `0x00801909` (1 byte) returns RM status `0x23`; `cuCtxCreate_v2` 400, `clCreateContext` -30. Build 2626 (main `a47e2fe`) and stock 621.47 return 0 for the same handles. The handles appear in no earlier escape of the process on either driver.
+- READ: #313's `RmServer::check_control_handles` refuses a client that is not in the server's table; #359's `cuda_limit_plan` does the same. `a47e2fe` had neither check and forwarded the control flat.
+- Change: client `0xFF02xxxx` with object `0xFF020010` or `0xFF1FE002` (the two measured in job sd's capture of 95 processes) passes the handle check when no client of this server has that handle. `0x00801909` on `0xFF020010` keeps one count per calling process (64 slots) with #359's translation to `0x00802009` / `0x00802004`; process exit gives the count back. Every other client that is not in the table stays refused.
+- Not changed: a second process naming another process's client handle is still accepted (#278, MEASURED on `3cefe46`). The clients record their owner, but the escape paths that check handles do not all run under the caller's id, and a refusal there has no hardware run behind it.
+- [V] offline only: workspace tests, miniport tests (escape-level test with values 1 and 0, and process exit). Not run on the card.
+## 2026-12-26 · Overclock watchdog: back-off hold and a test value for step 2 (trial build 20.0.16.2628, host work only)
+
+Branch `fix/oc-watchdog-hold`. Hardware run of main `a47e2fe` (build 20.0.16.2626): 7.1 to 7.9 pass; two findings acted on here.
+
+- A back off is held at least 10 s (`MIN_BACK_OFF_MS`, `Limits::hold_ms`); `Trial\OcHoldMs` replaces it inside 2 to 60 s with the test bit. Measured without it: 4 back offs / 4 restores in 6.3 s under a bursty compute load (55.4, 49.0, 55.2, 51.5 ... C at a 55 C threshold). The stop threshold, the still-rising comparison and a lost sensor are unchanged during the hold.
+- `Trial\OcForce` 8 (test value, as merged to main by #352 `FORCE_SKIP_STEP1_BLOCK`): step 1 reported done without refusing, the refusal begins when step 2 begins, in the same tick as the channel teardown. Reason: `OcStopCh a=0` in 5 stops out of 5, so step 2's channel teardown has never run on the card.
+- [V] offline only. To check on the card: the bursty client of job nx gives one back off per 10 s at most; `OcForce`=8 with thresholds below the load temperature gives `OcStopCh` 1 (or 2 / 5), `TdrHung`/`TdrRebld`, what Windows does next, and submissions refused afterwards (`blocked`=1) until the resume.
+## 2026-12-26 · Issue 277 diagnostic, second pass: the recovery event whole, raw events after a fault notice (trial build 20.0.16.2629, host work only)
+
+Branch `diag/gsp-rc-payload`. Diagnostic only: no consumer changes its course, nothing is written to the card.
+
+- MEASURED (main `a47e2fe`, build 20.0.16.2626, 11 `nowait` hangs): the fault notice has size 0; GET = PUT, one more per hang; the address / instance / info registers (`GspMmuA`, and c/d of `GspMmuR`) read 0x7_8c400000 / 0x7_efd70000 / 0x00100800 before the first hang of a boot and after every hang. They do not describe the fault. `GspRc` followed the notice by about 3.7 s in 8 of 9 rounds.
+- `GspMmuA` is dropped. `GspMmuR` stays (GET, PUT, status, info).
+- New records at `RC_TRIGGERED`: `GspRcA` (payload bytes, words 0 to 2) and `GspRcW` (index of its first word, three words) for the rest up to 66 words, beside the existing `GspRc` (engine, channel, exception, sequence) and `GspFlt` (exception 31 only).
+- For 10 s after a fault notice, at most 16 events: `GspEvRaw` (RPC event id, payload bytes, words 0 and 1) for an event no decoder reads (not the firmware print and record streams), `GspGmcRaw` (command, size, words 0 and 1) for any other unsolicited GMCAPI message.
+- [V] offline only. To read on the card after a `nowait` round: the channel and exception of `GspRc`/`GspRcA`/`GspRcW` against the test's compute channel, and whether any `GspEvRaw` / `GspGmcRaw` arrives between the notice and the recovery event.
+
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 
 Branch `feat/oc-watchdog`, merged with main `068c667`. Hardware run of head `a8313f7`: `docs/OVERCLOCK_DESIGN.md` 4.1.2.
