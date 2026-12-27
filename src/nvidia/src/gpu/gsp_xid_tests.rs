@@ -965,6 +965,34 @@ fn freed_channel_line_names_the_process_its_allocation_captured() {
 }
 
 #[test]
+fn pf_log_after_vf_rc_keeps_both_reports() {
+    let vf_rc = RcTriggered {
+        xid: 31,
+        chid: 8,
+        gfid: 1,
+        engine: 2,
+        fault_va: 0xdead_beef_0000,
+    };
+    let pf_log = OsErrorLog {
+        xid: 31,
+        chid: 8,
+        runlist: 0,
+        prev_xid: 0,
+        text: b"MMU Fault",
+    };
+    let mut queued = XidQueue::new();
+    assert!(queued.push_rc_triggered(&vf_rc));
+    assert_eq!(queued.push_os_error_log(&pf_log), LogPush::Queued);
+    assert_eq!(queued.count, 2);
+
+    let mut printed = XidQueue::new();
+    assert!(printed.push_rc_triggered(&vf_rc));
+    assert!(printed.format_front(0, None).is_some());
+    printed.pop();
+    assert_eq!(printed.push_os_error_log(&pf_log), LogPush::Queued);
+}
+
+#[test]
 fn vf_rc_does_not_pair_with_or_suppress_pf_error_log() {
     // 1. PF empty error log queued for (Xid 31, ChID 8), then a VF RC (gfid=1) arrives with the
     //    same (Xid 31, ChID 8): the VF RC must NOT overwrite the PF log or clear its `has_channel`.
