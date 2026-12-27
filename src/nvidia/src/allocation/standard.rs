@@ -275,7 +275,9 @@ pub fn generate(p: &mut Private, kind: u32, d: &mut [u32]) -> NtStatus {
                 attributes = if gdi == 5 { 1 << 24 } else { 0 };
                 d[5] = pitch;
             }
-            7 => {
+            // 6 is the surface of a window that the processor draws in: rows in system memory, like 7. 621.47 refuses it, as
+            // it does not tell Windows that it has SupportSoftwareDeviceBitmaps.
+            6 | 7 => {
                 // 1418c96f5..97c1. On the supported Windows 11 builds
                 // service +178 tests the advertised WDDM version.
                 if bits == 0 {
