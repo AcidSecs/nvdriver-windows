@@ -17,6 +17,7 @@ pub mod indices;
 pub mod matrix;
 pub mod monitored_fence;
 pub mod prepare;
+pub mod priority_bands;
 pub mod publication;
 pub mod push;
 pub mod query;
