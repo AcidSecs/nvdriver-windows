@@ -13,11 +13,13 @@ use super::{
     surface::{Compression, Kinds, Mmu, Payload, Policy, Work, BYTES},
     Input, Metadata,
 };
+use crate::mmu::TagLines;
 use nv_win_abi::{NtStatus, NvStatus};
 
 /// What the memory system can do: the RM-side inputs of control 20801342h.
 #[derive(Clone, Copy, Debug)]
 pub struct Memory {
+    pub lines: TagLines,
     pub layout: Policy,
     pub kinds: Kinds,
 }
@@ -108,7 +110,7 @@ impl PteKinds {
         }
     }
 
-    /// Kinds that the compression hardware looks after. Such a page has a line number of 1 (`kgmmuFieldSetKindCompTags`).
+    /// Kinds that the compression hardware looks after. Such a page names a line of the tag memory ([`TagLines`]).
     pub const fn is_compressible(kind: u8) -> bool {
         kind >= 8 && kind <= 14
     }
@@ -123,10 +125,12 @@ fn word(p: &Payload, offset: usize) -> u32 {
 }
 impl Memory {
     /// A card with page tables of format 2 (Turing to Ada). `config` is the answer to
-    /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (20800a1ch). Without it, or when each compressed page needs a line
-    /// of its own in the tag memory (no "raw mode"), nothing is compressed.
+    /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (20800a1ch): byte 0 is "one to one" (Turing), byte 2 "raw mode".
+    /// Without the answer or with neither of them, where RM would have to hand out lines of the tag memory, nothing is
+    /// compressed (`kmemsysAllocComprResources_KERNEL`).
     pub fn new(config: Option<&[u8; 0x28]>) -> Self {
         let mut memory = Self {
+            lines: TagLines::One,
             layout: Policy {
                 mmu: Some(Mmu {
                     big_page: 0x1_0000,
@@ -143,11 +147,28 @@ impl Memory {
                 ..Kinds::default()
             },
         };
-        if let Some(config) = config.filter(|c| c[2] != 0) {
+        if let Some(config) = config.filter(|c| c[0] != 0 || c[2] != 0) {
+            if config[2] == 0 {
+                memory.lines = TagLines::ByAddress;
+            }
             Compression(*config).apply(&mut memory.layout, &mut memory.kinds);
             memory.layout.compression_quantum = memory.layout.compression_quantum.max(0x1000);
         }
         memory
+    }
+
+    /// The kind that goes into the page table for `kind`.
+    ///
+    /// This is not what the stock driver does: Turing gets no post-L2 compression here (kind 9 where 621.47 writes 8). With
+    /// it, some starts of a ray-tracing benchmark on an RTX 2060 SUPER were slow or ended in an MMU fault of a shader, and
+    /// it was enough to have it in the 64 KiB pages of Vulkan's pools. The cause is not known. The tag lines and the
+    /// choice of the kinds are those of 621.47. Its L2 flush behind each fill did not help when it was tried here. Colour and
+    /// depth are compressed as before.
+    pub const fn kind_of_page(&self, kind: u8) -> u8 {
+        match (self.lines, kind) {
+            (TagLines::ByAddress, 8) => 9,
+            _ => kind,
+        }
     }
 
     /// 14015da40 -> 20801342h. The kind word is consumed even when the
@@ -246,5 +267,24 @@ impl Metadata {
             },
             desc,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_turing_goes_without_post_l2_compression() {
+        let mut config = [0u8; 0x28];
+        config[0x16] = 1;
+        config[0] = 1;
+        let turing = Memory::new(Some(&config));
+        config[2] = 1;
+        let ampere = Memory::new(Some(&config));
+        for kind in 0..=14 {
+            assert_eq!(turing.kind_of_page(kind), if kind == 8 { 9 } else { kind });
+            assert_eq!(ampere.kind_of_page(kind), kind);
+        }
     }
 }

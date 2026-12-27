@@ -118,6 +118,52 @@ fn of(cards: &'static [Published; MAX_CARDS], card: u8) -> &'static Published {
     &cards[usize::from(card) % MAX_CARDS]
 }
 
+/// `NV2080_CTRL_CMD_CLK_GET_INFO_V2` (`0x2080_9004`): the clock of each domain that the request names. Turing answers
+/// [`CMD_GET_SAMPLES`] with `NOT_SUPPORTED`, and this one with the clocks that nvidia-smi shows.
+///
+/// Word +0x04 is the number of entries, which start at +0x08 with 48 bytes each: the domain at +0x04, its clock in kHz
+/// at +0x08.
+pub const CMD_CLK_INFO: u32 = 0x2080_9004;
+/// Parameter size of [`CMD_CLK_INFO`]: room for 32 entries.
+pub const CLK_INFO_SIZE: usize = 8 + 32 * CLK_INFO_ENTRY;
+const CLK_INFO_ENTRY: usize = 48;
+/// GPC, memory and video clock.
+const CLK_INFO_DOMAINS: [u32; 3] = [0x1, 0x10, 0x10_0000];
+
+/// Asks for the three domains of [`CLK_INFO_DOMAINS`]. `params` is zeroed.
+pub fn clk_info_request(params: &mut [u8]) {
+    let mut put = |at: usize, v: u32| params[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(4, CLK_INFO_DOMAINS.len() as u32);
+    for (i, domain) in CLK_INFO_DOMAINS.into_iter().enumerate() {
+        put(8 + i * CLK_INFO_ENTRY + 4, domain);
+    }
+}
+
+/// The clocks in a reply to [`clk_info_request`], `None` without a graphics clock. A domain without one reads as not
+/// sampled.
+pub fn clk_info_sample(params: &[u8]) -> Option<ClkSample> {
+    if params.len() < CLK_INFO_SIZE {
+        return None;
+    }
+    let clock = |domain: u32| {
+        (8..CLK_INFO_SIZE)
+            .step_by(CLK_INFO_ENTRY)
+            .take(read_u32(params, 4) as usize)
+            .find(|&e| read_u32(params, e + 4) == domain)
+            .map(|e| read_u32(params, e + 8))
+            .filter(|&khz| khz != 0)
+            .unwrap_or(NOT_SAMPLED)
+    };
+    let [gpc_khz, dram_khz, nvd_khz] = CLK_INFO_DOMAINS.map(clock);
+    (gpc_khz != NOT_SAMPLED).then_some(ClkSample {
+        timestamp: 0,
+        gpc_khz,
+        dram_khz,
+        nvd_khz,
+        active_gpc_khz: NOT_SAMPLED,
+    })
+}
+
 /// Latest clocks of each card of this driver file, published by the kernel driver (see [`publish`]).
 ///
 /// The clocks reported to NVML / nvidia-smi (`KMTQAITYPE_UMDRIVERPRIVATE` +0xa8) are read from here
@@ -285,6 +331,36 @@ mod tests {
         let mut short = [0u8; PARAMS_SIZE - 1];
         put_u32(&mut short, OFF_NUM_SAMPLES, 1);
         assert_eq!(latest_sample(&short), None);
+    }
+
+    #[test]
+    fn clock_info_names_three_domains_and_reads_them_back() {
+        let mut b = [0u8; CLK_INFO_SIZE];
+        clk_info_request(&mut b);
+        assert_eq!(CLK_INFO_SIZE, 1544);
+        assert_eq!(
+            [4, 0x0c, 0x3c, 0x6c].map(|at| read_u32(&b, at)),
+            [3, 0x1, 0x10, 0x10_0000]
+        );
+        // No clock at all: no sample.
+        assert_eq!(clk_info_sample(&b), None);
+        put_u32(&mut b, 0x10, 1_935_000);
+        put_u32(&mut b, 0x40, 7_000_000);
+        let mut want = ClkSample {
+            timestamp: 0,
+            gpc_khz: 1_935_000,
+            dram_khz: 7_000_000,
+            nvd_khz: NOT_SAMPLED,
+            active_gpc_khz: NOT_SAMPLED,
+        };
+        assert_eq!(clk_info_sample(&b), Some(want));
+        put_u32(&mut b, 0x70, 1_785_000);
+        want.nvd_khz = 1_785_000;
+        assert_eq!(clk_info_sample(&b), Some(want));
+        // A count beyond the table, and a short reply.
+        put_u32(&mut b, 4, u32::MAX);
+        assert_eq!(clk_info_sample(&b), Some(want));
+        assert_eq!(clk_info_sample(&b[..CLK_INFO_SIZE - 1]), None);
     }
 
     #[test]
