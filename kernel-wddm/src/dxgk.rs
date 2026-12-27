@@ -4536,27 +4536,21 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             0,
         );
     }
-    if q.r#type != 24 && q.r#type != 25 {
-        let _ = (
-            b"QAI",
-            u64::from(q.r#type),
-            u64::from(q.input_data_size),
-            u64::from(q.output_data_size),
-            u64::from(status as u32),
-        );
-    }
+    // A synchronous KD print on every successful sensor query can stall rendering.
     #[cfg(not(test))]
-    unsafe {
-        DbgPrintEx(
-            DPFLTR_IHVVIDEO_ID,
-            DPFLTR_ERROR_LEVEL,
-            c"[nvdriver_wddm] QueryAdapterInfo(type=%u, out=%u) -> 0x%08x\n"
-                .as_ptr()
-                .cast(),
-            q.r#type,
-            q.output_data_size,
-            status as u32,
-        );
+    if status != 0 {
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] QueryAdapterInfo(type=%u, out=%u) -> 0x%08x\n"
+                    .as_ptr()
+                    .cast(),
+                q.r#type,
+                q.output_data_size,
+                status as u32,
+            );
+        }
     }
     status
 }
