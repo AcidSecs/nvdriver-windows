@@ -117,6 +117,8 @@ fn the_surface_of_a_window_is_system_memory_in_rows() {
     standard::initialize(&mut p);
     let status = standard::generate(&mut p, GDI, &mut request);
     assert_eq!((status.0, request[5]), (0, 10368));
+    // Programs draw on it, as on the kind 1. With the usage of the cross-adapter kind (bit 24) Direct3D 11 draws nothing.
+    assert_eq!(p[0x20..0x24], 0x8000_8011u32.to_le_bytes());
     let d = allocation::answer(&mut p, &memory()).unwrap();
     let a = &d.input.access;
     assert!(a.host && a.selectors.read & 1 == 0 && a.selectors.write & 1 == 0);
