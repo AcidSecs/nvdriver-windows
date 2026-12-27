@@ -9,6 +9,8 @@ pub mod copy;
 pub mod dependency;
 pub mod dpc;
 pub mod geometry;
+#[cfg(test)]
+mod hw_log;
 pub mod indexed;
 pub mod indices;
 pub mod matrix;

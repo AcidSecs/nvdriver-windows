@@ -67,8 +67,8 @@ what it is given (stock only traces nonzero values there).
 
 None of these four is a plain success stub in stock. Priority bands, focus
 and context properties reach a scheduler object when its mode is on, and the
-log buffer expects the driver to write entries afterwards. The writer of the
-log entries and the engine flag bits remain unread.
+log buffer expects the driver to write entries afterwards. The paths below
+identify two CPU writers; GPU/firmware access and retirement remain unresolved.
 
 ## Scheduler objects: initial dispatch mapping [A]
 
@@ -105,3 +105,173 @@ These are only entry points and effects. The message recipient, log-buffer
 writer and synchronization needed before unmapping the old buffer remain
 unresolved; these notes do not justify registering a callback or enabling
 hardware queues.
+
+## CPU log writer and lock [A]
+
+`14191d940` writes to the CPU buffer at engine `+0x3c0`. Its first dword
+is the next index, the second is a wrapping counter, and the qword at `+8`
+is the entry count. Entry `index` starts at buffer `+0x20 + index*0x20`.
+In this order the function writes zero at entry `+8` (dword), its fourth
+argument at `+0x10` (qword), its second at `+0x18` (dword), and its third
+at `+0` (qword); the other bytes are not written. It increments the index,
+increments the wrapping counter and sets the index to zero when the new
+index reaches the count, then stores the index. If the new index equals
+engine `+0x3d0`, it calls `140e1b550` with `140e3ea10` and node/engine
+values. Afterwards it stores the third argument at engine `+0x688` and the
+sign-extended second argument at `+0x680`. A debug-enabled path can break
+on a decreasing third argument or repeated second argument.
+
+The decoded direct calls to `14191d940` are in `140e3baf0` and
+`14191da80`. The former acquires engine mutex `+0x388` before examining
+buffer `+0x3c0` and calling either writer; `14191da80` is itself called
+inside that locked path. `14191de70` takes the same mutex when replacing
+or clearing the CPU and GPU pointers. This establishes serialization for
+these CPU paths, not quiescence of GPU or firmware accesses.
+
+Three Unicorn probes of the original instructions, with the notification
+call intercepted, cover ordinary advance, threshold match, and wrap with
+counter overflow. The record's two reserved dwords remained unchanged.
+`src/nvidia/src/scheduler/hw_log.rs` models the checked ring-write portion
+only in tests, using exclusive borrows. It checks final ring state and
+threshold equality. A live DDI still needs CPU-writer synchronization,
+store ordering, OS notification, last-event updates, and buffer lifetime
+across reset or invalidation, including GPU and firmware access.
+
+## Notification and lifetime [A], [E]
+
+On threshold, `140e1b550` invokes interface slot `+0x48` with callback
+`140e3ea10`, context `{node: u32, engine: u32, adapter: pointer}`, and
+message number zero. `140e3ea10` returns false for a null context.
+Otherwise it zeroes 0x50 bytes, sets interrupt type 15, puts node and engine
+at `+8` and `+0xc`, and calls `140e4c160`. The latter invokes interface
+slot `+0x80` and atomically sets adapter `+0x4aa8`; `140e4bf50` clears
+that field and calls slot `+0x88`. These match the WDK's
+`DXGK_INTERRUPT_SCHEDULING_LOG_INTERRUPT`, `DxgkCbSynchronizeExecution`,
+`DxgkCbNotifyInterrupt` and `DxgkCbNotifyDpc` layouts.
+
+Four Unicorn probes of `140e3ea10`, intercepting the zero-fill and
+notification calls, cover three node/engine pairs and a null context.
+The miniport's test-only `DxgkArgCbNotifyInterruptData::scheduling_log`
+builds the same packet for the non-null cases; it does not call any OS
+callback or model the null-context path.
+
+There is a second CPU writer, `140e3c0c0`, which takes a different
+spinlock at engine `+0x380`, reads the CPU pointer at `+0x3c0`, and writes
+the same ring. Three Unicorn probes of `140e3c210..260` with ordinary,
+threshold and overflow-wrap inputs produce the same final bytes and
+indices as the first writer. The second writer stores the timestamp first,
+not last. The Rust test exercises only the mutex-path model; the three
+direct-writer probes establish final bytes, not a Rust model or a
+concurrency/store-order proof for the direct path.
+The `14191de70` pointer replacement uses mutex `+0x388`, not that spinlock.
+Their surrounding synchronization and GPU or firmware writes are not yet
+established. In particular, the WDK requires the
+previous GPU log to receive no further entries once
+`DxgkDdiSetSchedulingLogBuffer` returns; pointer replacement alone is not
+proof of that contract. No log-buffer DDI is registered here.
+
+`140e3ef80` distinguishes the two paths by node type. After testing bit 0
+of node `+8`, `140e3f037..07b` tests types 1, 22–24 and 36 (mask
+`0x1001c00002`) and signals the worker event if the source pointers and
+worker are present. `140e3f097..0c8` directly calls `140e3c0c0` only for
+types 11–16 or 29 with engine `+0x410` and `+0x400` nonzero. These sets
+are disjoint for a stable node type. This caller does not establish a
+race between the writers. The unresolved case is replacement versus a
+running writer: `1418c0929` chooses the alternate scheduler when node
+`+4` bit 25 is set and `+8` bit 28 is clear. Otherwise it looks up the
+engine for `14191de70`. That choice alone does not establish which types
+can reach the mutex-only replacement path.
+
+## What protects the old buffer? [A]
+
+* The DDI wrapper `14189c790` validates the adapter and arguments and traces
+  the call. Neither it nor `1418c0780` visibly takes a reference on the old
+  buffer. `140e78410` checks node bounds and either reads a pointer at
+  `+0xdc08 + 8*(8*node + engine)` or calls scheduler slot `+0x58`.
+  For vtable `140ec3508`, that slot is `1400a8a10`, another bounds check
+  and plain pointer load at scheduler `+0x198 + 8*(8*node + engine)`.
+* Worker `14191ece0` clears event `+0x68`, resolves adapter slot `+0x290`
+  with argument 1 and looks up the engine twice (`14191ef76`, `14191efc5`).
+  The first result gates the second lookup. `14191efcd` passes the second
+  result to `140e3baf0`. The buffer is read under the same mutex used by
+  the setter. The event carries no saved log address.
+* Scheduler slot `+0x78` (`140e3ef80`) also uses `+0x58`. Its direct
+  writer tries `KeTryToAcquireSpinLockAtDpcLevel` at `140e3c0f6`; failure
+  skips the write. Success snapshots `+0x3c0` into R14 at `140e3c109`.
+  Threshold equality leads to the same synchronized notification
+  (`140e3c29e`, callback `140e3ea10`, message 0) before spinlock release
+  at `140e3c36a`. The notification context contains ordinals and adapter,
+  no buffer pointer. Synchronizing that callback does not cover the
+  earlier pointer load or ring stores.
+* Engine teardown `140e3de90` calls `14191e4d0` before freeing `+0x438`.
+  It attempts `cmpxchg(+0x440, -1, 0)` and delays 5 ms while the observed
+  value is 1. This wait is absent from `14191de70`. Later `14191dd60`
+  clears **source** fields `+0x3e0/+0x3e8` under the mutex for eligible
+  worker nodes. `14191dc40` handles source mappings and handles, and
+  `140e40980` operates on the list at `+0x3f8`. None of these operations
+  proves retirement of the OS ring at `+0x3c0`.
+
+The missing proof is exclusion between the direct writer's snapshot and
+release and the return of a replacement DDI, or a topology guarantee
+that excludes this combination. The alternate scheduler also still needs
+proof that its type-5 response retires prior writes. No concurrent access
+or use-after-free was observed.
+
+## Setter probes [E]
+
+224 Unicorn cases at `1418c0780` crossed the four combinations of bits
+19/25, bit 28, engine presence and alternate object presence with seven
+argument sets (including zero count, threshold equality, null addresses
+and a high-dword count mismatch). Adapter and lookup calls were modeled;
+execution stopped at dispatch or the return epilogue. All matched the
+table above. Four separate `14191de70` runs (install, replace, clear,
+zero count with nonzero fields) recorded exactly: wait on `+0x388`,
+write threshold, CPU address, GPU address, release `+0x388`. The last
+case hit three diagnostics and still stored all fields. Wait and release
+were intercepted; these tests establish ordering within one call only.
+The test-only `hw_log::valid_buffer` checks the seven buffer inputs.
+It does not model the full setter status sequence, adapter selection,
+or publication.
+
+## Outer caller and forced interleaving [A, E]
+
+`140e4bc40` increments its input's `+0x498c` on entry and decrements it
+on exit. It handles pending `+0x4aa8` via `140e4bf50` before the engine
+scan. The list spinlock at `+0x6eb8` is released at `140e4bdaf`, before
+scheduler slots `+0x68` and `+0x78` at `140e4bded` and `140e4be01`.
+Neither the setter nor its wrapper checks that activity counter.
+
+Slot `+0x68` (`140e3eea0`) can call `140e3dae0` to queue work item
+`+0x438` under engine lock `+0x128`. Its callback `14191e310` enters
+`140e3d170`, which uninitializes the item and clears `+0x440` before
+releasing that lock and calling engine slot `+0x50`. This explains the
+teardown wait. It does not cover the separate `+0x78` log scan.
+
+Eight Unicorn probes: three caller cases (absent owner, absent scheduler,
+both present), the worker mutex address, failed try-lock, null ring, and
+two forced overlaps. For the latter, pause after `140e3c109` with index 7
+in the old ring. Run `14191de70` on the same engine with a separate stack,
+either replacing the ring (new index 9) or clearing it. Restore only CPU
+registers and resume at `140e3c110`: `140e3c13d` reads 7 in both cases.
+The old mapping stayed valid. OS locks and indirect calls were intercepted.
+This shows why the two local locks alone are insufficient; it does not
+establish that Windows permits this interleaving.
+
+### Replacement contract (WDK and static REA)
+
+[SetSchedulingLogBuffer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_setschedulinglogbuffer)
+requires synchronous replacement: on return the GPU must have stopped
+writing the old log. The page gives no pre-call drain or exclusion guarantee.
+[Level zero](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/threading-and-synchronization-zero-level)
+is reentrant by default, including ISR and DPC. The published
+[level two](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/threading-and-synchronization-second-level)
+and [level three](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/threading-and-synchronization-third-level)
+idle guarantees have no documented assignment to this setter in those lists.
+The lists are examples, so omission alone cannot establish its actual level.
+
+621.47 entry `141999260` loads `[1413e15e8]` and tail-dispatches via
+`140e83aa8` without acquiring a lock. Neither this thunk nor the above
+caller paths establish OS serialization. Keep registration blocked until
+the direct writer has released its old pointer and firmware has completed
+the switch before return, including on clear. A queued command alone
+cannot establish completion.

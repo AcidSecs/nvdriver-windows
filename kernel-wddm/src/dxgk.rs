@@ -192,7 +192,8 @@ pub struct DxgkDeviceInfo {
 #[derive(Clone, Copy)]
 pub struct DxgkArgCbNotifyInterruptData {
     /// `DXGK_INTERRUPT_TYPE`: 1 = `DMA_COMPLETED`, 9 = `DMA_PAGE_FAULTED`
-    /// (see `faulted_packet` for that arm), 11 = `MONITORED_FENCE_SIGNALED`.
+    /// (see `faulted_packet` for that arm), 11 = `MONITORED_FENCE_SIGNALED`,
+    /// 15 = `SCHEDULING_LOG_INTERRUPT`.
     pub interrupt_type: u32,
     pub _pad0: u32,
     pub submission_fence_id: u32,
@@ -204,6 +205,24 @@ pub struct DxgkArgCbNotifyInterruptData {
     pub payload_tail: [u64; 6],
     pub flags: u32,
     pub _pad2: u32,
+}
+
+#[cfg(test)]
+impl DxgkArgCbNotifyInterruptData {
+    /// SchedulingLogInterrupt's node and engine occupy the first two union words.
+    fn scheduling_log(node: u32, engine: u32) -> Self {
+        Self {
+            interrupt_type: 15,
+            _pad0: 0,
+            submission_fence_id: node,
+            node_ordinal: engine,
+            engine_ordinal: 0,
+            _pad1: 0,
+            payload_tail: [0; 6],
+            flags: 0,
+            _pad2: 0,
+        }
+    }
 }
 
 const _: () = {
