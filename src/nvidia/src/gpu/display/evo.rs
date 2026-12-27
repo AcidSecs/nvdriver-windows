@@ -379,7 +379,8 @@ pub const fn window_of(head: usize) -> usize {
 /// Whether a window can show the surface.
 pub fn shows(s: &Shape) -> Option<u32> {
     let format = crate::present::pixel_format(s.format)?;
-    let fits = s.samples == 1 && s.pitch & 63 == 0 && s.pitch >> 6 < 0x2000 && s.block[1] == 0;
+    // Surfaces of one sample say 0 or 1, as in `present::Picture::new`.
+    let fits = s.samples <= 1 && s.pitch & 63 == 0 && s.pitch >> 6 < 0x2000 && s.block[1] == 0;
     // A8R8G8B8 to R5G6B5: the ones that the window has under the same number.
     let known = matches!(format, 0xcf | 0xe6 | 0xd5 | 0xd1 | 0xca | 0xe9 | 0xe8);
     (fits && known && s.block[0] <= 5).then_some(format)
@@ -403,6 +404,8 @@ pub struct Desk {
     pub placed: [u32; 3],
     /// An update of the core channel waits for the next one of the window.
     pub tied: bool,
+    /// Size and layout of the surface that the window got last; zeros after black.
+    pub shape: [u64; 2],
 }
 
 /// What a channel gets. The answer is whether it had room.
@@ -417,8 +420,9 @@ pub enum Job {
 }
 
 impl Desk {
-    /// Shows the surface at the place that is asked for. False: call this again later.
-    pub fn show(&mut self, now: bool, mut give: impl FnMut(Job) -> bool) -> bool {
+    /// Shows the surface at the place that is asked for. False: call this again later. `shape`: its size and layout. The
+    /// window can only change in the middle of a picture between surfaces that differ in nothing but their address.
+    pub fn show(&mut self, now: bool, shape: [u64; 2], mut give: impl FnMut(Job) -> bool) -> bool {
         if self.placed != self.asked {
             if self.tied {
                 // A second update of the core channel would wait for a second one of the window. The surface does not fit into
@@ -432,19 +436,25 @@ impl Desk {
             self.placed = self.asked;
             self.tied = true;
         }
-        let when = match (self.tied, now) {
+        let when = match (self.tied, now && self.shape == shape) {
             (true, _) => When::Tied,
             (_, true) => When::AtOnce,
             _ => When::NextPicture,
         };
         let sent = give(Job::Surface(when));
         self.tied &= !sent;
+        if sent {
+            self.shape = shape;
+        }
         sent
     }
 
     pub fn black(&mut self, mut give: impl FnMut(Job) -> bool) -> bool {
         let sent = give(Job::Black(self.tied));
         self.tied &= !sent;
+        if sent {
+            self.shape = [0; 2];
+        }
         sent
     }
 }
@@ -799,6 +809,7 @@ mod tests {
                 asked: [0; 3],
                 placed: [0; 3],
                 tied: false,
+                shape: [0; 2],
             };
             let mut again = false;
             for _ in 0..60 {
@@ -813,7 +824,7 @@ mod tests {
                         desk.asked = [dice(3); 3];
                     }
                     let asked = desk.asked;
-                    again = !desk.show(what == 1, |job| e.take(job, asked, room));
+                    again = !desk.show(what == 1, [1; 2], |job| e.take(job, asked, room));
                 }
                 assert!(e.core.len() <= e.window.iter().filter(|w| w.1).count() + 1);
                 if dice(2) == 0 {
@@ -823,7 +834,7 @@ mod tests {
             // With room, two more tries show what was asked for last.
             for _ in 0..3 {
                 let asked = desk.asked;
-                desk.show(false, |job| e.take(job, asked, [true; 2]));
+                desk.show(false, [1; 2], |job| e.take(job, asked, [true; 2]));
                 e.picture();
             }
             assert_eq!(
@@ -831,6 +842,37 @@ mod tests {
                 (Some(desk.asked), desk.asked, 0)
             );
         }
+    }
+
+    #[test]
+    fn only_the_same_kind_of_surface_comes_at_once() {
+        let mut desk = Desk {
+            asked: [0; 3],
+            placed: [0; 3],
+            tied: false,
+            shape: [0; 2],
+        };
+        let mut show = |shape: Option<u64>, room: bool| {
+            let mut last = None;
+            let mut give = |job| {
+                last = Some(job);
+                room
+            };
+            match shape {
+                Some(shape) => desk.show(true, [shape; 2], &mut give),
+                None => desk.black(&mut give),
+            };
+            last.unwrap()
+        };
+        let (at_once, next) = (Job::Surface(When::AtOnce), Job::Surface(When::NextPicture));
+        assert_eq!(show(Some(1), true), next);
+        assert_eq!(show(Some(1), true), at_once);
+        // The one that found no room changed nothing.
+        assert_eq!(show(Some(2), false), next);
+        assert_eq!(show(Some(2), true), next);
+        assert_eq!(show(Some(2), true), at_once);
+        show(None, true);
+        assert_eq!(show(Some(2), true), next);
     }
 
     #[test]
@@ -905,6 +947,9 @@ mod tests {
         let v = values(&m);
         assert!(v.contains(&(0x228, 0x10)) && v.contains(&(0x240, PITCH_MEMORY)));
         assert!(v.contains(&(0x308, 0x10)));
+        // What the library of Vulkan makes says 0.
+        s.samples = 0;
+        assert_eq!(shows(&s), Some(format));
         s.samples = 4;
         assert_eq!(shows(&s), None);
     }

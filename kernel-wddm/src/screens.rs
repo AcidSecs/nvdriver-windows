@@ -93,6 +93,8 @@ struct Head {
     usual: [AtomicU32; 3],
     /// An update of the core channel waits for the next one of the window.
     tied: AtomicBool,
+    /// [`Desk::shape`]
+    shape: [AtomicU64; 2],
     pictures: AtomicU32,
     flips: AtomicU32,
     /// The channel had no room for the last surface: the next picture tries again. And how often that was.
@@ -139,12 +141,16 @@ impl Head {
             asked: kept(&self.asked),
             placed: kept(&self.placed),
             tied: self.tied.load(Ordering::Relaxed),
+            shape: [0, 1].map(|i: usize| self.shape[i].load(Ordering::Relaxed)),
         }
     }
 
     fn keep_desk(&self, desk: &Desk) {
         keep(&self.placed, desk.placed);
         self.tied.store(desk.tied, Ordering::Relaxed);
+        for (slot, value) in self.shape.iter().zip(desk.shape) {
+            slot.store(value, Ordering::Relaxed);
+        }
     }
 
     /// The end of a picture gives an interrupt while Windows or a waiting surface needs it.
@@ -674,6 +680,9 @@ impl Screens {
             keep(slots, want.view.words());
         }
         head.tied.store(false, Ordering::Relaxed);
+        for slot in &head.shape {
+            slot.store(0, Ordering::Relaxed);
+        }
         head.source.store(want.source, Ordering::Relaxed);
         head.target.store(want.target, Ordering::Relaxed);
         head.open.store(true, Ordering::Release);
@@ -1009,7 +1018,7 @@ impl Screens {
             return;
         };
         let mut desk = head.desk();
-        let full = !desk.show(now, |job| {
+        let full = !desk.show(now, [size, layout], |job| {
             self.give(bar0, h, job, Some((&shape, format, address)))
         });
         head.keep_desk(&desk);
