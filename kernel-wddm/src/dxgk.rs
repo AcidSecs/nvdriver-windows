@@ -3252,23 +3252,27 @@ unsafe fn rebuild_hung_channels(
     for i in (0..hw.channels.len()).filter(|i| hung[i / 64] >> (i % 64) & 1 != 0) {
         let ch = &hw.channels[i];
         let (ctx_h, node, va_idx) = (ch.context_handle, ch.node_ordinal, ch.vaspace_idx);
-        if only_node.is_some_and(|n| n != node) {
+        // One that went with the group of another one has its fresh channel already.
+        if !ch.in_use || only_node.is_some_and(|n| n != node) {
             continue;
         }
-        let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
-        ctx.nodes.lose(ctx_h);
-        all &= ok;
-        if ok {
-            count(&ctx.resets.last_rebuilt);
-        }
-        // Klog "TdrRebld": a = context, b = node, c = 1 if a fresh channel is ready.
-        klog::record(
-            b"TdrRebld",
-            u64::from(ctx_h),
-            u64::from(node),
-            u64::from(ok),
-            va_idx as u64,
-        );
+        let (nodes, resets) = (&ctx.nodes, &ctx.resets);
+        let rebuilt = &mut |ctx_h: u32, node: u32, ok: bool| {
+            nodes.lose(ctx_h);
+            all &= ok;
+            if ok {
+                count(&resets.last_rebuilt);
+            }
+            // Klog "TdrRebld": a = context, b = node, c = 1 if a fresh channel is ready.
+            klog::record(
+                b"TdrRebld",
+                u64::from(ctx_h),
+                u64::from(node),
+                u64::from(ok),
+                va_idx as u64,
+            );
+        };
+        unsafe { hw.rebuild_group(gsp, &mut ctx.bar0_map, ctx_h, va_idx, rebuilt) };
     }
     gsp.drain_events_to_klog(&mut ctx.bar0_map);
     all
@@ -4707,7 +4711,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     read_errors |= still_us >= READ_ERRORS_US;
                     unsafe { ended::look_after(start_ctx.cast(), ch_idx, ch, still_us) };
                     let fault = if watch {
-                        ch.failure(&ctx.shared.errors)
+                        ch.failure(hw.slots(), &ctx.shared.errors)
                     } else {
                         None
                     };

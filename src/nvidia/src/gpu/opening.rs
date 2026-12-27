@@ -67,6 +67,8 @@ impl Root {
             wish: ChannelWish {
                 others: 0,
                 interruptible: false,
+                id: 0,
+                joins: 0,
             },
             state: State::Unopened,
             jobs: 0,
@@ -175,6 +177,20 @@ impl Roots {
             .copied()
     }
 
+    /// The context whose channel group `guest` joins, when it has no channel yet: it gets one first. The caller makes it and
+    /// says so with [`Self::opened`].
+    pub fn host_to_open(&mut self, guest: &Root) -> Option<Root> {
+        let host = self.list[..self.end].iter_mut().find(|r| {
+            r.context != 0
+                && guest.wish.joins != 0
+                && r.wish.id == guest.wish.joins
+                && (r.process, r.address) == (guest.process, guest.address)
+                && r.state == State::Unopened
+        })?;
+        host.state = State::Opening;
+        Some(*host)
+    }
+
     /// Somebody has tried to make the channel.
     pub fn opened(&mut self, context: u32, open: bool) {
         if let Some(r) = self.find(context) {
@@ -262,6 +278,31 @@ mod tests {
         assert!(r.has_to_wait(6));
         assert_eq!(r.way(6), Way::Waits(true));
         assert_eq!(r.root_to_open(6).unwrap().address, 0x2000);
+    }
+
+    #[test]
+    fn the_context_with_the_group_is_opened_first() {
+        let mut r = roots();
+        let wish = |id, joins| ChannelWish {
+            id,
+            joins,
+            ..ChannelWish::default()
+        };
+        let guest = root(8, 0x1000).with_wish(wish(2, 1));
+        // The same number in another address space.
+        assert!(r.leave(root(6, 0x2000).with_wish(wish(1, 0))));
+        assert!(r.host_to_open(&guest).is_none());
+        assert!(r.leave(root(7, 0x1000).with_wish(wish(1, 0))));
+        assert!(r.leave(guest));
+        assert!(r.host_to_open(&root(9, 0x1000)).is_none());
+        assert_eq!(r.host_to_open(&guest).unwrap().context, 7);
+        // A job of the host comes meanwhile: it waits, and no other thread makes the channel.
+        assert!(r.has_to_wait(7));
+        assert_eq!(r.way(7), Way::Waits(false));
+        assert!(r.host_to_open(&guest).is_none());
+        r.opened(7, true);
+        assert_eq!(r.way(7), Way::Free);
+        assert!(r.host_to_open(&guest).is_none());
     }
 
     #[test]
