@@ -2,6 +2,11 @@
 //! Mirrors `nvdriver/src/nvidia/src/gpu.rs` for Windows WDDM miniport states.
 
 pub mod acpi_nbci;
+pub mod acr_image;
+pub mod acr_inputs;
+pub mod acr_load;
+pub mod acr_load_bar2;
+pub mod acr_wpr_region;
 pub mod ada_tensor_unlock;
 pub mod bar0_poll;
 pub mod bringup;
@@ -92,6 +97,7 @@ pub mod level_guard;
 pub mod lpwr_pg;
 pub mod lsf_entry;
 pub mod lsf_image;
+pub mod lsfm_mask;
 pub mod maxwell_clock;
 pub mod mc_init;
 pub mod mc_load;
@@ -172,6 +178,7 @@ pub mod vbios_voltage_map_eval;
 pub mod video_falcon;
 pub mod vrr_gsync;
 pub mod wpr_blob;
+pub mod wpr_shadow;
 
 use crate::hardware;
 use chip_arch::{ArchFamily, BootId};
