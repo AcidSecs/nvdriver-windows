@@ -23477,6 +23477,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -23491,6 +23492,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -24842,6 +24844,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -24857,6 +24860,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut def_eng,
                 nested: &mut [],
@@ -24871,6 +24875,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -25069,6 +25074,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -26364,6 +26370,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -26391,6 +26398,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -28105,6 +28113,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -28932,6 +28941,7 @@ mod pr10_tests {
             let mut empty_nested = [];
             let mut bound = crate::rmapi::gpu::Bound {
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 classes: &mut node.classes,
                 os: &mut os,
                 engine: &mut eng,
@@ -29149,6 +29159,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -29424,6 +29435,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -29587,6 +29599,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -29649,6 +29662,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -30089,6 +30103,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -30246,6 +30261,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -30471,6 +30487,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -30700,6 +30717,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
