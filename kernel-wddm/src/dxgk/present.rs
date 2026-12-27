@@ -67,11 +67,29 @@ const GOES_ON: NtStatusRaw = 0xc01e_0001_u32 as i32;
 /// work.
 pub(super) const MARK: [u32; 4] = [6, u32::from_le_bytes(*b"Blt2"), 0, 0];
 
-/// Writes the DMA buffer of a present.
+/// [`MARK`] for a job in the ring of a program, which may say where: 1 and the place, or two zeros.
+pub(super) fn mark_at(place: Option<u32>) -> [u32; 4] {
+    let [kind, name, ..] = MARK;
+    [kind, name, u32::from(place.is_some()), place.unwrap_or(0)]
+}
+
+/// The place in such a mark. `None`: it is none.
+///
+/// # Safety
+/// `data` has `size` bytes, or is null.
+pub(super) unsafe fn read_mark(data: Pvoid, size: u32) -> Option<Option<u32>> {
+    if data.is_null() || (size as usize) < size_of_val(&MARK) {
+        return None;
+    }
+    let mark = unsafe { data.cast::<[u32; 4]>().read_unaligned() };
+    (mark[..2] == MARK[..2]).then(|| (mark[2] != 0).then_some(mark[3]))
+}
+
+/// Writes the DMA buffer of a present, for `place` in the ring of a program.
 ///
 /// # Safety
 /// The arguments of `DxgkDdiPresent`, at PASSIVE_LEVEL.
-pub(super) unsafe fn present(context: Pvoid, args: Pvoid) -> NtStatusRaw {
+pub(super) unsafe fn present(context: Pvoid, args: Pvoid, place: Option<u32>) -> NtStatusRaw {
     let a = unsafe { &mut *args.cast::<Present>() };
     if a.flags & (FLIP | REDIRECTED_FLIP) != 0 {
         // Nothing for the engine to do: Windows gives the surface to the monitor itself, with
@@ -99,9 +117,10 @@ pub(super) unsafe fn present(context: Pvoid, args: Pvoid) -> NtStatusRaw {
         (used, next) = (NOTHING.len(), parts.len());
     }
     a.dma_buffer = unsafe { a.dma_buffer.add(used) };
+    a.dma_size -= used as u32 * 4;
     if !a.private.is_null() && a.private_size as usize >= size_of_val(&MARK) {
         unsafe {
-            a.private.write_unaligned(MARK);
+            a.private.write_unaligned(mark_at(place));
             a.private = a.private.add(1);
         }
     }

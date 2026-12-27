@@ -18,6 +18,7 @@ mod ended;
 mod gpu_time;
 #[path = "dxgk/gsp_lock.rs"]
 mod gsp_lock;
+pub(crate) mod hwq;
 #[path = "dxgk/nodes.rs"]
 mod nodes;
 #[path = "dxgk/opening.rs"]
@@ -42,7 +43,7 @@ mod wake;
 use crate::admin::{
     card_runs, card_stops, close_all_doors, close_door, hook_major_functions, open_door,
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 pub(crate) use gsp_lock::{GspLock, GspLockGuard};
 use nodes::{raise, NODES};
 use nv_win_core::gpu::submit_fence::{self, fence_after, raise_watermark};
@@ -414,6 +415,10 @@ pub struct WddmAdapterContext {
     /// The monitors of the card.
     screens: vidpn::Place,
     late_callbacks: [(usize, Pvoid); 2],
+    /// The 3D node takes hardware queues, see [`hwq`].
+    hw_queues: AtomicBool,
+    /// Its engine has been reset and does not go on yet.
+    hw_engine_stands: AtomicBool,
     /// What the memory system can do with surfaces, read once per start.
     surface_memory: allocation::Memory,
     handles: allocation::Handles,
@@ -453,6 +458,13 @@ struct Resets {
     last_rebuilt: AtomicU32,
 }
 
+impl WddmAdapterContext {
+    /// The 3D node takes hardware queues.
+    fn takes_hw_queues(&self) -> bool {
+        self.hw_queues.load(Ordering::Acquire)
+    }
+}
+
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
 #[repr(C)]
 struct WddmDeviceWrapper {
@@ -474,6 +486,8 @@ struct WddmContextWrapper {
     /// Its channel is made with the first job.
     lazy: bool,
     wish: ChannelWish,
+    /// Its hardware queues, under `gsp_lock`.
+    queues: hwq::Queues,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hKmdProcess` from `DxgkDdiCreateProcess`.
@@ -494,13 +508,6 @@ const CREATEPROCESS_SYSTEM: u32 = 1;
 /// It is null or comes from [`dxgk_ddi_create_process`] and lives, as in the calls of VidMm.
 unsafe fn is_system_process(h_process: Pvoid) -> bool {
     unsafe { h_process.cast::<WddmProcessWrapper>().as_ref() }.is_some_and(|w| w.system)
-}
-
-/// NonPagedPool wrapper handed back to `dxgkrnl` as `hHwQueue` from `DxgkDdiCreateHwQueue`.
-#[repr(C)]
-struct WddmHwQueueWrapper {
-    adapter: *mut WddmAdapterContext,
-    handle: u32,
 }
 
 /// Subset of WDDM `DXGK_START_INFO` handed to `DxgkDdiStartDevice`.
@@ -989,32 +996,6 @@ const _: () = {
     assert!(size_of::<DxgkBuildPagingUpdatePageTable>() == 0x68);
 };
 
-/// WDDM 2.4 `DXGKARG_CREATEHWQUEUE` subset (`+0x00`: `hHwQueue` in/out, `+0x08`: `PrivateDriverDataSize`, `+0x10`: `pPrivateDriverData`, `+0x18`: `hHwQueueProgressFence`, `+0x28`: `HwQueueProgressFenceGPUVirtualAddress`).
-#[repr(C)]
-pub struct DxgkArgCreateHwQueue {
-    pub h_hw_queue: Pvoid,
-    pub private_driver_data_size: u32,
-    pub flags: u32,
-    pub p_private_driver_data: Pvoid,
-    pub h_hw_queue_progress_fence: Pvoid,
-    pub hw_queue_progress_fence_cpu_va: Pvoid,
-    pub hw_queue_progress_fence_gpu_va: u64,
-}
-
-/// WDDM 2.4 `DXGKARG_SUBMITCOMMANDTOHWQUEUE` verified in `621.47` (`0x140e09d77..0x140e09dac`):
-/// `+0x00`: `hHwQueue`, `+0x08`: `DmaBufferVirtualAddress`, `+0x10`: `DmaBufferSize`, `+0x20`: `DmaBufferPrivateData`.
-#[repr(C)]
-pub struct DxgkArgSubmitCommandToHwQueue {
-    pub h_hw_queue: Pvoid,
-    pub dma_buffer_virtual_address: u64,
-    pub dma_buffer_size: u32,
-    pub _pad0: u32,
-    pub dma_buffer_private_data_size: u32,
-    pub _pad1: u32,
-    pub dma_buffer_private_data: Pvoid,
-    pub hw_queue_progress_fence_id: u64,
-}
-
 /// Exact x64 WDK `DXGKARG_SIGNALMONITOREDFENCE` (`d3dkmddi.h:5731`, `0x50` B).
 #[repr(C)]
 pub struct DxgkArgSignalMonitoredFence {
@@ -1302,17 +1283,18 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_destroy_hw_context: Option<unsafe extern "system" fn(Pvoid) -> NtStatusRaw>,
     /// `+0x380` (slot 112): `DxgkDdiCreateHwQueue`
     pub dxgk_ddi_create_hw_queue:
-        Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgCreateHwQueue) -> NtStatusRaw>,
+        Option<unsafe extern "system" fn(Pvoid, *mut hwq::DxgkArgCreateHwQueue) -> NtStatusRaw>,
     /// `+0x388` (slot 113): `DxgkDdiDestroyHwQueue`
     pub dxgk_ddi_destroy_hw_queue: Option<unsafe extern "system" fn(Pvoid) -> NtStatusRaw>,
     /// `+0x390` (slot 114): `DxgkDdiSubmitCommandToHwQueue` (non-paged)
     pub dxgk_ddi_submit_command_to_hw_queue: Option<
-        unsafe extern "system" fn(Pvoid, *const DxgkArgSubmitCommandToHwQueue) -> NtStatusRaw,
+        unsafe extern "system" fn(Pvoid, *const hwq::DxgkArgSubmitCommandToHwQueue) -> NtStatusRaw,
     >,
     /// `+0x398` (slot 115): `DxgkDdiSwitchToHwContextList`
     pub _reserved_398: Pvoid,
     /// `+0x3a0` (slot 116): `DxgkDdiResetHwEngine` (WDK `dispmprt.h`)
-    pub dxgk_ddi_reset_hw_engine: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    pub dxgk_ddi_reset_hw_engine:
+        Option<unsafe extern "system" fn(Pvoid, *mut hwq::DxgkArgHwEngine) -> NtStatusRaw>,
     /// `+0x3a8..+0x3b0`: `CreatePeriodicFrameNotification`, `DestroyPeriodicFrameNotification` (2 slots)
     pub _reserved_3a8_3b8: [Pvoid; 2],
     /// `+0x3b8` (slot 119): `DxgkDdiSetTimingsFromVidPn` (mandatory in WDDM 2.2+)
@@ -1344,8 +1326,19 @@ pub struct DriverInitializationData {
     /// `+0x400` (slot 128): `DxgkDdiGetPostCompositionCaps`
     pub dxgk_ddi_get_post_composition_caps:
         Option<unsafe extern "system" fn(Pvoid, *mut [u32; 3]) -> NtStatusRaw>,
-    /// `+0x408..+0x478`: Remaining WDDM 2.3 to 2.4 slots (15 slots)
-    pub _reserved_408_480: [Pvoid; 15],
+    /// `+0x408..+0x440`: Remaining WDDM 2.3 to 2.4 slots (7 slots)
+    pub _reserved_408_440: [Pvoid; 7],
+    /// `+0x440`: `DxgkDdiSuspendContext`
+    pub dxgk_ddi_suspend_context:
+        Option<unsafe extern "system" fn(Pvoid, *const hwq::DxgkArgSuspendContext) -> NtStatusRaw>,
+    /// `+0x448`: `DxgkDdiResumeContext`
+    pub dxgk_ddi_resume_context:
+        Option<unsafe extern "system" fn(Pvoid, *const Pvoid) -> NtStatusRaw>,
+    /// `+0x450..+0x478`: Remaining WDDM 2.4 slots (5 slots)
+    pub _reserved_450_478: [Pvoid; 5],
+    /// `+0x478`: `DxgkDdiResumeHwEngine`
+    pub dxgk_ddi_resume_hw_engine:
+        Option<unsafe extern "system" fn(Pvoid, *mut hwq::DxgkArgHwEngine) -> NtStatusRaw>,
     /// `+0x480` (slot 144): `DxgkDdiSignalMonitoredFence` (WDK `dispmprt.h`, non-paged)
     pub dxgk_ddi_signal_monitored_fence:
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgSignalMonitoredFence) -> NtStatusRaw>,
@@ -1513,9 +1506,6 @@ const _: () = {
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_interrupt) == 0x80);
     assert!(offset_of!(DxgkInterface, dxgk_cb_notify_dpc) == 0x88);
     assert!(offset_of!(DxgkDeviceInfo, translated_resource_list) == 0x20);
-    assert!(offset_of!(DxgkArgSubmitCommandToHwQueue, dma_buffer_virtual_address) == 0x08);
-    assert!(offset_of!(DxgkArgSubmitCommandToHwQueue, dma_buffer_size) == 0x10);
-    assert!(offset_of!(DxgkArgSubmitCommandToHwQueue, dma_buffer_private_data) == 0x20);
 
     assert!(offset_of!(DxgkArgEscape, h_device) == 0x00);
     assert!(offset_of!(DxgkArgEscape, flags) == 0x08);
@@ -1622,10 +1612,13 @@ impl DriverInitializationData {
                 Some(dxgk_ddi_set_vid_pn_source_address_mpo3);
             table.dxgk_ddi_create_hw_context = Some(dxgk_ddi_create_hw_context);
             table.dxgk_ddi_destroy_hw_context = Some(dxgk_ddi_destroy_hw_context);
-            table.dxgk_ddi_create_hw_queue = Some(dxgk_ddi_create_hw_queue);
-            table.dxgk_ddi_destroy_hw_queue = Some(dxgk_ddi_destroy_hw_queue);
-            table.dxgk_ddi_submit_command_to_hw_queue = Some(dxgk_ddi_submit_command_to_hw_queue);
-            table.dxgk_ddi_reset_hw_engine = Some(dxgk_ddi_reset_hw_engine);
+            table.dxgk_ddi_create_hw_queue = Some(hwq::create);
+            table.dxgk_ddi_destroy_hw_queue = Some(hwq::destroy);
+            table.dxgk_ddi_submit_command_to_hw_queue = Some(hwq::submit);
+            table.dxgk_ddi_reset_hw_engine = Some(hwq::reset_engine);
+            table.dxgk_ddi_suspend_context = Some(hwq::suspend);
+            table.dxgk_ddi_resume_context = Some(hwq::resume);
+            table.dxgk_ddi_resume_hw_engine = Some(hwq::resume_engine);
             table.dxgk_ddi_set_timings_from_vid_pn = Some(dxgk_ddi_set_timings_from_vid_pn);
             table.dxgk_ddi_set_target_gamma = Some(dxgk_ddi_set_target_gamma);
             table.dxgk_ddi_set_target_content_type = Some(dxgk_ddi_set_target_content_type);
@@ -2157,6 +2150,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     ctx.dxgk_interface = unsafe { *dxgk_interface };
     ctx.handles = unsafe { allocation::Handles::load(dxgk_interface) };
     ctx.late_callbacks = unsafe { vidpn::late_callbacks(dxgk_interface) };
+    ctx.hw_queues.store(false, Ordering::Release);
     ctx.reserve_range = unsafe { DxgkInterface::reserve_callback(dxgk_interface) };
     if !dxgk_start_info.is_null() {
         let si = unsafe { &*dxgk_start_info };
@@ -2287,6 +2281,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     if !joined.is_success() {
         return joined.raw();
     }
+    let hw_queues = hwq::wanted(identity.arch_family) && unsafe { hwq::is_enabled(dxgk_interface) };
+    ctx.hw_queues.store(hw_queues, Ordering::Release);
+    ctx.hw_engine_stands.store(false, Ordering::Release);
 
     unsafe {
         DbgPrintEx(
@@ -3436,6 +3433,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         unsafe { fill_os_version(out) };
                         private_facts::display_formats(out);
                         ctx.cuda.name(out);
+                        if ctx.takes_hw_queues() {
+                            nv_win_core::rmapi::hw_nodes::private_data(out);
+                        }
                         let video = unsafe { memory_for_windows(ctx) };
                         private_facts::memory_segments(
                             ctx.rm_server.coherent_aperture(),
@@ -4088,7 +4088,7 @@ unsafe extern "system" fn dxgk_ddi_present(h_context: Pvoid, args: Pvoid) -> NtS
     if args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    unsafe { present::present(h_context, args) }
+    unsafe { present::present(h_context, args, None) }
 }
 
 unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
@@ -4098,7 +4098,7 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
     if h_hw_queue.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::SUCCESS.raw()
+    unsafe { hwq::present(h_hw_queue, args) }
 }
 
 unsafe extern "system" fn dxgk_ddi_create_process(
@@ -4452,7 +4452,7 @@ fn standing_still_us(
 ) -> u64 {
     let read = |va: u64| u64::from(unsafe { core::ptr::read_volatile(va as *const u64) } as u32);
     let mut sum = read(sem_va);
-    for sib in &ch.siblings {
+    for sib in ch.siblings.iter() {
         let sv = sib.sem_cpu_va.load(Ordering::Acquire);
         if sv != 0 {
             sum = sum.wrapping_add(read(sv));
@@ -4500,7 +4500,7 @@ fn newly_ended(ch: &crate::hw_exec::HwChannel, sem_va: u64) -> Option<u32> {
 /// Publishes the fences of a dead channel from the CPU, so that the driver does not wait for them any more. The work was
 /// not executed: the packet it stopped at is reported as failed (`NodeFifo::fail_context`), which stops the device.
 fn release_dead_channel(ch: &crate::hw_exec::HwChannel, sem_va: u64, sub: u32) {
-    for sib in &ch.siblings {
+    for sib in ch.siblings.iter() {
         let (sv, target) = (
             sib.sem_cpu_va.load(Ordering::Acquire),
             sib.submitted_fence.load(Ordering::Acquire),
@@ -4669,6 +4669,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut next_watch_us = 0u64;
     let mut next_errors_us = 0u64;
     let mut read_errors = false;
+    // When jobs in hardware queues have stood still for so long that one may be lost.
+    let mut next_lost_us = 0u64;
     let mut urgent = false;
     let mut clk = ClkLogState::default();
     let mut load = clock_boost::Load::default();
@@ -4850,6 +4852,19 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         }
         if !boost_done {
             boost_done = unsafe { boost_clocks_once(ctx) };
+        }
+        // Windows looks after the jobs in hardware queues itself. Here they only count as work.
+        if ctx.takes_hw_queues() {
+            let queues = unsafe { hwq::poll(ctx) };
+            any_pending |= queues.open;
+            cuda |= queues.cuda;
+            let now_us = crate::nt::qpc_us();
+            if queues.moved || !queues.open {
+                next_lost_us = now_us + READ_ERRORS_US;
+            } else if now_us >= next_lost_us {
+                unsafe { hwq::look_for_lost_jobs(ctx) };
+                next_lost_us = now_us + READ_ERRORS_US;
+            }
         }
         unsafe { boost_under_load(ctx, any_pending, cuda, &mut load) };
         unsafe { clk_tick(ctx, any_pending, &mut clk) };
@@ -5076,8 +5091,15 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         }
         let ptr = miniport_device_context.cast::<WddmAdapterContext>();
         let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });
+        if wish.queue_group != 0 {
+            // A program begins to work, see `opening`.
+            unsafe { boost_clocks(ptr) };
+        }
         let ctx = unsafe { &mut *ptr };
         let open = unsafe { open_context(ctx, &root) };
+        if open && wish.queue_group != 0 {
+            unsafe { hwq::open_waiting(ctx, arg.h_context.cast()) };
+        }
         if lazy {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             ctx.roots.opened(ctx_h, open);
@@ -5181,100 +5203,6 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
     NtStatus::SUCCESS.raw()
 }
 
-unsafe extern "system" fn dxgk_ddi_create_hw_queue(
-    h_context: Pvoid,
-    args: *mut DxgkArgCreateHwQueue,
-) -> NtStatusRaw {
-    if h_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
-    }
-    let cw = unsafe { &*h_context.cast::<WddmContextWrapper>() };
-    if cw.adapter.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
-    }
-    let ctx = unsafe { &mut *cw.adapter };
-    let arg = unsafe { &mut *args };
-    let handle = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        match ctx
-            .wddm_state
-            .create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va)
-        {
-            Ok(h) => h,
-            Err(e) => return NtStatus::from_nv_status(e).raw(),
-        }
-    };
-    let raw = unsafe {
-        ExAllocatePool2(
-            POOL_FLAG_NON_PAGED,
-            size_of::<WddmHwQueueWrapper>(),
-            NVWIN_POOL_TAG,
-        )
-    };
-    if raw.is_null() {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_hw_queue(handle);
-        return NtStatus::INSUFFICIENT_RESOURCES.raw();
-    }
-    unsafe {
-        let w = raw.cast::<WddmHwQueueWrapper>();
-        (*w).adapter = cw.adapter;
-        (*w).handle = handle;
-        arg.h_hw_queue = raw;
-    }
-    NtStatus::SUCCESS.raw()
-}
-
-unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStatusRaw {
-    if h_hw_queue.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
-    }
-    let w = unsafe { &*h_hw_queue.cast::<WddmHwQueueWrapper>() };
-    if !w.adapter.is_null() {
-        let ctx = unsafe { &mut *w.adapter };
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_hw_queue(w.handle);
-    }
-    unsafe { ExFreePoolWithTag(h_hw_queue, NVWIN_POOL_TAG) };
-    NtStatus::SUCCESS.raw()
-}
-
-unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
-    miniport_device_context: Pvoid,
-    args: *const DxgkArgSubmitCommandToHwQueue,
-) -> NtStatusRaw {
-    if miniport_device_context.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
-    }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let arg = unsafe { &*args };
-    let hwq_h = if arg.h_hw_queue.is_null() {
-        0
-    } else {
-        unsafe { (*arg.h_hw_queue.cast::<WddmHwQueueWrapper>()).handle }
-    };
-    let family = ctx
-        .adapter
-        .identity
-        .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let res = ctx.wddm_state.submit_gpfifo_work(
-        family,
-        hwq_h,
-        0,
-        arg.dma_buffer_virtual_address,
-        arg.dma_buffer_size,
-        arg.hw_queue_progress_fence_id as u32,
-        arg.hw_queue_progress_fence_id,
-        true,
-        Some(&mut ctx.bar0_map),
-    );
-    match res {
-        Ok(_) => NtStatus::SUCCESS.raw(),
-        Err(e) => NtStatus::from_nv_status(e).raw(),
-    }
-}
-
 unsafe extern "system" fn dxgk_ddi_signal_monitored_fence(
     h_context: Pvoid,
     args: *mut DxgkArgSignalMonitoredFence,
@@ -5287,7 +5215,10 @@ unsafe extern "system" fn dxgk_ddi_signal_monitored_fence(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *cw.adapter };
-    let arg = unsafe { &*args };
+    let arg = unsafe { &mut *args };
+    if !arg.h_hw_queue.is_null() {
+        return hwq::end_job(arg);
+    }
     if !arg.monitored_fence_cpu_va.is_null() {
         unsafe {
             core::ptr::write_volatile(
@@ -5384,8 +5315,21 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         (*w).handle = handle;
         (*w).node_ordinal = arg.node_ordinal;
         (*w).process = crate::process_exit::current_process();
-        (*w).lazy = is_user_va;
-        (*w).wish = ChannelWish::default();
+        let queues = ctx.takes_hw_queues()
+            && arg.flags & hwq::CONTEXT_TAKES_QUEUES != 0
+            && arg.node_ordinal == nv_win_core::rmapi::hw_nodes::NODE;
+        // The group of the queues comes with the page tables, right before the first job.
+        (*w).lazy = is_user_va && !queues;
+        let queue_group = if queues && !ctx.hw_exec.is_null() {
+            let _owner = GspLockGuard::acquire(&(*dev.adapter).gsp_lock);
+            (*ctx.hw_exec).alloc_rm_handle()
+        } else {
+            0
+        };
+        (*w).wish = ChannelWish {
+            queue_group,
+            ..ChannelWish::default()
+        };
         arg.h_context = raw;
         if !arg.private_driver_data.is_null() && arg.private_driver_data_size >= 0x0db4 {
             let pdata = core::slice::from_raw_parts_mut(
@@ -5395,7 +5339,10 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
             let sub_magic = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap());
             if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
-                (*w).wish = ChannelWish::read(pdata);
+                (*w).wish = ChannelWish {
+                    queue_group,
+                    ..ChannelWish::read(pdata)
+                };
                 // Stock 621.47 sets both for every context on every node. NVENC gives up without the first one, ray tracing without
                 // the second one.
                 pdata[0x0d7c..0x0d80].copy_from_slice(&1u32.to_le_bytes());
@@ -7381,7 +7328,11 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
         )
     };
     let display = |bar0: &mut MappedBar0| unsafe { vidpn::interrupt(ctx, bar0) };
-    u8::from(unsafe { interrupts.take(bar0, display) })
+    let found = unsafe { interrupts.take(bar0, display) };
+    if found && unsafe { (*ctx).hw_queues.load(Ordering::Acquire) } {
+        unsafe { hwq::progress(ctx) };
+    }
+    u8::from(found)
 }
 
 unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
@@ -7472,6 +7423,7 @@ unsafe extern "system" fn dxgk_ddi_restart_from_timeout(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    ctx.hw_engine_stands.store(false, Ordering::Release);
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(ctx.wddm_state.restart_from_timeout()).raw()
 }
@@ -7617,15 +7569,15 @@ unsafe extern "system" fn dxgk_ddi_get_node_metadata(
     // Exact x64 WDK `sizeof(DXGK_NODEMETADATA) == 0x4a`.
     let out = unsafe { core::slice::from_raw_parts_mut(node_metadata.cast::<u8>(), 0x4a) };
     let node_ordinal = node_ordinal_and_adapter_index & 0xffff;
-    let identity = if adapter.is_null() {
-        None
-    } else {
-        unsafe { &*adapter.cast::<WddmAdapterContext>() }
-            .adapter
-            .identity
-    };
+    let ctx = unsafe { adapter.cast::<WddmAdapterContext>().as_ref() };
+    let identity = ctx.and_then(|ctx| ctx.adapter.identity);
     let st = match fill_node_metadata(identity, node_ordinal, out) {
-        Ok(()) => NtStatus::SUCCESS.raw(),
+        Ok(()) => {
+            if ctx.is_some_and(WddmAdapterContext::takes_hw_queues) {
+                nv_win_core::rmapi::hw_nodes::metadata(node_ordinal, out);
+            }
+            NtStatus::SUCCESS.raw()
+        }
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
     };
     klog::record(
@@ -7711,18 +7663,6 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_context(h_hw_context: Pvoid) -> Nt
         let _ = ctx.wddm_state.destroy_context(cw.handle);
     }
     unsafe { ExFreePoolWithTag(h_hw_context, NVWIN_POOL_TAG) };
-    NtStatus::SUCCESS.raw()
-}
-
-unsafe extern "system" fn dxgk_ddi_reset_hw_engine(adapter: Pvoid, args: Pvoid) -> NtStatusRaw {
-    if adapter.is_null() || args.is_null() {
-        return NtStatus::INVALID_PARAMETER.raw();
-    }
-    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
-    let node_ordinal = unsafe { *args.cast::<u32>() };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let _ = ctx.wddm_state.reset_from_timeout();
-    klog::record(b"RstHwEng", u64::from(node_ordinal), 0, 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
@@ -7918,6 +7858,9 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
 
 unsafe extern "system" fn dxgk_ddi_set_stable_power_state(_adapter: Pvoid, _args: Pvoid) {}
 
+#[cfg(test)]
+#[path = "../../tests/miniport/hwq.rs"]
+mod hwq_tests;
 #[cfg(test)]
 #[path = "../../tests/miniport/turns.rs"]
 mod turns;
