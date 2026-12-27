@@ -10,6 +10,7 @@ pub mod cuda;
 pub mod cuda_limit;
 mod escape_table;
 pub mod gpu_list;
+pub mod hw_nodes;
 pub mod info_tables;
 pub mod lists;
 pub mod load;

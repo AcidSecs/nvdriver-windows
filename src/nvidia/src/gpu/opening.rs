@@ -69,6 +69,7 @@ impl Root {
                 interruptible: false,
                 id: 0,
                 joins: 0,
+                queue_group: 0,
             },
             state: State::Unopened,
             jobs: 0,

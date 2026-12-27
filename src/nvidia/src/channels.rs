@@ -3,6 +3,7 @@
 //! Ported from `nvdriver/src/nvidia/src/channels.rs` (Maxwell -> Hopper/Blackwell).
 
 mod answer;
+pub mod hw_queue;
 mod in_memory;
 mod ring;
 
@@ -176,6 +177,9 @@ pub struct ChannelWish {
     ///
     /// The card runs the jobs of two channels next to each other only when they are in one group. Groups take turns.
     pub joins: u32,
+    /// Its jobs come through hardware queues: its group gets a channel for each of them, see [`hw_queue`]. The object of GSP-RM
+    /// that the group becomes, 0 for a context without such queues. Programs hear it before the group exists.
+    pub queue_group: u32,
 }
 
 impl ChannelWish {
@@ -197,6 +201,7 @@ impl ChannelWish {
                 2..=4 => word(0xd54),
                 _ => 0,
             },
+            queue_group: 0,
         }
     }
 }
