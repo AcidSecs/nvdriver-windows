@@ -5195,7 +5195,9 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         // A program that presents by copy has the kernel write the copy (`DxgkDdiPresent`), and that needs a DMA buffer. Windows
         // makes it with the first present. It has to be in a segment: VidMm maps the allocation behind it, and there is
         // none for memory outside of the segments. Segment 2 is system memory.
-        let presents = is_user_va && arg.node_ordinal == 0;
+        // Any graphics channel may be the one that presents: Vulkan does it on node 3 when a program does not wait for the
+        // monitor. Without a buffer Windows answers each of these with STATUS_NO_MEMORY, and the screen stays as it is.
+        let presents = is_user_va && nv_win_core::rmapi::video::is_graphics(arg.node_ordinal);
         arg.context_info = DxgkContextInfo {
             dma_buffer_size: if is_user_va && !presents { 0 } else { 0x10000 },
             dma_buffer_segment_set: if presents { 0b10 } else { 0 },
