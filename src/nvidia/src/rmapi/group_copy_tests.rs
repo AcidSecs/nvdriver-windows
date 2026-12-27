@@ -879,3 +879,42 @@ fn each_subcontext_has_the_page_directory_of_its_own_share() {
     assert_eq!(word(&world, CH2, 0x2b0), own[1]);
     assert_ne!(word(&world, CH2, 0x2a0), own[0]);
 }
+
+/// The share of the other handle is in a native address space without a recorded page directory.
+/// The first channel of the group has the page directory that the engine makes for that space,
+/// under either handle.
+#[test]
+fn a_subcontext_has_the_native_directory_of_the_share_of_another_handle() {
+    const NATIVE_PDB: u64 = 0x7_fde1_2000;
+    for (own, other) in [(TSG, COPY), (COPY, TSG)] {
+        let mut world = World::new();
+        let client = world.client;
+        let mut native = [0; 0x38];
+        native[0x08..0x10].copy_from_slice(&0x0100_0000_0000u64.to_le_bytes());
+        native[0x28..0x30].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        let class = vaspace::CLASS_VASPACE;
+        assert_eq!(world.alloc(DEVICE, SPACE_B, class, &native).0, 0);
+        let space = world.node.classes.space(client, SPACE_B).unwrap();
+        assert!(space.native_default_root && !space.externally_owned);
+        world.engine.native_pdb = Some(NATIVE_PDB);
+        world.group(0);
+        assert_eq!(world.copy(TSG, COPY), 0);
+        assert_eq!(world.share_in(own, SHARE, 0), 0);
+        let params = share_params(SPACE_B, 2, 1);
+        assert_eq!(
+            world.alloc(other, SHARE1, channel::CLASS_SHARE, &params).0,
+            0
+        );
+        assert_eq!(world.join_in(own, CH0, 0, SHARE), 0);
+        let made = world.node.classes.channels.channel(client, CH0).unwrap();
+        let word = |offset: u32| world.engine.word(made.instance.address, offset);
+        // The entry of the id 1 is valid and has the page directory of the native space.
+        assert_eq!(
+            word(0x2b0),
+            Some((NATIVE_PDB as u32 & !0xfff) | 0xc00),
+            "{own:x}"
+        );
+        assert_eq!(word(0x2b4), Some((NATIVE_PDB >> 32) as u32), "{own:x}");
+        assert_ne!(word(0x200), word(0x2b0), "{own:x}");
+    }
+}
