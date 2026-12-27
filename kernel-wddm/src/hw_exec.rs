@@ -1384,8 +1384,20 @@ impl HwExecManager {
             unsafe { DmaAllocation::alloc_coherent(RAY_TRACING_PAGE_BYTES, DEFAULT_DMA_MAX_PHYS)? };
         let base = memory.phys_addr();
         self.vaspaces[va_idx].ray_tracing_dma = Some(memory);
-        unsafe { self.map_gr_va_at(va_idx, RAY_TRACING_PAGE, base, RAY_TRACING_PAGE_BYTES) }
-            .map(|_| ())
+        unsafe { self.map_gr_va_at(va_idx, RAY_TRACING_PAGE, base, RAY_TRACING_PAGE_BYTES)? };
+        if is_ampere() {
+            // As memory, this page would swallow the work that ray tracing starts from shaders, without any error.
+            let slot = ((RAY_TRACING_PAGE >> 21) & 0xff) as usize;
+            let first = ((RAY_TRACING_PAGE >> 12) & 0x1ff) as usize;
+            let table = self.vaspaces[va_idx].kmd_gr_pts[slot].as_mut()?;
+            // SAFETY: `map_gr_va_at` made this table of 512 entries, and `first` is below 512.
+            unsafe {
+                let entry = table.as_mut_ptr().cast::<u64>().add(first);
+                ptr::write_volatile(entry, nv_win_core::mmu::V2_LAUNCH_PAGE);
+            }
+            fence(Ordering::SeqCst);
+        }
+        Some(())
     }
 
     /// Patches `PD2[3]` inside WDDM's CPU-mapped root `PD2` page to point to our KMD subtree.

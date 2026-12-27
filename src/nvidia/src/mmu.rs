@@ -101,6 +101,8 @@ pub const DRIVER_WINDOW: core::ops::Range<u64> = 3 * G256..4 * G256;
 /// 64 KiB of the window that programs learn about and may use, a page of its own in every address space. nvoglv64.dll,
 /// nvwgf2umx.dll and nvcuda64.dll hand the address to nvrtum64.dll, which gives it to its programs on the GPU. With 0 there is no
 /// ray tracing: `optixDeviceContextCreate` fails, and a Vulkan program crashes.
+///
+/// Its first 4 KiB are no memory but [`V2_LAUNCH_PAGE`]: shaders of nvrtum64.dll start other shaders there.
 pub const RAY_TRACING_PAGE: u64 = 0x0000_00ff_fe00_0000;
 pub const RAY_TRACING_PAGE_BYTES: usize = 0x1_0000;
 
@@ -508,6 +510,12 @@ pub const fn wddm_unmapped_v2(flags: u64) -> u64 {
     }
 }
 
+/// Ver2 page of 4 KiB with kind 0fh (`SMSKED_MESSAGE`): what a shader writes there goes to the scheduler of compute work, and
+/// not to memory. An atomic addition of 64 bits with the address of a launch descriptor / 256 in the low half and 1 in the high
+/// one starts it. The card does not look at the address in the entry. 621.47 fills its page for ray tracing with this kind
+/// (0x141933060, control 801802h).
+pub const V2_LAUNCH_PAGE: u64 = 1 | (0xf << 56);
+
 /// Entries in one WDDM leaf page table: 512 x 4 KiB pages or 32 x 64 KiB pages, both covering the
 /// 2 MiB of one `PDE0`.
 pub const fn wddm_leaf_entries(use_64k_pages: bool) -> usize {
@@ -783,6 +791,15 @@ mod tests {
             encode_pte_v2_with_kind(p, 6),
             Ok(1 | (2 << 1) | (0x4b39dd << 8) | (6u64 << 56))
         );
+        // The page where shaders start other shaders: valid, writes and atomics allowed, no address.
+        let launch = Pte {
+            address: 0,
+            aperture: Aperture::Video,
+            protection: Protection::ReadWriteAtomic,
+            cached: true,
+            access_counters_disabled: false,
+        };
+        assert_eq!(encode_pte_v2_with_kind(launch, 0xf), Ok(V2_LAUNCH_PAGE));
         // VRAM, read-only, uncached: VOL (3), READ_ONLY (6), ATOMIC_DISABLE (7), kind PITCH 0
         let v = Pte {
             address: 0x2_0000_0000,
