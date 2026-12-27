@@ -481,6 +481,19 @@ struct WddmContextWrapper {
 struct WddmProcessWrapper {
     adapter: *mut WddmAdapterContext,
     handle: u32,
+    /// Windows moves and fills memory in this process: it was made with [`CREATEPROCESS_SYSTEM`].
+    system: bool,
+}
+
+/// `DXGK_CREATEPROCESSFLAGS.SystemProcess`.
+const CREATEPROCESS_SYSTEM: u32 = 1;
+
+/// Whether `h_process` is a process in which Windows moves memory.
+///
+/// # Safety
+/// It is null or comes from [`dxgk_ddi_create_process`] and lives, as in the calls of VidMm.
+unsafe fn is_system_process(h_process: Pvoid) -> bool {
+    unsafe { h_process.cast::<WddmProcessWrapper>().as_ref() }.is_some_and(|w| w.system)
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hHwQueue` from `DxgkDdiCreateHwQueue`.
@@ -4124,6 +4137,7 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         let w = raw.cast::<WddmProcessWrapper>();
         (*w).adapter = adapter_ptr;
         (*w).handle = handle;
+        (*w).system = (*args).flags & CREATEPROCESS_SYSTEM != 0;
         (*args).h_kmd_process = raw;
     }
     let flags = unsafe { (*args).flags };
@@ -4136,9 +4150,6 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         if status < 0 {
             klog::record(b"VaWindow", status as u64, process, u64::from(flags), 0);
         }
-    }
-    if let Some(fills) = &ctx.fills {
-        fills.note_process_created(raw as usize, flags);
     }
     klog::record(
         b"CreateProc",
@@ -4159,9 +4170,6 @@ unsafe extern "system" fn dxgk_ddi_destroy_process(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let w = unsafe { &*h_kmd_process.cast::<WddmProcessWrapper>() };
-    if let Some(fills) = &ctx.fills {
-        fills.note_process_destroyed(h_kmd_process as usize);
-    }
     {
         let _gsp = GspLockGuard::acquire(&ctx.gsp_lock);
         ctx.rm_server.release_process_clients(h_kmd_process as u64);
@@ -5673,10 +5681,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             let repeat = (upd.flags & 1) != 0;
             // Use64KBPages (bit 3): a level-0 update of a 64 KiB page table (GA10x only, see GpuMmuCaps).
             let use_64k = (upd.flags & 8) != 0;
-            let windows = ctx
-                .fills
-                .as_ref()
-                .is_some_and(|f| f.is_system_process(upd.h_process as usize));
+            let windows = unsafe { is_system_process(upd.h_process) };
             let l2 = unsafe { allocation::l2_cached(upd.h_allocation, windows) };
             // The kind of the page of entry `i`.
             let kind = |i: usize, bytes: u64, local: bool| {
@@ -5823,9 +5828,8 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                     .wrapping_add(i as u64 * nv_win_core::mmu::M2);
                                 note_large_page(pte.is_ok(), va, address, idx);
                                 lo = pte.unwrap_or(0);
-                                if let Some(fills) = &ctx.fills {
-                                    let process = upd.h_process as usize;
-                                    unsafe { fills.note_large_update(process, va, &e) };
+                                if let Some(fills) = ctx.fills.as_ref().filter(|_| windows) {
+                                    unsafe { fills.note_large_update(va, &e) };
                                 }
                             }
                             // The GPU may be at work in this address space: at no moment may the entry be empty. A
@@ -5865,11 +5869,11 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     }
                     i += 1;
                 }
-                if let (0, false, Some(fills)) = (upd.page_table_level, use_64k, &ctx.fills) {
+                let fills = ctx.fills.as_ref().filter(|_| windows);
+                if let (0, false, Some(fills)) = (upd.page_table_level, use_64k, fills) {
                     // Shadow paging-process PTEs so VIRTUAL_FILL can find the VRAM behind them.
                     let _ = unsafe {
                         fills.note_leaf_update(
-                            upd.h_process as usize,
                             upd.first_pte_virtual_address,
                             upd.p_page_table_entries,
                             count,
