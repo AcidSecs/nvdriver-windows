@@ -5682,6 +5682,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 let kind = unsafe {
                     allocation::page_kind(upd.h_allocation, windows, pages, protection, local)
                 };
+                let kind = ctx.surface_memory.kind_of_page(kind);
                 if kind != 6 {
                     note_kind(kind, upd);
                 }

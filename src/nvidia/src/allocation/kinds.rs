@@ -157,6 +157,20 @@ impl Memory {
         memory
     }
 
+    /// The kind that goes into the page table for `kind`.
+    ///
+    /// This is not what the stock driver does: Turing gets no post-L2 compression here (kind 9 where 621.47 writes 8). With
+    /// it, some starts of a ray-tracing benchmark on an RTX 2060 SUPER were slow or ended in an MMU fault of a shader, and
+    /// it was enough to have it in the 64 KiB pages of Vulkan's pools. The cause is not known. The tag lines and the
+    /// choice of the kinds are those of 621.47. Its L2 flush behind each fill did not help when it was tried here. Colour and
+    /// depth are compressed as before.
+    pub const fn kind_of_page(&self, kind: u8) -> u8 {
+        match (self.lines, kind) {
+            (TagLines::ByAddress, 8) => 9,
+            _ => kind,
+        }
+    }
+
     /// 14015da40 -> 20801342h. The kind word is consumed even when the
     /// control fails, as 1418df4ef and 1418df593 do.
     fn query(&self, p: &mut Payload) -> NvStatus {
@@ -253,5 +267,24 @@ impl Metadata {
             },
             desc,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_turing_goes_without_post_l2_compression() {
+        let mut config = [0u8; 0x28];
+        config[0x16] = 1;
+        config[0] = 1;
+        let turing = Memory::new(Some(&config));
+        config[2] = 1;
+        let ampere = Memory::new(Some(&config));
+        for kind in 0..=14 {
+            assert_eq!(turing.kind_of_page(kind), if kind == 8 { 9 } else { kind });
+            assert_eq!(ampere.kind_of_page(kind), kind);
+        }
     }
 }
