@@ -63,7 +63,9 @@ const KMD_EXT_VA_END: u64 = KMD_EXT_VA_BASE + (KMD_EXT_TABLES as u64) * 0x20_000
 const KMD_EXT_SIB_VA_BASE: u64 = KMD_EXT_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_CH_GR_STRIDE;
 const KMD_EXT_CH_VA_BASE: u64 = KMD_EXT_SIB_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_SIB_CH_STRIDE;
 const _: () =
-    assert!(KMD_EXT_CH_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_CH_STRIDE <= KMD_EXT_VA_END);
+    assert!(KMD_EXT_CH_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_CH_STRIDE <= KMD_EXT_RINGS_VA_BASE);
+/// The last 10 MiB before [`KMD_EXT_VA_END`]: the large rings of all hardware queues in an address space.
+const KMD_EXT_RINGS_VA_BASE: u64 = KMD_EXT_VA_END - 0xa0_0000;
 
 /// Addresses of a channel window.
 struct WindowVas {

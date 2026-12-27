@@ -2,7 +2,7 @@
 //! it. Queues that Windows makes for itself have a ring of the driver. See `nv_win_core::channels::hw_queue`.
 
 use super::*;
-use nv_win_core::channels::hw_queue::{self, Kick, QueueRequest};
+use nv_win_core::channels::hw_queue::{self, Kick, ListCopy, QueueRequest};
 use nv_win_core::channels::EncodeError;
 
 /// The context share of a subcontext: `FERMI_CONTEXT_SHARE_A`, and its flags (`NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_*`).
@@ -15,6 +15,17 @@ const SECOND_RUNQUEUE: u32 = 1 << 4;
 const INIT_AT: usize = 0xf80;
 /// `NV50_DEFERRED_API_CLASS`.
 const CLASS_DEFERRED_API: u32 = 0x5080;
+/// `NV0080_CTRL_CMD_FIFO_GET_LATENCY_BUFFER_SIZE`: how many ring entries, and how many commands, the host reads ahead.
+const CTRL_FIFO_GET_LATENCY_BUFFER_SIZE: u32 = 0x0080_170e;
+/// Behind a ring that has a place of its own: the commands that copy a list into it, for each slot of the fence pushbuffer, then
+/// an empty word and the word the host waits on. See [`ListCopy`].
+const LISTS_BYTES: usize = 0x4000;
+const LIST_BYTES: usize = 0x100;
+const EMPTY_WORD: usize = 0x3f80;
+const LIST_SEMAPHORE: usize = 0x3fc0;
+const _: () = assert!(FENCE_SLOTS as usize * LIST_BYTES <= EMPTY_WORD);
+const _: () = assert!(ListCopy::WORDS * 4 <= LIST_BYTES);
+
 /// How far the queues are, for the poller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Moves {
@@ -27,7 +38,8 @@ pub struct Moves {
 }
 
 pub use super::members::MOST_QUEUES as MOST;
-/// Entries in a ring of the driver.
+/// Entries in a ring of the driver that lies in the window of the context. Larger ones have a place of their own
+/// ([`HwExecManager::place_ring`]).
 const OWN_ENTRIES: u32 = QueueRequest::KERNEL_ENTRIES;
 /// What a queue has in the window of its context: a ring of the driver, and the page with its init methods and fences.
 const QUEUE_STRIDE: u64 = OWN_ENTRIES as u64 * 8 + 0x1000;
@@ -46,6 +58,8 @@ pub struct UserRing {
     init_words: u32,
     /// Entries of the kernel since the last job of the program, see [`hw_queue::FREE_ENTRIES`].
     kernel_entries: u32,
+    /// Entries that the host reads ahead. 0: the queue takes no list in memory, see [`HwExecManager::run_in_memory`].
+    ahead: u32,
     /// What Windows calls the queue, 0: not known.
     os: usize,
     page: RingPage,
@@ -281,6 +295,7 @@ impl HwExecManager {
             share,
             init_words: 0,
             kernel_entries: 0,
+            ahead: 0,
             os: 0,
             page: RingPage::default(),
             progress: Progress::default(),
@@ -292,19 +307,66 @@ impl HwExecManager {
             member,
             handle,
         };
-        // `HwQueue`: context << 32 | member << 8 | subcontext, its channel, token (0: none), its ring (0: of the driver).
+        // `HwQueue`: context << 32 | member << 8 | subcontext, its channel, token (0: none), its ring (of the driver: how many
+        // entries).
         klog::record(
             b"HwQueue",
             u64::from(context) << 32 | (member as u64) << 8 | u64::from(subcontext),
             u64::from(handle),
             u64::from(token.unwrap_or(0)),
-            request.map_or(0, |r| r.ring),
+            request.map_or(0, |r| r.ring.max(r.entries.into())),
         );
         if token.is_none() {
             self.close_queue(gsp, bar0, place);
             return None;
         }
         Some(place)
+    }
+
+    /// How many ring entries the host reads ahead on `engine`, 0 when that is not known.
+    fn entries_ahead(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        engine: u32,
+    ) -> u32 {
+        let client = gsp.static_info.internal_client;
+        let device = gsp.static_info.internal_device;
+        let mut params = [0; 12];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        let control = CTRL_FIFO_GET_LATENCY_BUFFER_SIZE;
+        let status = gsp.forward_rm_control_obj_live(bar0, client, device, control, &mut params);
+        let word = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| params[at + i]));
+        // `HwAhead`: engine, status, entries, commands.
+        klog::record(
+            b"HwAhead",
+            u64::from(engine),
+            u64::from(status.unwrap_or_else(|e| e).0),
+            u64::from(word(4)),
+            u64::from(word(8)),
+        );
+        match status {
+            Ok(NvStatus::OK) => word(4),
+            _ => 0,
+        }
+    }
+
+    /// A free place for `bytes`, a ring and [`LISTS_BYTES`], in the address space.
+    fn place_ring(&self, va_idx: usize, bytes: u64) -> Option<u64> {
+        let taken = |start: u64| {
+            let channels = self.channels.iter();
+            channels
+                .filter(|ch| ch.in_use && ch.vaspace_idx == va_idx)
+                .flat_map(|ch| ch.siblings.iter())
+                .filter(|s| s.gpfifo_dma.is_some())
+                .any(|s| {
+                    let end = s.gpfifo_va + u64::from(s.queue.entries) * 8 + LISTS_BYTES as u64;
+                    s.gpfifo_va < start + bytes && start < end
+                })
+        };
+        (KMD_EXT_RINGS_VA_BASE..KMD_EXT_VA_END)
+            .step_by(bytes as usize)
+            .find(|&start| start + bytes <= KMD_EXT_VA_END && !taken(start))
     }
 
     /// The channel, its objects and its token. What it has made is in the sibling, also after a failure.
@@ -341,11 +403,17 @@ impl HwExecManager {
         let mut own_ring = None;
         let mut ring_va = request.map_or(0, |r| r.ring);
         if ring_va == 0 {
-            let bytes = OWN_ENTRIES as usize * 8;
-            let ring = page(bytes)?;
-            unsafe { self.map_gr_va_at(va_idx, window, ring.phys_addr(), bytes) }?;
-            own_ring = Some(ring);
+            let mut bytes = entries as usize * 8;
             ring_va = window;
+            if entries > OWN_ENTRIES {
+                bytes += LISTS_BYTES;
+                ring_va = self.place_ring(va_idx, bytes as u64)?;
+                let ahead = self.entries_ahead(gsp, bar0, engine);
+                self.channels[channel].siblings[member].queue.ahead = ahead;
+            }
+            let ring = page(bytes)?;
+            unsafe { self.map_gr_va_at(va_idx, ring_va, ring.phys_addr(), bytes) }?;
+            own_ring = Some(ring);
         }
 
         let handle = name.handle();
@@ -777,31 +845,99 @@ impl HwExecManager {
         progress: Progress,
         bar1: (u64, u64),
     ) -> bool {
-        let sib = &mut self.channels[place.channel].siblings[place.member];
-        let (Ok(value), Some(pushbuffer)) =
-            (u32::try_from(progress.value), sib.fence_pb_dma.as_mut())
-        else {
-            return false;
-        };
-        if sib.chan_handle != place.handle || fence == 0 || progress.fence.is_null() {
-            return false;
-        }
-        // The words of a job that the card has not come to yet stay.
-        let slot = (sib.fence_slot % FENCE_SLOTS) as usize * 64;
-        let last = unsafe {
-            let words = pushbuffer.as_ptr().add(slot).cast::<u32>();
-            u64::from(ptr::read_volatile(words.add(FENCE_VALUE_WORD)))
-        };
-        if last > unsafe { ptr::read_volatile(progress.fence) } {
-            return false;
-        }
-        let at = unsafe { write_fence(pushbuffer, &mut sib.fence_slot, fence, value, false) };
-        let va = sib.fence_pb_va + at as u64;
-        let Ok(end) = GpEntry::encode(HostFormat::Turing, va, FENCE_BYTES, false) else {
+        let Some((_, end)) = (unsafe { self.end_entry(place, fence, progress) }) else {
             return false;
         };
         let entries = hw_queue::listed(list).chain([end]);
         unsafe { self.run_entries(bar0, place, entries, None, progress, bar1) }
+    }
+
+    /// The same for `count` entries at `list`, an address in the program's memory.
+    ///
+    /// # Safety
+    /// As for [`Self::run_listed`].
+    pub unsafe fn run_in_memory(
+        &mut self,
+        bar0: &mut MappedBar0,
+        place: QueuePlace,
+        (list, count): (u64, u32),
+        fence: u64,
+        progress: Progress,
+        bar1: (u64, u64),
+    ) -> bool {
+        let sib = &self.channels[place.channel].siblings[place.member];
+        let (entries, ahead, ring) = (sib.queue.entries, sib.queue.ahead, sib.gpfifo_va);
+        let put = sib.gp_put;
+        let needs = ListCopy::needs(count, ahead);
+        if ahead == 0 || sib.gpfifo_dma.is_none() || needs.is_none_or(|n| n >= entries) {
+            return false;
+        }
+        let Some((slot, end)) = (unsafe { self.end_entry(place, fence, progress) }) else {
+            return false;
+        };
+        let lists = entries as usize * 8;
+        let lists_va = ring + lists as u64;
+        let copy = ListCopy {
+            list,
+            count,
+            ring,
+            entries,
+            at: (put + 2 + ahead) % entries,
+            semaphore: lists_va + LIST_SEMAPHORE as u64,
+            value: progress.value as u32,
+        };
+        let mut words = [0; ListCopy::WORDS];
+        let n = copy.write(&mut words);
+        let at = slot * LIST_BYTES;
+        let sib = &mut self.channels[place.channel].siblings[place.member];
+        let Some(memory) = sib.gpfifo_dma.as_mut() else {
+            return false;
+        };
+        for (i, &word) in words[..n].iter().enumerate() {
+            unsafe {
+                let to = memory.as_mut_ptr().cast::<u8>().add(lists + at);
+                ptr::write_volatile(to.cast::<u32>().add(i), word);
+            }
+        }
+        let entry = |va, bytes| GpEntry::encode(HostFormat::Turing, va, bytes, false);
+        let (Ok(copy), Ok(empty)) = (
+            entry(lists_va + at as u64, n as u32 * 4),
+            entry(lists_va + EMPTY_WORD as u64, 4),
+        ) else {
+            return false;
+        };
+        // The card writes the list over the last `count` empty ones.
+        let empty = core::iter::repeat_n(empty, (ahead + count) as usize);
+        let entries = [copy, ListCopy::WAIT].into_iter().chain(empty);
+        unsafe { self.run_entries(bar0, place, entries.chain([end]), None, progress, bar1) }
+    }
+
+    /// Writes the commands that report the end of a job of the kernel: their slot and the ring entry for them.
+    unsafe fn end_entry(
+        &mut self,
+        place: QueuePlace,
+        fence: u64,
+        progress: Progress,
+    ) -> Option<(usize, GpEntry)> {
+        let sib = &mut self.channels[place.channel].siblings[place.member];
+        let value = u32::try_from(progress.value).ok()?;
+        let pushbuffer = sib.fence_pb_dma.as_mut()?;
+        if sib.chan_handle != place.handle || fence == 0 || progress.fence.is_null() {
+            return None;
+        }
+        // The words of a job that the card has not come to yet stay.
+        let slot = (sib.fence_slot % FENCE_SLOTS) as usize;
+        let last = unsafe {
+            let words = pushbuffer.as_ptr().add(slot * 64).cast::<u32>();
+            u64::from(ptr::read_volatile(words.add(FENCE_VALUE_WORD)))
+        };
+        if last > unsafe { ptr::read_volatile(progress.fence) } {
+            return None;
+        }
+        let at = unsafe { write_fence(pushbuffer, &mut sib.fence_slot, fence, value, false) };
+        let va = sib.fence_pb_va + at as u64;
+        let end = GpEntry::encode(HostFormat::Turing, va, FENCE_BYTES, false).ok()?;
+        Some((slot, end))
     }
 
     /// Puts entries into the ring at `place` behind the last ones, or at `program` when the program is ahead.
@@ -1117,6 +1253,70 @@ mod tests {
             let end = word(&sib.fence_pb_dma, 0x40);
             let end = [1, 2, 3].map(|i| unsafe { end.add(i).read() });
             assert_eq!(end, [0x3456_7890, 0x12, 2]);
+        });
+    }
+
+    #[test]
+    fn large_rings_do_not_share_their_addresses() {
+        with_queue(|hw| {
+            let first = KMD_EXT_RINGS_VA_BASE;
+            let sib = &mut hw.channels[0].siblings[PLACE.member];
+            (sib.queue.entries, sib.gpfifo_va) = (0x1_0000, first);
+            assert_eq!(hw.place_ring(0, 0x8_4000), Some(first + 0x8_4000));
+            assert_eq!(hw.place_ring(0, 0x20_4000), Some(first + 0x20_4000));
+            // Another address space.
+            assert_eq!(hw.place_ring(1, 0x8_0000), Some(first));
+            // The ring of a program is not in the way.
+            hw.channels[0].siblings[PLACE.member].gpfifo_dma = None;
+            assert_eq!(hw.place_ring(0, 0x8_0000), Some(first));
+            assert_eq!(hw.place_ring(0, 0x100_0000), None);
+        });
+    }
+
+    #[test]
+    fn the_card_copies_a_list_in_memory_into_the_ring() {
+        with_queue(|hw| {
+            let fence = 0u64;
+            let ring = u64::from(OWN_ENTRIES) * 8;
+            let bytes = ring as usize + LISTS_BYTES;
+            let sib = &mut hw.channels[0].siblings[PLACE.member];
+            sib.gpfifo_dma = unsafe { DmaAllocation::alloc_coherent(bytes, DEFAULT_DMA_MAX_PHYS) };
+            (sib.fence_pb_va, sib.gpfifo_va, sib.gp_put) = (0x5000, 0x10_0000, OWN_ENTRIES - 6);
+            let run = |hw: &mut HwExecManager, count| {
+                let progress = Progress {
+                    fence: &raw const fence,
+                    value: 1,
+                };
+                let bar0 = &mut MappedBar0::unmapped();
+                let list = (0x8002_0000, count);
+                unsafe { hw.run_in_memory(bar0, PLACE, list, 0x7000, progress, (0, 0)) }
+            };
+            assert!(!run(hw, 2), "how far the host reads ahead is not known");
+            hw.channels[0].siblings[PLACE.member].queue.ahead = 3;
+            assert!(!run(hw, OWN_ENTRIES));
+            assert!(!run(hw, u32::MAX));
+            let userd = &hw.channels[0].siblings[PLACE.member].userd_dma;
+            unsafe { word(userd, USERD_GP_GET as usize).write(OWN_ENTRIES - 6) };
+            assert!(run(hw, 2));
+            let sib = &hw.channels[0].siblings[PLACE.member];
+            assert_eq!(sib.gp_put, 2);
+            let slot = |at: u32| {
+                let slot = word(&sib.gpfifo_dma, at as usize * 8).cast::<u64>();
+                unsafe { slot.read() }
+            };
+            let lists = 0x10_0000 + ring;
+            let empty = lists + EMPTY_WORD as u64;
+            let first = [6, 5, 4, 3].map(|i| slot(OWN_ENTRIES - i));
+            assert_eq!(first[0] as u32, lists as u32);
+            assert_eq!(first[1], 1 << 63);
+            assert_eq!([first[2], first[3]].map(|e| e as u32), [empty as u32; 2]);
+            assert_eq!(slot(1) as u32, 0x5000);
+            let copy = word(&sib.gpfifo_dma, ring as usize);
+            // One entry before the end of the ring, the other at its start.
+            let at = |i| unsafe { copy.add(i).read() };
+            assert_eq!([at(13), at(22)], [1, 1]);
+            assert_eq!(at(18), 0x10_0000 + (OWN_ENTRIES - 1) * 8);
+            assert_eq!(at(27), 0x10_0000);
         });
     }
 

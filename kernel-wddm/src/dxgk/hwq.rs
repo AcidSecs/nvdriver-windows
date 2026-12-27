@@ -336,7 +336,9 @@ pub(super) unsafe extern "system" fn create(
     } else {
         Some(unsafe { core::slice::from_raw_parts_mut(arg.private_data.cast::<u8>(), size) })
     };
-    let request = data.as_deref().and_then(QueueRequest::read);
+    let request = data
+        .as_deref()
+        .and_then(|d| QueueRequest::read(d, in_flight));
     if data.is_some() && request.is_none() {
         // Not the addresses: which kind of queue the program asks for.
         let word = |at: usize| {
@@ -509,11 +511,20 @@ pub(super) unsafe extern "system" fn submit(
     // All the rings of a job begin, or none.
     let job = match Job::read(data) {
         Some(Job::Started(job)) if hw.can_kick(place, job.kicks()) => job,
-        Some(Job::Listed(list)) => {
+        Some(job @ (Job::Listed(_) | Job::InMemory { .. })) => {
             let bar0 = &mut ctx.bar0_map;
             crate::hw_exec::flush_before_job(bar0);
             let fence = arg.progress_fence_gpu;
-            return if unsafe { hw.run_listed(bar0, place, list, fence, progress, bar1) } {
+            let runs = match job {
+                Job::Listed(list) => unsafe {
+                    hw.run_listed(bar0, place, list, fence, progress, bar1)
+                },
+                Job::InMemory { list, count } => unsafe {
+                    hw.run_in_memory(bar0, place, (list, count), fence, progress, bar1)
+                },
+                Job::Started(_) => false,
+            };
+            return if runs {
                 NtStatus::SUCCESS.raw()
             } else {
                 refused(queue, arg)

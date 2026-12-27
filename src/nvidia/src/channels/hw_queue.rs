@@ -24,7 +24,7 @@ const fn long(data: &[u8], at: usize) -> u64 {
 /// The ring of a new queue, from the private data of `DxgkDdiCreateHwQueue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueRequest {
-    /// 0: the driver has to make one of [`Self::KERNEL_ENTRIES`].
+    /// 0: the driver has to make one.
     pub ring: u64,
     pub entries: u32,
     /// The program numbers the subcontexts of a context. Queues with the same number share one. Number 0 has the graphics.
@@ -35,12 +35,36 @@ impl QueueRequest {
     pub const BYTES: usize = 0xb4;
     /// The ring belongs to the program, as always in Direct3D and Vulkan.
     const OWN_RING: u32 = 0x800;
-    /// CUDA: no ring comes along, and its jobs bring their entries (`14191a48d`).
+    /// CUDA and Direct3D 9: no ring comes along, and their jobs bring their entries (`14191a48d`).
     const KERNEL_RING: u32 = 0x100;
+    /// Entries in a ring of the driver, when the program does not need more.
     pub const KERNEL_ENTRIES: u32 = 0x1000;
+    /// What the kernel adds to each job in such a ring, at most: 0x80 entries, and twice as many as the host reads ahead, which is
+    /// 0x170 on TU106 (see [`ListCopy::needs`]).
+    const KERNEL_ROOM: u32 = 0x80 + 2 * 0x170;
     const SUBCONTEXTS: u32 = 0x41;
 
-    pub fn read(data: &[u8]) -> Option<Self> {
+    /// Entries in a ring of the driver for `in_flight` jobs, when the longest job of the program has `job` entries.
+    ///
+    /// `nvd3dumx.dll` gives up its device when a job may have less than it asked for. 621.47 limits the wish, adds room for the
+    /// kernel and takes the next power of two for all jobs (`14191a4b6`, `14198e72e`). This driver does so only when its usual
+    /// ring is too small.
+    pub const fn kernel_entries(job: u32, in_flight: u32) -> u32 {
+        if job <= Self::KERNEL_ENTRIES / in_flight {
+            return Self::KERNEL_ENTRIES;
+        }
+        let job = if job < 0x180 {
+            0x180
+        } else if job > 0x2f80 {
+            0x2f80
+        } else {
+            job
+        };
+        ((job + Self::KERNEL_ROOM) * in_flight).next_power_of_two()
+    }
+
+    /// `in_flight`: how many jobs a queue of this node takes.
+    pub fn read(data: &[u8], in_flight: u32) -> Option<Self> {
         if data.len() != Self::BYTES
             || word(data, 0) != SIGNATURE
             || word(data, 8) != Self::BYTES as u32
@@ -54,7 +78,7 @@ impl QueueRequest {
         if flags & Self::OWN_RING == 0 {
             return (flags & Self::KERNEL_RING != 0).then_some(Self {
                 ring: 0,
-                entries: Self::KERNEL_ENTRIES,
+                entries: Self::kernel_entries(word(data, 0x14), in_flight),
                 subcontext: flags as u8,
             });
         }
@@ -198,6 +222,8 @@ pub enum Job<'a> {
     /// The kernel puts these entries of eight bytes into the ring of the queue and reports the end (`140e638bd`). The first job of a
     /// Vulkan queue has none.
     Listed(&'a [u8]),
+    /// Direct3D 9: the same, but the entries are in memory of the program that only the card can read (`140e63619`).
+    InMemory { list: u64, count: u32 },
 }
 
 impl<'a> Job<'a> {
@@ -210,11 +236,82 @@ impl<'a> Job<'a> {
         if flags & Submission::OWN_RING != 0 {
             return Submission::read(data).map(Self::Started);
         }
+        let (list, count) = (long(data, 0x1c), word(data, 0x14));
+        if list != 0 {
+            let good = list & 7 == 0 && list < 1 << 40 && count != 0;
+            return good.then_some(Self::InMemory { list, count });
+        }
         if flags & Submission::HAS_LINKED != 0 {
             return None;
         }
-        let bytes = (word(data, 0x14) as usize).checked_mul(8)?;
+        let bytes = (count as usize).checked_mul(8)?;
         data[HEADER..].get(..bytes).map(Self::Listed)
+    }
+}
+
+/// The card copies the list of [`Job::InMemory`] into the ring, and the host waits for that (`140e73250`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListCopy {
+    pub list: u64,
+    pub count: u32,
+    /// The ring, its entries, and where the list goes.
+    pub ring: u64,
+    pub entries: u32,
+    pub at: u32,
+    /// A word for the host to wait on. It had another value than `value` before.
+    pub semaphore: u64,
+    pub value: u32,
+}
+
+impl ListCopy {
+    /// Most words of [`Self::write`].
+    pub const WORDS: usize = 45;
+    /// The entry behind the copy: the host reads no commands of a later entry before it is done with the earlier ones.
+    pub const WAIT: GpEntry = GpEntry(1 << 63);
+
+    /// How many entries a job with a list of `count` takes: the copy, [`Self::WAIT`], as many empty ones as the host reads
+    /// `ahead`, which would be what was there before the copy, the list, and the end of the job.
+    pub const fn needs(count: u32, ahead: u32) -> Option<u32> {
+        match count.checked_add(ahead) {
+            Some(n) => n.checked_add(3),
+            None => None,
+        }
+    }
+
+    /// The commands, for the copy class in subchannel 4. How many words they take.
+    pub fn write(&self, out: &mut [u32; Self::WORDS]) -> usize {
+        let mut n = 0;
+        let mut put = |words: &[u32]| {
+            for &word in words {
+                out[n] = word;
+                n += 1;
+            }
+        };
+        let bytes = self.count.wrapping_mul(8);
+        // PITCH_IN, PITCH_OUT, LINE_COUNT, SET_REMAP_CONST_A and B, SET_REMAP_COMPONENTS (two words of four bytes, so that an
+        // entry arrives in one piece), SET_RENDER_ENABLE_C.
+        put(&[0x2002_8104, bytes, bytes, 0x2001_8107, 1]);
+        put(&[0x2002_81c0, 0, 0, 0x2001_81c2, 0x0113_5410]);
+        put(&[0x2001_8097, 1]);
+        let first = self.count.min(self.entries - self.at);
+        for (from, to, count) in [(0, self.at, first), (first, 0, self.count - first)] {
+            if count == 0 {
+                continue;
+            }
+            let from = self.list + u64::from(from) * 8;
+            let to = self.ring + u64::from(to) * 8;
+            // LINE_LENGTH_IN, OFFSET_IN, OFFSET_OUT, LAUNCH_DMA.
+            put(&[0x2001_8106, count]);
+            put(&[0x2004_8100, (from >> 32) as u32, from as u32]);
+            put(&[(to >> 32) as u32, to as u32]);
+            put(&[0x2001_80c0, 0x586]);
+        }
+        let (high, low) = ((self.semaphore >> 32) as u32, self.semaphore as u32);
+        // SET_SEMAPHORE_A, B and PAYLOAD, LAUNCH_DMA that only releases it.
+        put(&[0x2003_8090, high, low, self.value, 0x2001_80c0, 0xc]);
+        // SEM_ADDR_LO to SEM_EXECUTE of the host: acquire.
+        put(&[0x2005_0017, low, high, self.value, 0, 0]);
+        n
     }
 }
 

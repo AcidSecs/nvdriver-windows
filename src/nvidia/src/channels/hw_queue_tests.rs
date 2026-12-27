@@ -29,7 +29,7 @@ fn a_queue_brings_its_ring() {
         entries: 0x2000,
         subcontext: 2,
     };
-    assert_eq!(QueueRequest::read(&request()), Some(expected));
+    assert_eq!(QueueRequest::read(&request(), 12), Some(expected));
 }
 
 #[test]
@@ -47,9 +47,9 @@ fn a_ring_the_card_cannot_have_is_refused() {
     ] {
         let mut data = request();
         put(&mut data, at, value);
-        assert_eq!(QueueRequest::read(&data), None, "{at:x} = {value:x}");
+        assert_eq!(QueueRequest::read(&data, 12), None, "{at:x} = {value:x}");
     }
-    assert_eq!(QueueRequest::read(&request()[..0xb0]), None);
+    assert_eq!(QueueRequest::read(&request()[..0xb0], 12), None);
 }
 
 #[test]
@@ -79,8 +79,8 @@ fn the_answer_is_that_of_stock() {
     let page = u64::from(word(&data, 0x60)) << 32 | u64::from(word(&data, 0x5c));
     assert_eq!(page, crate::mmu::RAY_TRACING_PAGE);
     assert_eq!(
-        QueueRequest::read(&data),
-        QueueRequest::read(&request()),
+        QueueRequest::read(&data, 12),
+        QueueRequest::read(&request(), 12),
         "the request stays"
     );
 }
@@ -189,6 +189,74 @@ fn the_kernel_puts_listed_entries_into_the_ring() {
 }
 
 #[test]
+fn direct3d_9_leaves_its_list_in_memory() {
+    let mut data = std::vec![0; 0x180];
+    for (at, value) in [(0, SIGNATURE), (4, 0x1_0000), (0xc, 0x180), (0x14, 2)] {
+        put(&mut data, at, value);
+    }
+    put(&mut data, 0x18, 0x1555);
+    put(&mut data, 0x1c, 0x8002_0000);
+    let list = 0x8002_0000;
+    assert_eq!(Job::read(&data), Some(Job::InMemory { list, count: 2 }));
+    put(&mut data, 0x14, 0);
+    assert_eq!(Job::read(&data), None);
+    put(&mut data, 0x14, 2);
+    put(&mut data, 0x20, 0x100);
+    assert_eq!(Job::read(&data), None);
+}
+
+#[test]
+fn the_card_copies_a_list_around_the_end_of_the_ring() {
+    let copy = ListCopy {
+        list: 0x12_8002_0000,
+        count: 5,
+        ring: 0xff_cf60_0000,
+        entries: 0x1000,
+        at: 0x100,
+        semaphore: 0xff_cf60_bff0,
+        value: 7,
+    };
+    let mut words = [0; ListCopy::WORDS];
+    let n = copy.write(&mut words);
+    assert_eq!(words[..5], [0x2002_8104, 40, 40, 0x2001_8107, 1]);
+    let launch = [
+        0x2001_8106,
+        5,
+        0x2004_8100,
+        0x12,
+        0x8002_0000,
+        0xff,
+        0xcf60_0800,
+        0x2001_80c0,
+        0x586,
+    ];
+    assert_eq!(words[12..21], launch);
+    let (high, low) = (0xff, 0xcf60_bff0);
+    let release = [0x2003_8090, high, low, 7, 0x2001_80c0, 0xc];
+    assert_eq!(words[21..27], release);
+    assert_eq!(words[27..n], [0x2005_0017, low, high, 7, 0, 0]);
+    let split = ListCopy { at: 0xffd, ..copy };
+    let n = split.write(&mut words);
+    assert_eq!(words[13], 3);
+    assert_eq!(words[17..19], [0xff, 0xcf60_7fe8]);
+    assert_eq!(
+        words[21..28],
+        [
+            0x2001_8106,
+            2,
+            0x2004_8100,
+            0x12,
+            0x8002_0018,
+            0xff,
+            0xcf60_0000
+        ]
+    );
+    assert!(n <= ListCopy::WORDS);
+    assert_eq!(ListCopy::needs(2, 8), Some(13));
+    assert_eq!(ListCopy::needs(u32::MAX, 8), None);
+}
+
+#[test]
 fn a_queue_without_a_ring_gets_one_of_the_kernel() {
     let mut data = request();
     put(&mut data, 0x10, 0x100);
@@ -199,7 +267,23 @@ fn a_queue_without_a_ring_gets_one_of_the_kernel() {
         entries: QueueRequest::KERNEL_ENTRIES,
         subcontext: 0,
     };
-    assert_eq!(QueueRequest::read(&data), Some(made));
+    assert_eq!(QueueRequest::read(&data, 12), Some(made));
+}
+
+#[test]
+fn a_ring_of_the_kernel_holds_the_jobs_a_program_asks_for() {
+    // Direct3D 9 asks for 0x1000 entries. 621.47 makes a ring of 512 KiB then and answers 0x1555.
+    let mut data = request();
+    put(&mut data, 0x10, 0x100);
+    put(&mut data, 0x14, 0x1000);
+    assert_eq!(QueueRequest::read(&data, 12).unwrap().entries, 0x1_0000);
+    assert_eq!(0x1_0000 / 12, 0x1555);
+    let entries = QueueRequest::kernel_entries;
+    assert_eq!(entries(0x155, 12), 0x1000);
+    assert_eq!(entries(0x156, 12), 0x4000);
+    assert_eq!(entries(0x1000, 32), 0x4_0000);
+    assert_eq!(entries(u32::MAX, 12), 0x4_0000);
+    assert_eq!(entries(u32::MAX, 32), 0x8_0000);
 }
 
 #[test]

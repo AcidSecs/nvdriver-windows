@@ -376,6 +376,8 @@ pub struct WddmAdapterContext {
     pub state_lock: SpinLock,
     pub bar0_map: MappedBar0,
     pub adapter_luid: u64,
+    /// See `private_facts::software_key`. Zeros behind it.
+    pub software_key: [u16; private_facts::KEY_CHARACTERS],
     pub bar1_pa: u64,
     pub bar1_size: u64,
     pub interrupts: crate::interrupts::Interrupts,
@@ -2200,6 +2202,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             return st;
         }
     }
+    unsafe { copy_key(&dev_info.device_registry_path, &mut ctx.software_key) };
 
     // The processor for `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO`, sampled once at PASSIVE_LEVEL.
     let processors = unsafe { crate::nt::KeQueryActiveProcessorCountEx(u16::MAX) };
@@ -3364,6 +3367,23 @@ unsafe fn memory_for_windows(ctx: &WddmAdapterContext) -> u64 {
     end.saturating_sub(base) + unsafe { hidden_segment(ctx) }.map_or(0, |(_, size)| size)
 }
 
+/// Copies a name from Windows, with zeros behind it. One that is too long leaves only zeros.
+#[inline(never)]
+unsafe fn copy_key(name: &UnicodeString, out: &mut [u16; private_facts::KEY_CHARACTERS]) {
+    let mut count = usize::from(name.length) / 2;
+    if name.buffer.is_null() || count >= out.len() {
+        count = 0;
+    }
+    for (i, to) in out.iter_mut().enumerate() {
+        // SAFETY: Windows gives `length` bytes at `buffer`, and `i` is below that.
+        *to = if i < count {
+            unsafe { name.buffer.add(i).read() }
+        } else {
+            0
+        };
+    }
+}
+
 /// Puts the version of Windows into the private data of an adapter ([`private_facts::os_version`]).
 #[inline(never)]
 unsafe fn fill_os_version(out: &mut [u8]) {
@@ -3430,6 +3450,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             out,
                         );
                         private_facts::adapter_number(before, out);
+                        private_facts::software_key(&ctx.software_key, out);
                         unsafe { fill_os_version(out) };
                         private_facts::display_formats(out);
                         ctx.cuda.name(out);
