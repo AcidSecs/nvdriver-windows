@@ -1,11 +1,12 @@
 //! `DxgkDdiPresent`: the picture of a window goes from the memory of the card to where Windows wants to have it.
 //!
-//! This driver shows nothing on a monitor of its card, so no surface is flipped here. What comes is a copy: the window of a
-//! program that presents by copy (Direct3D 9, OpenGL, the blt model of Direct3D 11) is on the monitor of another card.
-//! Windows has its back buffer copied to a staging surface in system memory, waits for that, and draws the window from it.
+//! What needs work is a copy: the window of a program that presents by copy (Direct3D 9, OpenGL, the blt model of
+//! Direct3D 11). When it is on the monitor of another card, Windows has its back buffer copied to a staging surface in system
+//! memory, waits for that, and draws the window from it. A flip needs none.
 
 use super::*;
 use nv_win_core::present::{Copy, Picture, Rect, LEAST_WORDS, NOTHING};
+use nv_win_core::rmapi::video::is_graphics;
 
 /// `DXGKARG_PRESENT` up to its flags.
 #[repr(C)]
@@ -54,6 +55,9 @@ const SOURCE: usize = 1;
 const TARGET: usize = 2;
 
 const BLT: u32 = 1;
+const FLIP: u32 = 1 << 2;
+/// A picture of a program that goes to the monitor without DWM (`RedirectedFlip`).
+const REDIRECTED_FLIP: u32 = 1 << 13;
 const LINEAR_TO_SRGB: u32 = 1 << 6;
 
 /// STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER: Windows runs this buffer and calls again with an empty one.
@@ -69,6 +73,11 @@ pub(super) const MARK: [u32; 4] = [6, u32::from_le_bytes(*b"Blt2"), 0, 0];
 /// The arguments of `DxgkDdiPresent`, at PASSIVE_LEVEL.
 pub(super) unsafe fn present(context: Pvoid, args: Pvoid) -> NtStatusRaw {
     let a = unsafe { &mut *args.cast::<Present>() };
+    if a.flags & (FLIP | REDIRECTED_FLIP) != 0 {
+        // Nothing for the engine to do: Windows gives the surface to the monitor itself, with
+        // `DxgkDdiSetVidPnSourceAddress`, when the drawing in it is complete. There may be no buffer at all.
+        return NtStatus::SUCCESS.raw();
+    }
     let room = a.dma_size as usize / 4;
     if a.dma_buffer.is_null() || room < LEAST_WORDS {
         return GOES_ON;
@@ -121,10 +130,10 @@ unsafe fn copy(context: Pvoid, a: &Present) -> Option<Copy> {
             allocation::shape(to.allocation),
         ]
     };
-    // The 2D engine is a part of the graphics engine.
+    // The 2D engine is a part of the graphics engine, and bound to each channel of it.
     let node = unsafe { (*context.cast::<WddmContextWrapper>()).node_ordinal };
     let copy = match shapes.each_ref().map(|s| s.as_ref().and_then(Picture::new)) {
-        [Some(source), Some(target)] if node == 0 => Some(Copy {
+        [Some(source), Some(target)] if is_graphics(node) => Some(Copy {
             from: source,
             from_address: from.address,
             from_rect: a.from,

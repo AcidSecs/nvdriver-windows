@@ -99,6 +99,11 @@ const fn format(code: u32) -> Option<(u32, u32)> {
     })
 }
 
+/// The code of that format, which the windows of the display engine use as well.
+pub fn pixel_format(code: u32) -> Option<u32> {
+    format(code).map(|(format, _)| format)
+}
+
 /// The same with the sRGB curve, for a target that a linear picture is converted to.
 const fn with_srgb_curve(format: u32) -> u32 {
     match format {
