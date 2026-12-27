@@ -6,6 +6,7 @@
 
 use super::*;
 use nv_win_core::present::{Copy, Picture, Rect, LEAST_WORDS, NOTHING};
+use nv_win_core::rmapi::video::is_graphics;
 
 /// `DXGKARG_PRESENT` up to its flags.
 #[repr(C)]
@@ -129,10 +130,10 @@ unsafe fn copy(context: Pvoid, a: &Present) -> Option<Copy> {
             allocation::shape(to.allocation),
         ]
     };
-    // The 2D engine is a part of the graphics engine.
+    // The 2D engine is a part of the graphics engine, and bound to each channel of it.
     let node = unsafe { (*context.cast::<WddmContextWrapper>()).node_ordinal };
     let copy = match shapes.each_ref().map(|s| s.as_ref().and_then(Picture::new)) {
-        [Some(source), Some(target)] if node == 0 => Some(Copy {
+        [Some(source), Some(target)] if is_graphics(node) => Some(Copy {
             from: source,
             from_address: from.address,
             from_rect: a.from,
