@@ -95,7 +95,7 @@ impl DxgkHwQueuePageFaulted {
             address: 0,
             primitive: u64::MAX,
             queue: job.queue,
-            node: hw_nodes::NODE,
+            node: job.node,
             engine: 0,
             stage: 0,
             bind_table_entry: u32::MAX,
@@ -166,7 +166,7 @@ pub(super) unsafe fn is_enabled(interface: *const DxgkInterface) -> bool {
     status == NtStatus::SUCCESS.raw() && args.enabled != 0
 }
 
-/// Tells Windows about the hardware queues of the 3D node, at DIRQL. False: not now.
+/// Tells Windows about the hardware queues of a node, at DIRQL. False: not now.
 ///
 /// Not while the engine stands after a reset: Windows stops with bug check 0x119 (first parameter 10h) for that.
 ///
@@ -219,22 +219,32 @@ unsafe fn tell_sync(ctx: &WddmAdapterContext, data: *const DxgkArgCbNotifyInterr
     call.told
 }
 
-const PROGRESS: DxgkArgCbNotifyInterruptData = DxgkArgCbNotifyInterruptData {
-    interrupt_type: INTERRUPT_PROGRESS,
-    _pad0: 0,
-    submission_fence_id: hw_nodes::NODE, // +0x08 NodeOrdinal
-    node_ordinal: 0,                     // +0x0c EngineOrdinal
-    engine_ordinal: 0,
-    _pad1: 0,
-    payload_tail: [0; 7],
-};
+const fn progress_of(node: u32) -> DxgkArgCbNotifyInterruptData {
+    DxgkArgCbNotifyInterruptData {
+        interrupt_type: INTERRUPT_PROGRESS,
+        _pad0: 0,
+        submission_fence_id: node, // +0x08 NodeOrdinal
+        node_ordinal: 0,           // +0x0c EngineOrdinal
+        engine_ordinal: 0,
+        _pad1: 0,
+        payload_tail: [0; 7],
+    }
+}
+
+/// One for each node that takes hardware queues. An interrupt does not say which node it is from.
+static PROGRESS: [DxgkArgCbNotifyInterruptData; hw_nodes::NODES.len()] = [
+    progress_of(hw_nodes::NODES[0].0),
+    progress_of(hw_nodes::NODES[1].0),
+];
 
 /// The interrupt routine found something: tells Windows. At DIRQL.
 ///
 /// # Safety
 /// As [`tell`].
 pub(super) unsafe fn progress(ctx: *const WddmAdapterContext) {
-    unsafe { tell(ctx, &PROGRESS) };
+    for node in &PROGRESS {
+        unsafe { tell(ctx, node) };
+    }
 }
 
 /// Tells Windows about every context whose jobs are lost. It gives up the programs then, with what waits in their queues. The
@@ -290,7 +300,9 @@ pub(super) unsafe fn poll(ctx: &WddmAdapterContext) -> Moves {
     };
     all = hw.look_at_queues();
     if all.moved {
-        unsafe { tell_sync(ctx, &PROGRESS) };
+        for node in &PROGRESS {
+            unsafe { tell_sync(ctx, node) };
+        }
     }
     all
 }
@@ -312,10 +324,11 @@ pub(super) unsafe extern "system" fn create(
     let context = context.cast::<WddmContextWrapper>();
     let (adapter, wish, handle) =
         unsafe { ((*context).adapter, (*context).wish, (*context).handle) };
+    let in_flight = hw_nodes::in_flight(unsafe { (*context).node_ordinal });
     let arg = unsafe { &mut *args };
-    if adapter.is_null() || wish.queue_group == 0 {
+    let Some(in_flight) = in_flight.filter(|_| !adapter.is_null() && wish.queue_group != 0) else {
         return refuse(1, u64::from(handle), u64::from(arg.flags), 0);
-    }
+    };
     // Queues that Windows makes for itself bring no data.
     let size = arg.private_data_size as usize;
     let data = if arg.private_data.is_null() || size == 0 {
@@ -352,6 +365,7 @@ pub(super) unsafe extern "system" fn create(
             group: wish.queue_group,
             channel: name.channel(),
             entries: request.entries,
+            in_flight,
         }
         .write(data);
     }
@@ -742,7 +756,9 @@ pub(super) unsafe extern "system" fn resume_engine(
     ctx.hw_engine_stands.store(false, Ordering::Release);
     let _owner = GspLockGuard::acquire(unsafe { &(*adapter).gsp_lock });
     unsafe {
-        tell_sync(ctx, &PROGRESS);
+        for node in &PROGRESS {
+            tell_sync(ctx, node);
+        }
         tell_of_lost_jobs(ctx);
     }
     NtStatus::SUCCESS.raw()

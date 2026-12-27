@@ -1,23 +1,26 @@
-//! What Windows and the user mode drivers are told when the 3D node takes hardware queues (hardware-accelerated GPU scheduling).
+//! What Windows and the user mode drivers are told when nodes take hardware queues (hardware-accelerated GPU scheduling).
 //!
 //! Stock 621.47 on TU106 then has no nodes for asynchronous compute and for a second graphics list: programs put that work into
-//! queues of the 3D node. A copy node takes hardware queues there too. Here the copy nodes stay as they are.
+//! queues of the 3D node. Its copy nodes for programs take hardware queues too.
 use super::cuda;
 use nv_win_abi::wddm::UMDRIVERPRIVATE_SIZE_621;
 
-/// The node that takes them.
-pub const NODE: u32 = 0;
-/// Jobs of one queue that Windows lets the card have at a time.
-const IN_FLIGHT: u32 = 12;
+/// The nodes that take them, 3D and copy, and how many jobs of one queue Windows lets the card have at a time.
+pub const NODES: [(u32, u32); 2] = [(0, 12), (1, 32)];
 /// The nodes that user mode does not see in this mode.
 const LEFT_OUT: [usize; 2] = [3, 4];
+
+/// Jobs of one queue of this node that the card has at a time. `None`: the node takes no hardware queues.
+pub fn in_flight(node: u32) -> Option<u32> {
+    NODES.iter().find(|n| n.0 == node).map(|n| n.1)
+}
 
 /// `DXGK_NODEMETADATA`, after [`super::fill_node_metadata`]: `ContextSchedulingSupported`, and from bit 16 on
 /// `MaxInFlightHwQueueBuffers`.
 pub fn metadata(node: u32, out: &mut [u8]) {
-    if node == NODE {
+    if let Some(jobs) = in_flight(node) {
         if let Some(flags) = out.get_mut(0x44..0x48) {
-            flags.copy_from_slice(&(IN_FLIGHT << 16 | 1).to_le_bytes());
+            flags.copy_from_slice(&(jobs << 16 | 1).to_le_bytes());
         }
     }
 }
@@ -31,15 +34,14 @@ pub fn private_data(out: &mut [u8]) {
     for node in LEFT_OUT {
         cuda::leave_out(node, out);
     }
-    let row = 0x7327 + NODE as usize * 0x28;
-    for (at, value) in [
-        (row + 0x08, 1),
-        (row + 0x14, IN_FLIGHT),
-        (0xccd4, 1),
-        (0xccd8, 1),
-    ] {
-        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    let mut set = |at: usize, value: u32| out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    for (node, jobs) in NODES {
+        let row = 0x7327 + node as usize * 0x28;
+        set(row + 0x08, 1);
+        set(row + 0x14, jobs);
     }
+    set(0xccd4, 1);
+    set(0xccd8, 1);
 }
 
 #[cfg(test)]
@@ -51,9 +53,9 @@ mod tests {
     extern crate std;
 
     #[test]
-    fn only_the_3d_node_takes_them() {
+    fn the_3d_node_and_the_copy_node_take_them() {
         let card = Some(test_cards::start(0x1f06));
-        for (node, flags) in [(0, 0x000c_0001), (1, 0), (2, 0), (3, 0)] {
+        for (node, flags) in [(0, 0x000c_0001), (1, 0x0020_0001), (2, 0), (3, 0)] {
             let mut out = [0; 0x4a];
             fill_node_metadata(card, node, &mut out).unwrap();
             metadata(node, &mut out);
@@ -77,10 +79,13 @@ mod tests {
             })
         };
         assert_eq!(row(&out, 0), [1, 1, 1, 1, 0, 12, 1]);
+        let mut copy = row(&before, 1);
+        (copy[2], copy[5]) = (1, 32);
+        assert_eq!(row(&out, 1), copy);
         for node in LEFT_OUT {
             assert_eq!(row(&out, node), cuda::ABSENT_ROW);
         }
-        for node in [1, 2, 5, 6, 7, 8, 9, 10] {
+        for node in [2, 5, 6, 7, 8, 9, 10] {
             assert_eq!(row(&out, node), row(&before, node), "{node}");
         }
         assert_eq!(out[0x1cdb], before[0x1cdb] & !0x18);

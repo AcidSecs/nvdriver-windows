@@ -110,6 +110,7 @@ pub enum Word {
 /// What Windows hears about a lost job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LostJob {
+    pub node: u32,
     /// The queue as Windows calls it, and the first value of its progress fence that does not come.
     pub queue: usize,
     pub fence: u64,
@@ -129,7 +130,7 @@ impl HwChannel {
         // Without the channel its fences may be gone too.
         self.in_use
             && self.ready
-            && self.share != 0
+            && self.queues
             && self
                 .siblings
                 .iter()
@@ -250,12 +251,14 @@ impl HwExecManager {
     ) -> Option<QueuePlace> {
         let channel = self.find_channel(context)?;
         let ch = &self.channels[channel];
-        if ch.share == 0 {
+        if !ch.queues {
             return None;
         }
+        let graphics = ch.engine_type == ENGINE_GR0;
         let member = ch.siblings.iter().position(|s| s.chan_handle == 0)?;
         let group = ch.tsg_handle;
-        let subcontext = request.map_or(0, |r| r.subcontext);
+        // Only the graphics engine has subcontexts.
+        let subcontext = request.map_or(0, |r| if graphics { r.subcontext } else { 0 });
         let compute = subcontext != 0;
         let known = ch
             .siblings
@@ -268,7 +271,7 @@ impl HwExecManager {
             (true, Some(share)) => share,
             (true, None) => self.alloc_context_share(gsp, bar0, group, vaspace, true),
         };
-        if share == 0 {
+        if share == 0 && graphics {
             return None;
         }
         self.channels[channel].siblings[member].queue = UserRing {
@@ -316,13 +319,15 @@ impl HwExecManager {
         request: Option<&QueueRequest>,
     ) -> Option<u32> {
         let ch = &self.channels[channel];
-        let (group, va_idx, main_va, patch_va) = (
+        let (group, engine, va_idx, main_va, patch_va) = (
             ch.tsg_handle,
+            ch.engine_type,
             ch.vaspace_idx,
             ch.main_ctx_va,
             ch.patch_ctx_va,
         );
         let share = ch.siblings[member].queue.share;
+        let on_graphics = engine == ENGINE_GR0;
         let compute = ch.siblings[member].queue.subcontext != 0;
         let entries = ch.siblings[member].queue.entries;
         let classes = self.classes();
@@ -346,13 +351,7 @@ impl HwExecManager {
         let handle = name.handle();
         let flags = if compute { SECOND_RUNQUEUE } else { 0 };
         let ring = (ring_va, entries);
-        self.describe_channel(
-            ring,
-            flags,
-            share,
-            ENGINE_GR0,
-            [&instance, &userd, &methods],
-        );
+        self.describe_channel(ring, flags, share, engine, [&instance, &userd, &methods]);
         let params = &mut self.rpc_buf[..0x178];
         let status =
             gsp.forward_rm_alloc_live(bar0, client, group, handle, classes.channel, params);
@@ -398,19 +397,27 @@ impl HwExecManager {
             }
             object
         };
-        let compute_object = bind(1, classes.compute, &mut engine_params());
-        let (mut graphics, mut plane) = (0, 0);
-        let copy_engine = if compute { ENGINE_COPY1 } else { ENGINE_COPY0 };
-        if !compute {
+        let (mut compute_object, mut graphics, mut plane) = (0, 0, 0);
+        let copy_engine = match (on_graphics, compute) {
+            (false, _) => engine,
+            (true, true) => ENGINE_COPY1,
+            (true, false) => ENGINE_COPY0,
+        };
+        if on_graphics {
+            compute_object = bind(1, classes.compute, &mut engine_params());
+        }
+        if on_graphics && !compute {
             graphics = bind(0, classes.graphics, &mut engine_params());
             bind(2, CLASS_KEPLER_INLINE_TO_MEMORY_B, &mut []);
             plane = bind(3, CLASS_FERMI_TWOD_A, &mut []);
         }
         let copy = bind(4, classes.copy, &mut copy_params(copy_engine));
-        unsafe {
-            self.promote_gr_sibling_ctx(
-                gsp, bar0, va_idx, handle, main_va, patch_va, &instance, false,
-            );
+        if on_graphics {
+            unsafe {
+                self.promote_gr_sibling_ctx(
+                    gsp, bar0, va_idx, handle, main_va, patch_va, &instance, false,
+                );
+            }
         }
         flush_tlb_gb202(bar0);
 
@@ -442,9 +449,9 @@ impl HwExecManager {
                 put = 1;
             }
         }
-        let good =
-            scheduled == Ok(NvStatus::OK) && token != 0 && compute_object != 0 && software != 0;
-        self.shared().errors.clear(ENGINE_GR0, token);
+        let works = if on_graphics { compute_object } else { copy };
+        let good = scheduled == Ok(NvStatus::OK) && token != 0 && works != 0 && software != 0;
+        self.shared().errors.clear(engine, token);
         let sib = &mut self.channels[channel].siblings[member];
         sib.compute_handle = compute_object;
         sib.gr3d_handle = graphics;
@@ -523,7 +530,7 @@ impl HwExecManager {
         for ch in self
             .slots()
             .iter()
-            .filter(|ch| ch.in_use && ch.ready && ch.share != 0)
+            .filter(|ch| ch.in_use && ch.ready && ch.queues)
         {
             for sib in ch.siblings.iter().filter(|s| s.ready) {
                 let progress = sib.queue.progress;
@@ -595,7 +602,7 @@ impl HwExecManager {
     pub fn end_broken(&mut self, gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
         for i in 0..self.channels.len() {
             let ch = &self.channels[i];
-            if !ch.in_use || ch.share == 0 || ch.word != Word::None {
+            if !ch.in_use || !ch.queues || ch.word != Word::None {
                 continue;
             }
             let Some(fault) = ch.failure(self.slots(), &self.shared().errors) else {
@@ -631,6 +638,7 @@ impl HwExecManager {
                 unsafe { ptr::read_volatile(fence) }
             };
             ch.in_use.then_some(LostJob {
+                node: ch.node_ordinal,
                 queue: sib.queue.os,
                 fence: now + 1,
                 code,
@@ -995,7 +1003,7 @@ mod tests {
         let page = || unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) };
         hw.peak.store(1, Ordering::Release);
         let ch = &mut hw.channels[PLACE.channel];
-        (ch.in_use, ch.ready, ch.share) = (true, true, 5);
+        (ch.in_use, ch.ready, ch.queues) = (true, true, true);
         let sib = &mut ch.siblings[PLACE.member];
         sib.ready = true;
         sib.chan_handle = PLACE.handle;
@@ -1200,8 +1208,10 @@ mod tests {
             assert!(run(hw, 0x2000, None, progress));
             hw.call_queue(PLACE, 0x1230);
             assert_eq!(hw.word_owed(0), None);
+            hw.channels[PLACE.channel].node_ordinal = 1;
             hw.end_queues(PLACE.channel, 32);
             let job = LostJob {
+                node: 1,
                 queue: 0x1230,
                 fence: 5,
                 code: 32,

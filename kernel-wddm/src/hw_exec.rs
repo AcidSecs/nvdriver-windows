@@ -959,7 +959,9 @@ pub struct HwChannel {
     pub preempt_dma: Option<ContextBuffer>,
     pub preempt_va: u64,
     pub wish: ChannelWish,
-    /// The context share of its subcontext when the group takes hardware queues, else 0.
+    /// Its group takes hardware queues.
+    pub queues: bool,
+    /// The context share of its subcontext when that is a group on the graphics engine, else 0.
     pub share: u32,
     /// What Windows knows about lost jobs in its hardware queues.
     pub word: queues::Word,
@@ -1091,7 +1093,7 @@ impl HwChannel {
                 self.siblings
                     .iter()
                     .filter(|s| s.ready)
-                    .find_map(|s| errors.find(ENGINE_GR0, s.work_submit_token))
+                    .find_map(|s| errors.find(self.engine_type, s.work_submit_token))
             })
     }
 }
@@ -3378,11 +3380,12 @@ impl HwExecManager {
 
         // 2. Allocate Channel (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, 0x178 B) under TSG.
         let chan_h = self.alloc_rm_handle();
-        let share = if wish.queue_group != 0 && self.channels[ch_idx].siblings.grow() {
-            self.alloc_context_share(gsp, bar0, tsg_h, va_h, false)
-        } else {
-            0
-        };
+        let mut queues = wish.queue_group != 0 && self.channels[ch_idx].siblings.grow();
+        let mut share = 0;
+        if queues && engine_type == ENGINE_GR0 {
+            share = self.alloc_context_share(gsp, bar0, tsg_h, va_h, false);
+            queues = share != 0;
+        }
         self.describe_channel(
             (gpfifo_va, GPFIFO_ENTRIES),
             if guest { COMPUTE_CHILD_FLAGS } else { 0 },
@@ -3785,6 +3788,7 @@ impl HwExecManager {
         ch.wish = wish;
         ch.guest = guest;
         ch.num_siblings = num_siblings;
+        ch.queues = queues;
         ch.share = share;
         ch.word = Default::default();
         ch.stood_at = 0;
@@ -4902,6 +4906,7 @@ impl HwExecManager {
                 self.channels[i].preempt_dma.take();
                 self.channels[i].preempt_va = 0;
                 self.channels[i].num_siblings = 0;
+                self.channels[i].queues = false;
                 self.channels[i].share = 0;
                 self.channels[i].word = Default::default();
                 self.channels[i].guest = false;

@@ -5317,7 +5317,7 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         (*w).process = crate::process_exit::current_process();
         let queues = ctx.takes_hw_queues()
             && arg.flags & hwq::CONTEXT_TAKES_QUEUES != 0
-            && arg.node_ordinal == nv_win_core::rmapi::hw_nodes::NODE;
+            && nv_win_core::rmapi::hw_nodes::in_flight(arg.node_ordinal).is_some();
         // The group of the queues comes with the page tables, right before the first job.
         (*w).lazy = is_user_va && !queues;
         let queue_group = if queues && !ctx.hw_exec.is_null() {

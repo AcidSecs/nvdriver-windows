@@ -80,12 +80,11 @@ pub struct QueueAnswer {
     /// The program names the channel by it in every [`Submission`].
     pub channel: u32,
     pub entries: u32,
+    /// Jobs that may be in flight on its node, not 0. The program hears how many entries each may take.
+    pub in_flight: u32,
 }
 
 impl QueueAnswer {
-    /// Ring entries for each job that may be in flight on the 3D node.
-    const ENTRIES_PER_JOB: u32 = 12;
-
     pub fn write(&self, data: &mut [u8]) {
         if data.len() != QueueRequest::BYTES {
             return;
@@ -95,7 +94,7 @@ impl QueueAnswer {
             (0x44, 0),
             (0x48, self.group),
             (0x4c, self.channel),
-            (0x50, self.entries / Self::ENTRIES_PER_JOB),
+            (0x50, self.entries / self.in_flight),
             (0x54, u32::MAX),
             (0x58, u32::MAX),
             // The page for ray tracing, as at `+0xD90` of the private data of a context. A context with queues has no such place.

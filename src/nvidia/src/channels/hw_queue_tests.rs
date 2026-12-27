@@ -60,6 +60,7 @@ fn the_answer_is_that_of_stock() {
         group: 0x72,
         channel: 0x74,
         entries: 0x2000,
+        in_flight: 12,
     };
     answer.write(&mut data);
     let words: Vec<u32> = (0x40..0x5c).step_by(4).map(|at| word(&data, at)).collect();
@@ -67,6 +68,13 @@ fn the_answer_is_that_of_stock() {
         words,
         [0x5472_b071, 0, 0x72, 0x74, 0x2aa, u32::MAX, u32::MAX]
     );
+    let mut copy = request();
+    QueueAnswer {
+        in_flight: 32,
+        ..answer
+    }
+    .write(&mut copy);
+    assert_eq!(word(&copy, 0x50), 0x100);
     // 621.47 has its page for ray tracing at 4 GiB.
     let page = u64::from(word(&data, 0x60)) << 32 | u64::from(word(&data, 0x5c));
     assert_eq!(page, crate::mmu::RAY_TRACING_PAGE);
