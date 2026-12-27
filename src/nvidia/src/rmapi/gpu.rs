@@ -16995,6 +16995,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     status::INVALID_PARAM_STRUCT
                 }
             }
+            ctrl_ext4::CMD_CLK_90B0 if gpu.has_tesla_clocks() => {
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.nafll_read) {
+                    crate::rmapi::nvml_ctrl::clk_nafll_devices_info_tesla(
+                        clocks,
+                        gpu.tesla_gpc_mask(),
+                        params,
+                    )
+                } else {
+                    status::NOT_SUPPORTED
+                }
+            }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
                     gpu.clock_reasons,
