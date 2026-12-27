@@ -134,6 +134,20 @@ impl EngineInventory {
         self.status
     }
 
+    /// R620 Blackwell2 attach at PASSIVE_LEVEL. In 621.47 the 3D class
+    /// (CE97) enables both GR0 queries, including on GB203 (14197A9BE,
+    /// 1419786CB). Keep their individual statuses for 906F0101.
+    pub fn discover_for_wddm(
+        &mut self,
+        mut read: impl FnMut(u32, &mut [u8]) -> Result<NvStatus, NvStatus>,
+    ) -> NvStatus {
+        let status = self.discover(&mut read);
+        if status == NvStatus::OK {
+            self.discover_associations(read);
+        }
+        status
+    }
+
     /// Resolve the two GR0 associations on the negotiated subdevice.
     /// The caller holds the adapter lifetime guard at PASSIVE_LEVEL.
     /// Never interpret a failed 1404A9BC0's fallback array as success.
@@ -458,6 +472,45 @@ mod tests {
         );
         assert_eq!(inv.mask(), [0, 0]);
     }
+    #[test]
+    fn gb203_attach_resolves_the_paging_copy_engine() {
+        use crate::rmapi::{channel_engine, ChannelEngine};
+
+        // 10de:2c05 inventory at the failed node 5 submit; synthetic GR partners.
+        let ids = [1, 9, 13, 14, 19, 28, 29, 34, 38, 44, 51];
+        let mut inv = EngineInventory::EMPTY;
+        let mut calls = [STUBBED_CE_CMD, 0x2080_0170, 0x2080_0147, 0x2080_0147].into_iter();
+        let status = inv.discover_for_wddm(|cmd, p| {
+            assert_eq!(calls.next(), Some(cmd));
+            match cmd {
+                STUBBED_CE_CMD => {}
+                0x2080_0170 => {
+                    p[0] = ids.len() as u8;
+                    for (slot, id) in p[4..].as_chunks_mut::<4>().0.iter_mut().zip(ids) {
+                        slot[0] = id;
+                    }
+                }
+                0x2080_0147 => {
+                    p[12] = 1;
+                    p[16] = [9, 14][p[8] as usize];
+                }
+                _ => unreachable!(),
+            }
+            Ok(NvStatus::OK)
+        });
+        assert_eq!(status, NvStatus::OK);
+        assert_eq!(channel_engine(5, Some(&inv)), Some(ChannelEngine::Copy(13)));
+        assert_eq!(calls.next(), None);
+
+        let status = inv.discover_for_wddm(|cmd, _| {
+            assert_eq!(cmd, STUBBED_CE_CMD);
+            Err(NvStatus::TIMEOUT)
+        });
+        assert_eq!(status, NvStatus::TIMEOUT);
+        assert!(!inv.associations_queried());
+        assert_eq!(channel_engine(5, Some(&inv)), None);
+    }
+
     #[test]
     fn stale_or_partial_discovery_is_never_published() {
         let mut inv = EngineInventory::EMPTY;
