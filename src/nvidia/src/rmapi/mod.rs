@@ -2425,6 +2425,14 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     out[0x018..0x01C].copy_from_slice(&64u32.to_le_bytes());
     out[0x01C..0x020].copy_from_slice(&64u32.to_le_bytes());
     out[0x020..0x024].copy_from_slice(&0x3u32.to_le_bytes());
+    // +0x034: PresentationCaps. SupportSoftwareDeviceBitmaps (0x1000_0000): the processor draws what GDI draws, and the
+    // surface of a window is one that programs can open. Without it Windows refuses that, and each picture that Vulkan or
+    // OpenGL presents by copy goes through a staging surface and the processor. 621.47 has SupportKernelModeCommandBuffer
+    // (0x4) instead, where the card draws for GDI (`DxgkDdiRenderGdi`), which this driver does not do. The other bits are
+    // its (14195e776..7f1): DriverSupportsCddDwmInterop (0x100), no overlapped stretch or blend in one bitmap (0xc0),
+    // surfaces of 32768 x 32768 (0x9_0000), all raster operations (0x10_0000), pitch aligned staging (0x80_0000) and no
+    // temporary surface for ClearType (0x800_0000).
+    out[0x034..0x038].copy_from_slice(&0x1899_01c0u32.to_le_bytes());
     // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (FlipOnVSyncMmIo bit 1 = 0x2)
     out[0x038..0x03C].copy_from_slice(&1u32.to_le_bytes());
     out[0x03C..0x040].copy_from_slice(&0x2u32.to_le_bytes());
@@ -4063,6 +4071,10 @@ mod tests {
 
         let mut caps_raw = [0u8; 0x250];
         fill_driver_caps_baseline(&mut caps_raw).unwrap();
+        // PresentationCaps: programs can open the surface of a window, and the card draws nothing for GDI.
+        let presentation = u32::from_le_bytes(caps_raw[0x34..0x38].try_into().unwrap());
+        assert_eq!(presentation, 0x1899_01c0);
+        assert_eq!(presentation & 0x1000_0004, 0x1000_0000);
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
             0x476
