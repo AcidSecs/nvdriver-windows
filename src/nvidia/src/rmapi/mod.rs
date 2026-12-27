@@ -14,6 +14,7 @@ pub mod info_tables;
 pub mod lists;
 pub mod load;
 pub mod mainboard;
+pub mod monitors;
 pub mod private_facts;
 pub mod programs;
 pub mod pstates;
