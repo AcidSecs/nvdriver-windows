@@ -612,9 +612,9 @@ pub struct Shared {
     pub(crate) own: OwnMemory,
 }
 
-/// GA10x TLB invalidate (upstream nvdriver `ga10x_gsp.rs` `VfTlbInvalidate::AllPdbs`): wait idle, write
-/// `TRIGGER | ALL_PDB | ALL_VA` (0x8000_0003) to `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE`, wait idle. No GB202
-/// L2 sysmem step.
+/// The TLB invalidate of TU10x to AD10x: `TRIGGER | ACK_GLOBALLY | SYS_MEMBAR | ALL_PDB | ALL_VA`, which 621.47 writes to
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` (1403ad171). Without an acknowledgement the trigger bit goes away while engines
+/// still use the old pages. No GB202 L2 sysmem step.
 #[inline(never)]
 fn flush_tlb_ga10x(bar0: &mut MappedBar0) {
     fence(Ordering::SeqCst);
@@ -626,7 +626,7 @@ fn flush_tlb_ga10x(bar0: &mut MappedBar0) {
         }
     };
     wait(bar0);
-    bar0.write32(BAR0_MMU_INVALIDATE, 0x8000_0003);
+    bar0.write32(BAR0_MMU_INVALIDATE, 0x8000_00c3);
     wait(bar0);
     fence(Ordering::SeqCst);
 }
