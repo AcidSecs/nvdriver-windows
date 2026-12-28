@@ -482,6 +482,11 @@ pub struct InternalVramSpec {
     pub gr_ctx_bytes: u64,
     pub bar1_pt_bytes: u64,
     pub has_display: bool,
+    /// The stock CPU-RM's reserved heap for this GPU (`memmgrCalcReservedFbSpaceHal_GM107`,
+    /// [`crate::gpu::fb_heap_gmc::reserved_heap`]) where it is modeled, else 0. When set, it is the headroom of a pool
+    /// sized for the default number of context sets: the kernel-side area then withholds what stock withholds, and
+    /// contexts past it take lent client-heap chunks (stock divergences SD-177, SD-102).
+    pub stock_reserved_heap: u64,
 }
 
 /// Partition of `[heap_base, heap_limit]` into the kernel-side internal pool `[int_floor, int_top)`
@@ -513,7 +518,11 @@ impl InternalVramPlan {
 /// - `fixed = align_up(gr_global_bytes, 4 KiB) + floor_pad + align_up(bar1_pt_bytes, 4 KiB)`
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
 /// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)`, `slots` = 128 with a
-///   display and the whole heap behind BAR1, else 40 (heuristic sizing
+///   display and the whole heap behind BAR1, else 40; in that second case `stock_reserved_heap` instead, where set
+///   (clamped the same way), so that the area is what the stock CPU-RM withholds. A desktop keeps the 128-slot
+///   formula even then: the area also holds every client's page tables, instance blocks and USERD, which stock places
+///   anywhere in the heap and which cannot use a lent client-heap chunk (SD-102), and a desktop's many graphics
+///   clients fill stock's reserve with them (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
 ///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
@@ -535,9 +544,10 @@ impl InternalVramPlan {
 /// Returns `None` if the heap is malformed, overflows, cannot leave at least `internal_bytes`
 /// of physical client VRAM, or `vram_limit_mb` clamps below `client_base`.
 ///
-/// On the measured RTX 3090 the pool exceeds the stock CPU-RM's reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`
-/// budgets 39 MiB for contexts). This accounts for part of the observed `HEAP_FREE` and Vulkan budget gap
-/// (stock divergence SD-177).
+/// On the measured RTX 3090 the pool sized by context sets (126 MiB) exceeded the stock CPU-RM's reserved heap
+/// (`memmgrCalcReservedFbSpaceHal_GM107`, 94.25 MiB: 39 MiB for contexts and CeUtils, page tables for the whole heap);
+/// with `stock_reserved_heap` it is that heap plus what only the area holds (GR global buffers, BAR1 tables, display,
+/// margin), 106 MiB, and contexts past it take lent chunks (stock divergences SD-177, SD-102).
 pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<InternalVramPlan> {
     const MIB: u64 = 1 << 20;
     const PAGE_2M: u64 = 2 * MIB;
@@ -599,16 +609,22 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
         return None;
     };
 
-    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool.
+    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool. A desktop
+    // keeps it even with a model of stock's reserved heap: lent client-heap chunks take only context buffers (SD-102),
+    // and its graphics clients' page tables, instance blocks and USERD alone outgrow stock's reserve (48 `vkcube` on an
+    // 8 GiB AD107 laptop: the 102 MiB reserve filled, page-table pages were refused and the compositor faulted).
     let ctx_slots = if spec.has_display && spec.bar1_usable >= align_down(heap_end, PAGE_2M) {
         GR_CTX_DESKTOP_SLOTS
     } else {
         GR_CTX_HEADROOM_SLOTS
     };
-    let raw_headroom = spec
-        .gr_ctx_bytes
-        .saturating_mul(ctx_slots)
-        .saturating_add(heap / 512);
+    let raw_headroom = if ctx_slots == GR_CTX_HEADROOM_SLOTS && spec.stock_reserved_heap != 0 {
+        spec.stock_reserved_heap
+    } else {
+        spec.gr_ctx_bytes
+            .saturating_mul(ctx_slots)
+            .saturating_add(heap / 512)
+    };
     let headroom = if raw_headroom < MIN_HEADROOM_BYTES {
         MIN_HEADROOM_BYTES
     } else if raw_headroom > MAX_HEADROOM_BYTES {
