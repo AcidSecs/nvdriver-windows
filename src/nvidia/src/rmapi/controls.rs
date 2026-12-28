@@ -829,6 +829,20 @@ pub(super) fn specs_are_gb202(identity: Option<ProbedIdentity>) -> bool {
     identity.is_none_or(|id| id.boot_id.chip_id == 0x1b2)
 }
 
+/// Memory bandwidth from the captured RTX 5090 row, in bytes per second.
+pub fn qai_captured_memory_bandwidth(identity: Option<ProbedIdentity>, pci_device_id: u16) -> u64 {
+    let pci = if pci_device_id != 0 {
+        pci_device_id
+    } else {
+        identity.map_or(0x2b85, |id| id.pci_device_id)
+    };
+    if pci == 0x2b85 {
+        1_792_000_000_000
+    } else {
+        0
+    }
+}
+
 #[inline(never)]
 fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -1884,6 +1898,22 @@ mod tests {
             pci_device_id,
             pci_subsys_id: 0,
         }
+    }
+
+    #[test]
+    fn captured_bandwidth_requires_a_known_5090_or_default_profile() {
+        let gb202 = identity(ArchFamily::Blackwell2, 0x1b2 << 20, 0, None);
+        let mut rtx5090 = gb202;
+        rtx5090.pci_device_id = 0x2b85;
+        let mut rtx5090d = gb202;
+        rtx5090d.pci_device_id = 0x2b87;
+        let captured = 1_792_000_000_000;
+        assert_eq!(qai_captured_memory_bandwidth(Some(gb202), 0), 0);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090d), 0), 0);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090), 0), captured);
+        assert_eq!(qai_captured_memory_bandwidth(Some(gb202), 0x2b85), captured);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090), 0x2b87), 0);
+        assert_eq!(qai_captured_memory_bandwidth(None, 0), captured);
     }
 
     #[test]

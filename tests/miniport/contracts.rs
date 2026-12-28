@@ -8312,6 +8312,39 @@ fn admin_nvos54_gr_get_info_preserves_ioctl_header_and_encodes_status_at_payload
 }
 
 #[test]
+fn perf_caps_keep_captured_memory_bandwidth_on_rtx_5090() {
+    use nv_win_abi::wddm::QueryAdapterInfoType;
+
+    with_adapter(|ctx| {
+        ctx.adapter.identity = None;
+        let mut out = [0u8; 0x1c];
+        let mut arg = DxgkArgQueryAdapterInfo {
+            r#type: QueryAdapterInfoType::AdapterPerfDataCaps as u32,
+            _pad0: 0,
+            input_data: core::ptr::null_mut(),
+            input_data_size: 0,
+            _pad1: 0,
+            output_data: out.as_mut_ptr().cast(),
+            output_data_size: out.len() as u32,
+            flags: 0,
+            h_kmd_process_handle: core::ptr::null_mut(),
+        };
+        for (pci, expected) in [
+            (0x2d05, 0),
+            (0x2b85, 1_792_000_000_000),
+            (0, 1_792_000_000_000),
+        ] {
+            ctx.adapter.pci_device_id = pci;
+            let status = unsafe {
+                dxgk_ddi_query_adapter_info(core::ptr::from_mut(ctx).cast(), &raw mut arg)
+            };
+            assert_eq!(status, 0);
+            assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), expected);
+        }
+    });
+}
+
+#[test]
 fn gpu_version_reports_live_prom_vbios_when_probed() {
     use nv_win_abi::wddm::QueryAdapterInfoType;
     use nv_win_core::gpu::prom_vbios::VbiosVersion;
