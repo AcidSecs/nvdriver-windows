@@ -3,6 +3,7 @@
 //! Ported from `nvdriver/src/nvidia/src/channels.rs` (Maxwell -> Hopper/Blackwell).
 
 mod answer;
+pub mod hw_queue;
 mod in_memory;
 mod ring;
 
@@ -170,11 +171,23 @@ pub struct ChannelWish {
     pub others: u8,
     /// Its compute shaders may be stopped at any instruction and go on later, so that other programs get their turn meanwhile.
     pub interruptible: bool,
+    /// The number the library gave the context, 0 when it gave none.
+    pub id: u32,
+    /// The number of the context whose channel group this one goes into, 0 for a group of its own.
+    ///
+    /// The card runs the jobs of two channels next to each other only when they are in one group. Groups take turns.
+    pub joins: u32,
+    /// Its jobs come through hardware queues: its group gets a channel for each of them, see [`hw_queue`]. The object of GSP-RM
+    /// that the group becomes, 0 for a context without such queues. Programs hear it before the group exists.
+    pub queue_group: u32,
 }
 
 impl ChannelWish {
     /// From the private data of `DxgkDdiCreateContext`. Bit 21 of 14h in a context of kind 5 asks 621.47 for compute instruction
     /// level preemption (`141910530`). nvcuda64.dll sets it for its streams.
+    ///
+    /// 20h is the number of the context (`141910530`). Bits 5 to 7 of 14h are its part in a group: 2 to 4 for one that joins the
+    /// group of the context whose number is at d54h (`1419901f0`). Vulkan does that with its compute queue.
     pub fn read(data: &[u8]) -> Self {
         let word = |at: usize| match data.get(at..at + 4) {
             Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
@@ -183,6 +196,12 @@ impl ChannelWish {
         Self {
             others: other_channels(data),
             interruptible: word(0x10) == 5 && word(0x14) & 1 << 21 != 0,
+            id: word(0x20),
+            joins: match word(0x14) >> 5 & 7 {
+                2..=4 => word(0xd54),
+                _ => 0,
+            },
+            queue_group: 0,
         }
     }
 }
@@ -328,6 +347,26 @@ mod tests {
         // Only the context with the streams of CUDA wants that.
         assert_eq!(wish.interruptible, wish.others == 7);
         wish.others
+    }
+
+    #[test]
+    fn a_context_names_the_group_it_joins() {
+        let read = |part: u32| {
+            let mut data = [0u8; 0xdf5];
+            for (at, value) in [(0x14, part << 5 | 0x100), (0x20, 7), (0xd54, 5)] {
+                data[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            }
+            let wish = ChannelWish::read(&data);
+            (wish.id, wish.joins)
+        };
+        for part in 0..8 {
+            let joins = if (2..=4).contains(&part) { 5 } else { 0 };
+            assert_eq!(read(part), (7, joins));
+        }
+        // Data that ends before the number.
+        let mut short = [0u8; 0x354];
+        short[0x14] = 2 << 5;
+        assert_eq!(ChannelWish::read(&short).joins, 0);
     }
 
     #[test]
