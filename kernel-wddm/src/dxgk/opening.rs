@@ -153,6 +153,15 @@ unsafe extern "system" fn open(order: Pvoid) {
             // A program begins to work: the clocks are up by the time the channel is there.
             unsafe { boost_clocks(adapter) };
             let began = crate::nt::qpc_us();
+            let host = {
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                ctx.roots.host_to_open(&root)
+            };
+            if let Some(host) = host {
+                let open = unsafe { open_context(ctx, &host) };
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                ctx.roots.opened(host.context, open);
+            }
             let open = unsafe { open_context(ctx, &root) };
             // `Opened`: context, node, whether there is a channel, time in us.
             klog::record(

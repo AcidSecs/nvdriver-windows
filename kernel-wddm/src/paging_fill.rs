@@ -7,11 +7,9 @@
 //! paging-process PTE as it is written.
 //!
 //! Approach:
-//! 1. Remember which KMD process handles are system processes (`DXGK_CREATEPROCESSFLAGS.SystemProcess`);
-//!    VidMm's paging process is one of them.
-//! 2. For level-0 `UPDATE_PAGE_TABLE` writes owned by such a process and inside the low paging window
-//!    (`SHADOW_VA_LIMIT`), keep a shadow of each PTE (segment + page address).
-//! 3. On `VIRTUAL_FILL`, translate the destination range through the shadow and write the pattern
+//! 1. For level-0 `UPDATE_PAGE_TABLE` writes owned by a system process (VidMm's paging process is one)
+//!    and inside the low paging window (`SHADOW_VA_LIMIT`), keep a shadow of each PTE (segment + page address).
+//! 2. On `VIRTUAL_FILL`, translate the destination range through the shadow and write the pattern
 //!    into VRAM through BAR1 (physical mode, base 0), coalescing physically contiguous pages.
 //!
 //! Pages that are not in the shadow, or that live in system memory, are skipped and counted, never
@@ -20,7 +18,7 @@
 
 use core::mem::size_of;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dxgk::DxgkPte;
 use crate::nt::{
@@ -33,14 +31,10 @@ use crate::nt::{
 pub const SHADOW_VA_LIMIT: u64 = 0x1000_0000;
 const SHADOW_PAGES: usize = (SHADOW_VA_LIMIT >> 12) as usize;
 
-const MAX_SYSTEM_PROCS: usize = 8;
-
 /// What it remembers of one card.
 struct Table {
     /// Bit 0 = valid, bits 1..=5 = WDDM segment id, bits 12.. = page address.
     shadow: [AtomicU64; SHADOW_PAGES],
-    /// KMD process handles (`WddmProcessWrapper` pointers) created with the `SystemProcess` flag.
-    system_procs: [AtomicUsize; MAX_SYSTEM_PROCS],
     /// Fills, bytes requested, bytes filled, bytes skipped.
     totals: [AtomicU64; 4],
 }
@@ -59,9 +53,6 @@ const VRAM_SEGMENT: u64 = 1;
 /// Largest single BAR1 mapping used while filling.
 const MAP_CHUNK: u64 = 16 << 20;
 
-/// `DXGK_CREATEPROCESSFLAGS.SystemProcess`.
-pub const CREATEPROCESS_SYSTEM: u32 = 1;
-
 impl Fills {
     /// `None`: there is not enough memory.
     pub fn new() -> Option<Self> {
@@ -75,52 +66,19 @@ impl Fills {
         unsafe { self.0.as_ref() }
     }
 
-    /// Records a newly created KMD process if it is a system process.
-    pub fn note_process_created(&self, h_kmd_process: usize, flags: u32) {
-        if flags & CREATEPROCESS_SYSTEM == 0 || h_kmd_process == 0 {
-            return;
-        }
-        for slot in &self.table().system_procs {
-            if slot
-                .compare_exchange(0, h_kmd_process, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
-            }
-        }
-    }
-
-    /// Forgets a destroyed KMD process.
-    pub fn note_process_destroyed(&self, h_kmd_process: usize) {
-        for slot in &self.table().system_procs {
-            let _ = slot.compare_exchange(h_kmd_process, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
-    }
-
-    /// Whether it is a process in which Windows moves memory.
-    pub fn is_system_process(&self, h_process: usize) -> bool {
-        h_process != 0
-            && self
-                .table()
-                .system_procs
-                .iter()
-                .any(|s| s.load(Ordering::Acquire) == h_process)
-    }
-
-    /// Shadows a level-0 PTE update if it belongs to a system process and lies in the paging window.
+    /// Shadows a level-0 PTE update of a system process if it lies in the paging window.
     /// Returns the number of entries shadowed.
     ///
     /// # Safety
     /// `entries` must point to `count` readable `DxgkPte` values (or 1 if `repeat`).
     pub unsafe fn note_leaf_update(
         &self,
-        h_process: usize,
         first_va: u64,
         entries: *const DxgkPte,
         count: usize,
         repeat: bool,
     ) -> usize {
-        if entries.is_null() || count == 0 || !self.is_system_process(h_process) {
+        if entries.is_null() || count == 0 {
             return 0;
         }
         let mut n = 0usize;
@@ -147,8 +105,8 @@ impl Fills {
     ///
     /// # Safety
     /// As [`note_leaf_update`].
-    pub unsafe fn note_large_update(&self, h_process: usize, va: u64, entry: &DxgkPte) {
-        if va >= SHADOW_VA_LIMIT || !self.is_system_process(h_process) {
+    pub unsafe fn note_large_update(&self, va: u64, entry: &DxgkPte) {
+        if va >= SHADOW_VA_LIMIT {
             return;
         }
         for i in 0..512u64 {
@@ -156,7 +114,7 @@ impl Fills {
                 page_address: entry.page_address + i,
                 ..*entry
             };
-            unsafe { self.note_leaf_update(h_process, va + (i << 12), &page, 1, false) };
+            unsafe { self.note_leaf_update(va + (i << 12), &page, 1, false) };
         }
     }
 
