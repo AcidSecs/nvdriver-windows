@@ -640,7 +640,8 @@ impl HwExecManager {
             ch.in_use.then_some(LostJob {
                 node: ch.node_ordinal,
                 queue: sib.queue.os,
-                fence: now + 1,
+                // Windows sets the fence of a queue that it gives up to the last value there is.
+                fence: now.saturating_add(1),
                 code,
             })
         };
@@ -1221,6 +1222,9 @@ mod tests {
             hw.word_sent(PLACE.channel);
             assert_eq!(hw.word_owed(0), None);
             hw.word_again();
+            assert_eq!(hw.word_owed(0), Some((PLACE.channel, job)));
+            fence = u64::MAX;
+            let job = LostJob { fence, ..job };
             assert_eq!(hw.word_owed(0), Some((PLACE.channel, job)));
         });
     }
