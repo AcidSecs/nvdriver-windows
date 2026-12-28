@@ -7428,6 +7428,32 @@ fn query_current_fence_absorbs_invalid_arguments_and_preserves_output() {
 }
 
 #[test]
+fn adapter_perf_data_uses_shared_memory_clock_even_if_temperature_fallback_cannot_allocate() {
+    with_adapter(|ctx| {
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        let session = ctx.gsp_session;
+        let gsp = unsafe { session.as_mut().unwrap() };
+        gsp.mock_subscription();
+        gsp.mock_shared_readings(1);
+        crate::host::fail_next_allocation();
+        let data = unsafe { adapter_perf_data(ctx) };
+        assert_eq!((data.memory_khz, data.temp_deci_c), (405_000, 420));
+        // The first query must have left the allocation failure for the fallback.
+        unsafe { (*session).mock_shared_readings(0) };
+        let data = unsafe { adapter_perf_data(ctx) };
+        assert_eq!((data.memory_khz, data.temp_deci_c), (405_000, 0));
+        assert_eq!(unsafe { (*session).rpc_seq }, 0);
+        unsafe { (*session).mock_shared_readings(1) };
+        crate::host::set_irql(2);
+        let data = unsafe { adapter_perf_data(ctx) };
+        crate::host::set_irql(0);
+        assert_eq!(data, Default::default());
+        ctx.gsp_session = null_mut();
+        unsafe { GspRuntimeSession::destroy(session) };
+    });
+}
+
+#[test]
 fn perf_data_queries_require_exact_sizes_and_preserve_node_latency() {
     with_adapter(|ctx| {
         let adapter = from_mut(ctx).cast();

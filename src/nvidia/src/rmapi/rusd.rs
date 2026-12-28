@@ -471,6 +471,30 @@ impl RusdTelemetryLayout {
     };
 }
 
+/// 621.47 14195c013..14195c199: domain bits 1, 4 and 8 must all have
+/// actual kHz in the same snapshot. Otherwise use the ordinary clock query.
+pub fn wddm_clocks(access: &mut impl SectionAccess) -> Option<(u32, u32, u32)> {
+    let layout = RusdTelemetryLayout::R620;
+    let mut section = [0; RusdTelemetryLayout::R620.clk_bytes as usize];
+    if !read_section(access, layout.clk.into(), &mut section) {
+        return None;
+    }
+    let actual = |offset| rd32(&section, offset).filter(|&v| v != u32::MAX);
+    Some((actual(0xc)?, actual(0x14)?, actual(0x1c)?))
+}
+
+/// 621.47 141960978: this reading is for DXGK_ADAPTER_PERFDATA only.
+pub fn wddm_temperature(access: &mut impl SectionAccess) -> Option<u32> {
+    let layout = RusdTelemetryLayout::R620;
+    let mut section = [0; RusdTelemetryLayout::R620.temp_gpu_bytes as usize];
+    if !read_section(access, layout.temp_gpu.into(), &mut section) {
+        return None;
+    }
+    Some(super::AdapterPerfData::scale_temp_q8_deci_c(rd32(
+        &section, 8,
+    )?))
+}
+
 /// Per-section freshness tracker for [`sample_from_rusd`].
 ///
 /// A section GSP-RM stopped updating retains a valid timestamp forever. Each section is served
@@ -1726,6 +1750,29 @@ mod tests {
         acc.race_copies = 0;
         acc.fail_copy = true;
         assert!(!read_section(&mut acc, 0x100, &mut out));
+    }
+
+    #[test]
+    fn wddm_uses_complete_actual_clocks_and_independent_temperature() {
+        let mut a = MemAccess::new(SHARED_DATA_BYTES_620);
+        assert_eq!(wddm_clocks(&mut a), None);
+        assert_eq!(wddm_temperature(&mut a), None);
+        a.put_u64(0x48, SEQ_START);
+        a.put_u32(0x54, 2_805_000);
+        a.put_u32(0x5c, 14_001_000);
+        a.put_u32(0x64, u32::MAX);
+        assert_eq!(wddm_clocks(&mut a), None);
+        a.put_u32(0x64, 1_200_000);
+        a.race_copies = 1;
+        assert_eq!(
+            wddm_clocks(&mut a),
+            Some((2_805_000, 14_001_000, 1_200_000))
+        );
+        a.put_u64(0x908, SEQ_START + 1);
+        a.put_u32(0x910, 42 * 256 + 255);
+        assert_eq!(wddm_temperature(&mut a), None);
+        a.put_u64(0x908, SEQ_START + 2);
+        assert_eq!(wddm_temperature(&mut a), Some(429));
     }
 
     #[test]

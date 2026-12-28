@@ -2971,6 +2971,11 @@ unsafe fn start_runtime(
         // and before publishing this adapter to the admin interface.
         if gsp.ready && identity.gsp_abi == nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620 {
             uuid = gsp.ordinary_uuid();
+            if identity.boot_id.chip_id == 0x1b3
+                && let Err(status) = unsafe { gsp.start_readings(&mut ctx.bar0_map) }
+            {
+                klog::record(b"RusdFail", u64::from(status.0), 0, 0, 0);
+            }
             let mut last_cmd = 0;
             let status = ctx.rm_server.engines.discover_for_wddm(|cmd, p| {
                 last_cmd = cmd;
@@ -3979,10 +3984,50 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
     }
 }
 
-/// Live output frequencies in kHz (graphics, memory, video) from the firmware's
+/// 621.47 1419601a0: memory is domain 4 of 14195b660, temperature is
+/// independent. A complete temperature sample needs no fallback allocation.
+///
+/// # Safety
+/// PASSIVE_LEVEL, under QueryAdapterInfo's adapter lifetime guarantee.
+unsafe fn adapter_perf_data(ctx: &WddmAdapterContext) -> nv_win_core::rmapi::AdapterPerfData {
+    let mut data = nv_win_core::rmapi::AdapterPerfData::default();
+    if ctx.gsp_session.is_null() || unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
+        return data;
+    }
+    {
+        let _guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        // SAFETY: the session is a separate allocation protected by gsp_lock.
+        let Some(gsp) = (unsafe { ctx.gsp_session.as_ref() }) else {
+            return data;
+        };
+        if let Some((_, memory, _)) = gsp.shared_clocks() {
+            data.memory_khz = memory;
+        }
+        if let Some(temp) = gsp.shared_temperature() {
+            data.temp_deci_c = temp;
+            return data;
+        }
+    }
+    const THERM_BUF_LEN: usize = 0xcfc;
+    let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, THERM_BUF_LEN, NVWIN_POOL_TAG) };
+    if !raw.is_null() {
+        let scratch = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN) };
+        let guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        if let Some(gsp) = unsafe { ctx.gsp_session.as_mut() } {
+            // SAFETY: BAR mapping remains stable through the DDI (#181).
+            let mut bar0 = unsafe { MappedBar0::registers(&raw const ctx.bar0_map) };
+            data.temp_deci_c =
+                unsafe { gsp.query_live_temp_deci_c(&mut bar0, scratch) }.unwrap_or(0);
+        }
+        drop(guard);
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+    }
+    data
+}
+
+/// Live output frequencies in kHz (graphics, memory, video) from RUSD or the firmware's
 /// `2080_1037h` (1788h bytes: input `+14h` = 1, output `+20h`, `+24h`, `+28h`).
 /// `None` when there is no firmware session, no memory, or the control fails.
-///
 ///
 /// `DxgkDdiQueryAdapterInfo` holds a shared reference to the context and may
 /// run on several threads at once, so no exclusive reference to the context
@@ -3998,6 +4043,13 @@ unsafe fn live_clocks_khz(ctx: &WddmAdapterContext) -> Option<(u32, u32, u32)> {
     const CLK_1037_SIZE: usize = 0x1788;
     if ctx.gsp_session.is_null() || unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
         return None;
+    }
+    {
+        let _guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        // SAFETY: the session is a separate allocation protected by gsp_lock.
+        if let Some(clocks) = unsafe { ctx.gsp_session.as_ref() }?.shared_clocks() {
+            return Some(clocks);
+        }
     }
     let vp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, CLK_1037_SIZE, NVWIN_POOL_TAG) };
     if vp.is_null() {
@@ -4270,45 +4322,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                let mut temp_deci_c: u32 = 0;
-                if !ctx.gsp_session.is_null() && unsafe { crate::nt::KeGetCurrentIrql() } == 0 {
-                    const THERM_BUF_LEN: usize = 0xcfc;
-                    let raw = unsafe {
-                        ExAllocatePool2(POOL_FLAG_NON_PAGED, THERM_BUF_LEN, NVWIN_POOL_TAG)
-                    };
-                    if !raw.is_null() {
-                        let scratch = unsafe {
-                            core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN)
-                        };
-                        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-                        // SAFETY: bar0_map base/size are immutable between StartDevice and
-                        // StopDevice; never form `&mut *miniport_device_context` while `&*ctx`
-                        // is live or concurrent DDIs are active (issue #181).
-                        let mut bar0 = unsafe { MappedBar0::registers(&raw const ctx.bar0_map) };
-                        let gsp_ptr = unsafe { (&raw const ctx.gsp_session).read() };
-                        if !gsp_ptr.is_null() {
-                            let gsp = unsafe { &mut *gsp_ptr };
-                            if let Some(t) =
-                                unsafe { gsp.query_live_temp_deci_c(&mut bar0, scratch) }
-                            {
-                                temp_deci_c = t;
-                            }
-                        }
-                        drop(_gsp_guard);
-                        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
-                    }
-                }
+                let data = unsafe { adapter_perf_data(ctx) };
                 let out = unsafe {
                     core::slice::from_raw_parts_mut(
                         q.output_data.cast::<u8>(),
                         nv_win_core::rmapi::AdapterPerfData::SIZE,
                     )
                 };
-                let _ = nv_win_core::rmapi::AdapterPerfData {
-                    temp_deci_c,
-                    ..Default::default()
-                }
-                .encode(out);
+                let _ = data.encode(out);
                 NtStatus::SUCCESS.raw()
             }
         }

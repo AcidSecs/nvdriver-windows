@@ -47,6 +47,7 @@ use nv_win_core::gpu::gsp_rpc::{
 };
 use nv_win_core::gpu::reply_wait::{ReplyWait, Step as ReplyStep, REPLY_PAUSES};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
+use nv_win_core::rmapi::rusd;
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
 /// Values captured from this PDO before the GSP session starts.
@@ -128,6 +129,35 @@ unsafe fn copy_to_dma(dst: *mut u8, src: &[u8]) {
 struct QueueDma<'a> {
     shm: &'a mut DmaAllocation,
     layout: Queues,
+}
+
+// Firmware owns the contents. Never form a Rust slice over its live writes.
+struct SharedReadings<'a>(&'a DmaAllocation);
+
+impl rusd::SectionAccess for SharedReadings<'_> {
+    fn timestamp(&mut self, offset: u64) -> Result<u64, NvStatus> {
+        let off = offset as usize;
+        if off & 7 != 0 || off.checked_add(8).is_none_or(|end| end > self.0.size()) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        // SAFETY: the live page is aligned and the full timestamp is in bounds.
+        Ok(unsafe { ptr::read_volatile(self.0.as_ptr().add(off).cast::<u64>()) })
+    }
+
+    fn copy(&mut self, offset: u64, out: &mut [u8]) -> NvStatus {
+        let off = offset as usize;
+        if off
+            .checked_add(out.len())
+            .is_none_or(|end| end > self.0.size())
+        {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        for (i, byte) in out.iter_mut().enumerate() {
+            // SAFETY: checked above; read_section checks the timestamp again.
+            *byte = unsafe { ptr::read_volatile(self.0.as_ptr().add(off + i)) };
+        }
+        NvStatus::OK
+    }
 }
 
 impl QueueDma<'_> {
@@ -501,6 +531,8 @@ pub struct GspRuntimeSession {
     /// completion thread for a full reply wait per request.
     control_deadline_us: u64,
     pub shm_dma: Option<DmaAllocation>,
+    rusd_dma: Option<DmaAllocation>,
+    rusd_polling: bool,
     pub rmargs_dma: Option<DmaAllocation>,
     pub rmargs_shared_page_dma: Option<DmaAllocation>,
     pub libos_args_dma: Option<DmaAllocation>,
@@ -605,6 +637,7 @@ impl GspRuntimeSession {
             ptr::write_bytes(ptr, 0, 1);
             (*ptr).phase = BootPhase::Reset;
             (*ptr).r620_engines = None;
+            ptr::addr_of_mut!((*ptr).rusd_dma).write(None);
             (*ptr).hotplug_event_handle = 0;
             (*ptr).hotplug_event_unresolved = false;
             (*ptr).hotplug_registered = false;
@@ -1295,6 +1328,7 @@ impl GspRuntimeSession {
         }
         let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
         let gsp_active = cpuctl != u32::MAX && (cpuctl & RISCV_CPUCTL_ACTIVE) != 0;
+        self.stop_readings(bar0);
         let refused = self.refusal();
         if let Some(status) = refused {
             // Nothing is sent to a GSP-RM marked fatal or to a GPU that
@@ -1385,14 +1419,15 @@ impl GspRuntimeSession {
         if !self.ready {
             return;
         }
-        // From here nothing else is sent to this GSP-RM.
-        self.ready = false;
         if !bar0.contains32(0) {
+            self.ready = false;
             return;
         }
         if bar0.read32(0) == u32::MAX {
             unsafe { Self::mark_gone(self) };
         }
+        self.stop_readings(bar0);
+        self.ready = false;
         if let Some(status) = self.refusal() {
             klog::record(b"GspShutSkip", u64::from(status.0), 0, 0, 0);
             return;
@@ -1498,6 +1533,8 @@ impl GspRuntimeSession {
         if let Some(mut d) = self.shm_dma.take() {
             d.free();
         }
+        self.rusd_polling = false;
+        self.rusd_dma = None;
         if let Some(mut d) = self.rmargs_dma.take() {
             d.free();
         }
@@ -3622,6 +3659,83 @@ impl GspRuntimeSession {
             }
         }
         Err(self.wait_expired(func::FREE, seq))
+    }
+
+    /// PASSIVE_LEVEL, one R620 internal subdevice per firmware start.
+    /// 621.47 1402d9900, 1402d9635, 141946c10, 1402d9161.
+    #[inline(never)]
+    pub(crate) unsafe fn start_readings(&mut self, bar0: &mut MappedBar0) -> Result<(), NvStatus> {
+        use nv_win_core::gpu::cuda_limit::TransportFailure;
+        if self.rusd_dma.is_some() || !self.ready {
+            return Err(nv_win_core::rmapi::status::INVALID_STATE);
+        }
+        let page =
+            unsafe { DmaAllocation::alloc_coherent(GSP_PAGE as usize, DEFAULT_DMA_MAX_PHYS) }
+                .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        let init = rusd::init_params(true, page.phys_addr());
+        // Even a lost INIT reply can leave firmware writing. Release only with the queue DMA.
+        self.rusd_dma = Some(page);
+        let mut send = |cmd, params: &[u8]| match self.forward_input_only_control_staged(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            cmd,
+            params,
+        ) {
+            Ok(NvStatus::OK) => Ok(()),
+            Ok(s) | Err(TransportFailure::Published(s) | TransportFailure::NotPublished(s)) => {
+                Err(s)
+            }
+        };
+        send(rusd::CMD_INIT_USER_SHARED_DATA, &init)?;
+        // The initial subscription has no objects. WDDM then opens class DE with mask 5Fh.
+        for mask in [0, 0x5f] {
+            let request = rusd::PollRequest {
+                mask,
+                interval_ms: nv_win_core::profile::v620_85_02::PROFILE
+                    .rusd
+                    .poll_interval_default_ms,
+            };
+            send(
+                rusd::CMD_SET_DATA_POLL,
+                &rusd::set_data_poll_params(request),
+            )?;
+        }
+        self.rusd_polling = true;
+        Ok(())
+    }
+
+    // 621.47 1402d96b0 detaches even after partial setup. Keep DMA until halt.
+    fn stop_readings(&mut self, bar0: &mut MappedBar0) {
+        self.rusd_polling = false;
+        if self.rusd_dma.is_none() || !self.ready || self.refusal().is_some() {
+            return;
+        }
+        let result = self.forward_input_only_control_staged(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            rusd::CMD_INIT_USER_SHARED_DATA,
+            &rusd::init_params(false, 0),
+        );
+        if !matches!(result, Ok(NvStatus::OK)) {
+            klog::record(b"RusdStopFail", 0, 0, 0, 0);
+        }
+    }
+
+    fn readings(&self) -> Option<SharedReadings<'_>> {
+        if !self.ready || !self.rusd_polling || self.refusal().is_some() {
+            return None;
+        }
+        self.rusd_dma.as_ref().map(SharedReadings)
+    }
+
+    pub(crate) fn shared_clocks(&self) -> Option<(u32, u32, u32)> {
+        rusd::wddm_clocks(&mut self.readings()?)
+    }
+
+    pub(crate) fn shared_temperature(&self) -> Option<u32> {
+        rusd::wddm_temperature(&mut self.readings()?)
     }
 
     /// Queries live GPU temperature in deci-Celsius (`1 = 0.1 C`, matching `DXGK_ADAPTER_PERFDATA`)
