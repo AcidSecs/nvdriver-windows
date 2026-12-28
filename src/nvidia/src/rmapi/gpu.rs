@@ -3095,6 +3095,8 @@ pub struct GpuFacts {
     pub bars: Option<PciBars>,
     /// Board-specific FB topology from GSP-RM or hardware registers (`0x20801303`).
     pub fb_topology: Option<FbTopology>,
+    /// CPU-side framebuffer statistics (`NV2080_CTRL_CMD_FB_STATS_GET`, `0x2080_132f`, 615+).
+    pub fb_stats: Option<crate::gpu::fb_heap_gmc::FbStats>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
     /// The active GPCs, from the last good read of `0x22430` and `0x21c1c`. Unlike `gr_fs` it does not need
@@ -3573,6 +3575,7 @@ impl GpuFacts {
             vram_total_bytes: 0,
             bars: None,
             fb_topology: None,
+            fb_stats: None,
             gr_fs: None,
             gpc_mask: None,
             gr_pes: None,
@@ -6199,6 +6202,27 @@ pub fn bar1_stats(bar1_size_bytes: u64, mapped_bytes: u64, fragmented_bytes: u64
         size_kib,
         avail_kib,
         max_contig_kib,
+    }
+}
+
+/// [`Bar1Stats`] of a `bar1_size_bytes` aperture that shows all client video memory through a static 1:1 mapping of
+/// `static_bytes`, with `fb_in_use_bytes` of the client heap in use (`HEAP_SIZE` less `HEAP_FREE`).
+///
+/// Every client mapping is already there, so stock counts the video memory in use as the BAR1 use:
+/// `freeSize + staticBar1.size - fbInUse` (`kbusUpdateRusdStatistics_IMPL`, `memmgrGetBAR1InfoForDevice_GM107`; the
+/// same in 580.178.04, 615.71.09, 620.70.06 and 621.73.03). The largest block is the one outside the static mapping,
+/// as nothing else is mapped here (stock divergence SD-161).
+pub fn static_bar1_stats(
+    bar1_size_bytes: u64,
+    static_bytes: u64,
+    fb_in_use_bytes: u64,
+) -> Bar1Stats {
+    let kib = |bytes: u64| (bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let free = bar1_size_bytes.saturating_sub(static_bytes);
+    Bar1Stats {
+        size_kib: kib(bar1_size_bytes),
+        avail_kib: kib(bar1_size_bytes.saturating_sub(fb_in_use_bytes)),
+        max_contig_kib: kib(free),
     }
 }
 
@@ -16798,6 +16822,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 _ => status::OK,
             },
             CMD_GPU_GET_FABRIC_PROBE_STATE => fabric_probe_info(params),
+            crate::gpu::fb_heap_gmc::CMD_FB_STATS_GET => {
+                let Some(stats) = gpu.fb_stats else {
+                    return status::GENERIC;
+                };
+                if stats.write(params) {
+                    clear(&mut params[crate::gpu::fb_heap_gmc::FB_STATS_GSP_ENTRY..]);
+                    status::OK
+                } else {
+                    status::GENERIC
+                }
+            }
             // The chip SKU comes from the board's VBIOS BIT `'i'` data (`chip_sku_from_bit_i`):
             // P100 PCIe 16 GB reports "15F8-892-A1", P106-090 "1C09-090-A1"; when no SKU
             // was read the legacy "896" fallback below is kept.

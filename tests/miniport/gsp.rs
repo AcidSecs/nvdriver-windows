@@ -5617,6 +5617,192 @@ fn sm_issue_throttle_ctrl_queries_internal_static_list() {
     );
 }
 
+/// `NV2080_CTRL_CMD_FB_STATS_GET` (`0x2080_132f`, 9,728 B) writes the global totals and CPU-RM
+/// entry from the decoded R620 static config, then fetches GSP-RM's entry via internal control
+/// `NV2080_CTRL_CMD_GSP_FB_STATS_GET` (`0x2080_132a`, 4,848 B).
+#[test]
+fn fb_stats_get_writes_cpu_entry_and_fetches_gsp_entry() {
+    use nv_win_core::gpu::fb_heap_gmc::{
+        CMD_FB_STATS_GET, CMD_GSP_FB_STATS_GET, FB_STATS_BYTES, FB_STATS_ENTRY_BYTES,
+        FB_STATS_GSP_ENTRY,
+    };
+    use nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+
+    let encode_init = || -> std::vec::Vec<u8> {
+        fn push_imm(out: &mut std::vec::Vec<u8>, tag: u16, scope: u16, v: u32) {
+            let hdr = u64::from(tag) | (u64::from(scope) << 16) | (u64::from(v) << 32);
+            out.extend_from_slice(&hdr.to_le_bytes());
+        }
+        fn push_u64(out: &mut std::vec::Vec<u8>, tag: u16, scope: u16, v: u64) {
+            let hdr = u64::from(tag) | (u64::from(scope) << 16) | (2u64 << 28) | (1u64 << 32);
+            out.extend_from_slice(&hdr.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = std::vec::Vec::new();
+        // fb_length = 0x5_ff40_0000 (24 GiB - 12 MiB), 3 regions: usable + untagged + GSP carveout.
+        push_u64(&mut out, 0x1010, 0, 0x5_ff40_0000);
+        push_imm(&mut out, 0x10, 0, 3);
+        // Region 0: usable
+        push_u64(&mut out, 0x1011, 0, 0);
+        push_u64(&mut out, 0x1012, 0, 0x5_e6f0_0000 - 1);
+        push_u64(&mut out, 0x1013, 0, 0);
+        push_imm(&mut out, 0x13, 0, 0);
+        // Region 1: untagged reserved
+        push_u64(&mut out, 0x1011, 1, 0x5_e6f0_0000);
+        push_u64(&mut out, 0x1012, 1, 0x5_ed4a_0000 - 1);
+        push_u64(&mut out, 0x1013, 1, 0x65a_0000);
+        push_imm(&mut out, 0x13, 1, 0);
+        // Region 2: GSP carveout (tag 1)
+        push_u64(&mut out, 0x1011, 2, 0x5_ed4a_0000);
+        push_u64(&mut out, 0x1012, 2, 0x5_fa47_0000 - 1);
+        push_u64(&mut out, 0x1013, 2, 0x9f0_0000);
+        push_imm(&mut out, 0x13, 2, 1);
+        out
+    };
+
+    let run = |with_regions: bool,
+               reply_status: u32,
+               gsp_reserved_heap: u64,
+               params: &mut [u8]|
+     -> (Result<NvStatus, NvStatus>, u32, Option<[u32; 3]>) {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+        if with_regions {
+            let tlv = encode_init();
+            s.config.decode(&tlv, |_| {}).unwrap();
+        }
+
+        let total = RM_CONTROL_HEADER_BYTES + FB_STATS_ENTRY_BYTES;
+        let mut reply = std::vec![0u8; total];
+        for (i, v) in [
+            s.static_info.internal_client,
+            s.internal_subdevice,
+            CMD_GSP_FB_STATS_GET,
+            reply_status,
+            FB_STATS_ENTRY_BYTES as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reply[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let body = &mut reply[RM_CONTROL_HEADER_BYTES..];
+        body[0..8].copy_from_slice(&gsp_reserved_heap.to_le_bytes());
+        body[8..16].copy_from_slice(&(gsp_reserved_heap / 2).to_le_bytes());
+        body[16..24].copy_from_slice(&0x100_0000u64.to_le_bytes());
+
+        let mut h = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 0, 0);
+        h.rpc_result = 0;
+        let mut pages = std::vec![0u8; 8 * 4096];
+        let (_, count) =
+            pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &h, &reply, false, None).unwrap();
+        for slot in 0..count {
+            let o = slot as usize * 4096;
+            f.page(slot).copy_from_slice(&pages[o..o + 4096]);
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+
+        let res = s.forward_rm_control_live(&mut f.bar, CMD_FB_STATS_GET, params);
+        // Inspect the (client, object, cmd) sent in the first CMDQ RPC element when an RPC was issued.
+        let sent = if s.rpc_seq > 0 {
+            let start =
+                s.queues.cmdq_entry(0) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+            let rd = |i: usize| {
+                u32::from_le_bytes(mem[start + i * 4..start + i * 4 + 4].try_into().unwrap())
+            };
+            Some([rd(0), rd(1), rd(2)])
+        } else {
+            None
+        };
+        (res, s.rpc_seq, sent)
+    };
+
+    // Wrong size returns INVALID_PARAM_STRUCT (0x3a) with zero RPCs.
+    let mut short = [0xa5u8; 64];
+    let (res, seq, sent) = run(true, 0, 0, &mut short);
+    assert_eq!((res, seq, sent), (Ok(NvStatus(0x3a)), 0, None));
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // Missing regions returns GENERIC (0xffff) with zero RPCs and leaves buffer untouched.
+    let mut missing = std::vec![0xa5u8; FB_STATS_BYTES];
+    let (res, seq, sent) = run(false, 0, 0, &mut missing);
+    assert_eq!((res, seq, sent), (Ok(NvStatus(0xffff)), 0, None));
+    assert!(missing.iter().all(|&b| b == 0xa5));
+
+    // Decoded regions write CPU-RM stats and fetch GSP-RM's entry via CMD_GSP_FB_STATS_GET.
+    let mut out = std::vec![0x5au8; FB_STATS_BYTES];
+    let (res, seq, sent) = run(true, 0, 0x380_0000, &mut out);
+    assert_eq!(
+        (res, seq, sent),
+        (
+            Ok(NvStatus::OK),
+            1,
+            Some([0xc1d0_0001, 0x2080_0001, CMD_GSP_FB_STATS_GET]),
+        )
+    );
+    let rd64 = |off: usize| u64::from_le_bytes(out[off..off + 8].try_into().unwrap());
+    let expected_usable = 0x5_e6f0_0000 - 0x3_0000;
+    let base_heap = nv_win_core::gpu::fb_heap_gmc::reserved_heap(expected_usable, 0, 0);
+    let expected_heap = nv_win_core::gpu::fb_heap_gmc::reserved_heap(
+        expected_usable,
+        0,
+        nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE,
+    );
+    assert_eq!(
+        expected_heap,
+        base_heap + nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+    );
+    let expected_total = 25_757_220_864u64;
+    let expected_os = expected_total - (0x65a_0000 + 0xcfd_0000) - 0x3_0000 - expected_heap;
+    assert_eq!(rd64(0), expected_total);
+    assert_eq!(rd64(8), expected_os);
+    assert_eq!(rd64(16), 0x9f0_0000);
+    assert_eq!(rd64(24), 0x65a_0000);
+    assert_eq!(rd64(32), expected_heap);
+    assert_eq!(rd64(32 + 8), expected_heap);
+    assert_eq!(rd64(32 + 16), 0x3_0000); // CPU-RM reserved (display enabled)
+                                         // Owner 2 (`CONTEXT_BUFFER`) includes GB20X_CLIENT_CONTEXT_RESERVE (+50 MiB).
+    let mut base_out = std::vec![0u8; FB_STATS_BYTES];
+    let mut base_pma = nv_win_core::gpu::fb_heap_gmc::PmaRegions::default();
+    base_pma.add_region(0, 0x5_e6f0_0000 - 1, 0, false).unwrap();
+    assert!(nv_win_core::gpu::fb_heap_gmc::FbStats {
+        fb_length: 0x5_ff40_0000,
+        limit: 0,
+        regions: nv_win_core::gpu::fb_heap_gmc::ReservedRegions {
+            total: 0x65a_0000 + 0xcfd_0000,
+            gsp_carveout: 0x9f0_0000,
+            untagged: 0x65a_0000,
+        },
+        cut: base_pma.cpu_rm_cut(
+            0,
+            nv_win_core::gpu::fb_heap_gmc::cpu_rm_reserved(true, true),
+            0,
+        ),
+        access_map: 0,
+        extra_context: 0,
+        used: 0,
+    }
+    .write(&mut base_out));
+    let ctx_off = 32 + 24 + 24 + 16;
+    let base_ctx = u64::from_le_bytes(base_out[ctx_off..ctx_off + 8].try_into().unwrap());
+    assert_eq!(
+        rd64(ctx_off),
+        base_ctx + nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+    );
+    assert_eq!(rd64(FB_STATS_GSP_ENTRY), 0x380_0000);
+    assert_eq!(rd64(FB_STATS_GSP_ENTRY + 8), 0x1c0_0000);
+    assert_eq!(rd64(FB_STATS_GSP_ENTRY + 16), 0x100_0000);
+}
+
 /// Issue #278: `GspRuntimeSession::dispatch_escape` must validate `(h_client, h_object)`
 /// ownership against `RmServer` before forwarding any control over the GSP ring.
 /// A second client naming the first client's device or subdevice receives `OBJECT_NOT_FOUND`
