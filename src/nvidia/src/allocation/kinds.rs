@@ -13,11 +13,13 @@ use super::{
     surface::{Compression, Kinds, Mmu, Payload, Policy, Work, BYTES},
     Input, Metadata,
 };
+use crate::mmu::TagLines;
 use nv_win_abi::{NtStatus, NvStatus};
 
 /// What the memory system can do: the RM-side inputs of control 20801342h.
 #[derive(Clone, Copy, Debug)]
 pub struct Memory {
+    pub lines: TagLines,
     pub layout: Policy,
     pub kinds: Kinds,
 }
@@ -108,7 +110,7 @@ impl PteKinds {
         }
     }
 
-    /// Kinds that the compression hardware looks after. Such a page has a line number of 1 (`kgmmuFieldSetKindCompTags`).
+    /// Kinds that the compression hardware looks after. Such a page names a line of the tag memory ([`TagLines`]).
     pub const fn is_compressible(kind: u8) -> bool {
         kind >= 8 && kind <= 14
     }
@@ -123,10 +125,12 @@ fn word(p: &Payload, offset: usize) -> u32 {
 }
 impl Memory {
     /// A card with page tables of format 2 (Turing to Ada). `config` is the answer to
-    /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (20800a1ch). Without it, or when each compressed page needs a line
-    /// of its own in the tag memory (no "raw mode"), nothing is compressed.
+    /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG` (20800a1ch): byte 0 is "one to one" (Turing), byte 2 "raw mode".
+    /// Without the answer or with neither of them, where RM would have to hand out lines of the tag memory, nothing is
+    /// compressed (`kmemsysAllocComprResources_KERNEL`).
     pub fn new(config: Option<&[u8; 0x28]>) -> Self {
         let mut memory = Self {
+            lines: TagLines::One,
             layout: Policy {
                 mmu: Some(Mmu {
                     big_page: 0x1_0000,
@@ -143,7 +147,10 @@ impl Memory {
                 ..Kinds::default()
             },
         };
-        if let Some(config) = config.filter(|c| c[2] != 0) {
+        if let Some(config) = config.filter(|c| c[0] != 0 || c[2] != 0) {
+            if config[2] == 0 {
+                memory.lines = TagLines::ByAddress;
+            }
             Compression(*config).apply(&mut memory.layout, &mut memory.kinds);
             memory.layout.compression_quantum = memory.layout.compression_quantum.max(0x1000);
         }

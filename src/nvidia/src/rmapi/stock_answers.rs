@@ -11,11 +11,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nv_win_abi::wddm::{esc_id, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE};
 use nv_win_abi::NvStatus;
 
-fn word(p: &[u8], i: usize) -> u32 {
+pub(super) fn word(p: &[u8], i: usize) -> u32 {
     u32::from_le_bytes([p[4 * i], p[4 * i + 1], p[4 * i + 2], p[4 * i + 3]])
 }
 
-fn put(p: &mut [u8], i: usize, v: u32) {
+pub(super) fn put(p: &mut [u8], i: usize, v: u32) {
     p[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -145,7 +145,8 @@ pub fn caps_table(cmd: u32) -> Option<&'static [u8]> {
 /// The number in the header when the RM refused a control.
 const RM_REFUSED: i32 = -19;
 
-const REFUSED: u32 = 0x0100_00a7;
+/// 621.47 refuses this on a card that shows nothing.
+const REFUSED: u32 = super::monitors::MAIN_DESKTOP;
 
 /// Whether 621.47 as well fails this escape (`failed`) or answers the question with another number than success: nothing is
 /// wrong then.

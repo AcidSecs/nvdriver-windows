@@ -4,7 +4,12 @@
 
 pub mod dcb;
 pub mod dp_aux;
+pub mod evo;
+pub mod gamma;
 pub mod hdcp;
+pub mod infoframe;
+pub mod pointer;
+pub mod timing;
 pub mod vrr_gsync;
 
 use crate::gpu::MmioAccess;

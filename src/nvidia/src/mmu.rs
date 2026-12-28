@@ -101,6 +101,8 @@ pub const DRIVER_WINDOW: core::ops::Range<u64> = 3 * G256..4 * G256;
 /// 64 KiB of the window that programs learn about and may use, a page of its own in every address space. nvoglv64.dll,
 /// nvwgf2umx.dll and nvcuda64.dll hand the address to nvrtum64.dll, which gives it to its programs on the GPU. With 0 there is no
 /// ray tracing: `optixDeviceContextCreate` fails, and a Vulkan program crashes.
+///
+/// Its first 4 KiB are no memory but [`V2_LAUNCH_PAGE`]: shaders of nvrtum64.dll start other shaders there.
 pub const RAY_TRACING_PAGE: u64 = 0x0000_00ff_fe00_0000;
 pub const RAY_TRACING_PAGE_BYTES: usize = 0x1_0000;
 
@@ -508,6 +510,12 @@ pub const fn wddm_unmapped_v2(flags: u64) -> u64 {
     }
 }
 
+/// Ver2 page of 4 KiB with kind 0fh (`SMSKED_MESSAGE`): what a shader writes there goes to the scheduler of compute work, and
+/// not to memory. An atomic addition of 64 bits with the address of a launch descriptor / 256 in the low half and 1 in the high
+/// one starts it. The card does not look at the address in the entry. 621.47 fills its page for ray tracing with this kind
+/// (0x141933060, control 801802h).
+pub const V2_LAUNCH_PAGE: u64 = 1 | (0xf << 56);
+
 /// Entries in one WDDM leaf page table: 512 x 4 KiB pages or 32 x 64 KiB pages, both covering the
 /// 2 MiB of one `PDE0`.
 pub const fn wddm_leaf_entries(use_64k_pages: bool) -> usize {
@@ -531,21 +539,49 @@ pub const fn wddm_allocation_alignment(size: u64, may_use_vram: bool) -> u64 {
 /// Encodes a GMMU Ver2 (Turing to Ada) 4 KiB leaf PTE with explicit 8-bit `kind` in bits 63:56
 /// (`0x00 = PITCH`, `0x06 = GENERIC_MEMORY`).
 pub fn encode_pte_v2_with_kind(p: Pte, kind: u8) -> Result<u64, Error> {
-    encode_page_v2(p, K4, kind)
+    encode_page_v2(p, K4, kind, TagLines::One)
+}
+
+/// Which line of the tag memory (bits 55:36 of a Ver2 page) a compressible page of video memory names. The two ways of
+/// `kgmmuFieldSetKindCompTags` in NVIDIA's open kernel modules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TagLines {
+    /// "Raw mode" (GA10x, AD10x): the card finds the line by itself, and each page names line 1.
+    #[default]
+    One,
+    /// "One to one" (TU10x): 64 KiB of video memory have a line of their own, 1 + bits 35:16 of the physical address
+    /// (`memmgrDetermineComptag_TU102`, `NV_MMU_PTE_COMPTAGLINE_BITS_FROM_SPA`). A page of 2 MiB names its first line.
+    ByAddress,
+}
+
+impl TagLines {
+    const fn of(self, address: u64) -> u64 {
+        match self {
+            Self::One => 1,
+            Self::ByAddress => 1 + ((address >> 16) & 0xf_ffff),
+        }
+    }
 }
 
 /// Encodes a GMMU Ver2 page of 4 KiB, 64 KiB or 2 MiB with its kind. Ver2 has no access-counter bit, so it is ignored.
 ///
-/// A page of video memory whose kind is compressible (8 to 14) names line 1 of the tag memory (bits 55:36), as
-/// `kgmmuFieldSetKindCompTags` does for cards that find the line by themselves ("raw mode").
-pub fn encode_page_v2(p: Pte, page: u64, kind: u8) -> Result<u64, Error> {
+/// A page of video memory whose kind is compressible (8 to 14) names a line of the tag memory, see [`TagLines`].
+pub fn encode_page_v2(p: Pte, page: u64, kind: u8, lines: TagLines) -> Result<u64, Error> {
     let p = Pte {
         access_counters_disabled: false,
         ..p
     };
     let base = encode_pte(Architecture::Ampere, p, page)?;
-    let line = u64::from(matches!(kind, 8..=14) && p.aperture == Aperture::Video) << 36;
-    Ok((base & !(0xffu64 << 56)) | line | (u64::from(kind) << 56))
+    let line = if matches!(kind, 8..=14) && p.aperture == Aperture::Video {
+        lines.of(p.address)
+    } else {
+        0
+    };
+    // The last line of 64 GiB would not fit.
+    if line >> 20 != 0 {
+        return Err(Error::AddressWidth);
+    }
+    Ok((base & !(0xffu64 << 56)) | (line << 36) | (u64::from(kind) << 56))
 }
 
 /// Computes the 5-level Blackwell/Hopper (`Ver3`, 57-bit VA) page-table indices
@@ -755,6 +791,15 @@ mod tests {
             encode_pte_v2_with_kind(p, 6),
             Ok(1 | (2 << 1) | (0x4b39dd << 8) | (6u64 << 56))
         );
+        // The page where shaders start other shaders: valid, writes and atomics allowed, no address.
+        let launch = Pte {
+            address: 0,
+            aperture: Aperture::Video,
+            protection: Protection::ReadWriteAtomic,
+            cached: true,
+            access_counters_disabled: false,
+        };
+        assert_eq!(encode_pte_v2_with_kind(launch, 0xf), Ok(V2_LAUNCH_PAGE));
         // VRAM, read-only, uncached: VOL (3), READ_ONLY (6), ATOMIC_DISABLE (7), kind PITCH 0
         let v = Pte {
             address: 0x2_0000_0000,
@@ -774,11 +819,24 @@ mod tests {
             ..v
         };
         assert_eq!(
-            encode_page_v2(z, M2, 0xc),
+            encode_page_v2(z, M2, 0xc, TagLines::One),
             Ok(1 | (0x200000 << 8) | (1 << 36) | (0xc << 56))
         );
+        // Turing: the line comes from the address, 8 GiB / 64 KiB + 1.
         assert_eq!(
-            encode_page_v2(z, K64, 3),
+            encode_page_v2(z, M2, 0xc, TagLines::ByAddress),
+            Ok(1 | (0x200000 << 8) | (0x2_0001 << 36) | (0xc << 56))
+        );
+        let next = Pte {
+            address: z.address + K64,
+            ..z
+        };
+        assert_eq!(
+            encode_page_v2(next, K64, 8, TagLines::ByAddress),
+            Ok(1 | (0x200010 << 8) | (0x2_0002 << 36) | (8 << 56))
+        );
+        assert_eq!(
+            encode_page_v2(z, K64, 3, TagLines::ByAddress),
             Ok(1 | (0x200000 << 8) | (3 << 56))
         );
         let host = Pte {
@@ -786,7 +844,7 @@ mod tests {
             ..z
         };
         assert_eq!(
-            encode_page_v2(host, K64, 8),
+            encode_page_v2(host, K64, 8, TagLines::ByAddress),
             Ok(1 | (2 << 1) | (0x200000 << 8) | (8 << 56))
         );
     }
