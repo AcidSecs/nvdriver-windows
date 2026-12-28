@@ -14,6 +14,8 @@ mod cuda_limit;
 mod cuda_nodes;
 #[path = "dxgk/ended.rs"]
 mod ended;
+#[path = "dxgk/gdi.rs"]
+mod gdi;
 #[path = "dxgk/gpu_time.rs"]
 mod gpu_time;
 #[path = "dxgk/gsp_lock.rs"]
@@ -1186,8 +1188,13 @@ pub struct DriverInitializationData {
         Option<unsafe extern "system" fn(Pvoid, *mut DxgkArgCreateContext) -> NtStatusRaw>,
     /// `+0x1d8` (slot 59): `DxgkDdiDestroyContext`
     pub dxgk_ddi_destroy_context: Option<unsafe extern "system" fn(Pvoid) -> NtStatusRaw>,
-    /// `+0x1e0..+0x228`: WDDM 1.1 slots (10 slots)
-    pub _reserved_1e0_230: [Pvoid; 10],
+    /// `+0x1e0..+0x218`: WDDM 1.1 slots (8 slots)
+    pub _reserved_1e0_220: [Pvoid; 8],
+    /// `+0x220` (slot 68): `DxgkDdiRenderKm`. Without it Windows does not start a card that draws GDI commands
+    /// (`ADAPTER_RENDER::CreateRenderCore`), but contexts with virtual addresses use `DxgkDdiRenderGdi`.
+    pub dxgk_ddi_render_km: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
+    /// `+0x228` (slot 69): reserved
+    pub _reserved_228: Pvoid,
     /// `+0x230` (slot 70): `DxgkDdiQueryVidPnHWCapability`
     pub dxgk_ddi_query_vid_pn_hw_capability:
         Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
@@ -1234,8 +1241,10 @@ pub struct DriverInitializationData {
     /// `+0x2b8` (slot 87): `DxgkDdiCalibrateGpuClock` (mandatory in WDDM 2.0+)
     pub dxgk_ddi_calibrate_gpu_clock:
         Option<unsafe extern "system" fn(Pvoid, u32, u32, Pvoid) -> NtStatusRaw>,
-    /// `+0x2c0..+0x2c8`: `FormatHistoryBuffer`, `RenderGdi` (2 slots)
-    pub _reserved_2c0_2d0: [Pvoid; 2],
+    /// `+0x2c0`: `FormatHistoryBuffer`
+    pub _reserved_2c0: Pvoid,
+    /// `+0x2c8` (slot 89): `DxgkDdiRenderGdi`
+    pub dxgk_ddi_render_gdi: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x2d0` (slot 90): `DxgkDdiSubmitCommandVirtual` (non-paged)
     pub dxgk_ddi_submit_command_virtual:
         Option<unsafe extern "system" fn(Pvoid, *const DxgkArgSubmitCommandVirtual) -> NtStatusRaw>,
@@ -1434,6 +1443,8 @@ const _: () = {
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_close_allocation) == 0x1a0);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_render) == 0x1a8);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_present) == 0x1b0);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_render_km) == 0x220);
+    assert!(offset_of!(DriverInitializationData, dxgk_ddi_render_gdi) == 0x2c8);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_create_context) == 0x1d0);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_destroy_context) == 0x1d8);
     assert!(
@@ -1586,6 +1597,8 @@ impl DriverInitializationData {
             table.dxgk_ddi_close_allocation = Some(dxgk_ddi_close_allocation);
             table.dxgk_ddi_render = Some(dxgk_ddi_render);
             table.dxgk_ddi_present = Some(dxgk_ddi_present);
+            table.dxgk_ddi_render_km = Some(dxgk_ddi_render);
+            table.dxgk_ddi_render_gdi = Some(gdi::render);
             table.dxgk_ddi_create_context = Some(dxgk_ddi_create_context);
             table.dxgk_ddi_destroy_context = Some(dxgk_ddi_destroy_context);
             table.dxgk_ddi_query_vid_pn_hw_capability = Some(dxgk_ddi_query_vid_pn_hw_capability);
@@ -3505,6 +3518,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             &nv_win_core::rmapi::video::node_count(ctx.adapter.identity)
                                 .to_le_bytes(),
                         );
+                        if gdi::draws(ctx.adapter.identity.map(|id| id.arch_family)) {
+                            let others = u32::from_le_bytes(out[0x34..0x38].try_into().unwrap());
+                            let caps = gdi::presentation_caps(others).to_le_bytes();
+                            out[0x34..0x38].copy_from_slice(&caps);
+                        }
                         if !ctx.screens.is_empty() {
                             // MaxPointerWidth, MaxPointerHeight and PointerCaps, all three kinds as 621.47 says (14195e228);
                             // and the card is not only there to render for another one.
@@ -5381,6 +5399,11 @@ unsafe extern "system" fn dxgk_ddi_create_context(
                 pdata[0x0d74..0x0d78].copy_from_slice(&1u32.to_le_bytes());
             }
         }
+        if arg.flags & gdi::CONTEXT != 0
+            && gdi::draws(ctx.adapter.identity.map(|id| id.arch_family))
+        {
+            (*w).wish.gdi = gdi::take_number();
+        }
         // A program that presents by copy has the kernel write the copy (`DxgkDdiPresent`), and that needs a DMA buffer. Windows
         // makes it with the first present. It has to be in a segment: VidMm maps the allocation behind it, and there is
         // none for memory outside of the segments. Segment 2 is system memory.
@@ -5391,7 +5414,11 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             dma_buffer_size: if is_user_va && !presents { 0 } else { 0x10000 },
             dma_buffer_segment_set: if presents { 0b10 } else { 0 },
             dma_buffer_private_data_size: 0x4000,
-            allocation_list_size: if is_user_va { 0 } else { 0x200 },
+            allocation_list_size: match is_user_va {
+                true if arg.flags & gdi::CONTEXT != 0 => gdi::LISTED,
+                true => 0,
+                false => 0x200,
+            },
             patch_location_list_size: 0,
             reserved: 0,
             caps: 1, // NoPatchingRequired
@@ -5441,6 +5468,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 fifo.mark_context_gone(w.handle);
             }
         }
+        gdi::give_back(w.wish.gdi);
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_context(w.handle);
     }

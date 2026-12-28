@@ -70,6 +70,7 @@ impl Root {
                 id: 0,
                 joins: 0,
                 queue_group: 0,
+                gdi: 0,
             },
             state: State::Unopened,
             jobs: 0,

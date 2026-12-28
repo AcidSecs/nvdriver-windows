@@ -30,6 +30,8 @@ const SET_COLOR_KEY_ENABLE: u32 = 0x29c;
 const SET_OPERATION: u32 = 0x2ac;
 const SET_CORRAL_SIZE: u32 = 0x884;
 const SET_SAFE_OVERLAP: u32 = 0x888;
+/// The bound of the stock driver for the cards before Ampere.
+const CORRAL: u32 = 0x3f;
 const SET_SAMPLE_MODE: u32 = 0x88c;
 const SET_DST_X0: u32 = 0x8b0; // Y0, WIDTH, HEIGHT
 const SET_DU_DX: u32 = 0x8c0; // fraction, integer, and the same of DV_DY
@@ -39,6 +41,7 @@ const BLOCK_LINEAR: u32 = 0;
 const PITCH: u32 = 1;
 const SRCCOPY: u32 = 3;
 const L1_AND_L2: u32 = 2;
+const ORIGIN_CENTER: u32 = 0;
 const ORIGIN_CORNER: u32 = 1;
 const FILTER_BILINEAR: u32 = 1 << 4;
 
@@ -60,7 +63,7 @@ impl Rect {
         ]
     }
 
-    fn clip(&self, to: &Self) -> Self {
+    pub(crate) fn clip(&self, to: &Self) -> Self {
         Self {
             left: self.left.max(to.left),
             top: self.top.max(to.top),
@@ -69,11 +72,11 @@ impl Rect {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.left >= self.right || self.top >= self.bottom
     }
 
-    fn holds(&self, other: &Self) -> bool {
+    pub(crate) fn holds(&self, other: &Self) -> bool {
         self.clip(other) == *other
     }
 }
@@ -257,7 +260,10 @@ impl Copy {
         // Whatever was drawn before is in memory when the engine reads it.
         m.put(WAIT_FOR_IDLE, &[0]);
         m.put(INVALIDATE_TEXTURE_DATA_CACHE, &[L1_AND_L2]);
-        m.put(SET_CORRAL_SIZE, &[0]);
+        // Inside of one surface the engine may not write a pixel that it has not read yet. The stock driver then bounds the
+        // pixels on their way, and takes them from their corners.
+        let same = self.from_address == self.to_address;
+        m.put(SET_CORRAL_SIZE, &[if same { CORRAL } else { 0 }]);
         let (from, to) = (&self.from, &self.to);
         let halves = |n: u64| [(n >> 32) as u32, n as u32];
         m.put(SET_SRC_FORMAT, &[from.format]);
@@ -295,8 +301,9 @@ impl Copy {
         } else {
             0
         };
-        m.put(SET_SAMPLE_MODE, &[ORIGIN_CORNER | filter]);
-        m.put(SET_SAFE_OVERLAP, &[0]);
+        let origin = if same { ORIGIN_CENTER } else { ORIGIN_CORNER };
+        m.put(SET_SAMPLE_MODE, &[origin | filter]);
+        m.put(SET_SAFE_OVERLAP, &[same.into()]);
         // Samples of the source for a sample of the target, with 32 bits after the point.
         let (source, target) = (self.from_rect.size(), self.to_rect.size());
         let step: [i64; 2] = core::array::from_fn(|i| {
@@ -320,11 +327,11 @@ impl Copy {
             let to_at: [u32; 2] =
                 core::array::from_fn(|i| (i64::from(at[i]) * to.samples[i]) as u32);
             let to_size: [u32; 2] = core::array::from_fn(|i| (size[i] * to.samples[i]) as u32);
-            // The middle of the first sample.
+            // The middle of the first sample, or its corner.
             let from_at: [i64; 2] = core::array::from_fn(|i| {
                 (i64::from(at[i]) - i64::from(start[i])) * to.samples[i] * step[i]
                     + ((i64::from(origin[i]) * from.samples[i]) << 32)
-                    + (step[i] >> 1)
+                    + if same { 0 } else { step[i] >> 1 }
             });
             m.put(SET_DST_X0, &[to_at[0], to_at[1], to_size[0], to_size[1]]);
             let ([x, x_whole], [y, y_whole]) = (low_high(from_at[0]), low_high(from_at[1]));

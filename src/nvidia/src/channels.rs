@@ -180,6 +180,8 @@ pub struct ChannelWish {
     /// Its jobs come through hardware queues: its group gets a channel for each of them, see [`hw_queue`]. The object of GSP-RM
     /// that the group becomes, 0 for a context without such queues. Programs hear it before the group exists.
     pub queue_group: u32,
+    /// It draws the GDI commands of Windows: one more than its number for [`crate::gdi::descriptors`], else 0.
+    pub gdi: u32,
 }
 
 impl ChannelWish {
@@ -202,6 +204,7 @@ impl ChannelWish {
                 _ => 0,
             },
             queue_group: 0,
+            gdi: 0,
         }
     }
 }

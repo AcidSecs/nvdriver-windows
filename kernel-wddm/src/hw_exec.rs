@@ -116,7 +116,9 @@ const _: () = {
     use nv_win_core::mmu::{RAY_TRACING_PAGE, RAY_TRACING_PAGE_BYTES};
     let siblings_end = KMD_SIB_VA_BASE + KMD_CH_BASE_WINDOWS as u64 * KMD_SIB_CH_STRIDE;
     assert!(RAY_TRACING_PAGE >= siblings_end);
-    assert!(RAY_TRACING_PAGE + RAY_TRACING_PAGE_BYTES as u64 <= KMD_VA_BASE);
+    let program = nv_win_core::gdi::PROGRAM_VA;
+    assert!(program >= RAY_TRACING_PAGE + RAY_TRACING_PAGE_BYTES as u64);
+    assert!(program + nv_win_core::gdi::BYTES as u64 <= KMD_VA_BASE);
 };
 const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000; // 128 KiB per sibling channel
 /// Seven for the lists of a job.
@@ -682,6 +684,8 @@ pub struct HwVaSpace {
     pub kmd_ext_dma: Option<DmaAllocation>,
     /// The memory at `RAY_TRACING_PAGE`.
     pub ray_tracing_dma: Option<DmaAllocation>,
+    /// See [`HwExecManager::map_gdi`].
+    pub gdi_dma: Option<DmaAllocation>,
     /// Mapped GPU VAs for the 8 GPU-global GR context buffers inside this VASpace.
     pub global_gr_vas: [u64; GR_GLOBAL_COUNT],
     /// Next free 64 KiB-aligned GPU VA inside `KMD_GR_VA_BASE..KMD_VA_BASE`.
@@ -699,6 +703,7 @@ impl HwVaSpace {
             &mut self.kmd_pt_dma,
             &mut self.kmd_ext_dma,
             &mut self.ray_tracing_dma,
+            &mut self.gdi_dma,
         ]
         .into_iter()
         .chain(&mut self.kmd_gr_pts)
@@ -1421,6 +1426,26 @@ impl HwExecManager {
             }
             fence(Ordering::SeqCst);
         }
+        Some(())
+    }
+
+    /// What the channels for the drawing of Windows need in their address space: the shader, and the pages for their descriptors. Each
+    /// address space has its own, since the programs in it can write there. The caller flushes the TLB.
+    #[inline(never)]
+    unsafe fn map_gdi(&mut self, va_idx: usize) -> Option<()> {
+        use nv_win_core::gdi::{program::PROGRAM, BYTES, PROGRAM_VA};
+        if self.vaspaces[va_idx].gdi_dma.is_some() {
+            return Some(());
+        }
+        let mut memory = unsafe { DmaAllocation::alloc_coherent(BYTES, DEFAULT_DMA_MAX_PHYS)? };
+        // SAFETY: the allocation is new, and the program is not longer than it (`gdi::BYTES`).
+        unsafe {
+            let to = memory.as_mut_ptr().cast::<u32>();
+            ptr::copy_nonoverlapping(PROGRAM.as_ptr(), to, PROGRAM.len());
+        }
+        fence(Ordering::SeqCst);
+        unsafe { self.map_gr_va_at(va_idx, PROGRAM_VA, memory.phys_addr(), BYTES)? };
+        self.vaspaces[va_idx].gdi_dma = Some(memory);
         Some(())
     }
 
@@ -3298,6 +3323,10 @@ impl HwExecManager {
             unsafe { DmaAllocation::alloc_coherent(GPFIFO_RING_BYTES, DEFAULT_DMA_MAX_PHYS)? };
         let fence_pb_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let sem_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
+
+        if wish.gdi != 0 {
+            unsafe { self.map_gdi(va_idx)? };
+        }
 
         let ch_va_base = window_vas(win).channel;
         let gpfifo_va = ch_va_base;

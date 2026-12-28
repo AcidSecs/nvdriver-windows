@@ -2434,6 +2434,7 @@ pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     // its (14195e776..7f1): DriverSupportsCddDwmInterop (0x100), no overlapped stretch or blend in one bitmap (0xc0),
     // surfaces of 32768 x 32768 (0x9_0000), all raster operations (0x10_0000), pitch aligned staging (0x80_0000) and no
     // temporary surface for ClearType (0x800_0000).
+    // The miniport changes it for a card that draws GDI commands (`dxgk/gdi.rs`).
     out[0x034..0x038].copy_from_slice(&0x1899_01c0u32.to_le_bytes());
     // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (FlipOnVSyncMmIo bit 1 = 0x2)
     out[0x038..0x03C].copy_from_slice(&1u32.to_le_bytes());
