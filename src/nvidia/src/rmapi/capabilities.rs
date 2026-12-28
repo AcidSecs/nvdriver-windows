@@ -6,9 +6,14 @@ use super::controls::cmd;
 use crate::gpu::{gsp_rpc::GspAbiVersion, ProbedIdentity};
 use nv_win_abi::NvStatus;
 
+/// The chips whose 621 capability words, class list and local controls agree
+/// with the capture: GB202, and GB203 by the 621.47 reply of an RTX 5070 Ti.
+/// What differs per board comes from the firmware, see `reported`.
 pub(super) fn gb202(identity: Option<ProbedIdentity>) -> bool {
     // The offline RM server uses None for the default 5090.
-    identity.is_none_or(|id| id.boot_id.chip_id == 0x1b2 && id.gsp_abi == GspAbiVersion::R620)
+    identity.is_none_or(|id| {
+        matches!(id.boot_id.chip_id, 0x1b2 | 0x1b3) && id.gsp_abi == GspAbiVersion::R620
+    })
 }
 
 // [O] 621.01 single-device GB202 attach snapshot. Volatile PCIe

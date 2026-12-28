@@ -688,7 +688,13 @@ pub(crate) unsafe fn admin_gr_get_info(
     let mut st_gr = NvStatus::INVALID_ARGUMENT;
     let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
     if copy_in(ptr, eslice) {
-        nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+        if ctx_ptr.is_null() {
+            nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+        } else {
+            let _state_guard =
+                unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+            unsafe { &*(&raw const (*ctx_ptr).rm_server) }.fill_gr_info(identity, eslice);
+        }
         if copy_out(ptr, eslice) {
             st_gr = NvStatus::OK;
         }

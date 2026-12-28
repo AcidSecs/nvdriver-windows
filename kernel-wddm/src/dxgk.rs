@@ -2965,6 +2965,9 @@ unsafe fn start_runtime(
                         klog::record(b"ZcullQry", u64::from(refused.0), 0, 0, 0);
                     }
                 }
+                if identity.boot_id.chip_id == 0x1b3 {
+                    learn_reported(&mut ctx.rm_server.reported, gsp, &mut ctx.bar0_map);
+                }
             }
             gsp.r620_engines = Some(ctx.rm_server.engines);
             if intr::on() {
@@ -3050,6 +3053,41 @@ unsafe fn start_runtime(
         ctx.model.adapter(),
     );
     NtStatus::SUCCESS.raw()
+}
+
+/// Asks the firmware for the shader, memory and bus words of this board. A
+/// refusal is logged, and then none of the replies is used. PASSIVE_LEVEL,
+/// StartDevice owns the session.
+#[inline(never)]
+fn learn_reported(
+    reported: &mut nv_win_core::rmapi::reported::Reported,
+    gsp: &mut GspRuntimeSession,
+    bar: &mut MappedBar0,
+) {
+    use nv_win_core::rmapi::reported::{Reported, REQUESTS};
+    reported.forget();
+    for (cmd, size) in REQUESTS {
+        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size, NVWIN_POOL_TAG) };
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: a fresh allocation of `size` zeroed bytes, freed below.
+        let params = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), size) };
+        Reported::prepare(cmd, params);
+        let status = match gsp.forward_rm_control_live(bar, cmd, params) {
+            Ok(status) | Err(status) => status,
+        };
+        if status == nv_win_abi::NvStatus::OK {
+            reported.learn(cmd, params);
+        }
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        if status != nv_win_abi::NvStatus::OK {
+            klog::record(b"BoardQry", u64::from(status.0), u64::from(cmd), 0, 0);
+            return;
+        }
+    }
+    let used = reported.finish();
+    klog::record(b"BoardRep", u64::from(used), 0, 0, 0);
 }
 
 /// Asks GSP-RM which engine each non-stall vector belongs to. Without a
@@ -9047,7 +9085,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 unsafe {
                     core::ptr::copy_nonoverlapping(gr_uptr as *const u8, eslice.as_mut_ptr(), bytes)
                 };
-                nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+                {
+                    let _state_guard =
+                        unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                    unsafe { &*(&raw const (*ctx_ptr).rm_server) }.fill_gr_info(identity, eslice);
+                }
                 unsafe {
                     core::ptr::copy_nonoverlapping(eslice.as_ptr(), gr_uptr as *mut u8, bytes)
                 };
