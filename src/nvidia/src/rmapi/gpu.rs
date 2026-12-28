@@ -3186,6 +3186,9 @@ pub struct GpuFacts {
     pub vbios_thermal_channel: Option<
         crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosThermalChannel>,
     >,
+    /// VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) for `0x2080b205`.
+    pub vbios_volt_devices:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltDevices>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3614,6 +3617,7 @@ impl GpuFacts {
             vbios_thermal_device: None,
             vbios_thermal_policy: None,
             vbios_thermal_channel: None,
+            vbios_volt_devices: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -4078,6 +4082,25 @@ impl GpuFacts {
             return;
         }
         self.vbios_tesla_clocks = Some(slot);
+    }
+
+    /// Activation: decodes VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) into `slot`
+    /// and publishes it through [`crate::rmapi::nvml_ctrl::VbiosTableRef::Static`] on success,
+    /// or clears `self.vbios_volt_devices` when the table is absent or invalid.
+    #[inline(never)]
+    pub fn refresh_volt_devices(
+        &mut self,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosVoltDevices,
+    ) -> bool {
+        self.vbios_volt_devices = None;
+        if crate::rmapi::nvml_ctrl::try_read_prom_vbios_volt_devices_into(pri, try_rd32, slot) {
+            self.vbios_volt_devices = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(slot));
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
@@ -19392,6 +19415,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu.vbios_volt3x_built,
                 gpu.volt_legacy_block.as_ref(),
             ),
+            // `_nv058682rm` (`0x2080b205`, 1800 B): VOLT 3.x Voltage Device Table 1.0 info.
+            ctrl_ext2::CMD_VOLT_B2_B205 => match gpu.vbios_volt_devices {
+                Some(h) => {
+                    h.with_table(|t| crate::rmapi::nvml_ctrl::volt_devices_get_info(t, params))
+                }
+                None => crate::rmapi::nvml_ctrl::volt_devices_get_info(
+                    self.gpus.volt_devices(entry.gpu_id),
+                    params,
+                ),
+            },
             // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
             // active, and nvdriver runs none.
             ctrl_ext8::CMD_SUBBIN_0110 if gpu.has_virtual_heads() && params.len() == 1 => {
