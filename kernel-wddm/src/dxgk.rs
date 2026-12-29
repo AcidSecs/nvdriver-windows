@@ -7391,12 +7391,6 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     {
         let _guard = unsafe { ctx.state_lock.lock_at_dpc() };
-        if !ctx.gsp_session.is_null() {
-            let gsp = unsafe { &mut *ctx.gsp_session };
-            if gsp.ready {
-                let _ = gsp.msgq_used(&ctx.bar0_map);
-            }
-        }
         ctx.wddm_state.record_dpc_completed();
     }
     if let Some(notify_dpc) = ctx.dxgk_interface.dxgk_cb_notify_dpc {
