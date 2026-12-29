@@ -6,6 +6,7 @@
 pub mod allocation;
 pub mod channels;
 pub mod fifo;
+pub mod gdi;
 pub mod gpu;
 pub mod hardware;
 pub mod mmu;
