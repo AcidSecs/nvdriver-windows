@@ -196,6 +196,8 @@ struct Channel {
     user: u32,
     /// Where the next method goes.
     at: AtomicU32,
+    /// How far the engine had read when this driver looked last. It is never behind this.
+    get: AtomicU32,
 }
 
 pub struct Screens {
@@ -420,6 +422,7 @@ impl Screens {
             self.channels[i] = Channel {
                 user,
                 at: AtomicU32::new(0),
+                get: AtomicU32::new(0),
             };
             let at = system + (NOTIFIER_PAGE * PAGE) as u64;
             // Windows gives surfaces all over the video memory.
@@ -964,18 +967,20 @@ impl Screens {
             .cast::<u32>()
             .cast_mut();
         let bytes = m.words().len() as u32 * 4;
-        let get = bar0.read32(c.user + 4);
         let mut at = c.at.load(Ordering::Relaxed);
-        // The engine has not read what lies between GET and here.
-        if get > at && at + bytes >= get {
+        let last = PAGE as u32 - 16;
+        // Reading the register takes about a microsecond with interrupts off: only when the last answer is not enough.
+        let room = evo::room(at, c.get.load(Ordering::Relaxed), bytes, last).or_else(|| {
+            let get = bar0.read32(c.user + 4);
+            c.get.store(get, Ordering::Relaxed);
+            evo::room(at, get, bytes, last)
+        });
+        let Some(to) = room else {
             return false;
-        }
-        if at + bytes > PAGE as u32 - 16 {
-            if get <= bytes && get != at {
-                return false;
-            }
+        };
+        if to != at {
             unsafe { page.add(at as usize / 4).write_volatile(evo::JUMP_TO_START) };
-            at = 0;
+            at = to;
         }
         for (i, word) in m.words().iter().enumerate() {
             unsafe { page.add(at as usize / 4 + i).write_volatile(*word) };

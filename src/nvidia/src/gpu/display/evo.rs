@@ -73,6 +73,21 @@ pub const VECTOR: (usize, u32) = (4, 1 << 26);
 /// Goes on at the start of the push buffer.
 pub const JUMP_TO_START: u32 = 0x2000_0000;
 
+/// Where `bytes` of methods go in a channel whose next free place is `at` and whose engine has read up to `get`, or further: there,
+/// or at 0 behind a [`JUMP_TO_START`] at `at`. Methods end before `last`. `None`: the engine has not read enough yet.
+pub const fn room(at: u32, get: u32, bytes: u32, last: u32) -> Option<u32> {
+    // What lies between GET and `at` is not read yet. `at` never comes up to GET from behind: equal means that all is read.
+    if get > at && at + bytes >= get {
+        None
+    } else if at + bytes <= last {
+        Some(at)
+    } else if get > bytes || get == at {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// Methods for one channel, ready to be copied into its push buffer.
 pub struct Methods {
     words: [u32; Self::SIZE],
@@ -634,6 +649,44 @@ mod tests {
     use super::super::timing::Axis;
     use super::*;
     use std::vec::Vec;
+
+    /// An engine that reads at its own pace, and a driver that looks at GET only when the last one leaves no room.
+    #[test]
+    fn methods_never_go_over_unread_ones() {
+        const LAST: u32 = 4096 - 16;
+        // `unread`: the places between the engine and the driver, oldest first.
+        let (mut unread, mut at, mut seen) = (std::collections::VecDeque::new(), 0, 0);
+        let (mut random, mut wraps, mut looks, mut full) = (1u32, 0, 0, 0);
+        for step in 0..200_000u32 {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let bytes = 4 + (random >> 16) % 40 * 4;
+            let get = |unread: &std::collections::VecDeque<(u32, u32)>| {
+                unread.front().map_or(at, |&(from, _)| from)
+            };
+            let to = room(at, seen, bytes, LAST).or_else(|| {
+                looks += 1;
+                seen = get(&unread);
+                room(at, seen, bytes, LAST)
+            });
+            if let Some(to) = to {
+                assert!(to + bytes <= LAST);
+                assert!(unread.iter().all(|&(a, b)| to + bytes <= a || b <= to));
+                if to != at {
+                    wraps += 1;
+                    unread.push_back((at, at + 4));
+                }
+                unread.push_back((to, to + bytes));
+                at = to + bytes;
+            } else {
+                full += 1;
+            }
+            // Slow for a while, then fast.
+            for _ in 0..(step / 1000 % 3) {
+                unread.pop_front();
+            }
+        }
+        assert!(wraps > 100 && full > 100 && looks < 100_000);
+    }
 
     fn timing(clock: u32, h: [u16; 4], v: [u16; 4]) -> Timing {
         let axis = |a: [u16; 4], negative| Axis {
