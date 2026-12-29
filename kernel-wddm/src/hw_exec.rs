@@ -9,6 +9,7 @@
 //! Allocated exclusively in NonPagedPool to maintain `largest_stack <= 1024` and `simd_instructions == 0`.
 
 mod members;
+mod next_ring;
 mod own_vram;
 pub(crate) mod queues;
 pub(crate) mod spare;
@@ -890,6 +891,7 @@ pub struct SiblingChannel {
     pub sem_va: u64,
     /// The ring of a hardware queue instead of its own.
     pub queue: queues::UserRing,
+    pub next: next_ring::NextRing,
     /// The value of its progress fence when the poller last looked.
     pub queue_seen: AtomicU64,
     pub submitted_fence: AtomicU32,
@@ -4956,6 +4958,7 @@ impl HwExecManager {
                     sib.gpfifo_dma.take();
                     sib.fence_pb_dma.take();
                     sib.sem_dma.take();
+                    sib.next.close(gsp.as_deref_mut(), bar0);
                 }
                 let va_idx = self.channels[i].vaspace_idx;
                 self.channels[i].in_use = false;

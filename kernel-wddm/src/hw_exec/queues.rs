@@ -48,11 +48,12 @@ const _: () = assert!(MOST as u64 * QUEUE_STRIDE <= KMD_SIB_CH_STRIDE);
 /// Zero-valid: the channel is none of a hardware queue.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UserRing {
-    entries: u32,
+    pub(super) entries: u32,
     /// What the program calls the channel. See [`QueueName::channel`].
     name: u32,
     /// The number that the program gives the subcontext, and the object of GSP-RM behind it.
     subcontext: u8,
+    pub(super) software: u32,
     share: u32,
     /// So many words of init methods wait for the first job.
     init_words: u32,
@@ -291,6 +292,7 @@ impl HwExecManager {
         self.channels[channel].siblings[member].queue = UserRing {
             entries: request.map_or(OWN_ENTRIES, |r| r.entries),
             name: name.channel(),
+            software: 0,
             subcontext,
             share,
             init_words: 0,
@@ -531,6 +533,7 @@ impl HwExecManager {
         sib.fence_pb_va = init_va;
         sib.sem_va = 0;
         sib.queue.init_words = init_words;
+        sib.queue.software = software;
         sib.submitted_fence.store(0, Ordering::Release);
         sib.sem_cpu_va.store(0, Ordering::Release);
         sib.instance_dma = Some(instance);
@@ -590,6 +593,7 @@ impl HwExecManager {
         sib.mthdbuf_dma.take();
         sib.fence_pb_dma.take();
         sib.gpfifo_dma.take();
+        sib.next.close(Some(gsp), bar0);
     }
 
     /// Looks at the progress fences of all queues. For the poller only.
@@ -755,15 +759,18 @@ impl HwExecManager {
             place.member
         };
         let sib = &ch.siblings[member];
-        (sib.ready && sib.gpfifo_dma.is_none() && kick.first(sib.queue.entries).is_some())
-            .then_some(member)
+        let good = sib.ready
+            && sib.gpfifo_dma.is_none()
+            && kick.first(sib.queue.entries).is_some()
+            && kick.next.is_none_or(|next| sib.can_change_ring(&next));
+        good.then_some(member)
     }
 
     /// All the channels exist that `kicks` are for.
-    pub fn can_kick<'a>(&self, place: QueuePlace, kicks: impl Iterator<Item = &'a Kick>) -> bool {
+    pub fn can_kick(&self, place: QueuePlace, kicks: impl Iterator<Item = Kick>) -> bool {
         kicks
             .enumerate()
-            .all(|(i, kick)| self.kicked(place, kick, i != 0).is_some())
+            .all(|(i, kick)| self.kicked(place, &kick, i != 0).is_some())
     }
 
     /// Lets the card begin a job that the program has put into one of its rings. `bar1`: address and size of the window into
@@ -796,6 +803,10 @@ impl HwExecManager {
             .queue
             .kernel_entries = 0;
         self.ring_doorbell(bar0, place.channel, member, kick.put);
+        if let Some(next) = &kick.next {
+            self.channels[place.channel].siblings[member].change_ring(next);
+            self.ring_doorbell(bar0, place.channel, member, next.put);
+        }
     }
 
     fn ring_doorbell(&mut self, bar0: &mut MappedBar0, channel: usize, member: usize, put: u32) {
@@ -1369,6 +1380,7 @@ mod tests {
                 put: 0x60,
                 channel: 0,
                 count: 2,
+                ..Kick::default()
             };
             let bar0 = &mut MappedBar0::unmapped();
             unsafe { hw.kick(bar0, PLACE, &kick, false, (0, 0)) };

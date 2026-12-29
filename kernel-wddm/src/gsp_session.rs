@@ -2163,6 +2163,22 @@ impl GspRuntimeSession {
         Err(NvStatus::TIMEOUT)
     }
 
+    /// Sends `message` as it is, for a function that answers with a status alone. Only the path of GA10x and Turing has it.
+    pub fn forward_raw_live(
+        &mut self,
+        function: u32,
+        message: &[u8],
+    ) -> Result<NvStatus, NvStatus> {
+        if !self.ready || !self.ga10x.is_up() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let wire = self.wire_buf.get_mut(..message.len());
+        wire.ok_or(NvStatus::INVALID_ARGUMENT)?
+            .copy_from_slice(message);
+        let (result, _) = self.ga10x_wire(function, message.len())?;
+        Ok(NvStatus(result))
+    }
+
     /// Frees an RM object live on RTX 5090 GSP-RM (`func::FREE = 0x0a`, `FreePayload`).
     #[inline(never)]
     pub fn forward_rm_free_live(

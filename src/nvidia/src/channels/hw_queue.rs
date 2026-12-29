@@ -140,6 +140,17 @@ pub struct Kick {
     pub channel: u32,
     /// Entries of the program. It may leave some for the kernel before them.
     pub count: u32,
+    /// The queue goes on in another ring behind this work, whose last commands tell GSP-RM so.
+    pub next: Option<RingChange>,
+}
+
+/// The ring that a queue goes on in, see [`super::next_ring`] (`140e39216`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingChange {
+    pub token: u32,
+    pub ring: u64,
+    /// The program has put so many entries into it already.
+    pub put: u32,
 }
 
 impl Kick {
@@ -158,59 +169,48 @@ impl Kick {
 
 /// A job whose entries the program has put into its rings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Submission {
-    own: Kick,
-    linked: [Kick; Self::LINKED],
+pub struct Submission<'a> {
+    header: &'a [u8],
     others: usize,
 }
 
-impl Submission {
+impl<'a> Submission<'a> {
     /// The most linked queues that fit into the record.
     pub const LINKED: usize = 7;
     const HEADER: usize = 0x180;
     const OWN_RING: u32 = 0x10;
     const HAS_LINKED: u32 = 0x40;
 
-    fn read(data: &[u8]) -> Option<Self> {
-        let flags = word(data, 0x178);
-        let others = if flags & Self::HAS_LINKED != 0 {
-            word(data, 0x94) as usize
+    fn read(header: &'a [u8]) -> Option<Self> {
+        let others = if word(header, 0x178) & Self::HAS_LINKED != 0 {
+            word(header, 0x94) as usize
         } else {
             0
         };
-        if others > Self::LINKED {
-            return None;
-        }
-        let mut linked = [Kick::default(); Self::LINKED];
-        // CUDA has the number of entries in the header (`140e63761`), and that of the job is the default for the others.
-        let own = Self::kick(data, 0x78, word(data, 0x14))?;
-        for (i, kick) in linked.iter_mut().enumerate().take(others) {
-            *kick = Self::kick(data, 0x98 + i * 0x1c, own.count)?;
-        }
-        Some(Self {
-            own,
-            linked,
-            others,
-        })
+        (others <= Self::LINKED).then_some(Self { header, others })
     }
 
-    /// `None`: the queue goes on in another ring. 621.47 can do that (`140e71d40`), no program that was tried asks for it.
-    fn kick(data: &[u8], at: usize, count: u32) -> Option<Kick> {
-        const OTHER_RING: usize = 0xc;
-        if word(data, at + OTHER_RING) != 0 {
-            return None;
-        }
-        let own = word(data, at + 0x18);
-        Some(Kick {
+    fn kick(data: &[u8], at: usize, count: u32) -> Kick {
+        let (own, token) = (word(data, at + 0x18), word(data, at + 0xc));
+        Kick {
             put: word(data, at),
             channel: word(data, at + 0x14),
             count: if own != 0 { own } else { count },
-        })
+            next: (token != 0).then(|| RingChange {
+                token,
+                ring: long(data, at + 4),
+                put: word(data, at + 0x10),
+            }),
+        }
     }
 
-    /// That of the queue itself comes first.
-    pub fn kicks(&self) -> impl Iterator<Item = &Kick> {
-        core::iter::once(&self.own).chain(&self.linked[..self.others])
+    /// That of the queue itself comes first. They stay in the record: eight of them are too much for the stack of the kernel.
+    pub fn kicks(&self) -> impl Iterator<Item = Kick> + 'a {
+        let Self { header, others } = *self;
+        // CUDA has the number of entries in the header (`140e63761`), and that of the job is the default for the others.
+        let own = Self::kick(header, 0x78, word(header, 0x14));
+        let linked = move |i| Self::kick(header, 0x98 + i * 0x1c, own.count);
+        core::iter::once(own).chain((0..others).map(linked))
     }
 }
 
@@ -218,7 +218,7 @@ impl Submission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Job<'a> {
     /// The rings are ready to go.
-    Started(Submission),
+    Started(Submission<'a>),
     /// The kernel puts these entries of eight bytes into the ring of the queue and reports the end (`140e638bd`). The first job of a
     /// Vulkan queue has none.
     Listed(&'a [u8]),
@@ -234,7 +234,7 @@ impl<'a> Job<'a> {
         }
         let flags = word(data, 0x178);
         if flags & Submission::OWN_RING != 0 {
-            return Submission::read(data).map(Self::Started);
+            return Submission::read(&data[..HEADER]).map(Self::Started);
         }
         let (list, count) = (long(data, 0x1c), word(data, 0x14));
         if list != 0 {

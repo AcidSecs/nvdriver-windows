@@ -114,7 +114,8 @@ fn job() -> Vec<u8> {
 
 #[test]
 fn a_job_may_go_to_several_rings() {
-    let Some(Job::Started(job)) = Job::read(&job()) else {
+    let data = job();
+    let Some(Job::Started(job)) = Job::read(&data) else {
         panic!();
     };
     let kicks: Vec<_> = job
@@ -129,6 +130,24 @@ fn a_job_may_go_to_several_rings() {
             (0xf, 0x72, 1, Some(14)),
         ]
     );
+}
+
+#[test]
+fn a_job_may_go_on_in_another_ring() {
+    let mut data = job();
+    for (at, value) in [(0x80, 0x12), (0x84, 0x7700_0012), (0x88, 4)] {
+        put(&mut data, at, value);
+    }
+    let Some(Job::Started(job)) = Job::read(&data) else {
+        panic!();
+    };
+    let next = RingChange {
+        token: 0x7700_0012,
+        ring: 0x12_049f_0000,
+        put: 4,
+    };
+    let kicks: Vec<_> = job.kicks().map(|k| (k.put, k.next)).collect();
+    assert_eq!(kicks, [(0x15, Some(next)), (0x11, None), (0xf, None)]);
 }
 
 #[test]
@@ -156,14 +175,7 @@ fn cuda_has_the_number_of_entries_in_another_place() {
 
 #[test]
 fn a_job_that_makes_no_sense_is_refused() {
-    for (at, value) in [
-        (0, 0),
-        (0xc, 0x100),
-        (0x84, 1),
-        (0xa4, 1),
-        (0x94, 8),
-        (0x178, 0x40),
-    ] {
+    for (at, value) in [(0, 0), (0xc, 0x100), (0x94, 8), (0x178, 0x40)] {
         let mut data = job();
         put(&mut data, at, value);
         assert_eq!(Job::read(&data), None, "{at:x} = {value:x}");

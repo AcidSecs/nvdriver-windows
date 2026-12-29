@@ -535,7 +535,7 @@ pub(super) unsafe extern "system" fn submit(
     crate::hw_exec::flush_before_job(&mut ctx.bar0_map);
     hw.expect_progress(place, progress);
     for (i, kick) in job.kicks().enumerate() {
-        unsafe { hw.kick(&mut ctx.bar0_map, place, kick, i != 0, bar1) };
+        unsafe { hw.kick(&mut ctx.bar0_map, place, &kick, i != 0, bar1) };
     }
     NtStatus::SUCCESS.raw()
 }

@@ -5,6 +5,7 @@
 mod answer;
 pub mod hw_queue;
 mod in_memory;
+pub mod next_ring;
 mod ring;
 
 pub use answer::ChannelAnswer;

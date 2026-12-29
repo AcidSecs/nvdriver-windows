@@ -7,6 +7,7 @@ pub(super) use nv_win_core::allocation::kinds::Memory;
 use nv_win_core::allocation::{
     self as model, describe::Description, kinds::PteKinds, pool::PoolPages, Private, PRIVATE_BYTES,
 };
+use nv_win_core::channels::next_ring::RingRequest;
 use nv_win_core::present::Shape;
 
 /// NonPagedPool record behind the `hAllocation` of `DxgkDdiCreateAllocation`.
@@ -20,6 +21,8 @@ struct Allocation {
     /// It counts as video memory in use.
     resident: AtomicBool,
     size: u64,
+    /// It is the next ring of a hardware queue: its token. 0: it is none.
+    ring: u32,
     /// The surface, if NVIDIA's libraries or Windows itself have said what it is.
     surface: Option<(Description, Shape)>,
 }
@@ -227,6 +230,53 @@ fn publish(info: &mut DxgkAllocationInfo, w: &Wanted, cross_adapter: bool, rest:
     info.flags = flags;
 }
 
+/// Calls `f` with what the hardware queues need, under `gsp_lock`. `None`: the card does not run. At PASSIVE_LEVEL.
+fn with_queues<T>(
+    ctx: &WddmAdapterContext,
+    f: impl FnOnce(&mut HwExecManager, &mut GspRuntimeSession, &mut MappedBar0) -> T,
+) -> Option<T> {
+    let _owner = GspLockGuard::acquire(&ctx.gsp_lock);
+    let ctx = (&raw const *ctx).cast_mut();
+    // SAFETY: the owner of `gsp_lock` alone changes the queues and talks to GSP-RM, and the adapter outlives its allocations.
+    unsafe {
+        let (hw, gsp) = ((*ctx).hw_exec.as_mut()?, (*ctx).gsp_session.as_mut()?);
+        Some(f(hw, gsp, &mut *(&raw mut (*ctx).bar0_map)))
+    }
+}
+
+/// The token of the allocation when a hardware queue wants to go on in it, else 0. The program reads it from its private data.
+///
+/// # Safety
+/// `info` as `dxgkrnl` gives it, at PASSIVE_LEVEL and without `gsp_lock`.
+unsafe fn make_ring(ctx: &WddmAdapterContext, info: &DxgkAllocationInfo) -> u32 {
+    // SAFETY: the pointer and the size are a pair of Windows.
+    let data = unsafe { private(info.p_private_driver_data, info.private_driver_data_size) };
+    let Some((p, request)) = data.and_then(|p| RingRequest::read(p).map(|r| (p, r))) else {
+        return 0;
+    };
+    let process = crate::process_exit::current_process();
+    let token = with_queues(ctx, |hw, gsp, bar0| {
+        hw.make_ring(gsp, bar0, process, &request)
+    });
+    let token = token.unwrap_or(0);
+    RingRequest::answer(p, token);
+    token
+}
+
+/// The page tables of a program have `address` for the byte `offset` of an allocation now.
+///
+/// # Safety
+/// As for [`page_kind`], at PASSIVE_LEVEL and without `gsp_lock`.
+pub(super) unsafe fn mapped(ctx: &WddmAdapterContext, h: Pvoid, address: u64, offset: u64) {
+    // SAFETY: `h` is null or an allocation that lives, as the caller promises.
+    if let Some(ring) = unsafe { get(h) }.map(|a| a.ring).filter(|&r| r != 0) {
+        let start = address.wrapping_sub(offset);
+        with_queues(ctx, |hw, gsp, bar0| {
+            hw.place_next_ring(gsp, bar0, ring, start)
+        });
+    }
+}
+
 /// `DxgkDdiCreateAllocation`.
 ///
 /// # Safety
@@ -251,6 +301,8 @@ pub(super) unsafe fn create(
             return Err(NtStatus::INSUFFICIENT_RESOURCES);
         }
         publish(info, &w, arg.flags & 0x04 != 0, ctx.segments.has_rest());
+        // SAFETY: `info` is one of the list of Windows, and this call holds no lock.
+        let ring = unsafe { make_ring(ctx, info) };
         unsafe {
             raw.cast::<Allocation>().write(Allocation {
                 magic: MAGIC,
@@ -259,6 +311,7 @@ pub(super) unsafe fn create(
                 pages: PoolPages::default(),
                 resident: AtomicBool::new(false),
                 size: info.size as u64,
+                ring,
                 surface: w.surface,
             });
         }
@@ -318,8 +371,12 @@ fn note(info: &DxgkAllocationInfo, w: &Wanted) {
 /// # Safety
 /// `h` is null or comes from `create`, and is not used again.
 pub(super) unsafe fn release(ctx: &WddmAdapterContext, h: Pvoid) {
-    if unsafe { get(h) }.is_none() {
+    // SAFETY: `h` is null or an allocation that lives, as the caller promises.
+    let Some(&Allocation { ring, .. }) = (unsafe { get(h) }) else {
         return;
+    };
+    if ring != 0 {
+        with_queues(ctx, |hw, gsp, bar0| hw.drop_ring(gsp, bar0, ring));
     }
     unsafe {
         moved(&ctx.resident, h, 0, false);
@@ -362,6 +419,10 @@ pub(super) unsafe fn open(handles: &Handles, memory: &Memory, arg: &DxgkArgOpenA
         {
             if model::answer(p, memory).is_err() {
                 publish_cuda_allocation(p, crate::hw_exec::is_ampere());
+            }
+            // SAFETY: `found` is null or an allocation that Windows is opening.
+            if let Some(ring) = unsafe { get(found) }.map(|a| a.ring).filter(|&r| r != 0) {
+                RingRequest::answer(p, ring);
             }
         }
     }

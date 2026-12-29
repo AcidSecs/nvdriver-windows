@@ -5901,6 +5901,14 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                 core::sync::atomic::fence(Ordering::SeqCst);
                 if count > 0 {
                     let s0 = unsafe { *upd.p_page_table_entries };
+                    if upd.page_table_level <= 1 && s0.flags & 3 == 1 && !windows {
+                        let (address, offset) = (
+                            upd.first_pte_virtual_address,
+                            upd.allocation_offset_in_bytes,
+                        );
+                        // SAFETY: Windows names an allocation that lives while it maps it, at PASSIVE_LEVEL.
+                        unsafe { allocation::mapped(ctx, upd.h_allocation, address, offset) };
+                    }
                     if upd.page_table_level == 0
                         && upd.first_pte_virtual_address == 0x0000_0002_0260_0000
                         && (s0.flags & 1) != 0
