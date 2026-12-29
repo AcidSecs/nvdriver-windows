@@ -9305,26 +9305,35 @@ unsafe extern "system" fn dxgk_ddi_escape(
                         // prevent AB-BA deadlock and acquiring gsp_lock at DISPATCH_LEVEL.
                         let _gsp_guard =
                             GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
-                        let _state_guard =
-                            unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-                        let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
-                        let st = if let Err(err) =
-                            rm_server.check_control_handles(h_client, h_object)
-                        {
-                            err
-                        } else {
-                            let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-                            let mut bar0 =
-                                unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
-                            if !gsp_ptr.is_null() {
-                                let gsp = unsafe { &mut *gsp_ptr };
-                                gsp.forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
-                                    .unwrap_or_else(|status| status)
-                            } else {
-                                nv_win_abi::NvStatus::NOT_SUPPORTED
-                            }
+                        // state_lock only for the handle check and the GPU id; the round
+                        // trip runs under gsp_lock only, at PASSIVE_LEVEL, as the
+                        // 0x2080_1037 escape below does.
+                        let pre = {
+                            let _state_guard = unsafe {
+                                (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc()
+                            };
+                            let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+                            rm_server
+                                .check_control_handles(h_client, h_object)
+                                .map(|()| rm_server.gpu_id())
                         };
-                        (st, rm_server.gpu_id())
+                        match pre {
+                            Err(err) => (err, 0),
+                            Ok(gpu_id) => {
+                                let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                                let mut bar0 = unsafe {
+                                    MappedBar0::registers(&raw const (*ctx_ptr).bar0_map)
+                                };
+                                let st = if !gsp_ptr.is_null() {
+                                    let gsp = unsafe { &mut *gsp_ptr };
+                                    gsp.forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
+                                        .unwrap_or_else(|status| status)
+                                } else {
+                                    nv_win_abi::NvStatus::NOT_SUPPORTED
+                                };
+                                (st, gpu_id)
+                            }
+                        }
                     };
                     let rm_st = if rm_st == nv_win_abi::NvStatus::OK {
                         nv_win_core::rmapi::controls::finish_bus_info(rm_st, gpu_id, vslice)
