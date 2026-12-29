@@ -106,6 +106,30 @@ fn the_staging_surface_is_system_memory_that_the_processor_reads() {
     assert_eq!((d.description.width, d.description.format), (161, 22));
 }
 
+/// `D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE`: Windows draws the parts of a window that GDI draws in it with the processor, and
+/// a present by copy goes straight into it.
+#[test]
+fn the_surface_of_a_window_is_system_memory_in_rows() {
+    const GDI: u32 = 4;
+    // Width, height, D3DFMT_A8R8G8B8, kind of surface, and what comes back.
+    let mut request = [2561, 1080, 21, 6, 0, 0xdead];
+    let mut p = [0xaa; PRIVATE_BYTES];
+    standard::initialize(&mut p);
+    let status = standard::generate(&mut p, GDI, &mut request);
+    assert_eq!((status.0, request[5]), (0, 10368));
+    // Programs draw on it, as on the kind 1. With the usage of the cross-adapter kind (bit 24) Direct3D 11 draws nothing.
+    assert_eq!(p[0x20..0x24], 0x8000_8011u32.to_le_bytes());
+    let d = allocation::answer(&mut p, &memory()).unwrap();
+    let a = &d.input.access;
+    assert!(a.host && a.selectors.read & 1 == 0 && a.selectors.write & 1 == 0);
+    assert!(d.pages.size >= 10368 * 1080);
+    assert_eq!(
+        (d.shape.format, d.shape.tiled, d.shape.pitch),
+        (7, false, 10368)
+    );
+    assert!(Picture::new(&d.shape).is_some());
+}
+
 #[test]
 fn the_window_goes_there() {
     let from = allocation::answer(&mut back_buffer(0x20), &memory()).unwrap();
