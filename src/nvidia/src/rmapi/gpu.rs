@@ -3195,6 +3195,10 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) for `0x2080b205`.
     pub vbios_volt_devices:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltDevices>>,
+    /// Decoded VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`), `None` when not read or
+    /// unsupported so GV100 keeps its prior reply.
+    pub vbios_pwr_topology:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPowerTopology>>,
     /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
@@ -3640,6 +3644,7 @@ impl GpuFacts {
             vbios_thermal_policy: None,
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
+            vbios_pwr_topology: None,
             vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
@@ -4174,6 +4179,25 @@ impl GpuFacts {
         self.vbios_pwr_devices = None;
         if crate::rmapi::nvml_ctrl::try_read_prom_vbios_pwr_devices_into(try_rd32, pri, slot) {
             self.vbios_pwr_devices = Some(slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Activation: decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`) into `slot`
+    /// and publishes it through [`crate::rmapi::nvml_ctrl::VbiosTableRef::Static`] on success,
+    /// or clears `self.vbios_pwr_topology` when the table is absent or invalid.
+    #[inline(never)]
+    pub fn refresh_pwr_topology(
+        &mut self,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosPowerTopology,
+    ) -> bool {
+        self.vbios_pwr_topology = None;
+        if crate::rmapi::nvml_ctrl::try_read_prom_vbios_power_topology_into(pri, try_rd32, slot) {
+            self.vbios_pwr_topology = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(slot));
             true
         } else {
             false
@@ -17355,7 +17379,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
-            CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
+            CMD_PMGR_PWR_MONITOR_GET_INFO => match gpu.vbios_pwr_topology {
+                Some(_) => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params),
+                None => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_with_topology(
+                    self.gpus.pwr_topology(entry.gpu_id),
+                    params,
+                ),
+            },
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
             CMD_PMGR_PWR_MONITOR_GET_STATUS
                 if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
