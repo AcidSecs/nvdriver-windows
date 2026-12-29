@@ -317,7 +317,8 @@ pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, view: &View, t
     output_table(m, head, table);
     let window = 0x1000 + window_of(head) as u32 * 0x80;
     m.put(window, &[head as u32]);
-    m.put(window + 4, &[0x3b7]);
+    // The four sizes of an RGB pixel, 1 to 8 bytes. A GA102 head stops at its first picture with the YUV formats in here.
+    m.put(window + 4, &[0xf]);
     m.put(window + 0xc, &[0x0400_0400, 0x11_0000 | width]);
 }
 
