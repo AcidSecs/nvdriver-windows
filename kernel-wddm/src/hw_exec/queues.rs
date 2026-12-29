@@ -982,11 +982,22 @@ impl HwExecManager {
         }
         let init = (init != 0).then(|| init_entry(sib.fence_pb_va, init));
         let (channel, member) = (place.channel, place.member);
+        let own = self.channels[channel].siblings[member]
+            .gpfifo_dma
+            .as_mut()
+            .map(|ring| ring.as_mut_ptr().cast::<u64>());
         for entry in init.and_then(Result::ok).into_iter().chain(job) {
-            if unsafe { self.put_entry(channel, member, put, entry, false, bar1) }.is_none() {
-                return false;
+            match own {
+                // SAFETY: `put` stays below `entries`, the size of the ring.
+                Some(ring) => unsafe { ring.add(put as usize).write_volatile(entry.0) },
+                None => {
+                    if unsafe { self.put_entry(channel, member, put, entry, false, bar1) }.is_none()
+                    {
+                        return false;
+                    }
+                }
             }
-            put = (put + 1) % entries;
+            put = if put + 1 == entries { 0 } else { put + 1 };
         }
         let queue = &mut self.channels[channel].siblings[member].queue;
         queue.init_words = 0;
@@ -996,7 +1007,7 @@ impl HwExecManager {
         true
     }
 
-    /// The slot `at` of a ring: its address, 0 in a ring of the driver, and the slot for the CPU. `None` when the CPU cannot reach it.
+    /// The slot `at` of a program's ring: its address, and the slot for the CPU. `None` when the CPU cannot reach it.
     unsafe fn ring_slot(
         &mut self,
         channel: usize,
@@ -1005,11 +1016,6 @@ impl HwExecManager {
         bar1: (u64, u64),
     ) -> Option<(u64, *mut u64)> {
         let sib = &mut self.channels[channel].siblings[member];
-        if let Some(ring) = sib.gpfifo_dma.as_mut() {
-            return Some((0, unsafe {
-                ring.as_mut_ptr().cast::<u64>().add(at as usize)
-            }));
-        }
         let va = sib.gpfifo_va + u64::from(at) * 8;
         let (page, offset) = (va & !0xfff, va & 0xfff);
         let mut seen = sib.queue.page;
@@ -1034,8 +1040,9 @@ impl HwExecManager {
         Some((seen.address + offset, slot))
     }
 
-    /// Writes `entry` into the slot `at` of a ring, `if_free` only over an empty one. `None` when the CPU cannot reach it, else
-    /// where it is and what was there.
+    /// Writes `entry` into the slot `at` of a program's ring, `if_free` only over an empty one. `None` when the CPU cannot reach it, else
+    /// where it is and what was there (0 without `if_free`). [`Self::ring_doorbell`] waits until the card can see it: one wait for
+    /// all the entries of a job.
     unsafe fn put_entry(
         &mut self,
         channel: usize,
@@ -1046,10 +1053,13 @@ impl HwExecManager {
         bar1: (u64, u64),
     ) -> Option<(u64, u64)> {
         let (address, slot) = unsafe { self.ring_slot(channel, member, at, bar1) }?;
-        let was = unsafe { ptr::read_volatile(slot) };
-        if was == 0 || !if_free {
+        let was = if if_free {
+            unsafe { ptr::read_volatile(slot) }
+        } else {
+            0
+        };
+        if was == 0 {
             unsafe { ptr::write_volatile(slot, entry.0) };
-            fence(Ordering::SeqCst);
         }
         Some((address, was))
     }
