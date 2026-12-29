@@ -177,6 +177,26 @@ fn capability_control(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> u32 {
+    capability_control_for_file(
+        node,
+        engine,
+        (call, call.caller.owner),
+        handles,
+        cmd,
+        params,
+        nested,
+    )
+}
+
+fn capability_control_for_file(
+    node: &mut Node,
+    engine: &mut impl super::channel::Engine,
+    (call, file_owner): (&Call, u64),
+    handles: [u32; 2],
+    cmd: u32,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> u32 {
     let mut top = [0; 32];
     top[0..4].copy_from_slice(&handles[0].to_le_bytes());
     top[4..8].copy_from_slice(&handles[1].to_le_bytes());
@@ -184,14 +204,16 @@ fn capability_control(
     top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
     top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
     assert_eq!(
-        node.execute_full(
+        node.execute_full_with_file_owner(
             &mut super::memory::NoOs,
             engine,
             call,
+            file_owner,
             &mut top,
             params,
             nested,
             &mut UserWrites::default(),
+            None,
         ),
         0
     );
@@ -37897,6 +37919,119 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
         control_node: true,
     };
     (node, call, owner, device, subdevice)
+}
+
+/// Native NV0080 control, independent of WDDM's V1-to-V2 translator.
+fn nvdec_v1_request(size: u32, ptr: u64, instance: u32) -> [u8; 24] {
+    let mut params = [0x5a; 24];
+    params[..4].copy_from_slice(&size.to_le_bytes());
+    params[8..16].copy_from_slice(&ptr.to_le_bytes());
+    params[16..20].copy_from_slice(&instance.to_le_bytes());
+    params
+}
+
+#[test]
+fn nvdec_caps_v1_writes_only_the_eight_byte_table() {
+    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1920_00a1, 0x2684_10de);
+    for (id, staged) in [(0, 8), (0, 12), (8, 12), (255, 12)] {
+        let header = nvdec_v1_request(8, 0x1234_5678_9000, id);
+        let mut params = header;
+        let mut out = [0xa5; 12];
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut super::channel::NoEngine,
+                &call,
+                [client, device],
+                0x80_1c01,
+                &mut params,
+                &mut out[..staged],
+            ),
+            0
+        );
+        assert_eq!(params, header);
+        assert_eq!(out[..8], [1, 0, 0, 0, 0x16, 0, 0, 0]);
+        assert_eq!(out[8..], [0xa5; 4]);
+    }
+}
+
+#[test]
+fn nvdec_caps_v1_rejects_short_staging_without_touching_output() {
+    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1620_00a1, 0x1e30_10de);
+    for (size, ptr, staged) in [(8, 0x1000, 7), (8, 0x1000, 0), (7, 0x1000, 8), (8, 0, 8)] {
+        let header = nvdec_v1_request(size, ptr, 0);
+        let mut params = header;
+        let mut out = [0xa5; 8];
+        let st = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, device],
+            0x80_1c01,
+            &mut params,
+            &mut out[..staged],
+        );
+        assert_eq!(
+            (st, params, out),
+            (status::INVALID_ARGUMENT.0, header, [0xa5; 8])
+        );
+    }
+}
+
+#[test]
+fn nvdec_caps_v1_oversize_status_follows_the_issuing_file() {
+    use super::channel::NoEngine;
+    for (boot, pci, gsp) in [
+        (0x1400_00a1, 0x1db5_10de, false), // GV100
+        (0x1620_00a1, 0x1e30_10de, true),  // TU102
+        (0x1920_00a1, 0x2684_10de, true),  // AD102
+    ] {
+        let (mut node, call, client, device, _) = pre_gsp_caps_node(boot, pci);
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let ctl580 = call.caller.owner;
+        let reg580 = ctl580 + 1;
+        let file620 = ctl580 + 2;
+        let hinted620 = ctl580 + 3;
+        let ask = |node: &mut Node, file, ptr, id, expected| {
+            let header = nvdec_v1_request(9, ptr, id);
+            let mut params = header;
+            let mut out = [0xa5; 9];
+            let st = capability_control_for_file(
+                node,
+                &mut NoEngine,
+                (&call, file),
+                [client, device],
+                0x80_1c01,
+                &mut params,
+                &mut out,
+            );
+            assert_eq!((st, params, out), (expected, header, [0xa5; 9]));
+            assert_eq!(node.classes.control_userspace_major, None);
+        };
+        if !gsp {
+            node.configure_version_for_test(false, false, b"580.178.04");
+            ask(&mut node, ctl580, 0x1000, 0, status::INVALID_ARGUMENT.0);
+            continue;
+        }
+        // An advertised release does not count as an explicit file negotiation.
+        ask(&mut node, ctl580, 0, 0, status::OUT_OF_RANGE.0);
+        assert_eq!(
+            node.hint_caller_build_version(hinted620, 1, b"620.85.02"),
+            0
+        );
+        for (file, version) in [(ctl580, &b"580.178.04"[..]), (file620, b"620.85.02")] {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(file, &mut request), 0);
+        }
+        // A registered file inherits R580. Size takes precedence over pointer and selector.
+        for (ptr, id) in [(0x1000, 0), (0, 0), (0x1000, 1)] {
+            ask(&mut node, reg580, ptr, id, status::OUT_OF_RANGE.0);
+        }
+        for file in [file620, hinted620] {
+            ask(&mut node, file, 0x1000, 0, status::INVALID_ARGUMENT.0);
+        }
+    }
 }
 
 /// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100
