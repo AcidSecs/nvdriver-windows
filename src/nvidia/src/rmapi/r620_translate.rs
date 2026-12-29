@@ -1285,7 +1285,6 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[0x00..0x10], &v580_in[0x00..0x10]);
             copy(&mut r620_out[0x2c..0x30], &v580_in[0x10..0x14]);
             copy(&mut r620_out[0x78..0x7c], &v580_in[0x24..0x28]);
-            copy(&mut r620_out[0x98..0xbc], &v580_in[0x28..0x4c]);
             let mut i = 0usize;
             while i < PWR_POLICY_COUNT_580 {
                 let s = 0x004c + i * PWR_POLICY_ENTRY_580;
@@ -1301,6 +1300,14 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 );
                 i += 1;
             }
+            // Write the role indexes last because the first chunk above starts 12 bytes
+            // before policy 0, inside this header. All 47 R580 roles move by 0x70 bytes,
+            // including the module index (+0x4f -> +0xbf). R620 adds three unassigned
+            // roles (0xff) and two padding bytes before policy 0 at +0xcc.
+            // See nvdriver/nvdriver#3118, libnvidia-ml 580.178.04 (0xfe876) and
+            // 620.85.02 (0x114028, 0x114430).
+            copy(&mut r620_out[0x98..0xc7], &v580_in[0x28..0x57]);
+            copy(&mut r620_out[0xc7..0xcc], &[0xff, 0xff, 0xff, 0, 0]);
             copy(&mut r620_out[0x41c0..0x41d0], &v580_in[0x1ccc..0x1cdc]);
             let mut i = 0usize;
             while i < PWR_POLICY_REL_COUNT_580 {
@@ -3081,6 +3088,61 @@ mod tests {
         assert_eq!(rd32(&r620, 0x4f70), 0x7fff_ffff);
         assert_eq!(rd32(&r620, 0x4fa0), 0x3ffff);
         assert_eq!(rd32(&r620, 0x5000), 0x7bff);
+    }
+
+    // RTX 3090 header pair from nvdriver/nvdriver#3118. The module role is absent
+    // even though policy 0 has valid limits, so mapping the role to 0 is observable.
+    #[test]
+    fn pmgr_pwr_policy_info_r620_header_follows_stock_on_ga102() {
+        const HDR_580: [u8; 0x30] = [
+            0x02, 0xff, 0xff, 0x00, 0x14, 0x00, 0x01, 0x00, 0x14, 0x00, 0x14, 0x00, 0x32, 0x00,
+            0x00, 0x00, //
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x02,
+            0xff, 0xff, //
+            0x0f, 0x0e, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0x00,
+        ];
+        const HDR_620: [u8; 0x34] = [
+            0x02, 0xff, 0xff, 0x00, 0x14, 0x00, 0x01, 0x00, 0x14, 0x00, 0x14, 0x00, 0x32, 0x00,
+            0x00, 0x00, //
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x02,
+            0xff, 0xff, //
+            0x0f, 0x0e, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, //
+            0xff, 0xff, 0x00, 0x00,
+        ];
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_INFO];
+        v580[0x28..0x58].copy_from_slice(&HDR_580);
+        // policy 0, the VBIOS's unlimited one: a valid type and limits NVML would show if the module index read 0
+        v580[0x58] = 0x30;
+        wr32(&mut v580, 0x58 + 0x08, 20_000);
+        wr32(&mut v580, 0x58 + 0x0c, 5_001_000);
+        let mut r620 = vec![0xa5u8; SIZE_620_PMGR_PWR_POLICY_INFO];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(&r620[0x98..0xcc], &HDR_620[..]);
+        assert_eq!(r620[0xbf], 0xff, "module scope");
+        assert_eq!(r620[0xc7], 0xff, "the third scope 620 adds");
+        // policy 0 itself is still where 620 puts it
+        assert_eq!(r620[0xcc], 0x30);
+        assert_eq!(rd32(&r620, 0xcc + 0x08), 20_000);
+        assert_eq!(rd32(&r620, 0xcc + 0x0c), 5_001_000);
+    }
+
+    #[test]
+    fn pmgr_pwr_policy_info_preserves_assigned_roles_through_the_header_boundary() {
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_INFO];
+        // Give each role a recognizable index, including a real module assignment.
+        for (i, role) in v580[0x28..0x57].iter_mut().enumerate() {
+            *role = (i % PWR_POLICY_COUNT_580) as u8;
+        }
+        v580[0x57] = 0xa5; // R580 padding must not become an R620 role.
+        v580[0x58] = 0x30;
+        let mut r620 = vec![0xa5u8; SIZE_620_PMGR_PWR_POLICY_INFO];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(&r620[0x98..0xc7], &v580[0x28..0x57]);
+        assert_eq!(&r620[0xc7..0xca], &[0xff; 3]);
+        assert_eq!(&r620[0xca..0xcc], &[0; 2]);
+        assert_eq!(r620[0xcc], 0x30);
     }
 
     #[test]
