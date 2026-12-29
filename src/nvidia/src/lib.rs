@@ -23,6 +23,7 @@ pub mod mmu;
 pub mod note;
 pub mod nvkms;
 pub mod paging;
+pub mod present;
 pub mod profile;
 pub mod resources;
 pub mod rm;
