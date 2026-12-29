@@ -2,6 +2,7 @@
 //! and the common video codes of CTA-861.
 
 use super::dcb::validate_edid_block;
+use super::hdr::Light;
 
 /// One axis of a mode, in pixels or lines: what is seen, front porch, sync pulse, back porch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +65,8 @@ pub struct Modes {
     pub hdmi: bool,
     /// The source may name the range of the colours (`QS` in the video capabilities).
     pub range: bool,
+    /// The monitor takes RGB of BT.2020 with the PQ curve: the light that it can show.
+    pub hdr: Option<Light>,
 }
 
 impl Modes {
@@ -77,6 +80,7 @@ impl Modes {
         tmds_limit: 0,
         hdmi: false,
         range: false,
+        hdr: None,
     };
 
     pub fn all(&self) -> &[Timing] {
@@ -109,6 +113,7 @@ impl Modes {
         self.tmds_limit = 0;
         self.hdmi = false;
         self.range = false;
+        self.hdr = None;
         if !validate_edid_block(edid) {
             self.add(VGA);
             return;
@@ -125,6 +130,11 @@ impl Modes {
             .skip(1)
             .take(usize::from(edid[126]))
         {
+            if let (0x02, Some(light)) = (block[0], hdr(block)) {
+                self.hdr = edid[25..]
+                    .first_chunk()
+                    .map(|c| Light::of_monitor(c, light));
+            }
             match block[0] {
                 0x02 => self.cta(block),
                 0x70 => self.display_id(&block[1..127]),
@@ -137,14 +147,7 @@ impl Modes {
     }
 
     fn cta(&mut self, block: &[u8]) {
-        let details = usize::from(block[2]);
-        let end = if details == 0 { 127 } else { details.min(127) };
-        let mut at = 4;
-        while at < end {
-            let (tag, size) = (block[at] >> 5, usize::from(block[at] & 0x1f));
-            let Some(data) = block.get(at + 1..at + 1 + size).filter(|_| at + size < end) else {
-                break;
-            };
+        for (tag, data) in data_blocks(block) {
             self.hdmi |= matches!((tag, data), (3, [0x03, 0x0c, 0x00, ..]));
             self.range |= matches!((tag, data), (7, [0, can, ..]) if can & 1 << 6 != 0);
             match (tag, data) {
@@ -167,8 +170,8 @@ impl Modes {
                 }
                 _ => {}
             }
-            at += 1 + size;
         }
+        let details = usize::from(block[2]);
         if details >= 4 {
             for d in block[details.min(127)..127].as_chunks::<18>().0 {
                 match detailed(d) {
@@ -217,6 +220,37 @@ const NO_AXIS: Axis = Axis {
     back: 0,
     negative: false,
 };
+
+/// The data blocks of a CTA-861 block: the tag and the content of each.
+fn data_blocks(block: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let details = usize::from(block[2]);
+    let end = if details == 0 { 127 } else { details.min(127) };
+    let mut at = 4;
+    core::iter::from_fn(move || {
+        let (tag, size) = (block[at] >> 5, usize::from(block[at] & 0x1f));
+        let data = block
+            .get(at + 1..at + 1 + size)
+            .filter(|_| at + size < end)?;
+        at += 1 + size;
+        Some((tag, data))
+    })
+}
+
+/// The light in a CTA-861 block (highest, average, lowest) of a monitor that takes RGB of BT.2020 with PQ.
+fn hdr(block: &[u8]) -> Option<[u8; 3]> {
+    let (mut wide, mut light) = (false, None);
+    for (tag, data) in data_blocks(block) {
+        match (tag, data) {
+            (7, [5, can, ..]) => wide = can & 1 << 7 != 0,
+            // The PQ curve, and the kind of data in [`Light::packet`].
+            (7, [6, curves, kinds, rest @ ..]) if curves & 1 << 2 != 0 && kinds & 1 != 0 => {
+                light = Some([0, 1, 2].map(|i: usize| rest.get(i).copied().unwrap_or(0)));
+            }
+            _ => {}
+        }
+    }
+    light.filter(|_| wide)
+}
 
 const fn mode(khz: u32, h: [u16; 4], v: [u16; 4], negative: bool) -> Timing {
     const fn axis(a: [u16; 4], negative: bool) -> Axis {
@@ -387,6 +421,19 @@ mod tests {
         assert_eq!(modes.all(), [wide()]);
         assert_eq!((wide().h.total(), wide().v.total()), (2720, 1111));
         assert_eq!(wide().refresh_mhz(), 59_978);
+    }
+
+    #[test]
+    fn a_monitor_says_that_it_does_hdr() {
+        let with = |wide: u8, curves: u8| {
+            let mut b = [0u8; 128];
+            (b[0], b[1], b[2]) = (2, 3, 4 + 4 + 7);
+            b[4..8].copy_from_slice(&[0xe3, 5, wide, 0]);
+            b[8..15].copy_from_slice(&[0xe6, 6, curves, 1, 0x5b, 0x5b, 0x29]);
+            read(&edid(&[b])).hdr
+        };
+        assert_eq!(with(0x80, 4).unwrap().0[8..], [358, 925, 358, 358]);
+        assert_eq!((with(0x40, 4), with(0x80, 1)), (None, None));
     }
 
     #[test]

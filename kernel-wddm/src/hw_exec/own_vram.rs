@@ -231,14 +231,16 @@ impl OwnVram {
         self.memory().base.load(Ordering::Relaxed) + u64::from(self.first) * self.part()
     }
 
-    /// Writes words `at` bytes into its first part. PASSIVE_LEVEL.
+    /// Writes words `at` bytes into it, all of them into one part. PASSIVE_LEVEL.
     pub(crate) fn write_words(&self, at: usize, words: &[u32]) {
         let memory = self.memory();
-        if at + 4 * words.len() > self.part() as usize {
+        let part = self.part() as usize;
+        let (number, at) = (at / part, at % part);
+        if number >= self.parts as usize || at + 4 * words.len() > part {
             return;
         }
         unsafe {
-            memory.with_part(self.first as usize, |view| {
+            memory.with_part(self.first as usize + number, |view| {
                 let to = view.cast::<u32>().add(at / 4);
                 for (i, word) in words.iter().enumerate() {
                     to.add(i).write_volatile(*word);

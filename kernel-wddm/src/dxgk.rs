@@ -3752,8 +3752,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                // VirtualModeSupport (bit 1), as 621.47 says: DWM may scale a smaller desktop itself, to the mode of the monitor.
-                let ext = if ctx.screens.is_empty() { 0 } else { 2 };
+                // As 621.47 says. VirtualModeSupport (bit 1): DWM may scale a smaller desktop itself, to the mode of the
+                // monitor. HdrFP16ScanoutSupport (bit 2) and Hdr10MetadataSupport (bit 4). But Windows
+                // takes the last two only from WDDM 2.5 and 2.7 on, and this driver says 2.4: HDR works, the light that a
+                // program names (`pHDRMetaData`) never comes, and the monitor keeps hearing its own.
+                let ext = if ctx.screens.is_empty() { 0 } else { 0x16 };
                 unsafe { *q.output_data.cast::<u32>() = ext };
                 NtStatus::SUCCESS.raw()
             }
@@ -7812,10 +7815,10 @@ unsafe extern "system" fn dxgk_ddi_control_mode_behavior(
     NtStatus::SUCCESS.raw()
 }
 
-/// `DxgkDdiUpdateMonitorLinkInfo`: target, hints of Windows, what the link can do, dithering. Only 8-bit RGB is there: no
-/// capability and no dithering.
+/// `DxgkDdiUpdateMonitorLinkInfo`: target, hints of Windows, what the link can do, dithering. The link always has 8-bit RGB,
+/// which is enough for HDR with dithering.
 unsafe extern "system" fn dxgk_ddi_update_monitor_link_info(
-    _context: Pvoid,
+    context: Pvoid,
     info: *mut [u32; 4],
 ) -> NtStatusRaw {
     if let Some([target, hints, can, dithering]) = unsafe { info.as_mut() } {
@@ -7826,8 +7829,16 @@ unsafe extern "system" fn dxgk_ddi_update_monitor_link_info(
             u64::from(*can),
             0,
         );
-        *can = 0;
-        *dithering = 0;
+        const WIDE_AND_HIGH_COLOR_SPACE: u32 = 1 << 1 | 1 << 2;
+        const RGB_8: u32 = 2 << 2;
+        let ctx = unsafe { context.cast::<WddmAdapterContext>().as_ref() };
+        let screens = ctx.and_then(|ctx| unsafe { ctx.screens.get() });
+        let hdr = screens.is_some_and(|screens| vidpn::does_hdr(screens, *target));
+        [*can, *dithering] = if hdr {
+            [WIDE_AND_HIGH_COLOR_SPACE, RGB_8]
+        } else {
+            [0; 2]
+        };
     }
     NtStatus::SUCCESS.raw()
 }

@@ -13,8 +13,11 @@ use crate::pci::MappedBar0;
 use core::mem::size_of;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
-use nv_win_core::gpu::display::evo::{self, Area, Desk, Job, Link, Memory, Methods, View, HEADS};
+use nv_win_core::gpu::display::evo::{
+    self, Area, Desk, Job, Link, Memory, Methods, Surface, View, HEADS,
+};
 use nv_win_core::gpu::display::gamma::Ramp;
+use nv_win_core::gpu::display::hdr::{self, Light, Table, TABLES};
 use nv_win_core::gpu::display::infoframe;
 use nv_win_core::gpu::display::pointer::{self, Picture};
 use nv_win_core::gpu::display::timing::{Modes, Timing};
@@ -37,7 +40,7 @@ const SYSTEM_BYTES: usize = (HEADS + 2) * PAGE;
 const NOTIFIER_PAGE: usize = HEADS + 1;
 /// Instance memory: the hash table and what it leads to. The tables for the colours come after it.
 const INSTANCE_BYTES: u64 = 0x1_0000;
-const ALL_BYTES: usize = INSTANCE_BYTES as usize + 2 * evo::TABLE_BYTES;
+const ALL_BYTES: usize = INSTANCE_BYTES as usize + TABLES.len() * evo::TABLE_BYTES;
 
 pub const MAX_OUTPUTS: usize = 8;
 pub const EDID_BYTES: usize = 512;
@@ -53,6 +56,10 @@ pub struct Output {
     pub edid: [u8; EDID_BYTES],
     pub edid_bytes: usize,
     pub modes: Modes,
+    /// The light that the monitor can show, if it can be driven with HDR.
+    pub light: Option<Light>,
+    /// Windows wants HDR.
+    pub hdr: bool,
     link: Link,
     /// Number of the output driver and its protocol, since the last mode.
     sor: (u32, u32),
@@ -67,6 +74,7 @@ pub struct Want {
     pub target: u32,
     pub mode: Timing,
     pub view: View,
+    pub hdr: bool,
 }
 
 /// The flag of the processor that lets interrupts come.
@@ -88,6 +96,8 @@ struct Head {
     offset: AtomicU32,
     /// The last surface: size, how it is in memory, GPU address.
     last: [AtomicU64; 3],
+    /// [`hdr::Colours`] of the last surface.
+    colours: AtomicU64,
     /// [`View::words`]: where the desktop is to be, where it is, and where it is when a flip does not name a place.
     asked: [AtomicU32; 3],
     placed: [AtomicU32; 3],
@@ -95,7 +105,7 @@ struct Head {
     /// An update of the core channel waits for the next one of the window.
     tied: AtomicBool,
     /// [`Desk::shape`]
-    shape: [AtomicU64; 2],
+    shape: [AtomicU64; 3],
     pictures: AtomicU32,
     flips: AtomicU32,
     /// The channel had no room for the last surface: the next picture tries again. And how often that was.
@@ -142,7 +152,7 @@ impl Head {
             asked: kept(&self.asked),
             placed: kept(&self.placed),
             tied: self.tied.load(Ordering::Relaxed),
-            shape: [0, 1].map(|i: usize| self.shape[i].load(Ordering::Relaxed)),
+            shape: [0, 1, 2].map(|i: usize| self.shape[i].load(Ordering::Relaxed)),
         }
     }
 
@@ -163,15 +173,24 @@ impl Head {
 
 /// The pointer of a source.
 struct Pointer {
-    /// Room for [`PICTURES`]: a new one is written while the head still shows an old one.
+    /// Room for [`PICTURES`]: a new one is written while the head still shows an old one. Then the same pictures as light.
     memory: Option<OwnVram>,
     /// The room of the last one, and for each the update after which no head reads it any more.
     room: usize,
     free: [u32; PICTURES],
-    /// Address and square of the one to show.
+    /// Address and square of the one to show, see [`pointer_for`].
     picture: Option<(u64, u32)>,
     /// [`evo::pointer_place`]
     place: AtomicU32,
+}
+
+impl Pointer {
+    fn memory(&mut self, own: &OwnMemory) -> Option<&OwnVram> {
+        if self.memory.is_none() {
+            self.memory = OwnVram::alloc(own, 2 * PICTURES * POINTER_BYTES);
+        }
+        self.memory.as_ref()
+    }
 }
 
 /// The gamma ramp of an output.
@@ -191,6 +210,12 @@ const PICTURES: usize = 4;
 
 /// Bytes of the biggest picture of a pointer.
 const POINTER_BYTES: usize = (pointer::MOST * pointer::MOST * 4) as usize;
+
+/// What a head with or without HDR shows of [`Pointer::picture`].
+fn pointer_for(hdr: bool, picture: Option<(u64, u32)>) -> Option<(u64, u32)> {
+    let more = if hdr { PICTURES * POINTER_BYTES } else { 0 };
+    picture.map(|(address, square)| (address + more as u64, square))
+}
 
 struct Channel {
     user: u32,
@@ -351,6 +376,10 @@ impl Screens {
             for ramp in &mut (*raw).ramps {
                 (&raw mut ramp.memory).write(None);
             }
+            for i in 0..MAX_OUTPUTS {
+                (&raw mut (*raw).outputs[i].light).write(None);
+                (&raw mut (*raw).outputs[i].modes.hdr).write(None);
+            }
             &mut *raw
         };
         let step = s.start(card);
@@ -448,24 +477,23 @@ impl Screens {
 
     #[inline(never)]
     fn write_tables(&self) -> bool {
-        let (Some(instance), Some(mut scratch)) =
-            (&self.instance, Scratch::new(2 * evo::TABLE_BYTES))
-        else {
+        let (Some(instance), Some(mut scratch)) = (
+            &self.instance,
+            Scratch::new(TABLES.len() * evo::TABLE_BYTES),
+        ) else {
             return false;
         };
-        let halves = scratch.words().chunks_mut(evo::TABLE_BYTES / 4);
-        for (words, for_head) in halves.zip([false, true]) {
+        let parts = scratch.words().chunks_mut(evo::TABLE_BYTES / 4);
+        for (words, table) in parts.zip(TABLES) {
             for (i, entry) in words.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                if i < evo::TABLE_ENTRIES {
-                    *entry = evo::table(for_head, i);
-                }
+                *entry = hdr::entry(table, i);
             }
         }
         instance.write_words(INSTANCE_BYTES as usize, scratch.words());
         true
     }
 
-    /// Where [`evo::table`] is in the video memory.
+    /// Where [`TABLES`] are in the video memory.
     fn tables(&self) -> u64 {
         self.instance.as_ref().map_or(0, OwnVram::address) + INSTANCE_BYTES
     }
@@ -538,6 +566,10 @@ impl Screens {
         }
         let rest = code(card.gsp.forward_rm_free_live(card.bar0, CLIENT, 0, CLIENT));
         [first[0], first[1], rest]
+    }
+
+    pub fn outputs_mut(&mut self) -> &mut [Output] {
+        &mut self.outputs[..self.count]
     }
 
     pub fn outputs(&self) -> &[Output] {
@@ -685,13 +717,22 @@ impl Screens {
             return false;
         }
         let (id, sor) = (o.id, o.sor);
-        o.describe(card.bar0, h, &want.mode);
+        o.describe(card.bar0, h, want);
         let mut m = Methods::new();
-        let table = self.output_table(want.output);
+        let table = self.output_table(want.output, want.hdr);
         evo::head_on(&mut m, h, id, &want.mode, &want.view, table);
         evo::sor(&mut m, sor.0, Some(h), sor.1);
+        // Before the first pointer comes, the contexts of the programs may have taken all of this memory.
+        if let Some(p) = self.pointers.get_mut(want.source as usize) {
+            p.memory(card.own);
+        }
+        // As in [`Screens::set_pointer`].
         let shown = self.pointers.get(want.source as usize);
-        evo::pointer(&mut m, h, shown.and_then(|p| p.picture));
+        evo::pointer(
+            &mut m,
+            h,
+            pointer_for(want.hdr, shown.and_then(|p| p.picture)),
+        );
         if !self.update(card, b"HeadOn", h, &mut m) {
             return false;
         }
@@ -820,8 +861,9 @@ impl Screens {
         }
         let mut m = Methods::new();
         let mut heads = 0;
-        for (h, _) in self.of_source(source) {
-            evo::pointer(&mut m, h, new);
+        for (h, head) in self.of_source(source) {
+            let hdr = head.now.is_some_and(|now| now.hdr);
+            evo::pointer(&mut m, h, pointer_for(hdr, new));
             heads += 1;
         }
         let sent = heads == 0 || self.send(card.bar0, &mut m);
@@ -843,21 +885,25 @@ impl Screens {
             return None;
         }
         let p = &mut self.pointers[source];
-        if p.memory.is_none() {
-            p.memory = OwnVram::alloc(own, PICTURES * POINTER_BYTES);
-        }
-        let memory = p.memory.as_ref()?;
+        let memory = p.memory(own)?;
         let at = room * POINTER_BYTES;
         memory.write_words(at, scratch.words());
+        // Both at once: a head changes between them when HDR is turned on or off.
+        hdr::pointer_light(scratch.words());
+        memory.write_words(at + PICTURES * POINTER_BYTES, scratch.words());
+        let address = memory.address() + at as u64;
         p.room = room;
-        Some((memory.address() + at as u64, number))
+        Some((address, number))
     }
 
     /// The table that the head of this output uses.
-    fn output_table(&self, output: usize) -> u64 {
+    fn output_table(&self, output: usize, hdr: bool) -> evo::Output {
+        let of = |table| self.tables() + evo::table_offset(table);
+        // With HDR the ramps of Windows have no place: they are for the numbers of SDR.
         match self.ramps[output].table {
-            0 => self.tables() + evo::TABLE_BYTES as u64,
-            table => table,
+            _ if hdr => evo::Output::Pq(of(Table::HeadPq)),
+            0 => evo::Output::Ramp(of(Table::Head)),
+            table => evo::Output::Ramp(table),
         }
     }
 
@@ -877,13 +923,13 @@ impl Screens {
                 return false;
             }
         }
-        let table = self.output_table(output);
         let mut m = Methods::new();
-        let shown = self.heads.iter().enumerate();
         let mut heads = 0;
-        for (h, _) in shown.filter(|(_, head)| head.now.is_some_and(|now| now.output == output)) {
-            evo::output_table(&mut m, h, table);
-            heads += 1;
+        for (h, head) in self.heads.iter().enumerate() {
+            if let Some(now) = head.now.filter(|now| now.output == output) {
+                evo::output_table(&mut m, h, self.output_table(output, now.hdr));
+                heads += 1;
+            }
         }
         let sent = heads == 0 || self.send(card.bar0, &mut m);
         self.ramps[output].free[before] = self.sent;
@@ -1002,13 +1048,17 @@ impl Screens {
         address: u64,
         name: u64,
         place: Option<(Area, Area)>,
+        look: Look,
         now: bool,
     ) -> bool {
-        if evo::shows(shape).is_none() {
+        let Some(format) = evo::shows(shape) else {
             return false;
-        }
+        };
         for (h, head) in self.of_source(source) {
+            let hdr = head.now.is_some_and(|now| now.hdr);
             head.alone(|| {
+                let colours = look.colours(hdr, format);
+                head.colours.store(colours.pack(), Ordering::Relaxed);
                 for (slot, value) in head
                     .last
                     .iter()
@@ -1040,9 +1090,16 @@ impl Screens {
         let (true, Some(format)) = (size != 0, evo::shows(&shape)) else {
             return;
         };
+        let colours = head.colours.load(Ordering::Relaxed);
+        let surface = Surface {
+            shape,
+            format,
+            address,
+            colours: hdr::Colours::unpack(colours),
+        };
         let mut desk = head.desk();
-        let full = !desk.show(now, [size, layout], |job| {
-            self.give(bar0, h, job, Some((&shape, format, address)))
+        let full = !desk.show(now, [size, layout, colours], |job| {
+            self.give(bar0, h, job, Some(&surface))
         });
         head.keep_desk(&desk);
         if full {
@@ -1093,14 +1150,8 @@ impl Screens {
         head.keep_desk(&desk);
     }
 
-    /// Does this for head `h`. `surface`: what it is, its format and its address.
-    fn give(
-        &self,
-        bar0: &mut MappedBar0,
-        h: usize,
-        job: Job,
-        surface: Option<(&Shape, u32, u64)>,
-    ) -> bool {
+    /// Does this for head `h`.
+    fn give(&self, bar0: &mut MappedBar0, h: usize, job: Job, surface: Option<&Surface>) -> bool {
         let mut m = Methods::new();
         let channel = match (job, surface) {
             (Job::Place(place), _) => {
@@ -1108,8 +1159,8 @@ impl Screens {
                 evo::core_update_with(&mut m, h);
                 0
             }
-            (Job::Surface(when), Some((shape, format, address))) => {
-                evo::flip(&mut m, shape, format, address, self.tables(), when);
+            (Job::Surface(when), Some(surface)) => {
+                evo::flip(&mut m, surface, self.tables(), when);
                 1 + h
             }
             (Job::Black(tied), _) => {
@@ -1223,6 +1274,42 @@ impl Screens {
     }
 }
 
+/// The packet at `at` goes to the monitor with every picture, or no more.
+fn send_packet(bar0: &mut MappedBar0, at: u32, packet: Option<[u32; 8]>) {
+    let control = bar0.read32(at) & !1;
+    bar0.write32(at, control);
+    if let Some(words) = packet {
+        for (word, at) in words.into_iter().zip((at + 4..).step_by(4)) {
+            bar0.write32(at, word);
+        }
+        bar0.write32(at, control | 1);
+    }
+}
+
+/// What Windows says about the colours of a surface.
+#[derive(Clone, Copy, Default)]
+pub struct Look {
+    /// `D3DDDI_COLOR_SPACE_TYPE`. `None`: it says nothing.
+    pub space: Option<u32>,
+    /// White of SDR, in thousandths of 80 nits.
+    pub white: u32,
+}
+
+impl Look {
+    /// How a window has to read a surface of this format.
+    pub fn colours(&self, hdr: bool, format: u32) -> hdr::Colours {
+        use hdr::Colours;
+        const PQ: u32 = 12; // D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        let white = if self.white == 0 { 1000 } else { self.white };
+        let all = [Colours::Linear, Colours::Srgb(white)];
+        match self.space {
+            _ if !hdr => Colours::AsTheyAre,
+            Some(PQ) if evo::reads(format, Colours::Pq) => Colours::Pq,
+            _ => all[usize::from(!evo::reads(format, all[0]))],
+        }
+    }
+}
+
 /// A shape in two words: its size, then format, tiled, height of a block and pitch.
 fn pack(s: &Shape) -> [u64; 2] {
     let layout = u64::from(s.format) << 48 | u64::from(s.tiled) << 40 | u64::from(s.block[0]) << 32;
@@ -1276,6 +1363,7 @@ fn open_channel(
 impl Output {
     /// A new monitor: its EDID, what its link can do, and the modes that both allow.
     fn meet(&mut self, card: &mut Card<'_>) {
+        (self.light, self.hdr) = (None, false);
         const MOST: usize = 2048;
         if let Some(mut scratch) = Scratch::new(16 + MOST) {
             let p = scratch.bytes();
@@ -1300,6 +1388,18 @@ impl Output {
             self.link = Link::from_dpcd(&caps).unwrap_or(Link { rate: 6, lanes: 1 });
             let link = self.link;
             self.modes.keep(|mode| link.for_mode(mode).is_some());
+            // `VSC_SDP_EXTENSION_FOR_COLORIMETRY_SUPPORTED`: the monitor reads the packet with the colours.
+            let mut features = [0u8; 1];
+            card.dpcd_read(self.id, 0x2210, &mut features);
+            self.light = self.modes.hdr.filter(|_| features[0] & 1 << 3 != 0);
+            // `ScrHdr`: id, features of the receiver, the brightest light that the EDID names, whether HDR is possible.
+            klog::record(
+                b"ScrHdr",
+                u64::from(self.id),
+                u64::from(features[0]),
+                self.modes.hdr.map_or(0, |light| u64::from(light.0[8])),
+                u64::from(self.light.is_some()),
+            );
         } else {
             // Faster than 340 MHz needs scrambling. An EDID that names no limit has only modes that its monitor can take: one
             // with a mode of 325 MHz ran with it.
@@ -1358,15 +1458,21 @@ impl Output {
         status == 0
     }
 
-    /// Tells an HDMI monitor about the picture of head `h`. All others get no such packet.
-    fn describe(&self, bar0: &mut MappedBar0, h: usize, mode: &Timing) {
+    /// Tells the monitor about the picture of head `h`: one on HDMI about its shape, one with HDR about its colours and light.
+    /// All others get no such packets.
+    fn describe(&self, bar0: &mut MappedBar0, h: usize, want: &Want) {
+        let light = self.light.filter(|_| want.hdr).map(Light::packet);
+        let packets = [light.map(|_| hdr::COLOURS_PACKET), light];
+        for (at, packet) in hdr::packets(h).into_iter().zip(packets) {
+            send_packet(bar0, at, packet);
+        }
         let at = infoframe::registers(h);
         let control = bar0.read32(at) & !1;
         bar0.write32(at, control);
         if self.display_port || !self.modes.hdmi {
             return;
         }
-        let words = infoframe::avi(mode, self.modes.range);
+        let words = infoframe::avi(&want.mode, self.modes.range);
         for (word, at) in words.into_iter().zip((at + 8..).step_by(4)) {
             bar0.write32(at, word);
         }

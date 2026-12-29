@@ -5,6 +5,7 @@
 //! stream numbers from its `dp_watermark.cpp`. The values are those that lit a DisplayPort monitor (60, 144, 200 Hz) and an
 //! HDMI monitor (60, 100, 144 Hz) on an RTX 2060 SUPER.
 
+use super::hdr::{Colours, Table, PQ_ENTRIES};
 use super::timing::Timing;
 use crate::present::Shape;
 
@@ -95,7 +96,7 @@ pub struct Methods {
 }
 
 impl Methods {
-    pub const SIZE: usize = 112;
+    pub const SIZE: usize = 116;
 
     pub const fn new() -> Self {
         Self {
@@ -153,6 +154,11 @@ pub const TABLE_ENTRIES: usize = 4 + 1024 + 1;
 pub const TABLE_BYTES: usize = 0x2100;
 /// `DIRECT10`: an entry for each value of ten bits. Four empty ones lead, and the last is there twice.
 const TABLE: u32 = (TABLE_ENTRIES as u32) << 8 | 2 << 2;
+
+/// Where the table is behind the first of [`super::hdr::TABLES`].
+pub const fn table_offset(table: Table) -> u64 {
+    table as u64 * TABLE_BYTES as u64
+}
 
 /// Entry `i` of the table for a window, or for a head: red, green, blue.
 pub fn table(for_head: bool, i: usize) -> [u32; 2] {
@@ -295,7 +301,7 @@ impl View {
 
 /// Head `head` sends `t` to the display `id`, from its own window, with the desktop as `view` says. `table`: where
 /// its [`table`] is.
-pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, view: &View, table: u64) {
+pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, view: &View, table: Output) {
     let at = head as u32 * 0x400;
     let (h, v) = (&t.h, &t.v);
     let corner = |x: u32, y: u32| xy(x - 1, y - 1);
@@ -321,7 +327,16 @@ pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, view: &View, t
     // 24 bits for a pixel.
     const DEPTH: u32 = 0xfc00_0000 | 4 << 4;
     let signs = u32::from(h.negative) << 2 | u32::from(v.negative) << 3;
-    m.put(at + 0x2004, &[DEPTH | signs]);
+    // With HDR the monitor has to read [`super::hdr::COLOURS_PACKET`], and the 16 bits of the table become 8 with dithering
+    // (`TEMPORAL`). Both as the original driver does it.
+    const IN_PACKET: u32 = 1 << 24 | 0x800 << 12;
+    const DITHER_TO_8: u32 = 4 << 8 | 1 << 4 | 1;
+    let (packet, dither) = match table {
+        Output::Ramp(_) => (0, 0),
+        Output::Pq(_) => (IN_PACKET, DITHER_TO_8),
+    };
+    m.put(at + 0x2004, &[DEPTH | packet | signs]);
+    m.put(at + 0x2018, &[dither]);
     m.put(at + 0x2014, &[0x11]);
     m.put(at + 0x202c, &[0x0400_0400]);
     // As the usage bounds: room for a pointer of 256 x 256, and larger pictures.
@@ -337,9 +352,26 @@ pub fn head_on(m: &mut Methods, head: usize, id: u32, t: &Timing, view: &View, t
     m.put(window + 0xc, &[0x0400_0400, 0x11_0000 | width]);
 }
 
-/// The table at `address` turns the numbers of the composition into those that head `head` sends.
-pub fn output_table(m: &mut Methods, head: usize, address: u64) {
-    let words = [TABLE | 1, u32::MAX, PITCH_MEMORY, (address >> 8) as u32];
+/// The table that turns the numbers of the composition into those that a head sends, and its address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Output {
+    /// An entry for each value of ten bits.
+    Ramp(u64),
+    /// [`Table::HeadPq`]
+    Pq(u64),
+}
+
+pub fn output_table(m: &mut Methods, head: usize, table: Output) {
+    const INTERPOLATE: u32 = 1;
+    const MIRROR: u32 = 2;
+    // The composition counts light in 80 nits, the table goes up to 10000.
+    const PART_OF_ALL: u32 = u32::MAX / 125;
+    const PARTS: u32 = (PQ_ENTRIES as u32) << 8 | MIRROR | INTERPOLATE;
+    let (control, scale, address) = match table {
+        Output::Ramp(at) => (TABLE | INTERPOLATE, u32::MAX, at),
+        Output::Pq(at) => (PARTS, PART_OF_ALL, at),
+    };
+    let words = [control, scale, PITCH_MEMORY, (address >> 8) as u32];
     m.put(0x2280 + head as u32 * 0x400, &words);
 }
 
@@ -420,8 +452,8 @@ pub struct Desk {
     pub placed: [u32; 3],
     /// An update of the core channel waits for the next one of the window.
     pub tied: bool,
-    /// Size and layout of the surface that the window got last; zeros after black.
-    pub shape: [u64; 2],
+    /// Size, layout and colours of the surface that the window got last; zeros after black.
+    pub shape: [u64; 3],
 }
 
 /// What a channel gets. The answer is whether it had room.
@@ -436,9 +468,9 @@ pub enum Job {
 }
 
 impl Desk {
-    /// Shows the surface at the place that is asked for. False: call this again later. `shape`: its size and layout. The
-    /// window can only change in the middle of a picture between surfaces that differ in nothing but their address.
-    pub fn show(&mut self, now: bool, shape: [u64; 2], mut give: impl FnMut(Job) -> bool) -> bool {
+    /// Shows the surface at the place that is asked for. False: call this again later. `shape`: its size, layout and colours.
+    /// The window can only change in the middle of a picture between surfaces that differ in nothing but their address.
+    pub fn show(&mut self, now: bool, shape: [u64; 3], mut give: impl FnMut(Job) -> bool) -> bool {
         if self.placed != self.asked {
             if self.tied {
                 // A second update of the core channel would wait for a second one of the window. The surface does not fit into
@@ -469,18 +501,46 @@ impl Desk {
         let sent = give(Job::Black(self.tied));
         self.tied &= !sent;
         if sent {
-            self.shape = [0; 2];
+            self.shape = [0; 3];
         }
         sent
     }
 }
 
-/// The window shows the surface at `address` of the video memory, as `when` says. `tables`: where [`table`] is.
-pub fn flip(m: &mut Methods, s: &Shape, format: u32, address: u64, tables: u64, when: When) {
+/// Whether a window can read a surface of this format like this.
+pub fn reads(format: u32, colours: Colours) -> bool {
+    match colours {
+        Colours::AsTheyAre => true,
+        Colours::Linear => format == RGBA16F,
+        Colours::Srgb(_) => format != RGBA16F,
+        Colours::Pq => format == RGB10A2,
+    }
+}
+
+const RGBA16F: u32 = 0xca;
+const RGB10A2: u32 = 0xd1;
+
+/// A surface for a window: its layout, format, address in the video memory and how to read it.
+#[derive(Clone, Copy)]
+pub struct Surface {
+    pub shape: Shape,
+    pub format: u32,
+    pub address: u64,
+    pub colours: Colours,
+}
+
+/// The window shows the surface as `when` says. `tables`: where [`super::hdr::TABLES`] are.
+pub fn flip(m: &mut Methods, surface: &Surface, tables: u64, when: When) {
+    let Surface {
+        shape: s,
+        format,
+        address,
+        colours,
+    } = surface;
     let size = xy(s.width, s.height);
     m.put(0x308, &[if when == When::AtOnce { 0x10 } else { 1 }]);
     let storage = if s.tiled { s.block[0] } else { 0x10 };
-    m.put(0x224, &[size, storage, format, s.pitch >> 6]);
+    m.put(0x224, &[size, storage, *format, s.pitch >> 6]);
     let memory = if s.tiled { TILED_MEMORY } else { PITCH_MEMORY };
     m.put(0x240, &[memory]);
     m.put(0x260, &[(address >> 8) as u32]);
@@ -490,9 +550,13 @@ pub fn flip(m: &mut Methods, s: &Shape, format: u32, address: u64, tables: u64, 
     // Without a key colour, far behind, and nothing of what is below.
     m.put(0x2ec, &[0xff << 4, 0, 0x11]);
     // The composition works with 16-bit floating point numbers. A surface that has them needs no table.
-    const RGBA16F: u32 = 0xca;
-    let table = if format == RGBA16F { 0 } else { PITCH_MEMORY };
-    m.put(0x440, &[TABLE, table, (tables >> 8) as u32]);
+    let table = colours.table().filter(|_| *format != RGBA16F);
+    let memory = if table.is_some() { PITCH_MEMORY } else { 0 };
+    let at = tables + table_offset(table.unwrap_or(Table::Window));
+    m.put(0x440, &[TABLE, memory, (at >> 8) as u32]);
+    let matrix = colours.matrix();
+    let words = if matrix[0] == 0 { 1 } else { matrix.len() };
+    m.put(0x59c, &matrix[..words]);
     window_update(m, when == When::Tied);
 }
 
@@ -727,7 +791,7 @@ mod tests {
     #[test]
     fn a_mode_becomes_the_methods_of_its_head() {
         let mut m = Methods::new();
-        head_on(&mut m, 1, 0x2000, &at_200_hz(), &WHOLE, 0);
+        head_on(&mut m, 1, 0x2000, &at_200_hz(), &WHOLE, Output::Ramp(0));
         sor(&mut m, 1, Some(1), 9);
         core_update(&mut m, 11);
         let v = values(&m);
@@ -743,6 +807,46 @@ mod tests {
         assert_eq!(of(0x320), 2 | 9 << 8);
         assert_eq!(of(0x20c), 0x1030);
         assert_eq!(v.last(), Some(&(0x200, 1)));
+    }
+
+    /// The numbers that the original driver has in its head and window with HDR.
+    #[test]
+    fn a_head_and_its_window_do_hdr() {
+        let find = |m: &Methods, method| {
+            let v = values(m);
+            v.iter().find(|(m, _)| *m == method).map(|(_, data)| *data)
+        };
+        let mut m = Methods::new();
+        let table = Output::Pq(0x1234_5600);
+        head_on(&mut m, 0, 0x2000, &at_200_hz(), &WHOLE, table);
+        assert_eq!(find(&m, 0x2004), Some(0xfd80_0048));
+        assert_eq!(find(&m, 0x2018), Some(0x411));
+        assert_eq!(find(&m, 0x2280), Some(0x1_5403));
+        assert_eq!(find(&m, 0x2284), Some(0x20c_49ba));
+        assert_eq!(find(&m, 0x228c), Some(0x12_3456));
+        let mut surface = Surface {
+            shape: desktop(),
+            format: RGBA16F,
+            address: 0,
+            colours: Colours::Linear,
+        };
+        let shown = |surface: &Surface| {
+            let mut m = Methods::new();
+            flip(&mut m, surface, 0x1_0000, When::NextPicture);
+            m
+        };
+        let m = shown(&surface);
+        assert_eq!((find(&m, 0x59c), find(&m, 0x5a0)), (Some(1), Some(0xa09c)));
+        assert_eq!(find(&m, 0x5c8), Some(0xe544));
+        assert_eq!(find(&m, 0x444), Some(0));
+        surface.format = RGB10A2;
+        surface.colours = Colours::Pq;
+        let m = shown(&surface);
+        assert_eq!((find(&m, 0x59c), find(&m, 0x5a0)), (Some(0), None));
+        assert_eq!(find(&m, 0x444), Some(PITCH_MEMORY));
+        assert_eq!(find(&m, 0x448), Some((0x1_0000 + 3 * 0x2100) >> 8));
+        assert!(reads(RGB10A2, Colours::Pq) && !reads(0xcf, Colours::Pq));
+        assert!(!reads(RGB10A2, Colours::Linear) && !reads(RGBA16F, Colours::Srgb(1000)));
     }
 
     #[test]
@@ -863,7 +967,7 @@ mod tests {
                 asked: [0; 3],
                 placed: [0; 3],
                 tied: false,
-                shape: [0; 2],
+                shape: [0; 3],
             };
             let mut again = false;
             for _ in 0..60 {
@@ -878,7 +982,7 @@ mod tests {
                         desk.asked = [dice(3); 3];
                     }
                     let asked = desk.asked;
-                    again = !desk.show(what == 1, [1; 2], |job| e.take(job, asked, room));
+                    again = !desk.show(what == 1, [1; 3], |job| e.take(job, asked, room));
                 }
                 assert!(e.core.len() <= e.window.iter().filter(|w| w.1).count() + 1);
                 if dice(2) == 0 {
@@ -888,7 +992,7 @@ mod tests {
             // With room, two more tries show what was asked for last.
             for _ in 0..3 {
                 let asked = desk.asked;
-                desk.show(false, [1; 2], |job| e.take(job, asked, [true; 2]));
+                desk.show(false, [1; 3], |job| e.take(job, asked, [true; 2]));
                 e.picture();
             }
             assert_eq!(
@@ -904,7 +1008,7 @@ mod tests {
             asked: [0; 3],
             placed: [0; 3],
             tied: false,
-            shape: [0; 2],
+            shape: [0; 3],
         };
         let mut show = |shape: Option<u64>, room: bool| {
             let mut last = None;
@@ -913,7 +1017,7 @@ mod tests {
                 room
             };
             match shape {
-                Some(shape) => desk.show(true, [shape; 2], &mut give),
+                Some(shape) => desk.show(true, [shape; 3], &mut give),
                 None => desk.black(&mut give),
             };
             last.unwrap()
@@ -933,7 +1037,7 @@ mod tests {
     fn a_whole_update_of_two_heads_has_room() {
         let mut m = Methods::new();
         for head in 0..2 {
-            head_on(&mut m, head, 0x100, &at_200_hz(), &WHOLE, 0);
+            head_on(&mut m, head, 0x100, &at_200_hz(), &WHOLE, Output::Ramp(0));
             pointer(&mut m, head, Some((0, 0)));
             sor(&mut m, head as u32, Some(head), 1);
         }
@@ -977,9 +1081,8 @@ mod tests {
         assert_eq!(pointer_place(None), 0xf000_f000);
     }
 
-    #[test]
-    fn a_surface_becomes_a_flip() {
-        let mut s = Shape {
+    fn desktop() -> Shape {
+        Shape {
             format: 0x07,
             width: 2560,
             height: 1080,
@@ -987,17 +1090,28 @@ mod tests {
             tiled: true,
             pitch: 10240,
             block: [4, 0],
-        };
+        }
+    }
+
+    #[test]
+    fn a_surface_becomes_a_flip() {
+        let mut s = desktop();
         let format = shows(&s).unwrap();
+        let surface = |shape: &Shape, address| Surface {
+            shape: *shape,
+            format,
+            address,
+            colours: Colours::AsTheyAre,
+        };
         let mut m = Methods::new();
-        flip(&mut m, &s, format, 0x1234_5600, 0x8000, When::NextPicture);
+        flip(&mut m, &surface(&s, 0x1234_5600), 0x8000, When::NextPicture);
         let v = values(&m);
         let of = |method| v.iter().find(|(m, _)| *m == method).unwrap().1;
         assert_eq!((of(0x228), of(0x22c), of(0x230)), (4, 0xcf, 160));
         assert_eq!((of(0x240), of(0x260)), (TILED_MEMORY, 0x12_3456));
         s.tiled = false;
         let mut m = Methods::new();
-        flip(&mut m, &s, format, 0, 0, When::AtOnce);
+        flip(&mut m, &surface(&s, 0), 0, When::AtOnce);
         let v = values(&m);
         assert!(v.contains(&(0x228, 0x10)) && v.contains(&(0x240, PITCH_MEMORY)));
         assert!(v.contains(&(0x308, 0x10)));

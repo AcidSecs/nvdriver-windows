@@ -6,12 +6,14 @@
 //! answer as for a card that only renders.
 
 use super::*;
-use crate::screens::{Card, Screens, Want};
+use crate::screens::{Card, Look, Screens, Want};
 use core::sync::atomic::AtomicPtr;
 use nv_win_core::gpu::display::evo::{self, Area, View, HEADS};
 use nv_win_core::gpu::display::gamma::{self, Ramp};
+use nv_win_core::gpu::display::hdr::Colours;
 use nv_win_core::gpu::display::pointer::Picture;
 use nv_win_core::gpu::display::timing::Timing;
+use nv_win_core::present::Shape;
 
 /// The first target. Output `i` is target `TARGETS + i`.
 const TARGETS: u32 = 0x100;
@@ -28,6 +30,8 @@ const SUCCESS: NtStatusRaw = NtStatus::SUCCESS.raw();
 /// What a desktop can be made of: `D3DDDIFMT_A8R8G8B8`, `D3DDDIFMT_A8B8G8R8` and `D3DDDIFMT_A2B10G10R10`, all of 4 bytes. DXGI
 /// lists no display mode at all for a format that is not here, and a full-screen program that asks for one gives up.
 const FORMATS: [u32; 3] = [21, 32, 31];
+/// `D3DDDIFMT_A16B16G16R16F`, 8 bytes: what a desktop with HDR is made of. Without it Windows drops the wish for HDR.
+const LIGHT: u32 = 113;
 /// `D3DKMDT_CB_SCRGB`, `D3DKMDT_PVAM_DIRECT`.
 const COLOURS: u32 = 3;
 const DIRECT: u32 = 1;
@@ -549,7 +553,7 @@ impl ModeWords {
     /// `D3DKMDT_VIDPN_SOURCE_MODE`
     fn picture(&self, (width, height): (u32, u32), format: u32) {
         const GRAPHICS: u32 = 1;
-        let stride = width * 4;
+        let stride = width * if format == LIGHT { 8 } else { 4 };
         self.put(
             4,
             &[
@@ -575,6 +579,11 @@ impl ModeWords {
         self.signal(t);
         self.put(0x40, &[RGB_8 | if preferred { 1 } else { 2 }]);
     }
+}
+
+pub(super) fn does_hdr(screens: &Screens, id: u32) -> bool {
+    let o = screens.outputs().get(output(id));
+    o.is_some_and(|o| o.light.is_some())
 }
 
 /// `DxgkDdiIsSupportedVidPn`.
@@ -623,12 +632,14 @@ pub(super) fn modality(
             let Some(set) = vidpn.create(Side::Source, path.source) else {
                 return FAILED;
             };
+            let light = o.light.map(|_| LIGHT);
+            let formats = || FORMATS.into_iter().chain(light);
             for (i, mode) in o.modes.all().iter().enumerate() {
                 let size = size_of_mode(mode);
                 let new = !o.modes.all()[..i].iter().any(|m| size_of_mode(m) == size);
                 if new
                     && target.is_none_or(|t| path.view(screens, size, t.size).is_some())
-                    && !FORMATS.iter().all(|&f| set.add(|m| m.picture(size, f)))
+                    && !formats().all(|f| set.add(|m| m.picture(size, f)))
                 {
                     return FAILED;
                 }
@@ -769,6 +780,7 @@ fn wanted(vidpn: &VidPn, screens: &Screens) -> Option<[Option<Want>; HEADS]> {
             target: path.target,
             mode: *mode?,
             view,
+            hdr: o.hdr,
         });
     }
     Some(want)
@@ -836,6 +848,15 @@ pub(super) unsafe fn set_timings(
     if !args.results.is_null() {
         unsafe { *args.results = 0 };
     }
+    if let Some(screens) = unsafe { ctx.screens.get() } {
+        const PQ: u32 = 12; // D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020
+        for i in 0..args.count as usize {
+            let path = unsafe { &*args.paths.add(i) };
+            if let Some(o) = screens.outputs_mut().get_mut(output(path.target)) {
+                o.hdr = path.colours == PQ && o.light.is_some();
+            }
+        }
+    }
     let ok = commit(ctx, args.vidpn);
     let Some(screens) = (unsafe { ctx.screens.get() }) else {
         return SUCCESS;
@@ -879,7 +900,16 @@ pub(super) unsafe fn show(
     };
     screens.by_kind[0].fetch_add(1, Ordering::Relaxed);
     flip(
-        screens, bar0, source, segment, address, allocation, 0, None, now,
+        screens,
+        bar0,
+        source,
+        segment,
+        address,
+        allocation,
+        0,
+        None,
+        Look::default(),
+        now,
     )
 }
 
@@ -895,6 +925,7 @@ fn flip(
     allocation: Pvoid,
     name: u64,
     place: Option<(Area, Area)>,
+    look: Look,
     now: bool,
 ) -> bool {
     let shape = unsafe { allocation::shape(allocation) };
@@ -902,7 +933,7 @@ fn flip(
     let Some(shape) = shape else {
         return false;
     };
-    screens.flip(bar0, source, &shape, address, name, place, now)
+    screens.flip(bar0, source, &shape, address, name, place, look, now)
 }
 
 /// `DXGKARG_SETTARGETGAMMA`
@@ -1106,31 +1137,46 @@ impl Finish {
 const UPRIGHT: u32 = 1;
 
 impl Plane {
-    /// The head has one window, which shows a whole surface as big as the desktop: no turning, no blending, and the colours of
-    /// SDR. What `finish` wants is done by the head behind it.
+    /// Whether a head can show the colours: those of SDR, and with HDR also light and PQ.
+    fn is_readable(&self, hdr: bool, shape: &Shape) -> bool {
+        const LINEAR: u32 = 1; // D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        const PQ: u32 = 12; // D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        let reads = |colours| evo::shows(shape).is_some_and(|format| evo::reads(format, colours));
+        match self.colours {
+            0 => !hdr || reads(Colours::Srgb(0)),
+            LINEAR => hdr && reads(Colours::Linear),
+            PQ => hdr && reads(Colours::Pq),
+            _ => false,
+        }
+    }
+
+    /// The head has one window, which shows a whole surface as big as the desktop: no turning and no blending. What `finish` wants is done by the head behind it.
     fn is_possible(&self, screens: &Screens, finish: Option<&Finish>) -> bool {
         const MIRRORED: u32 = 3;
         let Some(shape) = (unsafe { allocation::shape(self.allocation) }) else {
             return false;
         };
         let whole = [0, 0, shape.width as i32, shape.height as i32];
-        let plain = (self.layer, self.flags & MIRRORED, self.blend, self.colours) == (0, 0, 0, 0);
+        let plain = (self.layer, self.flags & MIRRORED, self.blend) == (0, 0, 0);
         let same = [self.from, self.to, self.seen] == [whole; 3];
         let fits = |want: &Want| {
             let view = finish.map_or(Ok(None), |f| f.view(screens, &want.view));
             view.is_ok_and(|v| v.unwrap_or(want.view).from == (shape.width, shape.height))
+                && self.is_readable(want.hdr, &shape)
         };
-        let mut heads = screens
-            .wants()
-            .into_iter()
-            .flatten()
-            .filter(|want| want.source == self.source)
-            .peekable();
+        // A loop, as iterators over whole heads take too much of the stack.
+        let (mut heads, mut good) = (0, true);
+        for want in screens.wants().iter().flatten() {
+            if want.source == self.source {
+                heads += 1;
+                good &= fits(want);
+            }
+        }
         plain
             && same
             && self.rotation == UPRIGHT
-            && heads.peek().is_some()
-            && heads.all(|want| fits(&want))
+            && heads != 0
+            && good
             && evo::shows(&shape).is_some()
     }
 }
@@ -1253,6 +1299,10 @@ pub(super) unsafe fn show_planes(
         allocation,
         name,
         unsafe { args.after.as_ref() }.and_then(Finish::moves),
+        Look {
+            space: Some(word(0x74)),
+            white: word(0x7c),
+        },
         flags & AT_ONCE != 0,
     );
     if !shown {
