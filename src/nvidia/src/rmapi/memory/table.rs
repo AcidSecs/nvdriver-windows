@@ -5360,10 +5360,26 @@ impl<A: RmAlloc> Table<A> {
     /// The memory of `backing` stays where it is from now on: page table entries point to it that have no record.
     /// `pin_export` has already ended its return to video memory.
     pub(in crate::rmapi) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
-        for (object, stamp) in self.objects.iter().zip(self.video_use.iter_mut()) {
-            if object.is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing)) {
-                *stamp = 0;
+        if self.video_use.is_empty() {
+            return;
+        }
+        let Some((k0, k1)) = backing_index_key(gpu, backing) else {
+            return;
+        };
+        let tracked = self.video_use.len();
+        let clear = |slot: usize| {
+            if slot < tracked
+                && self.objects[slot]
+                    .is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing))
+            {
+                self.video_use[slot] = 0;
             }
+            false // Visit every alias in the bucket.
+        };
+        if self.backing_index.is_active() {
+            self.backing_index.find(k0, k1, clear);
+        } else {
+            (0..tracked).any(clear);
         }
     }
 
@@ -11229,6 +11245,47 @@ mod tests {
         table.insert(b).unwrap();
         table.track_video(2, 10, &input, false);
         (table, a, b)
+    }
+
+    #[test]
+    fn keep_in_place_clears_all_aliases_but_not_a_colliding_backing() {
+        for indexed in [true, false] {
+            let (mut table, a, b) = tracked_eviction_pair();
+            let alias = Object { client: 3, ..a };
+            // Different offset and length, same index key as a.
+            let other = Object {
+                client: 4,
+                size: 0x8000,
+                backing: eviction_video(0x60_4000, 0x8000),
+                ..a
+            };
+            assert_eq!(
+                backing_index_key(a.gpu, a.backing),
+                backing_index_key(other.gpu, other.backing)
+            );
+            for obj in [alias, other] {
+                table.insert(obj).unwrap();
+                let input = make_video_block(obj.size, 0, 0, 0);
+                table.track_video(obj.client, obj.handle, &input, false);
+            }
+            // A pin can have a slot beyond the eviction stamps.
+            table.insert(Object { client: 5, ..a }).unwrap();
+            if !indexed {
+                table.backing_index = HandleIndex::new();
+            }
+            assert_eq!(table.backing_index.is_active(), indexed);
+            let stamp = |table: &Table, obj: Object| {
+                table.video_use[table.obj_slot(obj.client, obj.handle).unwrap()]
+            };
+            let before = [stamp(&table, b), stamp(&table, other)];
+            assert!(before.iter().all(|&s| s != 0));
+            assert_ne!(stamp(&table, a), 0);
+            assert_ne!(stamp(&table, alias), 0);
+            table.keep_in_place(a.gpu, a.backing);
+            assert_eq!(stamp(&table, a), 0);
+            assert_eq!(stamp(&table, alias), 0);
+            assert_eq!([stamp(&table, b), stamp(&table, other)], before);
+        }
     }
 
     fn displaced_pair() -> (Table, Object, Object) {
