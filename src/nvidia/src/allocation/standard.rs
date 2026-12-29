@@ -275,7 +275,9 @@ pub fn generate(p: &mut Private, kind: u32, d: &mut [u32]) -> NtStatus {
                 attributes = if gdi == 5 { 1 << 24 } else { 0 };
                 d[5] = pitch;
             }
-            7 => {
+            // 6 is the surface of a window that the processor draws in: rows in system memory, like 7. 621.47 refuses it, as
+            // it does not tell Windows that it has SupportSoftwareDeviceBitmaps.
+            6 | 7 => {
                 // 1418c96f5..97c1. On the supported Windows 11 builds
                 // service +178 tests the advertised WDDM version.
                 if bits == 0 {
@@ -291,7 +293,9 @@ pub fn generate(p: &mut Private, kind: u32, d: &mut [u32]) -> NtStatus {
                 put(p, 0x1ca, bytes);
                 put(p, 0x122, 9);
                 placement(p, 0x40, 0x40, 0x40);
-                usage = 0x8100_8000;
+                // The surface of a window (6) is one that programs draw on, as with type 1. The usage of 7 is for the memory of
+                // another adapter: Direct3D 11 then draws nothing and reports no error.
+                usage = if gdi == 6 { 0x8000_8011 } else { 0x8100_8000 };
                 // Before WDDM 2.3 800h.
                 attributes = 0;
             }

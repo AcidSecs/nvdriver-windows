@@ -27,6 +27,21 @@ pub fn adapter_number(number: u32, out: &mut [u8]) {
     }
 }
 
+/// Characters in the place of [`software_key`], the zero at the end included.
+pub const KEY_CHARACTERS: usize = 260;
+const SOFTWARE_KEY: usize = 0xb760;
+
+/// The registry key of the driver (`\REGISTRY\MACHINE\...\Class\{...}\0000`), as Windows names it at the start of the device, with
+/// zeros behind it. When this is empty, `d3d9.dll` jumps to address 0 while it makes a device.
+pub fn software_key(key: &[u16; KEY_CHARACTERS], out: &mut [u8]) {
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+        let (place, _) = out[SOFTWARE_KEY..].as_chunks_mut::<2>();
+        for (to, c) in place.iter_mut().zip(key) {
+            *to = c.to_le_bytes();
+        }
+    }
+}
+
 /// The picture formats the display engine scans out, as the stock driver lists them on an RTX 4060, an RTX 3050 6GB and an RTX PRO
 /// 4000 Blackwell alike (also when no monitor hangs on the card). `nvwgf2umx.dll` (0x180223637) marks them as formats a window
 /// may be shown with.
@@ -148,5 +163,21 @@ mod tests {
             [word(0x78cf), word(0x78d3), word(0x78e3)],
             [0xf140_0000, 1, 0x0009_2c00]
         );
+    }
+    #[test]
+    fn the_key_of_the_driver_ends_before_the_video_memory() {
+        let mut key = [0; KEY_CHARACTERS];
+        for (to, c) in key.iter_mut().zip(r"\REGISTRY\0000".encode_utf16()) {
+            *to = c;
+        }
+        let mut out = std::vec![0xffu8; UMDRIVERPRIVATE_SIZE_621];
+        software_key(&key, &mut out);
+        assert_eq!(&out[0xb75f..0xb765], b"\xff\\\0R\0E");
+        assert_eq!(out[0xb77a..0xb77e], [b'0', 0, 0, 0]);
+        // The size of the video memory is next.
+        assert_eq!(out[0xb964..0xb96c], [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        let mut small = [0u8; 0x40d];
+        software_key(&key, &mut small);
+        assert_eq!(small, [0; 0x40d]);
     }
 }

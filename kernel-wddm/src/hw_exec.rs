@@ -8,7 +8,9 @@
 //!
 //! Allocated exclusively in NonPagedPool to maintain `largest_stack <= 1024` and `simd_instructions == 0`.
 
+mod members;
 mod own_vram;
+pub(crate) mod queues;
 pub(crate) mod spare;
 
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
@@ -34,10 +36,10 @@ use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
     encode_dual_pde0_v2, encode_dual_pde0_v3, encode_page_v2, encode_pde_v2, encode_pde_v3,
     encode_pte, encode_pte_v2_with_kind, encode_pte_v3_with_kind, Aperture, Architecture,
-    Protection, Pte, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
+    Protection, Pte, TagLines, K4, M2, V2_PDE_INVALID, V3_PDE_INVALID,
 };
 use nv_win_core::rmapi::video::{has_lists, is_graphics};
-pub use own_vram::{OwnMemory, OwnVram};
+pub use own_vram::{OwnMemory, OwnVram, Saved};
 
 /// One for each program.
 pub const MAX_HW_VASPACES: usize = 128;
@@ -61,7 +63,9 @@ const KMD_EXT_VA_END: u64 = KMD_EXT_VA_BASE + (KMD_EXT_TABLES as u64) * 0x20_000
 const KMD_EXT_SIB_VA_BASE: u64 = KMD_EXT_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_CH_GR_STRIDE;
 const KMD_EXT_CH_VA_BASE: u64 = KMD_EXT_SIB_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_SIB_CH_STRIDE;
 const _: () =
-    assert!(KMD_EXT_CH_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_CH_STRIDE <= KMD_EXT_VA_END);
+    assert!(KMD_EXT_CH_VA_BASE + (KMD_EXT_WINDOWS as u64) * KMD_CH_STRIDE <= KMD_EXT_RINGS_VA_BASE);
+/// The last 10 MiB before [`KMD_EXT_VA_END`]: the large rings of all hardware queues in an address space.
+const KMD_EXT_RINGS_VA_BASE: u64 = KMD_EXT_VA_END - 0xa0_0000;
 
 /// Addresses of a channel window.
 struct WindowVas {
@@ -112,10 +116,14 @@ const _: () = {
     use nv_win_core::mmu::{RAY_TRACING_PAGE, RAY_TRACING_PAGE_BYTES};
     let siblings_end = KMD_SIB_VA_BASE + KMD_CH_BASE_WINDOWS as u64 * KMD_SIB_CH_STRIDE;
     assert!(RAY_TRACING_PAGE >= siblings_end);
-    assert!(RAY_TRACING_PAGE + RAY_TRACING_PAGE_BYTES as u64 <= KMD_VA_BASE);
+    let program = nv_win_core::gdi::PROGRAM_VA;
+    assert!(program >= RAY_TRACING_PAGE + RAY_TRACING_PAGE_BYTES as u64);
+    assert!(program + nv_win_core::gdi::BYTES as u64 <= KMD_VA_BASE);
 };
 const KMD_SIB_SLOT_STRIDE: u64 = 0x0002_0000; // 128 KiB per sibling channel
+/// Seven for the lists of a job.
 const GR0_SIBLING_COUNT: usize = JOB_LISTS - 1;
+const _: () = assert!(GR0_SIBLING_COUNT as u64 * KMD_SIB_SLOT_STRIDE <= KMD_SIB_CH_STRIDE);
 const SIB_GPFIFO_RING_BYTES: usize = 0x8000; // 32 KiB = 4,096 GPFIFO entries per sibling
 const SIB_GPFIFO_ENTRIES: u32 = (SIB_GPFIFO_RING_BYTES / 8) as u32;
 const SIB_GPFIFO_MASK: u32 = SIB_GPFIFO_ENTRIES - 1;
@@ -350,9 +358,14 @@ pub fn mmu_pte_kind(p: Pte, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
 
 /// The entry of a page of 4 KiB, 64 KiB or 2 MiB for a program, with the kind of what lies there. Blackwell knows only one
 /// kind without compression.
-pub fn mmu_page(p: Pte, page: u64, kind: u8) -> Result<u64, nv_win_core::mmu::Error> {
+pub fn mmu_page(
+    p: Pte,
+    page: u64,
+    kind: u8,
+    lines: TagLines,
+) -> Result<u64, nv_win_core::mmu::Error> {
     if is_ampere() {
-        encode_page_v2(p, page, kind)
+        encode_page_v2(p, page, kind, lines)
     } else {
         encode_pte_v3_with_kind(p, 6)
     }
@@ -605,11 +618,13 @@ pub struct Shared {
     /// Channels GSP-RM has shut down. Only as fresh as the last event drain.
     pub(crate) errors: ChannelErrors,
     pub(crate) own: OwnMemory,
+    /// So many managers there were. Each has its own object numbers, as a hardware queue may outlive the manager of its channel.
+    managers: AtomicU32,
 }
 
-/// GA10x TLB invalidate (upstream nvdriver `ga10x_gsp.rs` `VfTlbInvalidate::AllPdbs`): wait idle, write
-/// `TRIGGER | ALL_PDB | ALL_VA` (0x8000_0003) to `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE`, wait idle. No GB202
-/// L2 sysmem step.
+/// The TLB invalidate of TU10x to AD10x: `TRIGGER | ACK_GLOBALLY | SYS_MEMBAR | ALL_PDB | ALL_VA`, which 621.47 writes to
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` (1403ad171). Without an acknowledgement the trigger bit goes away while engines
+/// still use the old pages. No GB202 L2 sysmem step.
 #[inline(never)]
 fn flush_tlb_ga10x(bar0: &mut MappedBar0) {
     fence(Ordering::SeqCst);
@@ -621,7 +636,7 @@ fn flush_tlb_ga10x(bar0: &mut MappedBar0) {
         }
     };
     wait(bar0);
-    bar0.write32(BAR0_MMU_INVALIDATE, 0x8000_0003);
+    bar0.write32(BAR0_MMU_INVALIDATE, 0x8000_00c3);
     wait(bar0);
     fence(Ordering::SeqCst);
 }
@@ -669,6 +684,8 @@ pub struct HwVaSpace {
     pub kmd_ext_dma: Option<DmaAllocation>,
     /// The memory at `RAY_TRACING_PAGE`.
     pub ray_tracing_dma: Option<DmaAllocation>,
+    /// See [`HwExecManager::map_gdi`].
+    pub gdi_dma: Option<DmaAllocation>,
     /// Mapped GPU VAs for the 8 GPU-global GR context buffers inside this VASpace.
     pub global_gr_vas: [u64; GR_GLOBAL_COUNT],
     /// Next free 64 KiB-aligned GPU VA inside `KMD_GR_VA_BASE..KMD_VA_BASE`.
@@ -686,6 +703,7 @@ impl HwVaSpace {
             &mut self.kmd_pt_dma,
             &mut self.kmd_ext_dma,
             &mut self.ray_tracing_dma,
+            &mut self.gdi_dma,
         ]
         .into_iter()
         .chain(&mut self.kmd_gr_pts)
@@ -778,6 +796,9 @@ fn start_fences(semaphore: &AtomicU64, last: u32, next: u32) -> bool {
 
 /// Slots of 64 bytes in a channel's fence pushbuffer. The rest of the page (from 0xF80) holds its init methods.
 const FENCE_SLOTS: u32 = 62;
+/// What [`write_fence`] fills of a slot, and which word of it has the fence.
+const FENCE_BYTES: u32 = 32;
+const FENCE_VALUE_WORD: usize = 3;
 
 /// Writes the methods that report a job done into the next slot of a fence pushbuffer: `fence` into the channel's
 /// semaphore, then the host's NON_STALL_INTERRUPT. Returns the offset of the slot.
@@ -867,6 +888,10 @@ pub struct SiblingChannel {
     pub gpfifo_va: u64,
     pub fence_pb_va: u64,
     pub sem_va: u64,
+    /// The ring of a hardware queue instead of its own.
+    pub queue: queues::UserRing,
+    /// The value of its progress fence when the poller last looked.
+    pub queue_seen: AtomicU64,
     pub submitted_fence: AtomicU32,
     pub sem_cpu_va: AtomicU64,
     pub instance_dma: Option<DmaAllocation>,
@@ -941,8 +966,18 @@ pub struct HwChannel {
     pub preempt_dma: Option<ContextBuffer>,
     pub preempt_va: u64,
     pub wish: ChannelWish,
+    /// Its group takes hardware queues.
+    pub queues: bool,
+    /// The context share of its subcontext when that is a group on the graphics engine, else 0.
+    pub share: u32,
+    /// What Windows knows about lost jobs in its hardware queues.
+    pub word: queues::Word,
+    /// See [`HwExecManager::stands_still`].
+    pub stood_at: u64,
+    /// Its group belongs to another context, see [`ChannelWish::joins`].
+    pub guest: bool,
     pub num_siblings: u8,
-    pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
+    pub siblings: members::Members,
 }
 
 impl SiblingChannel {
@@ -1036,18 +1071,36 @@ impl HwChannel {
         }
     }
 
-    /// The error GSP-RM ended this channel with, or one of its siblings: they are one channel group and go together.
-    pub fn failure(&self, errors: &ChannelErrors) -> Option<nv_win_core::gpu::submit_fence::Fault> {
+    /// Both are in one channel group.
+    fn is_with(&self, other: &Self) -> bool {
+        self.in_use && other.in_use && self.tsg_handle != 0 && self.tsg_handle == other.tsg_handle
+    }
+
+    /// The error GSP-RM ended this channel with, or another one of its group: they go together. `all` are the channels of the
+    /// card.
+    pub fn failure(
+        &self,
+        all: &[Self],
+        errors: &ChannelErrors,
+    ) -> Option<nv_win_core::gpu::submit_fence::Fault> {
         if self.stopping.load(Ordering::Acquire) == STOP_DONE {
             return Some(Default::default());
         }
+        self.own_failure(errors).or_else(|| {
+            all.iter()
+                .filter(|c| c.is_with(self))
+                .find_map(|c| c.own_failure(errors))
+        })
+    }
+
+    fn own_failure(&self, errors: &ChannelErrors) -> Option<nv_win_core::gpu::submit_fence::Fault> {
         errors
             .find(self.engine_type, self.work_submit_token)
             .or_else(|| {
                 self.siblings
                     .iter()
                     .filter(|s| s.ready)
-                    .find_map(|s| errors.find(ENGINE_GR0, s.work_submit_token))
+                    .find_map(|s| errors.find(self.engine_type, s.work_submit_token))
             })
     }
 }
@@ -1242,7 +1295,8 @@ impl HwExecManager {
         let p = raw.cast::<Self>();
         unsafe {
             ptr::write_bytes(p, 0, 1);
-            (*p).next_rm_handle = 0x7700_0001;
+            let before = (*shared).managers.fetch_add(1, Ordering::Relaxed);
+            (*p).next_rm_handle = 0x7700_0001 + (before % 8) * 0x10_0000;
             (*p).shared = shared;
             ptr::write(ptr::addr_of_mut!((*p).identity), None);
             ptr::write(ptr::addr_of_mut!((*p).gr_global.gr_scrubber), None);
@@ -1359,8 +1413,40 @@ impl HwExecManager {
             unsafe { DmaAllocation::alloc_coherent(RAY_TRACING_PAGE_BYTES, DEFAULT_DMA_MAX_PHYS)? };
         let base = memory.phys_addr();
         self.vaspaces[va_idx].ray_tracing_dma = Some(memory);
-        unsafe { self.map_gr_va_at(va_idx, RAY_TRACING_PAGE, base, RAY_TRACING_PAGE_BYTES) }
-            .map(|_| ())
+        unsafe { self.map_gr_va_at(va_idx, RAY_TRACING_PAGE, base, RAY_TRACING_PAGE_BYTES)? };
+        if is_ampere() {
+            // As memory, this page would swallow the work that ray tracing starts from shaders, without any error.
+            let slot = ((RAY_TRACING_PAGE >> 21) & 0xff) as usize;
+            let first = ((RAY_TRACING_PAGE >> 12) & 0x1ff) as usize;
+            let table = self.vaspaces[va_idx].kmd_gr_pts[slot].as_mut()?;
+            // SAFETY: `map_gr_va_at` made this table of 512 entries, and `first` is below 512.
+            unsafe {
+                let entry = table.as_mut_ptr().cast::<u64>().add(first);
+                ptr::write_volatile(entry, nv_win_core::mmu::V2_LAUNCH_PAGE);
+            }
+            fence(Ordering::SeqCst);
+        }
+        Some(())
+    }
+
+    /// What the channels for the drawing of Windows need in their address space: the shader, and the pages for their descriptors. Each
+    /// address space has its own, since the programs in it can write there. The caller flushes the TLB.
+    #[inline(never)]
+    unsafe fn map_gdi(&mut self, va_idx: usize) -> Option<()> {
+        use nv_win_core::gdi::{program::PROGRAM, BYTES, PROGRAM_VA};
+        if self.vaspaces[va_idx].gdi_dma.is_some() {
+            return Some(());
+        }
+        let mut memory = unsafe { DmaAllocation::alloc_coherent(BYTES, DEFAULT_DMA_MAX_PHYS)? };
+        // SAFETY: the allocation is new, and the program is not longer than it (`gdi::BYTES`).
+        unsafe {
+            let to = memory.as_mut_ptr().cast::<u32>();
+            ptr::copy_nonoverlapping(PROGRAM.as_ptr(), to, PROGRAM.len());
+        }
+        fence(Ordering::SeqCst);
+        unsafe { self.map_gr_va_at(va_idx, PROGRAM_VA, memory.phys_addr(), BYTES)? };
+        self.vaspaces[va_idx].gdi_dma = Some(memory);
+        Some(())
     }
 
     /// Patches `PD2[3]` inside WDDM's CPU-mapped root `PD2` page to point to our KMD subtree.
@@ -1802,7 +1888,6 @@ impl HwExecManager {
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
     ) -> bool {
-        let classes = self.classes();
         if !is_ampere() || self.gr_global.golden_done {
             return true;
         }
@@ -1848,24 +1933,8 @@ impl HwExecManager {
         }
         let o = GR_SCRUBBER;
         let code = |r: Result<NvStatus, NvStatus>| u64::from(r.map_or_else(|e| e.0, |s| s.0));
-        // NV0000_ALLOC_PARAMETERS: hClient, processID.
-        let params = &mut self.rpc_buf[..120];
-        zero_slice(params);
-        params[0..4].copy_from_slice(&o.client.to_le_bytes());
-        params[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        let client = gsp.forward_rm_alloc_live(bar0, o.client, 0, o.client, 0, params);
-        let mut last = client;
-        // Device and subdevice. The 3D object needs the latter, although nothing here names it.
-        for (parent, object, class, bytes) in [
-            (o.client, o.device, 0x80, 0x38),
-            (o.device, GR_SCRUBBER_SUBDEVICE, 0x2080, 4),
-        ] {
-            if matches!(last, Ok(NvStatus::OK)) {
-                let params = &mut self.rpc_buf[..bytes];
-                zero_slice(params);
-                last = gsp.forward_rm_alloc_live(bar0, o.client, parent, object, class, params);
-            }
-        }
+        // The 3D object needs the subdevice, although nothing here names it.
+        let (client, mut last) = gsp.open_client(bar0, o.client, o.device, GR_SCRUBBER_SUBDEVICE);
         let (mut ready, mut made) = (false, None);
         if matches!(last, Ok(NvStatus::OK)) {
             (ready, made) = unsafe { self.internal_gr_channel(gsp, bar0, o) };
@@ -2549,6 +2618,76 @@ impl HwExecManager {
         self.copy_engines[usize::from(node_ordinal == 2)]
     }
 
+    /// The compute object of the channel `chan_h`, 0 when GSP-RM refuses.
+    fn alloc_compute_object(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        chan_h: u32,
+    ) -> u32 {
+        let (client, class) = (gsp.static_info.internal_client, self.classes().compute);
+        let object = self.alloc_rm_handle();
+        let params = &mut self.rpc_buf[..0x10];
+        zero_slice(params);
+        params[0x00..0x04].copy_from_slice(&2u32.to_le_bytes()); // version
+        params[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
+        match gsp.forward_rm_alloc_live(bar0, client, chan_h, object, class, params) {
+            Ok(NvStatus::OK) => object,
+            _ => 0,
+        }
+    }
+
+    /// The copy object of a compute child, 0 when GSP-RM refuses. The stock driver's child has the copy class of its runqueue's
+    /// copy engine, and no graphics.
+    fn alloc_child_copy_object(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        chan_h: u32,
+    ) -> u32 {
+        let (client, class) = (gsp.static_info.internal_client, self.classes().copy);
+        let object = self.alloc_rm_handle();
+        let params = &mut self.rpc_buf[..0x08];
+        params[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // version
+        params[0x04..0x08].copy_from_slice(&ENGINE_COPY1.to_le_bytes());
+        match gsp.forward_rm_alloc_live(bar0, client, chan_h, object, class, params) {
+            Ok(NvStatus::OK) => object,
+            _ => 0,
+        }
+    }
+
+    /// Writes `NV_CHANNEL_ALLOC_PARAMS` for a channel with this ring (address, entries). `memory`: its instance block, USERD page
+    /// and method buffer.
+    #[inline(never)]
+    fn describe_channel(
+        &mut self,
+        ring: (u64, u32),
+        flags: u32,
+        share: u32,
+        engine: u32,
+        memory: [&DmaAllocation; 3],
+    ) {
+        let [instance, userd, methods] = memory.map(DmaAllocation::phys_addr);
+        let params = &mut self.rpc_buf[..0x178];
+        zero_slice(params);
+        params[0x08..0x10].copy_from_slice(&ring.0.to_le_bytes());
+        // Physical memory descriptors for GSP-RM client mode, and internalFlags = PRIVILEGE_KERNEL(2) |
+        // ERROR_NOTIFIER_NONE(1<<2) | ECC_NONE(1<<4) = 0x16.
+        for (at, value) in [
+            (0x10, ring.1),
+            (0x14, flags),
+            (0x18, share),
+            (0x88, engine),
+            (0xfc, 0x16),
+        ] {
+            params[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        write_mem_desc(params, 0x98, instance, 0x1000);
+        write_mem_desc(params, 0xb0, userd, 0x200);
+        write_mem_desc(params, 0xc8, instance, 0x200);
+        write_mem_desc(params, 0xe0, methods, 0x1_0000);
+    }
+
     /// Makes the other `GR0` channels of the group `tsg_h`, before `CTRL_TSG_GPFIFO_SCHEDULE`: as many as the context wants
     /// (`others`), and the one for the second list of a compute queue.
     #[inline(never)]
@@ -2603,18 +2742,13 @@ impl HwExecManager {
                 break;
             }
             let chan_h = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x178]);
-            self.rpc_buf[0x08..0x10].copy_from_slice(&gp_va.to_le_bytes());
-            self.rpc_buf[0x10..0x14].copy_from_slice(&SIB_GPFIFO_ENTRIES.to_le_bytes());
-            if compute_child {
-                self.rpc_buf[0x14..0x18].copy_from_slice(&COMPUTE_CHILD_FLAGS.to_le_bytes());
-            }
-            self.rpc_buf[0x88..0x8c].copy_from_slice(&ENGINE_GR0.to_le_bytes());
-            write_mem_desc(&mut self.rpc_buf, 0x98, inst.phys_addr(), 0x1000);
-            write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
-            write_mem_desc(&mut self.rpc_buf, 0xc8, inst.phys_addr(), 0x200);
-            write_mem_desc(&mut self.rpc_buf, 0xe0, mthd.phys_addr(), 0x1_0000);
-            self.rpc_buf[0xfc..0x100].copy_from_slice(&0x16u32.to_le_bytes());
+            let ring = (gp_va, SIB_GPFIFO_ENTRIES);
+            let flags = if compute_child {
+                COMPUTE_CHILD_FLAGS
+            } else {
+                0
+            };
+            self.describe_channel(ring, flags, 0, ENGINE_GR0, [&inst, &userd, &mthd]);
             let r_ch = gsp.forward_rm_alloc_live(
                 bar0,
                 client,
@@ -2636,50 +2770,18 @@ impl HwExecManager {
                     );
                 }
             }
-            let mut cmp_h = 0u32;
             let mut g3d_h = 0u32;
             let mut g2d_h = 0u32;
-            let h_cmp = self.alloc_rm_handle();
-            zero_slice(&mut self.rpc_buf[..0x10]);
-            self.rpc_buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-            self.rpc_buf[0x08..0x0c].copy_from_slice(&16u32.to_le_bytes());
-            if matches!(
-                gsp.forward_rm_alloc_live(
-                    bar0,
-                    client,
-                    chan_h,
-                    h_cmp,
-                    classes.compute,
-                    &mut self.rpc_buf[..0x10]
-                ),
-                Ok(NvStatus::OK)
-            ) {
-                cmp_h = h_cmp;
-            }
+            let cmp_h = self.alloc_compute_object(gsp, bar0, chan_h);
             let mut ce_h = 0u32;
             if compute_child {
-                // The stock driver's compute child has the copy class of its runqueue's copy engine, and no graphics.
-                let h_ce = self.alloc_rm_handle();
-                zero_slice(&mut self.rpc_buf[..0x08]);
-                self.rpc_buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-                self.rpc_buf[0x04..0x08].copy_from_slice(&ENGINE_COPY1.to_le_bytes());
-                let r_ce = gsp.forward_rm_alloc_live(
-                    bar0,
-                    client,
-                    chan_h,
-                    h_ce,
-                    classes.copy,
-                    &mut self.rpc_buf[..0x08],
-                );
-                if matches!(r_ce, Ok(NvStatus::OK)) {
-                    ce_h = h_ce;
-                }
+                ce_h = self.alloc_child_copy_object(gsp, bar0, chan_h);
                 klog::record(
                     b"HwChild",
                     u64::from(chan_h),
                     u64::from(cmp_h),
-                    u64::from(r_ce.map_or_else(|e| e.0, |v| v.0)),
-                    0,
+                    u64::from(ce_h),
+                    u64::from(tsg_h),
                 );
             } else {
                 let h_3d = self.alloc_rm_handle();
@@ -3222,6 +3324,10 @@ impl HwExecManager {
         let fence_pb_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let sem_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
 
+        if wish.gdi != 0 {
+            unsafe { self.map_gdi(va_idx)? };
+        }
+
         let ch_va_base = window_vas(win).channel;
         let gpfifo_va = ch_va_base;
         let fence_pb_va = ch_va_base + 0x1_0000;
@@ -3258,19 +3364,33 @@ impl HwExecManager {
             None => ENGINE_GR0,
         };
 
+        // The group of another context, and the context buffers of its first channel (see `ChannelWish::joins`).
+        let host = (is_ampere() && node_ordinal == 4 && wish.joins != 0)
+            .then(|| self.group_of(va_idx, wish.joins))
+            .flatten();
+        let guest = host.is_some();
+
         // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B).
-        let tsg_h = self.alloc_rm_handle();
-        zero_slice(&mut self.rpc_buf[..0x20]);
-        self.rpc_buf[0x08..0x0c].copy_from_slice(&va_h.to_le_bytes());
-        self.rpc_buf[0x0c..0x10].copy_from_slice(&engine_type.to_le_bytes());
-        let res_tsg = gsp.forward_rm_alloc_live(
-            bar0,
-            client,
-            device,
-            tsg_h,
-            CLASS_KEPLER_CHANNEL_GROUP_A,
-            &mut self.rpc_buf[..0x20],
-        );
+        let tsg_h = match host {
+            Some((group, ..)) => group,
+            None if wish.queue_group != 0 => wish.queue_group,
+            None => self.alloc_rm_handle(),
+        };
+        let res_tsg = if guest {
+            Ok(NvStatus::OK)
+        } else {
+            zero_slice(&mut self.rpc_buf[..0x20]);
+            self.rpc_buf[0x08..0x0c].copy_from_slice(&va_h.to_le_bytes());
+            self.rpc_buf[0x0c..0x10].copy_from_slice(&engine_type.to_le_bytes());
+            gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                device,
+                tsg_h,
+                CLASS_KEPLER_CHANNEL_GROUP_A,
+                &mut self.rpc_buf[..0x20],
+            )
+        };
         let st_tsg = match res_tsg {
             Ok(s) => s.0,
             Err(e) => e.0,
@@ -3285,23 +3405,25 @@ impl HwExecManager {
         if !matches!(res_tsg, Ok(NvStatus::OK)) {
             return None;
         }
-        if is_ampere() {
+        if is_ampere() && !guest {
             self.promote_method_buffers(gsp, bar0, tsg_h, &mthdbuf_dma);
         }
 
         // 2. Allocate Channel (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, 0x178 B) under TSG.
         let chan_h = self.alloc_rm_handle();
-        zero_slice(&mut self.rpc_buf[..0x178]);
-        self.rpc_buf[0x08..0x10].copy_from_slice(&gpfifo_va.to_le_bytes());
-        self.rpc_buf[0x10..0x14].copy_from_slice(&GPFIFO_ENTRIES.to_le_bytes());
-        self.rpc_buf[0x88..0x8c].copy_from_slice(&engine_type.to_le_bytes());
-        // Physical memory descriptors for GSP-RM client mode
-        write_mem_desc(&mut self.rpc_buf, 0x98, instance_dma.phys_addr(), 0x1000);
-        write_mem_desc(&mut self.rpc_buf, 0xb0, userd_dma.phys_addr(), 0x200);
-        write_mem_desc(&mut self.rpc_buf, 0xc8, instance_dma.phys_addr(), 0x200);
-        write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
-        // internalFlags = PRIVILEGE_KERNEL(2) | ERROR_NOTIFIER_NONE(1<<2) | ECC_NONE(1<<4) = 0x16
-        self.rpc_buf[0xfc..0x100].copy_from_slice(&0x16u32.to_le_bytes());
+        let mut queues = wish.queue_group != 0 && self.channels[ch_idx].siblings.grow();
+        let mut share = 0;
+        if queues && engine_type == ENGINE_GR0 {
+            share = self.alloc_context_share(gsp, bar0, tsg_h, va_h, false);
+            queues = share != 0;
+        }
+        self.describe_channel(
+            (gpfifo_va, GPFIFO_ENTRIES),
+            if guest { COMPUTE_CHILD_FLAGS } else { 0 },
+            share,
+            engine_type,
+            [&instance_dma, &userd_dma, &mthdbuf_dma],
+        );
 
         let res_ch = gsp.forward_rm_alloc_live(
             bar0,
@@ -3324,7 +3446,9 @@ impl HwExecManager {
             u64::from(st_ch),
         );
         if !matches!(res_ch, Ok(NvStatus::OK)) {
-            let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+            if !guest {
+                let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+            }
             return None;
         }
 
@@ -3339,7 +3463,30 @@ impl HwExecManager {
         let mut main_ctx_va: u64 = 0;
         let mut patch_ctx_va: u64 = 0;
         let mut num_siblings: u8 = 0;
-        if is_graphics(node_ordinal) {
+        if let Some((_, main_va, patch_va)) = host {
+            // As for the compute child of node 3 (`alloc_gr0_siblings`).
+            unsafe {
+                self.promote_gr_sibling_ctx(
+                    gsp,
+                    bar0,
+                    va_idx,
+                    chan_h,
+                    main_va,
+                    patch_va,
+                    &instance_dma,
+                    true,
+                );
+            }
+            compute_h = self.alloc_compute_object(gsp, bar0, chan_h);
+            copy_h = self.alloc_child_copy_object(gsp, bar0, chan_h);
+            klog::record(
+                b"HwChild",
+                u64::from(chan_h),
+                u64::from(compute_h),
+                u64::from(copy_h),
+                u64::from(tsg_h),
+            );
+        } else if is_graphics(node_ordinal) {
             // GA10x: the context buffers go to GSP-RM before the first GR object (upstream `gr_object_alloc`).
             if is_ampere() {
                 let (m_dma, p_dma, m_va, p_va) = unsafe {
@@ -3568,13 +3715,17 @@ impl HwExecManager {
         self.rpc_buf[0] = 1;
         self.rpc_buf[1] = 0;
         self.rpc_buf[2] = 0;
-        let r_stsg = gsp.forward_rm_control_obj_live(
-            bar0,
-            client,
-            tsg_h,
-            CTRL_TSG_GPFIFO_SCHEDULE,
-            &mut self.rpc_buf[..3],
-        );
+        let r_stsg = if guest {
+            Ok(NvStatus::OK) // it runs already
+        } else {
+            gsp.forward_rm_control_obj_live(
+                bar0,
+                client,
+                tsg_h,
+                CTRL_TSG_GPFIFO_SCHEDULE,
+                &mut self.rpc_buf[..3],
+            )
+        };
         self.rpc_buf[0] = 1;
         self.rpc_buf[1] = 0;
         self.rpc_buf[2] = 0;
@@ -3666,7 +3817,12 @@ impl HwExecManager {
         ch.patch_ctx_va = patch_ctx_va;
         ch.pb0_ring_base = 0;
         ch.wish = wish;
+        ch.guest = guest;
         ch.num_siblings = num_siblings;
+        ch.queues = queues;
+        ch.share = share;
+        ch.word = Default::default();
+        ch.stood_at = 0;
         ch.pending_sib_mask.store(0, Ordering::Release);
         ch.instance_dma = Some(instance_dma);
         ch.userd_dma = Some(userd_dma);
@@ -3915,7 +4071,7 @@ impl HwExecManager {
                     break;
                 }
                 gsp.drain_events_to_klog(bar0);
-                dead = ch.failure(&self.shared().errors).is_some();
+                dead = ch.failure(self.slots(), &self.shared().errors).is_some();
                 if !dead {
                     sleep_100us();
                 }
@@ -4068,7 +4224,7 @@ impl HwExecManager {
                 ch.submitted_fence.load(Ordering::Acquire),
                 ch.sem_cpu_va.load(Ordering::Acquire),
             );
-            for sib in &ch.siblings {
+            for sib in ch.siblings.iter() {
                 hung |= lags(
                     sib.submitted_fence.load(Ordering::Acquire),
                     sib.sem_cpu_va.load(Ordering::Acquire),
@@ -4081,55 +4237,95 @@ impl HwExecManager {
         mask
     }
 
+    /// The group of the context with the number `id` in this address space, and where the context buffers of its first channel are.
+    fn group_of(&self, va_idx: usize, id: u32) -> Option<(u32, u64, u64)> {
+        self.slots()
+            .iter()
+            .find(|c| {
+                c.in_use
+                    && c.ready
+                    && !c.guest
+                    && c.vaspace_idx == va_idx
+                    && c.engine_type == ENGINE_GR0
+                    && c.main_ctx_va != 0
+                    && c.wish.id == id
+            })
+            .map(|c| (c.tsg_handle, c.main_ctx_va, c.patch_ctx_va))
+    }
+
+    /// A channel of another context in `group`.
+    fn guest_of(&self, group: u32) -> Option<usize> {
+        self.slots()
+            .iter()
+            .position(|c| c.in_use && c.guest && c.tsg_handle == group)
+    }
+
     /// Real recovery for one hung context: stop, evict and free its GSP-RM channel(s) (the same
     /// teardown as `DxgkDdiDestroyContext`: disable -> preempt/idle -> evict GR context -> free,
     /// mirroring the Linux driver's RC order), then build a fresh channel for the same WDDM
     /// context in the same address space so the context can keep submitting after the reset.
-    /// Returns whether a new channel is ready.
+    /// The card stops a whole channel group, so all contexts with a channel in it get a fresh one.
+    /// `rebuilt` hears about each of them: context, node, whether a new channel is ready.
     ///
     /// # Safety
     ///
     /// Must run at PASSIVE_LEVEL with the GSP lock held; `bar0` must map the live adapter, and
     /// `context_handle` / `va_idx` must name a context and address space of this executor.
-    pub unsafe fn rebuild_channel(
+    pub unsafe fn rebuild_group(
         &mut self,
         gsp: &mut GspRuntimeSession,
         bar0: &mut MappedBar0,
         context_handle: u32,
-        node_ordinal: u32,
         va_idx: usize,
-    ) -> bool {
-        if va_idx >= MAX_HW_VASPACES {
-            return false;
-        }
-        let va = &self.vaspaces[va_idx];
-        let (root, ap, host) = (va.root_pd2_pa, va.root_ap, va.root_host_pa);
-        let old = |c: &&HwChannel| c.in_use && c.context_handle == context_handle;
-        let mut wish = ChannelWish::default();
-        if let Some(ch) = self.slots().iter().find(old) {
-            wish = ch.wish;
-            // As for the job of an ended program: the job goes off its engine first, whether it wants to or not. The stop in
-            // `destroy_channel` waits for its end.
-            let began = now_us();
-            let stopped = ch.stop_now(gsp, bar0);
-            // `TdrStop`: context, whether GSP-RM has stopped it, time in us.
-            klog::record(
-                b"TdrStop",
-                u64::from(context_handle),
-                u64::from(stopped),
-                now_us().saturating_sub(began),
-                0,
-            );
-        }
-        unsafe { self.destroy_channel(Some(&mut *gsp), bar0, context_handle) };
-        // Destroying an address space's last channel frees the address space too: bind it again.
-        let Some(va_idx) = (unsafe { self.bind_vaspace_live(gsp, bar0, root, ap, host) }) else {
-            return false;
+        rebuilt: &mut dyn FnMut(u32, u32, bool),
+    ) {
+        /// The library has 4 bits for the place in a group.
+        const MEMBERS: usize = 16;
+        let mut members = [(0u32, 0u32, ChannelWish::default()); MEMBERS];
+        let mut count = 0;
+        let own = |c: &&HwChannel| c.in_use && c.context_handle == context_handle;
+        let Some(own) = self.slots().iter().find(own) else {
+            return;
         };
-        let made = unsafe {
-            self.ensure_channel_live(gsp, bar0, context_handle, node_ordinal, va_idx, wish)
-        };
-        made.is_some() && !self.self_test_failed
+        // The one with the group first.
+        for with_group in [true, false] {
+            for c in self.slots().iter().filter(|c| c.guest != with_group) {
+                let member = c.is_with(own) || c.context_handle == own.context_handle;
+                if !member || !c.in_use || count == MEMBERS {
+                    continue;
+                }
+                members[count] = (c.context_handle, c.node_ordinal, c.wish);
+                count += 1;
+                // As for the job of an ended program: the job goes off its engine first, whether it wants to or not. The stop
+                // in `destroy_channel` waits for its end.
+                let began = now_us();
+                let stopped = c.stop_now(gsp, bar0);
+                // `TdrStop`: context, whether GSP-RM has stopped it, time in us.
+                klog::record(
+                    b"TdrStop",
+                    u64::from(c.context_handle),
+                    u64::from(stopped),
+                    now_us().saturating_sub(began),
+                    0,
+                );
+            }
+        }
+        let members = &members[..count];
+        let place = self.vaspaces.get(va_idx).filter(|v| v.in_use);
+        let place = place.map(|v| (v.root_pd2_pa, v.root_ap, v.root_host_pa));
+        for (context, ..) in members.iter().rev() {
+            unsafe { self.destroy_channel(Some(&mut *gsp), bar0, *context) };
+        }
+        for &(context, node, wish) in members {
+            // Destroying an address space's last channel frees the address space too: bind it again.
+            let va_idx = place.and_then(|(root, ap, host)| unsafe {
+                self.bind_vaspace_live(gsp, bar0, root, ap, host)
+            });
+            let made = va_idx.and_then(|va_idx| unsafe {
+                self.ensure_channel_live(gsp, bar0, context, node, va_idx, wish)
+            });
+            rebuilt(context, node, made.is_some() && !self.self_test_failed);
+        }
     }
 
     /// The slots that may have a channel: the ones behind them were never in use.
@@ -4609,7 +4805,7 @@ impl HwExecManager {
                 self.channels[i].chan_handle,
             );
         }
-        for s in 0..GR0_SIBLING_COUNT {
+        for s in 0..self.channels[i].siblings.len() {
             let sh = self.channels[i].siblings[s].chan_handle;
             if sh != 0 {
                 let c = self.channels[i].siblings[s].compute_handle;
@@ -4646,6 +4842,12 @@ impl HwExecManager {
     ) {
         for i in 0..self.slots().len() {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
+                let (group, guest) = (self.channels[i].tsg_handle, self.channels[i].guest);
+                // The channels of other contexts in its group go with it.
+                while let Some(other) = (!guest).then(|| self.guest_of(group)).flatten() {
+                    let other = self.channels[other].context_handle;
+                    unsafe { self.destroy_channel(gsp.as_deref_mut(), bar0, other) };
+                }
                 let began = now_us();
                 let mut in_one_step = false;
                 // The poller gives it no job any more. After a reset the context lives on, and one may still wait for it.
@@ -4655,7 +4857,7 @@ impl HwExecManager {
                 self.channels[i]
                     .pending_sib_mask
                     .store(0, Ordering::Release);
-                for sib in &mut self.channels[i].siblings {
+                for sib in self.channels[i].siblings.iter_mut() {
                     sib.sem_cpu_va.store(0, Ordering::Release);
                 }
                 self.poller_twice_around();
@@ -4669,7 +4871,8 @@ impl HwExecManager {
                         let main = self.channels[i].chan_handle;
                         let others = self.channels[i].siblings.iter().map(|s| s.chan_handle);
                         let others = others.filter(|&channel| channel != 0);
-                        let together = others.clone().next().is_some()
+                        // One in the group of another context goes alone: the others there go on.
+                        let together = (guest || others.clone().next().is_some())
                             && run_or_stop(
                                 g,
                                 bar0,
@@ -4691,7 +4894,8 @@ impl HwExecManager {
                             }
                         }
                         // 2. Evict GR0 context buffers from FECS before freeing main_ctx_dma!
-                        if is_graphics(self.channels[i].node_ordinal)
+                        if !guest
+                            && is_graphics(self.channels[i].node_ordinal)
                             && self.channels[i].chan_handle != 0
                         {
                             zero_slice(&mut self.rpc_buf[..0x14]);
@@ -4709,10 +4913,14 @@ impl HwExecManager {
                             );
                         }
                         // 3. The group goes with all its channels and their objects: GSP-RM frees what is below an object first.
-                        let tsg = self.channels[i].tsg_handle;
-                        in_one_step =
-                            g.forward_rm_free_live(bar0, client, device, tsg) == Ok(NvStatus::OK);
-                        if !in_one_step {
+                        let (parent, object) = if guest {
+                            (group, main)
+                        } else {
+                            (device, group)
+                        };
+                        in_one_step = g.forward_rm_free_live(bar0, client, parent, object)
+                            == Ok(NvStatus::OK);
+                        if !in_one_step && !guest {
                             self.free_group_step_by_step(g, bar0, i);
                         }
                     }
@@ -4729,13 +4937,19 @@ impl HwExecManager {
                 self.channels[i].preempt_dma.take();
                 self.channels[i].preempt_va = 0;
                 self.channels[i].num_siblings = 0;
-                for sib in &mut self.channels[i].siblings {
+                self.channels[i].queues = false;
+                self.channels[i].share = 0;
+                self.channels[i].word = Default::default();
+                self.channels[i].guest = false;
+                for sib in self.channels[i].siblings.iter_mut() {
                     sib.ready = false;
                     sib.chan_handle = 0;
                     sib.compute_handle = 0;
                     sib.gr3d_handle = 0;
                     sib.twod_handle = 0;
                     sib.copy_handle = 0;
+                    sib.queue.forget_page();
+                    sib.queue = Default::default();
                     sib.instance_dma.take();
                     sib.userd_dma.take();
                     sib.mthdbuf_dma.take();
@@ -5214,6 +5428,9 @@ impl HwExecManager {
             }
             if let Some(gsp) = gsp.filter(|gsp| gsp.ready) {
                 mgr.spare.free(gsp, bar0);
+            }
+            for ch in &mut mgr.channels {
+                ch.siblings.free();
             }
             for b in &mut mgr.gr_global.bufs {
                 b.take();

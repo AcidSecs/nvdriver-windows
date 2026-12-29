@@ -56,27 +56,38 @@ pub fn name_node(index: usize, out: &mut [u8]) {
     let attached = out[0x1cdb] & 1 != 0;
     for i in 0..COUNT {
         let node = FIRST as usize + i;
-        let named = i == index;
+        if i != index {
+            leave_out(node, out);
+            continue;
+        }
         let mut row = ABSENT_ROW;
-        if named {
-            for (v, slot) in row.iter_mut().zip(out[0x7327..].as_chunks::<4>().0) {
-                *v = u32::from_le_bytes(*slot);
-            }
-            row[0] = ROLE;
+        for (v, slot) in row.iter_mut().zip(out[0x7327..].as_chunks::<4>().0) {
+            *v = u32::from_le_bytes(*slot);
         }
-        let slots = out[0x7327 + node * 0x28..][..0x1c].as_chunks_mut::<4>().0;
-        for (slot, v) in slots.iter_mut().zip(row) {
-            slot.copy_from_slice(&v.to_le_bytes());
-        }
-        let (first, at) = (0x1d02, 0x1d02 + node * 0x110);
-        if named {
-            out.copy_within(first..first + 0x110, at);
-        } else {
-            out[at..at + 0x110].fill(0);
-        }
-        let (byte, bit) = (0x1cdb + node / 8, 1u8 << (node % 8));
-        out[byte] = out[byte] & !bit | if named && attached { bit } else { 0 };
+        row[0] = ROLE;
+        write_row(node, row, out);
+        out.copy_within(0x1d02..0x1d02 + 0x110, 0x1d02 + node * 0x110);
+        attach(node, attached, out);
     }
+}
+
+fn write_row(node: usize, row: [u32; 7], out: &mut [u8]) {
+    let slots = out[0x7327 + node * 0x28..][..0x1c].as_chunks_mut::<4>().0;
+    for (slot, v) in slots.iter_mut().zip(row) {
+        slot.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn attach(node: usize, attached: bool, out: &mut [u8]) {
+    let (byte, bit) = (0x1cdb + node / 8, 1u8 << (node % 8));
+    out[byte] = out[byte] & !bit | if attached { bit } else { 0 };
+}
+
+/// Makes `node` an engine the board does not have, in the private data.
+pub(super) fn leave_out(node: usize, out: &mut [u8]) {
+    write_row(node, ABSENT_ROW, out);
+    out[0x1d02 + node * 0x110..][..0x110].fill(0);
+    attach(node, false, out);
 }
 
 #[cfg(test)]
