@@ -88,6 +88,7 @@ pub mod kepler470_abi;
 pub mod kepler470_tables;
 pub mod kernel_graphics;
 pub mod l2_layout;
+pub mod maxwell_limits;
 pub mod maxwell_therm;
 pub mod mem_mapper;
 #[cfg(test)]
@@ -392,13 +393,16 @@ pub struct RmServer {
     process_policy: Option<ProcessPolicy>,
     vbios_volt_devices: nvml_ctrl::VbiosVoltDevices,
     vbios_volt_policies: nvml_ctrl::VbiosVoltPolicies,
+    vbios_volt_rail_mask: Option<u32>,
     vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices,
+    vbios_pwr_equations: nvml_ctrl::VbiosPwrEquations,
     vbios_pwr_topology: nvml_ctrl::VbiosPowerTopology,
     vbios_pwr_policy_table: nvml_ctrl::VbiosPwrPolicyTable,
     vbios_fan_policies: nvml_ctrl::VbiosFanPolicies,
     vbios_fan_tests: nvml_ctrl::VbiosFanTests,
     vbios_fan_tests_ready: bool,
     vbios_nvdec_caps: Option<[u8; providers::nvdec_caps::TABLE_BYTES]>,
+    gm107_rated_khz: Option<u32>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
@@ -452,13 +456,16 @@ impl RmServer {
             process_policy: None,
             vbios_volt_devices: nvml_ctrl::VbiosVoltDevices::EMPTY,
             vbios_volt_policies: nvml_ctrl::VbiosVoltPolicies::EMPTY,
+            vbios_volt_rail_mask: None,
             vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices::EMPTY,
+            vbios_pwr_equations: nvml_ctrl::VbiosPwrEquations::EMPTY,
             vbios_pwr_topology: nvml_ctrl::VbiosPowerTopology::EMPTY,
             vbios_pwr_policy_table: nvml_ctrl::VbiosPwrPolicyTable::EMPTY,
             vbios_fan_policies: nvml_ctrl::VbiosFanPolicies::EMPTY,
             vbios_fan_tests: nvml_ctrl::VbiosFanTests::EMPTY,
             vbios_fan_tests_ready: false,
             vbios_nvdec_caps: None,
+            gm107_rated_khz: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             heap_owners: [const { None }; MAX_OBJECTS],
@@ -503,13 +510,16 @@ impl RmServer {
         self.process_policy = None;
         self.vbios_volt_devices.reset();
         self.vbios_volt_policies.reset();
+        self.vbios_volt_rail_mask = None;
         self.vbios_pwr_devices.reset();
+        self.vbios_pwr_equations.reset();
         self.vbios_pwr_topology.reset();
         self.vbios_pwr_policy_table.reset();
         self.vbios_fan_policies.reset();
         nvml_ctrl::reset_vbios_fan_tests(&mut self.vbios_fan_tests);
         self.vbios_fan_tests_ready = false;
         self.vbios_nvdec_caps = None;
+        self.gm107_rated_khz = None;
     }
 
     /// Registers an OS-managed per-PID resident VRAM enumerator (such as the WDDM
@@ -690,6 +700,35 @@ impl RmServer {
         self.vbios_pwr_topology.reset();
     }
 
+    /// Decodes VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` v2 `+0x40`) from BAR0 PROM
+    /// (`0x0030_0000`) during adapter start so `0x2080_a616` serves the decoded board table.
+    /// Fails closed and resets the cached table on read or format error.
+    #[inline(never)]
+    pub fn probe_vbios_pwr_equations(
+        &mut self,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            self.vbios_pwr_equations.reset();
+            return false;
+        }
+        nvml_ctrl::try_read_prom_vbios_pwr_equations_into(
+            |addr| {
+                let end = addr.checked_add(4)?;
+                let off = u32::try_from(addr).ok()?;
+                (end <= bar0_size).then(|| mmio.read32(off))
+            },
+            true,
+            &mut self.vbios_pwr_equations,
+        )
+    }
+
+    /// Clears any cached VBIOS Power Equation Table 1.0/2.0 without touching BAR0 PROM.
+    pub fn reset_vbios_pwr_equations(&mut self) {
+        self.vbios_pwr_equations.reset();
+    }
+
     /// Decodes VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`) from BAR0 PROM
     /// (`0x0030_0000`) during adapter start so `0x2080_a618` serves the decoded board table.
     /// Fails closed and resets the cached table on read or format error.
@@ -806,6 +845,32 @@ impl RmServer {
         )
     }
 
+    /// Decodes the active VOLT 3.x Voltage Rail Table 1.0 mask (`BIT 'P'` v2 slot `0x68`)
+    /// from BAR0 PROM (`0x0030_0000`) during adapter start so `0x2080_b213` serves rail control.
+    /// Fails closed and clears the cached mask on read or format error.
+    #[inline(never)]
+    pub fn probe_vbios_volt_rail_mask(
+        &mut self,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            self.vbios_volt_rail_mask = None;
+            return false;
+        }
+        self.vbios_volt_rail_mask = nvml_ctrl::try_read_prom_vbios_volt_rail_mask(true, |addr| {
+            let end = addr.checked_add(4)?;
+            let off = u32::try_from(addr).ok()?;
+            (end <= bar0_size).then(|| mmio.read32(off))
+        });
+        self.vbios_volt_rail_mask.is_some()
+    }
+
+    /// Clears any cached VOLT 3.x Voltage Rail Table mask without touching BAR0 PROM.
+    pub fn reset_vbios_volt_rail_mask(&mut self) {
+        self.vbios_volt_rail_mask = None;
+    }
+
     /// Decodes VBIOS BIT `'B'` v2 video capability flags from PROM (`0x0030_0000`) and computes
     /// the pre-GSP `NVDEC_GET_CAPS_V2` (`0x0080_1c02`) table from live BAR0 fuse/strap/codec
     /// registers during adapter start. Covers all pre-GSP GPUs with NVDEC (`GM107`,
@@ -863,16 +928,65 @@ impl RmServer {
         }
     }
 
+    /// Decodes GM107 VBIOS Virtual P-state Table 1.0 perf points (`bit 2` = rated TDP) and
+    /// base GPC clock from BAR0 PROM (`0x0030_0000`) during adapter start so `0x2080_a079`
+    /// reports the board's rated TDP and applications-clock limits on GM107.
+    /// Returns `false` and clears cached state for non-GM107 GPUs or any PROM/PRI fault.
+    #[inline(never)]
+    pub fn probe_gm107_rated_khz(
+        &mut self,
+        boot_id: crate::gpu::chip_arch::BootId,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        self.gm107_rated_khz = None;
+        if !Self::is_gm107(boot_id) || bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            return false;
+        }
+        let read_prom = |addr: u64| {
+            let end = addr.checked_add(4)?;
+            let off = u32::try_from(addr).ok()?;
+            (end <= bar0_size).then(|| mmio.read32(off))
+        };
+        let Some(points) = nvml_ctrl::read_prom_perf_points([0x110, 7], read_prom) else {
+            return false;
+        };
+        if points & 4 == 0 {
+            return false;
+        }
+        let Some(clocks) = nvml_ctrl::try_read_prom_vbios_clocks(read_prom) else {
+            return false;
+        };
+        if clocks.base_gpc_khz == 0 {
+            return false;
+        }
+        self.gm107_rated_khz = Some(clocks.base_gpc_khz);
+        true
+    }
+
+    /// Clears any cached GM107 rated-TDP clock without touching BAR0 PROM.
+    pub fn reset_gm107_rated_khz(&mut self) {
+        self.gm107_rated_khz = None;
+    }
+
+    const fn is_gm107(boot_id: crate::gpu::chip_arch::BootId) -> bool {
+        (boot_id.architecture == 0x110 && boot_id.implementation == 7)
+            || (boot_id.architecture == 0 && boot_id.boot0_arch == 0x110 && boot_id.boot0_impl == 7)
+    }
+
     pub fn unregister_gpu(&mut self) {
         self.drain_heap();
         self.vbios_volt_devices.reset();
         self.vbios_volt_policies.reset();
+        self.vbios_volt_rail_mask = None;
         self.vbios_pwr_devices.reset();
+        self.vbios_pwr_equations.reset();
         self.vbios_pwr_topology.reset();
         self.vbios_pwr_policy_table.reset();
         self.vbios_fan_policies.reset();
         self.reset_vbios_fan_tests();
         self.vbios_nvdec_caps = None;
+        self.gm107_rated_khz = None;
         self.registration.remove();
     }
 
@@ -2198,6 +2312,9 @@ impl RmServer {
                 params,
             );
         }
+        if cmd == ctrl_ext2::CMD_VOLT_B2_B213 {
+            return nvml_ctrl::volt_rails_get_control(self.vbios_volt_rail_mask, params);
+        }
         if cmd == ctrl_ext4::CMD_THERM_8532
             && self.vbios_fan_policies.is_valid()
             && !(params.len() != nvml_ctrl::LEN_FAN_POLICY_GET_INFO
@@ -2214,6 +2331,22 @@ impl RmServer {
         }
         if cmd == ctrl_ext4::CMD_PMGR_A610 {
             return nvml_ctrl::pmgr_pwr_devices_info(&self.vbios_pwr_devices, params);
+        }
+        if cmd == ctrl_ext4::CMD_PMGR_A616
+            && self.vbios_pwr_equations.is_valid()
+            && !(params.len() != nvml_ctrl::LEN_PMGR_PWR_EQUATIONS_GET_INFO
+                && identity.is_some_and(|id| id.gsp_firmware.is_some()))
+        {
+            return nvml_ctrl::pmgr_pwr_equations_info(&self.vbios_pwr_equations, params);
+        }
+        if cmd == ctrl_ext4::CMD_CLK_9014 && identity.is_some_and(|id| Self::is_gm107(id.boot_id)) {
+            return maxwell_limits::clock_of_domain(params);
+        }
+        if cmd == ctrl_ext4::CMD_PERF_A079 && identity.is_some_and(|id| Self::is_gm107(id.boot_id))
+        {
+            if let Some(rated_khz) = self.gm107_rated_khz {
+                return maxwell_limits::limits_status(rated_khz, params);
+            }
         }
         if cmd == gpu::CMD_PMGR_PWR_MONITOR_GET_INFO
             && self.vbios_pwr_topology.is_valid()
@@ -9833,6 +9966,278 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn rm_server_probes_and_serves_vbios_volt_rail_mask_0x2080b213() {
+        use crate::le::idx::put_u32;
+
+        struct PromMmio([u8; 0x800]);
+        impl crate::gpu::MmioAccess for PromMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                let Some(off) = offset.checked_sub(0x30_0000).map(|v| v as usize) else {
+                    return 0;
+                };
+                if off + 4 > self.0.len() {
+                    return 0;
+                }
+                crate::le::idx::u32(&self.0, off)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        let mut rom = [0u8; 0x800];
+        rom[0x1b0..0x1bb].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+        rom[0x1bb] = 0u8.wrapping_sub(rom[0x1b0..0x1bb].iter().copied().fold(0, u8::wrapping_add));
+        rom[0x1bc..0x1c2].copy_from_slice(&[b'P', 2, 0x9c, 0, 0, 2]);
+        put_u32(&mut rom, 0x268, 0x300);
+        put_u32(&mut rom, 0x26c, 0x340);
+        put_u32(&mut rom, 0x270, 0x400);
+        let p4_tbl = [
+            0x10, 5, 11, 2, 1, 0, 0x35, 0x0c, 0, 2, 0xff, 4, 0, 3, 5, 0xff, 0, 0x35, 0x0c, 0, 6,
+            0xff, 8, 0, 7, 9, 0xff,
+        ];
+        rom[0x300..0x300 + p4_tbl.len()].copy_from_slice(&p4_tbl);
+        rom[0x340..0x345].copy_from_slice(&[0x10, 4, 0x18, 1, 2]);
+        rom[0x400..0x406].copy_from_slice(&[0x10, 5, 9, 1, 0, 1]);
+
+        let mmio = PromMmio(rom);
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let c = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let d = srv
+            .alloc_object(c, c, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let s = srv
+            .alloc_object(c, d, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+
+        let mut out = std::vec![0xa5u8; 0x40c];
+        put_u32(&mut out, 4, 3);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B213, &mut out),
+            NvStatus::NOT_SUPPORTED
+        );
+
+        assert!(srv.probe_vbios_volt_rail_mask(0x40_0000, &mmio));
+        let mut ok_buf = std::vec![0x55u8; 0x40c];
+        put_u32(&mut ok_buf, 4, 3);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B213, &mut ok_buf),
+            NvStatus::OK
+        );
+        assert_eq!(
+            (ok_buf[0], ok_buf[8], ok_buf[0x0c], ok_buf[0x2c]),
+            (0xff, 0, 2, 2)
+        );
+
+        srv.unregister_gpu();
+        let mut after_stop = std::vec![0x55u8; 0x40c];
+        put_u32(&mut after_stop, 4, 3);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B213, &mut after_stop),
+            NvStatus::NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn rm_server_probes_and_serves_vbios_pwr_equations_0x2080a616() {
+        use crate::le::idx::put_u32;
+
+        struct PromMmio([u8; 0x800]);
+        impl crate::gpu::MmioAccess for PromMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                let Some(off) = offset.checked_sub(0x30_0000).map(|v| v as usize) else {
+                    return 0;
+                };
+                if off + 4 > self.0.len() {
+                    return 0;
+                }
+                crate::le::idx::u32(&self.0, off)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        let mut rom = [0u8; 0x800];
+        rom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x44, 0, 0x20, 0x02]);
+        rom[0x10b] = 0u8.wrapping_sub(rom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+        put_u32(&mut rom, 0x260, 0x400);
+        rom[0x400..0x405].copy_from_slice(&[0x10, 5, 25, 11, 0x01]);
+        rom[0x405..0x41e].copy_from_slice(&[
+            5, 0, 0x10, 0, 0x10, 0x52, 3, 0, 0, 0x2f, 0x0a, 0, 0, 0x7e, 0x10, 0, 0, 0x6e, 0xae,
+            0xff, 0xff, 8, 0, 0, 0,
+        ]);
+
+        let mmio = PromMmio(rom);
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let c = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let d = srv
+            .alloc_object(c, c, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let s = srv
+            .alloc_object(c, d, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+
+        let len = nvml_ctrl::LEN_PMGR_PWR_EQUATIONS_GET_INFO;
+        let mut out = std::vec![0xa5u8; len];
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext4::CMD_PMGR_A616, &mut out),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert!(out.iter().all(|&b| b == 0xa5));
+
+        assert!(srv.probe_vbios_pwr_equations(0x40_0000, &mmio));
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext4::CMD_PMGR_A616, &mut out),
+            NvStatus::OK
+        );
+        assert_eq!(crate::le::idx::u32(&out, 0x04), 1);
+        assert_eq!(crate::le::idx::u32(&out, 0x0c), 1);
+        assert_eq!(crate::le::idx::u32(&out, 0x10), 0x04);
+        assert_eq!(crate::le::idx::u32(&out, 0x2c), 0x08);
+
+        srv.unregister_gpu();
+        let mut after_stop = std::vec![0x55u8; len];
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext4::CMD_PMGR_A616, &mut after_stop),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert!(after_stop.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn rm_server_probes_and_serves_gm107_clock_limits_0x20809014_and_0x2080a079() {
+        use crate::le::idx::{put_u32, u32 as get_u32};
+
+        struct PromMmio([u8; 0x800]);
+        impl crate::gpu::MmioAccess for PromMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                let Some(off) = offset.checked_sub(0x30_0000).map(|v| v as usize) else {
+                    return 0;
+                };
+                if off + 4 > self.0.len() {
+                    return 0;
+                }
+                crate::le::idx::u32(&self.0, off)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        // GM107 VBIOS PROM with BIT 'P' v2 Virtual P-state Table 1.0 (bit 2 rated TDP = row 0,
+        // 2062 MHz GPC2CLK -> 1,031,000 kHz base GPC clock).
+        let mut rom = [0u8; 0x800];
+        rom[0x100..0x10b].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+        rom[0x10b] = 0u8.wrapping_sub(rom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+        rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x40, 0, 0x00, 0x03]);
+        put_u32(&mut rom, 0x338, 0x500);
+        let mut hdr = [
+            0x10, 0x17, 0x05, 0x02, 0x01, 4, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 1,
+            0xff, 0xff, 0, 0xff, 1,
+        ];
+        rom[0x500..0x517].copy_from_slice(&hdr);
+        // 4 rows of 7 bytes; row 0 has 0x080e (2062 MHz GPC2CLK -> 1,031,000 kHz).
+        let row = [0x0f, 0, 0, 0, 0, 0x0e, 0x08];
+        for i in 0..4usize {
+            rom[0x517 + i * 7..0x517 + (i + 1) * 7].copy_from_slice(&row);
+        }
+
+        let gm107 = ProbedIdentity {
+            boot0: 0x1170_00a2,
+            boot42: 0x1170_00a2,
+            boot_id: crate::gpu::chip_arch::BootId::decode(0x1170_00a2, 0x1170_00a2),
+            arch_family: crate::gpu::chip_arch::ArchFamily::Maxwell1,
+            gsp_abi: crate::gpu::gsp_rpc::DEFAULT_GSP_ABI,
+            gsp_firmware: None,
+            pci_device_id: 0x13bd,
+            pci_subsys_id: 0x1160_10de,
+        };
+        let gp104 = ProbedIdentity {
+            boot0: 0x1340_00a1,
+            boot42: 0x1340_00a1,
+            boot_id: crate::gpu::chip_arch::BootId::decode(0x1340_00a1, 0x1340_00a1),
+            arch_family: crate::gpu::chip_arch::ArchFamily::Pascal,
+            gsp_abi: crate::gpu::gsp_rpc::DEFAULT_GSP_ABI,
+            gsp_firmware: None,
+            pci_device_id: 0x1bb3,
+            pci_subsys_id: 0x11d8_10de,
+        };
+
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let c = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let d = srv
+            .alloc_object(c, c, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let s = srv
+            .alloc_object(c, d, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+
+        // 0x20809014 answers on GM107 and returns NOT_SUPPORTED on non-GM107.
+        let mut dom_req = std::vec![0u8; 8 + 32 * 20];
+        put_u32(&mut dom_req, 4, 1);
+        put_u32(&mut dom_req, 12, 0x1000);
+        put_u32(&mut dom_req, 20, 1_031_000);
+        assert_eq!(
+            srv.dispatch_control_params(Some(gp104), c, s, ctrl_ext4::CMD_CLK_9014, &mut dom_req),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert_eq!(
+            srv.dispatch_control_params(Some(gm107), c, s, ctrl_ext4::CMD_CLK_9014, &mut dom_req),
+            NvStatus::OK
+        );
+        assert_eq!(get_u32(&dom_req, 16), 1_031_000);
+
+        // 0x2080a079 returns NOT_SUPPORTED until GM107 VBIOS rated TDP clock is probed.
+        let mut lim_req = std::vec![0u8; 4 + 256 * 0x148];
+        put_u32(&mut lim_req, 0, 2);
+        put_u32(&mut lim_req, 4, 0x2a);
+        put_u32(&mut lim_req, 4 + 0x148, 0x3d);
+        assert_eq!(
+            srv.dispatch_control_params(Some(gm107), c, s, ctrl_ext4::CMD_PERF_A079, &mut lim_req),
+            NvStatus::NOT_SUPPORTED
+        );
+
+        let mmio = PromMmio(rom);
+        assert!(!srv.probe_gm107_rated_khz(gp104.boot_id, 0x40_0000, &mmio));
+        assert!(srv.probe_gm107_rated_khz(gm107.boot_id, 0x40_0000, &mmio));
+        assert_eq!(
+            srv.dispatch_control_params(Some(gp104), c, s, ctrl_ext4::CMD_PERF_A079, &mut lim_req),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert_eq!(
+            srv.dispatch_control_params(Some(gm107), c, s, ctrl_ext4::CMD_PERF_A079, &mut lim_req),
+            NvStatus::OK
+        );
+        // Entry 0 (0x2a LIMIT_RATED_TDP) and Entry 1 (0x3d LIMIT_APPLICATIONS_GPC = 1,031,000 kHz).
+        assert_eq!(get_u32(&lim_req, 4 + 4), 3);
+        assert_eq!(lim_req[4 + 0x13c], 1);
+        assert_eq!(get_u32(&lim_req, 4 + 0x148 + 4), 2);
+        assert_eq!(get_u32(&lim_req, 4 + 0x148 + 0x0c), 1_031_000);
+        assert_eq!(get_u32(&lim_req, 4 + 0x148 + 0x144), 1_031_000);
+        assert_eq!(lim_req[4 + 0x148 + 0x13c], 1);
+
+        // Missing rated TDP perf point (bit 2 clear: VPSTATE v1.0 byte 15 = 0xff) fails closed.
+        hdr[15] = 0xff;
+        let mut rom_no_rated = rom;
+        rom_no_rated[0x500..0x517].copy_from_slice(&hdr);
+        assert!(!srv.probe_gm107_rated_khz(gm107.boot_id, 0x40_0000, &PromMmio(rom_no_rated)));
+        assert_eq!(
+            srv.dispatch_control_params(Some(gm107), c, s, ctrl_ext4::CMD_PERF_A079, &mut lim_req),
+            NvStatus::NOT_SUPPORTED
+        );
+
+        // Re-probe and verify unregister_gpu clears cached GM107 rated clock.
+        assert!(srv.probe_gm107_rated_khz(gm107.boot_id, 0x40_0000, &mmio));
+        srv.unregister_gpu();
+        assert_eq!(
+            srv.dispatch_control_params(Some(gm107), c, s, ctrl_ext4::CMD_PERF_A079, &mut lim_req),
+            NvStatus::NOT_SUPPORTED
+        );
     }
 
     #[test]
