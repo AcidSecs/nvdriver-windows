@@ -1073,6 +1073,9 @@ pub fn gr_switch_is_stuck_on(
 }
 /// NVIDIA Xid 32 (`ROBUST_CHANNEL_PBDMA_ERROR`).
 pub const XID_PBDMA_ERROR: u32 = 32;
+/// An isolated NV_PPBDMA_INTR_0_PBCRC (bit 19) reports a pushbuffer CRC mismatch.
+pub const PPBDMA_INTR_0_PBCRC: u32 = 0x0008_0000;
+pub const XID_PBDMA_PUSHBUFFER_CRC_MISMATCH: u32 = 80;
 
 /// GV100 non-replayable HUB MMU fault PRI registers (`580.196.07` `_nv040892rm`,
 /// `_nv040901rm`, `_nv040898rm`, `_nv040904rm`, `_nv040998rm`).
@@ -1628,7 +1631,7 @@ impl StormGuardedServicer {
                 // `NV_PPBDMA_INTR_0/1` registers indexed by `NV_PFIFO_INTR_PBDMA_ID` (`0x25a0`).
                 // While any stalling bit in `NV_PPBDMA_INTR_0/1` is pending, hardware freezes the
                 // PBDMA on the faulting channel (`dev_pbdma.ref`), so resolve its instance block
-                // BEFORE W1C-clearing and enqueue Xid 32 RC recovery for all fatal bits.
+                // BEFORE W1C-clearing and enqueue RC recovery for all fatal bits.
                 let mut defer_pbdma = false;
                 if (fifo & PFIFO_INTR_0_PBDMA_INTR) != 0 {
                     if let Some(pbdma_ids) = read_non_pri_fault(io, PFIFO_INTR_PBDMA_ID)? {
@@ -1648,7 +1651,7 @@ impl StormGuardedServicer {
                             let is_fatal = fatal_i0 != 0 || valid_i1 != 0;
                             if is_fatal && !sink.can_accept() {
                                 // Preserve pending PBDMA bits in hardware until the recovery
-                                // ring has capacity so no cleared fatal Xid 32 is ever dropped.
+                                // ring has capacity so no cleared fatal fault is ever dropped.
                                 defer_pbdma = true;
                                 pfifo_deferred_for_batch = true;
                                 break;
@@ -1677,7 +1680,14 @@ impl StormGuardedServicer {
                             }
                             if is_fatal {
                                 // Forward fatal PBDMA fault BEFORE propagating any late clear
-                                // error so an earlier `INTR_0` W1C cannot lose the Xid 32 record.
+                                // error so an earlier `INTR_0` W1C cannot lose the fault record.
+                                // GV100 INTR_0 takes precedence over INTR_1. DEVICE
+                                // is a software method and does not mask a CRC fault.
+                                let xid = if fatal_i0 == PPBDMA_INTR_0_PBCRC {
+                                    XID_PBDMA_PUSHBUFFER_CRC_MISMATCH
+                                } else {
+                                    XID_PBDMA_ERROR
+                                };
                                 let summary = PgraphExceptionSummary {
                                     exception: valid_i0,
                                     gpc_detail: valid_i1,
@@ -1686,11 +1696,11 @@ impl StormGuardedServicer {
                                     ..PgraphExceptionSummary::default()
                                 };
                                 if outcome.fatal_xid == 0 {
-                                    outcome.fatal_xid = XID_PBDMA_ERROR;
+                                    outcome.fatal_xid = xid;
                                     outcome.fatal_inst_ptr =
                                         summary.faulting_inst_ptr().unwrap_or(0);
                                 }
-                                sink.record(summary, XID_PBDMA_ERROR);
+                                sink.record(summary, xid);
                             }
                             if let Some(e) = w_err {
                                 return Err(e);
@@ -3851,6 +3861,30 @@ mod tests {
             sink.seen,
             std::vec![(XID_PBDMA_ERROR, Some(0x0000_3456_7000), 0x8, 0, 1)]
         );
+
+        // Reuse the ordered register model so each case also checks that
+        // STATUS_INST is captured before the interrupt is acknowledged.
+        for (intr0, intr1, expected) in [
+            (0x0008_0000, 0, 80),
+            (0x0008_0000 | PPBDMA_INTR_0_DEVICE, 0, 80),
+            (0x0008_0000, 1, 80),
+            (0x0008_0008, 0, 32),
+            (0, 1, 32),
+        ] {
+            gpu.i0[0] = intr0;
+            gpu.i1[0] = intr1;
+            gpu.status_inst[0] = 0x8003_4567;
+            sink.seen.clear();
+            let mut out = ServiceOutcome::default();
+            svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+                .unwrap();
+            assert_eq!(out.fatal_xid, expected);
+            assert_eq!(
+                sink.seen,
+                [(expected, Some(0x0000_3456_7000), intr0, intr1, 1)]
+            );
+            assert_eq!(gpu.pbdma_mask(), 0);
+        }
     }
 
     #[test]
