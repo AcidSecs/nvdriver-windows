@@ -2036,6 +2036,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_OBJECT_PARENT;
         }
         let mut userd_block = None;
+        // A channel exposes a USERD slot, but only its client's memory object
+        // owns a backing. Driver-owned slots have no client allocation to pin.
+        let mut userd_backing = None;
         let object = match target.kind {
             Kind::Memory => match self.classes.memory.find(client, handle) {
                 Some(object) => object,
@@ -2074,13 +2077,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 gpu,
                                 size,
                                 backing:
-                                    Backing::Video {
+                                    backing @ Backing::Video {
                                         offset: base,
                                         scatter_id: 0,
                                         ..
                                     },
                                 ..
                             }) if channel.userd_memory != 0 && gpu == channel.gpu => {
+                                userd_backing = Some(backing);
                                 memory::userd_map_bytes(channel.userd & !0x1ff, base, size)
                             }
                             _ => 0,
@@ -2263,15 +2267,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let read_only = (flags & 3) == 1;
                 // A user BAR1 map leaves a record on the device file that outlives the unmap
                 // and the free; its pin slot is taken before the OS makes it.
-                let pin = if is_kernel || userd_block.is_some() {
-                    None
+                let pin_backing = if target.kind == Kind::Channel {
+                    userd_backing
                 } else {
-                    match self.classes.memory.reserve_cpu_map_pin() {
-                        Some(slot) => Some(slot),
-                        None => return status::INSUFFICIENT_RESOURCES,
-                    }
+                    Some(object.backing)
                 };
-                let (address, userd_cookie, bar1_cookie, runtime_bar1) = if seg_avail < length {
+                let pin = match pin_backing {
+                    Some(backing) if !is_kernel => {
+                        let Some(slot) = self.classes.memory.reserve_cpu_map_pin() else {
+                            return status::INSUFFICIENT_RESOURCES;
+                        };
+                        Some((slot, backing))
+                    }
+                    _ => None,
+                };
+                let (address, userd_cookie, bar1_cookie, runtime_bar1, map_owner) = if seg_avail
+                    < length
+                {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -2286,17 +2298,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     match os
                         .map_video_scatter_with_cookie(object.gpu, extents, read_only, descriptor)
                     {
-                        Ok((address, cookie, owner)) => {
-                            if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes.memory.commit_cpu_map_pin(
-                                    slot,
-                                    owner,
-                                    object.gpu,
-                                    object.backing,
-                                );
-                            }
-                            (address, 0, cookie, cookie != 0)
-                        }
+                        Ok((address, cookie, owner)) => (address, 0, cookie, cookie != 0, owner),
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -2308,36 +2310,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok((address, cookie)) => (address, cookie, 0, false),
+                        Ok((address, cookie)) => (address, cookie, 0, false, 0),
                         Err(status) => return status,
                     }
                 } else if phys_only {
                     match os.kernel_video_phys_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt, 0),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
                     match os.kernel_map_video_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt, 0),
                         Err(status) => return status,
                     }
                 } else {
-                    let Some(window) = memory::cpu_map_window(phys, length) else {
+                    if memory::cpu_map_window(phys, length).is_none() {
                         return status::INVALID_LIMIT;
-                    };
+                    }
                     match os.map_video_with_cookie(object.gpu, phys, length, read_only, descriptor)
                     {
-                        Ok((address, cookie, owner)) => {
-                            if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes
-                                    .memory
-                                    .commit_cpu_map_pin(slot, owner, object.gpu, window);
-                            }
-                            (address, 0, cookie, cookie != 0)
-                        }
+                        Ok((address, cookie, owner)) => (address, 0, cookie, cookie != 0, owner),
                         Err(status) => return status,
                     }
                 };
+                // has_backing_ref compares allocation identity, including length
+                // and scatter ID. A page-rounded window cannot stand in for it,
+                // even when the requested range fits within a single extent.
+                if let Some((slot, backing)) = pin
+                    && map_owner != 0
+                {
+                    self.classes
+                        .memory
+                        .commit_cpu_map_pin(slot, map_owner, object.gpu, backing);
+                }
                 crate::le::idx::put_u64(top, 32, address);
                 if target.kind == Kind::Channel {
                     set_word(top, 44, flags);

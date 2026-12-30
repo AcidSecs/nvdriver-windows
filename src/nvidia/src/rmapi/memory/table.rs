@@ -4586,8 +4586,9 @@ impl<A: RmAlloc> Table<A> {
         self.cpu_map_pins.alloc_slot()
     }
 
-    /// Fills the slot [`Self::reserve_cpu_map_pin`] gave: `backing` on `gpu` stays out of
-    /// the allocator until [`Self::release_cpu_map_pins`] for the device file `owner`.
+    /// Pin the complete allocation backing for the device file `owner` until
+    /// [`Self::release_cpu_map_pins`]. Passing only the mapped window would
+    /// prevent [`Self::has_backing_ref`] from recognizing the shared allocation.
     pub fn commit_cpu_map_pin(&mut self, slot: usize, owner: u64, gpu: u32, backing: Backing) {
         if let Some(entry) = self.cpu_map_pins.get_mut(slot) {
             *entry = Some((owner, gpu, backing));

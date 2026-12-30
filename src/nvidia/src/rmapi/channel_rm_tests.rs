@@ -72,6 +72,7 @@ pub(super) struct RecordingEngine {
     /// The next clock reads, in order: 0 and the PTIMER, or a CPU clock and its time.
     pub clocks: VecDeque<(u8, u64)>,
     pub log: Vec<String>,
+    sync_zeros: Vec<(u32, u64, u64)>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
     pub buffers: Vec<ContextBuffer>,
@@ -136,6 +137,7 @@ impl Default for RecordingEngine {
             lost_gpu: None,
             clocks: VecDeque::new(),
             log: Vec::new(),
+            sync_zeros: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
@@ -595,6 +597,10 @@ impl Engine for RecordingEngine {
         }
         buffers[..self.buffers.len()].copy_from_slice(&self.buffers);
         Ok(self.buffers.len())
+    }
+    fn video_scrub_sync_zero(&mut self, gpu: u32, offset: u64, bytes: u64) -> NvStatus {
+        self.sync_zeros.push((gpu, offset, bytes));
+        self.result("scrub-sync")
     }
     fn scrub_video_memory(
         &mut self,
@@ -6613,6 +6619,8 @@ fn timeslice_minimum_on_gp102_to_gp108() {
 #[test]
 fn gp102_channel_zero_maps_userd_with_default_flags() {
     let mut world = World::bare();
+    let file = 0xf11e;
+    world.os.file_owner = file;
     let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
     facts.video = v100().facts.unwrap().video;
     world.node.gpus.set_facts(GPU, facts).unwrap();
@@ -6699,6 +6707,14 @@ fn gp102_channel_zero_maps_userd_with_default_flags() {
     unmap[16..24].copy_from_slice(&fifo_mapped.to_le_bytes());
     let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
     assert_eq!((rc, word(&reply, 24)), (0, 0));
+
+    // The driver owns this USERD slot. Neither map owns an allocation to scrub.
+    assert!(world.node.classes.memory.arm_scrub(GPU));
+    assert!(world.node.classes.memory.note_heap_zeroed(GPU));
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, file);
+    assert!(world.engine.sync_zeros.is_empty());
 }
 
 #[test]
@@ -8733,6 +8749,129 @@ fn user_video_map_status<A: super::slab::RmAlloc>(
     NvStatus(word(&top, 40))
 }
 
+/// Each file maps only a slice of the allocation. The allocation can be
+/// scrubbed once, when the last mapping file or UVM reference goes away.
+#[test]
+fn partial_bar1_maps_and_uvm_pin_share_the_whole_video_backing() {
+    for uvm_last in [false, true] {
+        let mut world = World::new();
+        let client = world.client;
+        let backing = world
+            .node
+            .classes
+            .memory
+            .find(client, USERD)
+            .unwrap()
+            .backing;
+        let Backing::Video { offset, bytes, .. } = backing else {
+            panic!("video memory");
+        };
+        assert!(bytes > 0x2000);
+        let pin = world.node.classes.memory.pin_object(client, USERD).unwrap();
+        for (file, length) in [(0xf11e, 0x1000), (0xf11f, 0x2000)] {
+            world.os.file_owner = file;
+            assert_eq!(
+                user_video_map_status(
+                    &mut world.node,
+                    &mut world.os,
+                    world.who,
+                    client,
+                    USERD,
+                    length
+                ),
+                status::OK
+            );
+        }
+        assert_eq!(world.os.video_maps, [(offset, 0x1000), (offset, 0x2000)]);
+        assert!(world.node.classes.memory.arm_scrub(GPU));
+        assert!(world.node.classes.memory.note_heap_zeroed(GPU));
+        assert_eq!(world.free(USERD), 0);
+        let unpin = |world: &mut World| {
+            world
+                .node
+                .classes
+                .memory
+                .unpin_object(pin, &mut world.os, &mut world.engine);
+        };
+        if !uvm_last {
+            unpin(&mut world);
+        }
+        assert!(world.engine.sync_zeros.is_empty());
+        world
+            .node
+            .close_full(&mut world.os, &mut world.engine, 0xf11e);
+        assert!(world.engine.sync_zeros.is_empty());
+        assert!(world.node.classes.memory.has_backing_ref(GPU, backing));
+        world
+            .node
+            .close_full(&mut world.os, &mut world.engine, 0xf11f);
+        if uvm_last {
+            assert!(world.engine.sync_zeros.is_empty());
+            unpin(&mut world);
+        }
+        assert_eq!(world.engine.sync_zeros, [(GPU, offset, bytes)]);
+        assert!(!world.node.classes.memory.has_backing_ref(GPU, backing));
+    }
+}
+
+#[test]
+fn channel_bar1_map_keeps_the_client_userd_allocation_alive() {
+    const FILE: u64 = 0xf11e;
+    let mut world = World::new();
+    let client = world.client;
+    world.os.file_owner = FILE;
+    world.compute_group(TSG, SHARE);
+    let userd = world.node.classes.memory.find(client, USERD).unwrap();
+    let Backing::Video { offset, bytes, .. } = userd.backing else {
+        panic!("USERD is video memory");
+    };
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = userd.size - 0x200;
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert!(world.node.classes.memory.arm_scrub(GPU));
+    assert!(world.node.classes.memory.note_heap_zeroed(GPU));
+    let map = |world: &mut World| {
+        assert_eq!(
+            user_video_map_status(
+                &mut world.node,
+                &mut world.os,
+                world.who,
+                client,
+                CH0,
+                0x200
+            ),
+            status::OK
+        );
+    };
+    // Closing a mapping file must leave the live channel's last slot alone.
+    map(&mut world);
+    assert_eq!(world.os.video_maps, [(offset + params.userd_offset, 0x200)]);
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert!(world.engine.sync_zeros.is_empty());
+
+    // Now let the same slot's mapping outlive the channel and memory handle.
+    map(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(USERD), 0);
+    assert!(world.engine.sync_zeros.is_empty());
+    assert!(world
+        .node
+        .classes
+        .memory
+        .has_backing_ref(GPU, userd.backing));
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert_eq!(world.engine.sync_zeros, [(GPU, offset, bytes)]);
+    assert!(!world
+        .node
+        .classes
+        .memory
+        .has_backing_ref(GPU, userd.backing));
+}
+
 #[test]
 fn channel_map_refuses_userd_memory_on_another_gpu() {
     let mut world = World::new();
@@ -8937,18 +9076,47 @@ fn video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
     }
 }
 
-/// The same for a discontiguous (scatter) object mapped through the scatter BAR1 path.
+/// A partial map inside a single scatter extent uses the contiguous OS
+/// path. It must retain the same scatter chain as a multi-extent map.
 #[test]
-fn scatter_video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
-    const FILE: u64 = 0xf11e;
+fn single_extent_bar1_map_holds_the_scatter_chain() {
+    let (mut world, hole, _) = scatter_map_world();
+    let client = world.client;
+    let backing = world
+        .node
+        .classes
+        .memory
+        .find(client, SCATTER_VIDEO)
+        .unwrap()
+        .backing;
+    world.os.file_owner = 0xf11e;
+    assert_eq!(
+        user_video_map_status(
+            &mut world.node,
+            &mut world.os,
+            world.who,
+            client,
+            SCATTER_VIDEO,
+            0x1000
+        ),
+        status::OK
+    );
+    assert_eq!(world.os.video_maps, [(hole, 0x1000)]);
+    assert_eq!(world.free(SCATTER_VIDEO), 0);
+    assert!(world.node.classes.memory.has_backing_ref(GPU, backing));
+    assert!(world.node.classes.memory.scatter_segment_count() > 0);
+    world.node.close_with(&mut world.os, 0xf11e);
+    assert!(!world.node.classes.memory.has_backing_ref(GPU, backing));
+    assert_eq!(world.node.classes.memory.scatter_segment_count(), 0);
+}
+
+const SCATTER_VIDEO: u32 = 0x5c00_0092;
+
+fn scatter_map_world() -> (World, u64, Vec<u8>) {
     const A: u32 = 0x5c00_0090;
     const B: u32 = 0x5c00_0091;
-    const S: u32 = 0x5c00_0092;
-    const W: u32 = 0x5c00_0093;
     let mut world = World::new();
-    world.os.file_owner = FILE;
     let client = world.client;
-    let who = world.who;
     let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
     put(&mut video, 0, client);
     let backing_of = |world: &World, handle: u32| {
@@ -8974,15 +9142,31 @@ fn scatter_video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
     scatter[48..56].copy_from_slice(&hole.to_le_bytes());
     scatter[56..64].copy_from_slice(&(hole + 0x60_0000).to_le_bytes());
     scatter[64..72].copy_from_slice(&0x40_0000u64.to_le_bytes());
-    assert_eq!(world.alloc(DEVICE, S, memory::CLASS_VIDEO, &scatter).0, 0);
-    let Backing::Video { scatter_id, .. } = backing_of(&world, S) else {
+    assert_eq!(
+        world
+            .alloc(DEVICE, SCATTER_VIDEO, memory::CLASS_VIDEO, &scatter)
+            .0,
+        0
+    );
+    let Backing::Video { scatter_id, .. } = backing_of(&world, SCATTER_VIDEO) else {
         panic!("video memory");
     };
     assert_ne!(scatter_id, 0);
+    (world, hole, video)
+}
+
+#[test]
+fn scatter_video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
+    const FILE: u64 = 0xf11e;
+    const W: u32 = 0x5c00_0093;
+    let (mut world, hole, video) = scatter_map_world();
+    world.os.file_owner = FILE;
+    let client = world.client;
+    let who = world.who;
     let mut map = [0u8; 0x38];
     put(&mut map, 0, client);
     put(&mut map, 4, DEVICE);
-    put(&mut map, 8, S);
+    put(&mut map, 8, SCATTER_VIDEO);
     map[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
     put(&mut map, 48, 17);
     let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
@@ -8992,10 +9176,11 @@ fn scatter_video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
         "the scatter path made the map"
     );
     assert!(world.os.video_maps.iter().any(|&(base, _)| base == hole));
-    assert_eq!(world.free(S), 0);
+    assert_eq!(world.free(SCATTER_VIDEO), 0);
     // The hole is still named by the record on FILE.
     assert_eq!(world.alloc(DEVICE, W, memory::CLASS_VIDEO, &video).0, 0);
-    let Backing::Video { offset, .. } = backing_of(&world, W) else {
+    let Backing::Video { offset, .. } = world.node.classes.memory.find(client, W).unwrap().backing
+    else {
         panic!("video memory");
     };
     assert_ne!(
@@ -9005,7 +9190,8 @@ fn scatter_video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
     assert_eq!(world.free(W), 0);
     world.node.close_with(&mut world.os, FILE);
     assert_eq!(world.alloc(DEVICE, W, memory::CLASS_VIDEO, &video).0, 0);
-    let Backing::Video { offset, .. } = backing_of(&world, W) else {
+    let Backing::Video { offset, .. } = world.node.classes.memory.find(client, W).unwrap().backing
+    else {
         panic!("video memory");
     };
     assert_eq!(offset, hole);
