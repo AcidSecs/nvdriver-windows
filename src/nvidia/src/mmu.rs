@@ -733,6 +733,9 @@ pub fn encode_pde_v3(child_pa: u64, aperture: Aperture, volatile: bool) -> Resul
         Aperture::SystemNonCoherent => 3u64,
         Aperture::Peer(_) => return Err(Error::InvalidAperture),
     };
+    if child_pa > mask(52) {
+        return Err(Error::AddressWidth);
+    }
     let pcf = if volatile { 3u64 } else { 2u64 }; // ATS_NOT_ALLOWED
     Ok((ap << 1) | (pcf << 3) | (child_pa & 0x000f_ffff_ffff_f000))
 }
@@ -754,6 +757,9 @@ pub fn encode_dual_pde0_v3(
                 Aperture::SystemNonCoherent => 3u64,
                 Aperture::Peer(_) => return Err(Error::InvalidAperture),
             };
+            if pa > mask(52) {
+                return Err(Error::AddressWidth);
+            }
             let pcf = if vol { 3u64 } else { 2u64 };
             (ap_bits << 1) | (pcf << 3) | (pa & 0x000f_ffff_ffff_ff00)
         }
@@ -905,6 +911,34 @@ impl VaSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ver3_directory_addresses_must_fit_the_hardware_field() {
+        let ap = Aperture::Video;
+        let limit = 1u64 << 52;
+        let big = (limit - 256, ap, false);
+        let small = (limit - K4, ap, true);
+        let [lo, hi] = encode_dual_pde0_v3(Some(big), Some(small)).unwrap();
+        assert_eq!(lo & !0xff, big.0);
+        assert_eq!(hi & !0xfff, small.0);
+        for pa in [limit, limit + K4, 1 << 63] {
+            let bad = Some((pa, ap, false));
+            assert_eq!(encode_pde_v3(pa, ap, false), Err(Error::AddressWidth));
+            assert_eq!(
+                encode_dual_pde0_v3(bad, Some(small)),
+                Err(Error::AddressWidth)
+            );
+            assert_eq!(
+                encode_dual_pde0_v3(Some(big), bad),
+                Err(Error::AddressWidth)
+            );
+        }
+        assert_eq!(encode_pde_v3(limit + 1, ap, false), Err(Error::Alignment));
+        assert_eq!(
+            encode_pde_v3(limit, Aperture::Peer(0), false),
+            Err(Error::InvalidAperture)
+        );
+    }
 
     #[test]
     fn wddm_root_bytes_round_after_the_narrow_conversion() {
