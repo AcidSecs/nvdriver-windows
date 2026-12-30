@@ -2987,15 +2987,16 @@ impl WddmState {
         };
 
         if is_hw_queue {
-            if let Some(q) = self
+            // A wrapper alone does not establish a live queue. Resolve it under
+            // the submitter's state lock before accounting or ringing BAR0.
+            let q = self
                 .hw_queues
                 .iter_mut()
                 .find(|q| q.in_use && q.handle == context_or_queue)
-            {
-                q.last_gp_entry = entry.0;
-                q.last_progress_fence = monitored_value;
-                q.submissions = q.submissions.saturating_add(1);
-            }
+                .ok_or(NvStatus::OBJECT_NOT_FOUND)?;
+            q.last_gp_entry = entry.0;
+            q.last_progress_fence = monitored_value;
+            q.submissions = q.submissions.saturating_add(1);
             self.hw_queue_submissions = self.hw_queue_submissions.saturating_add(1);
         } else {
             let _ = self.submit_command(context_or_queue, fence_id, true);
@@ -4551,6 +4552,50 @@ mod tests {
         assert!(!preempt_ready(0xd48, 0xd48, true));
         assert!(preempt_ready(0xd48, 0xd48, false));
         assert!(!preempt_ready(0, u32::MAX, false));
+    }
+
+    #[test]
+    fn stale_hw_queue_cannot_ring_the_doorbell_after_slot_reuse() {
+        struct Bar0(u32);
+        impl MmioAccess for Bar0 {
+            fn read32(&self, _: u32) -> u32 {
+                0
+            }
+            fn write32(&mut self, _: u32, _: u32) {
+                self.0 += 1;
+            }
+        }
+        let mut st = WddmState::new();
+        let mut io = Bar0(0);
+        let old = st.create_hw_queue(1, 0x20000).unwrap();
+        assert_eq!(st.destroy_hw_queue(old), NvStatus::OK);
+        let live = st.create_hw_queue(1, 0x30000).unwrap();
+        let submit = |st: &mut WddmState, handle, bar: &mut Bar0| {
+            st.submit_gpfifo_work(
+                ArchFamily::Blackwell2,
+                handle,
+                2,
+                0x10000,
+                32,
+                0,
+                0x1_0000_0001,
+                true,
+                Some(bar),
+            )
+        };
+        assert_eq!(
+            submit(&mut st, old, &mut io),
+            Err(NvStatus::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(io.0, 0);
+        assert_eq!(st.last_doorbell_token, 0);
+        assert_eq!(st.hw_queue_submissions, 0);
+        assert_eq!(st.hw_queues[0].submissions, 0);
+        assert_eq!(st.hw_queues[0].last_progress_fence, 0);
+        assert!(submit(&mut st, live, &mut io).is_ok());
+        assert_ne!(io.0, 0);
+        assert_eq!(st.hw_queue_submissions, 1);
+        assert_eq!(st.hw_queues[0].last_progress_fence, 0x1_0000_0001);
     }
 
     #[test]
