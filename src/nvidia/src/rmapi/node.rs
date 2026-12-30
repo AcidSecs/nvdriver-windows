@@ -6145,6 +6145,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if entry.kind != Kind::SemaphoreSurface {
             return status::INVALID_OBJECT_HANDLE;
         }
+        if self.classes.has_pending_semsurf_thresholds() {
+            self.classes.flush_pending_semsurf_thresholds(os);
+        }
         let Some(rec) = self.classes.find_semsurf(entry.instance) else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -6274,7 +6277,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     wait_val,
                     notify_handle,
                 ) {
-                    self.classes.update_semsurf_threshold(&rec, index, os);
+                    self.classes
+                        .refresh_semsurf_threshold_after_removal(&rec, index, os);
                     status::OK
                 } else {
                     status::OBJECT_NOT_FOUND
