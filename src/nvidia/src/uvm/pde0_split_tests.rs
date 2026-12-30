@@ -1047,3 +1047,42 @@ fn unmap_4k_now_aborts_on_failed_stores() {
     assert_eq!(unmap_4k(&mut m, 9), Unmap4k::StoreFailed);
     assert_eq!(m.translate(9), Some(sys(base + 9 * 0x1000)));
 }
+
+#[test]
+fn empty_window_reclaims_only_an_unpublished_table_after_store_failure() {
+    for v3 in [false, true] {
+        let mut m = Model::empty();
+        m.v3 = v3;
+        m.memory = 1;
+        let pte = if v3 {
+            mmu_v3::make_rm_pte(0x4000, false, 0, false, false)
+        } else {
+            sys(0x4000)
+        };
+
+        // Failed directory store leaves no way to reach the allocation.
+        m.fail_store_on = Some(Op::Pde(0));
+        assert_eq!(write_4k(&mut m, 3, pte), Write4k::StoreFailed);
+        assert_eq!(m.ops, [Op::Alloc(0), Op::Pde(0), Op::Free(0)]);
+        assert_eq!((m.memory, m.pde), (1, None));
+        assert!(m.tables.is_empty());
+
+        // Retry with a failed leaf store. The directory now owns the table.
+        m.store_failed = false;
+        m.fail_store_on = Some(Op::Pte(0, 3));
+        m.ops.clear();
+        assert_eq!(write_4k(&mut m, 3, pte), Write4k::StoreFailed);
+        assert_eq!(m.ops, [Op::Alloc(0), Op::Pde(0), Op::Pte(0, 3)]);
+        assert_eq!((m.memory, m.pde), (0, Some(0)));
+        assert_eq!(m.translate(3), None);
+
+        m.store_failed = false;
+        m.fail_store_on = None;
+        m.ops.clear();
+        m.expect(3, pte);
+        assert_eq!(write_4k(&mut m, 3, pte), Write4k::Written);
+        assert_eq!(m.ops, [Op::Pte(0, 3)]);
+        assert_eq!(m.translate(3), Some(pte));
+        m.check_done();
+    }
+}

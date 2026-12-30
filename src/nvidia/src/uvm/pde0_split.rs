@@ -270,8 +270,8 @@ pub enum Write4k {
     UnmappedUnknown,
     /// The low 8 bytes could not be read ([`Pde0Entry::low`]). Nothing was written. An unread entry is not an empty one.
     Unreadable,
-    /// A page-table store failed during a 2 MiB split ([`Pde0Entry::stores_ok`]). The previous 2 MiB entry was kept
-    /// or restored and the new table was not published.
+    /// A page-table store failed ([`Pde0Entry::stores_ok`]). Unpublished tables are released.
+    /// A failed leaf store leaves an already published table in place for a retry.
     StoreFailed,
 }
 
@@ -332,6 +332,11 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
         };
         entry.write_pde(table);
         if !entry.stores_ok() {
+            // Only an unpublished table still belongs to this operation.
+            // A linked table must survive a later leaf-store failure and retry.
+            if entry.table().is_none() {
+                entry.free_table(table);
+            }
             return Write4k::StoreFailed;
         }
         entry.write_pte(table, index, pte);
