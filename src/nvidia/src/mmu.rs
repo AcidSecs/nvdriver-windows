@@ -876,32 +876,47 @@ impl VaSpace {
             return Err(Error::InvalidRange);
         }
         let align = page_size.max(K4);
-        let va = (self.next_va + align - 1) & !(align - 1);
+        let va = self
+            .next_va
+            .checked_next_multiple_of(align)
+            .ok_or(Error::Overflow)?;
         let span = (num_pages as u64)
             .checked_mul(page_size)
             .ok_or(Error::Overflow)?;
+        let next_va = va.checked_add(span).ok_or(Error::Overflow)?;
         if let Some(out) = pte_out {
             if out.len() < num_pages {
                 return Err(Error::BufferTooSmall);
             }
-            for (i, slot) in out.iter_mut().take(num_pages).enumerate() {
-                let pa = phys_base
-                    .checked_add((i as u64) * page_size)
-                    .ok_or(Error::Overflow)?;
-                *slot = encode_pte(
+            let encode = |address| {
+                encode_pte(
                     self.arch,
                     Pte {
-                        address: pa,
+                        address,
                         aperture,
                         protection: Protection::ReadWriteAtomic,
                         cached: true,
                         access_counters_disabled: false,
                     },
                     page_size,
-                )?;
+                )
+            };
+            // All entries have the same attributes and page stride. Validate
+            // both ends before publishing any PTE to the caller's buffer.
+            let first = encode(phys_base)?;
+            if num_pages > 1 {
+                let last = phys_base
+                    .checked_add(span - page_size)
+                    .ok_or(Error::Overflow)?;
+                let last_word = encode(last)?;
+                for (i, slot) in out[1..num_pages - 1].iter_mut().enumerate() {
+                    *slot = encode(phys_base + (i as u64 + 1) * page_size)?;
+                }
+                out[num_pages - 1] = last_word;
             }
+            out[0] = first;
         }
-        self.next_va = va.checked_add(span).ok_or(Error::Overflow)?;
+        self.next_va = next_va;
         self.mapped_pages = self.mapped_pages.saturating_add(num_pages as u64);
         self.tlb_generation = self.tlb_generation.wrapping_add(1);
         Ok(va)
@@ -954,6 +969,40 @@ mod tests {
             let mut count = input;
             assert_eq!(root_table_bytes(&mut count), bytes);
             assert_eq!(count, entries);
+        }
+    }
+
+    #[test]
+    fn invalid_paging_ranges_leave_output_and_accounting_intact() {
+        let mut vas = VaSpace::empty();
+        let mut out = [0x55; 3];
+        for (start, pa, error) in [
+            (u64::MAX, 0, Error::Overflow),
+            (u64::MAX - (K4 - 1), 0, Error::Overflow),
+            (K4, (1 << 40) - 2 * K4, Error::AddressWidth),
+        ] {
+            vas.next_va = start;
+            assert_eq!(
+                vas.map_range(pa, 3, K4, Aperture::Video, Some(&mut out)),
+                Err(error)
+            );
+            assert_eq!(out, [0x55; 3]);
+            assert_eq!(
+                (vas.next_va, vas.mapped_pages, vas.tlb_generation),
+                (start, 0, 0)
+            );
+        }
+        for count in 1..=2 {
+            let pa = (1 << 40) - count as u64 * K4;
+            vas.map_range(pa, count, K4, Aperture::Video, Some(&mut out))
+                .unwrap();
+            for (i, &word) in out[..count].iter().enumerate() {
+                assert_eq!(
+                    decode_pte(vas.arch, word, K4).unwrap().address,
+                    pa + i as u64 * K4
+                );
+            }
+            assert_eq!(out[count], 0x55);
         }
     }
 
