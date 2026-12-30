@@ -3,6 +3,44 @@ use super::*;
 extern crate std;
 
 #[test]
+fn first_fit_and_largest_run_match_a_block_scan() {
+    for occupied in 0..=255u128 {
+        let mut memory = CommandMemory::new(0x400, 8 * BLOCK_BYTES).unwrap();
+        memory.occupied = occupied;
+        memory.starts = occupied;
+        memory.refresh_largest_run();
+        let mut largest = 0;
+        for needed in 1..=8 {
+            let first =
+                (0..=8 - needed).find(|&i| (i..i + needed).all(|bit| occupied & (1 << bit) == 0));
+            let result = memory.allocate((needed * BLOCK_BYTES) as u16);
+            if let Some(i) = first {
+                largest = needed;
+                let offset = 0x400 + i * BLOCK_BYTES;
+                assert_eq!(result, Allocation::Allocated { offset });
+                memory.release(offset).unwrap();
+                assert_eq!(memory.occupied, occupied);
+            } else {
+                assert_eq!(result, Allocation::Pending);
+            }
+        }
+        assert_eq!(memory.largest_free_bytes(), largest * BLOCK_BYTES);
+    }
+}
+
+#[test]
+fn free_runs_cover_the_full_width_and_last_block() {
+    let mut memory = CommandMemory::new(0, 4096).unwrap();
+    assert_eq!(memory.allocate(4096), Allocation::Allocated { offset: 0 });
+    assert_eq!(memory.largest_free_bytes(), 0);
+    memory.release(0).unwrap();
+    assert_eq!(memory.allocate(4064), Allocation::Allocated { offset: 0 });
+    assert_eq!(memory.largest_free_bytes(), 32);
+    assert_eq!(memory.allocate(1), Allocation::Allocated { offset: 4064 });
+    assert_eq!(CommandMemory::new(0, 0).unwrap().free_runs().next(), None);
+}
+
+#[test]
 fn fragmented_space_and_duplicate_release() {
     let mut memory = CommandMemory::new(0x400, 128).unwrap();
     for offset in [0x400, 0x420, 0x440, 0x460] {

@@ -63,15 +63,8 @@ impl CommandMemory {
         if needed > self.largest_run {
             return Allocation::Pending;
         }
-        let mut run = 0;
-        for index in 0..self.block_count {
-            run = if self.occupied & (1 << index) == 0 {
-                run + 1
-            } else {
-                0
-            };
-            if run == needed {
-                let start = index + 1 - needed;
+        for (start, run) in self.free_runs() {
+            if run >= needed {
                 self.occupied |= (u128::MAX >> (BLOCK_COUNT - needed)) << start;
                 self.starts |= 1 << start;
                 self.refresh_largest_run();
@@ -125,17 +118,27 @@ impl CommandMemory {
         Ok(())
     }
 
+    // Skip occupied blocks and count each free run in address order. Mask
+    // padding in a short DMEM region so it cannot extend the last run.
+    fn free_runs(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let mut free = !self.occupied
+            & u128::MAX
+                .checked_shr((BLOCK_COUNT - self.block_count) as u32)
+                .unwrap_or(0);
+        core::iter::from_fn(move || {
+            if free == 0 {
+                return None;
+            }
+            let start = free.trailing_zeros();
+            let len = (free >> start).trailing_ones();
+            // A run ending at block 128 consumes all remaining bits.
+            free &= u128::MAX.checked_shl(start + len).unwrap_or(0);
+            Some((start as usize, len as usize))
+        })
+    }
+
     fn refresh_largest_run(&mut self) {
-        let mut run = 0;
-        self.largest_run = 0;
-        for index in 0..self.block_count {
-            run = if self.occupied & (1 << index) == 0 {
-                run + 1
-            } else {
-                0
-            };
-            self.largest_run = self.largest_run.max(run);
-        }
+        self.largest_run = self.free_runs().map(|(_, len)| len).max().unwrap_or(0);
     }
 }
 
