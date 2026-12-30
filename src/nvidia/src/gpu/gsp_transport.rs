@@ -48,6 +48,18 @@ fn copy_bytes(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+// Validate the entire backing before touching either destination. A truncated
+// DMA ring must fail even when the first requested slot is accessible.
+fn check_ring_size(ring: &[u8], ring_pages: u32) -> Result<(), Error> {
+    let required = (ring_pages as usize)
+        .checked_mul(MSG_PAGE_BYTES)
+        .ok_or(Error::BadLength)?;
+    if ring_pages == 0 || ring.len() < required {
+        return Err(Error::BufferTooSmall);
+    }
+    Ok(())
+}
+
 /// Writes `bytes` into a page-ring buffer starting at `start_page` with wrap-around.
 pub fn write_ring_pages(
     ring: &mut [u8],
@@ -55,12 +67,7 @@ pub fn write_ring_pages(
     start_page: u32,
     bytes: &[u8],
 ) -> Result<u32, Error> {
-    let total_ring_bytes = (ring_pages as usize)
-        .checked_mul(MSG_PAGE_BYTES)
-        .ok_or(Error::BadLength)?;
-    if ring.len() < total_ring_bytes || ring_pages == 0 {
-        return Err(Error::BufferTooSmall);
-    }
+    check_ring_size(ring, ring_pages)?;
     let pages =
         u32::try_from(bytes.len().div_ceil(MSG_PAGE_BYTES)).map_err(|_| Error::BadLength)?;
     if pages == 0 || pages > ring_pages {
@@ -94,16 +101,14 @@ pub fn read_ring_pages(
     let total_bytes = (pages as usize)
         .checked_mul(MSG_PAGE_BYTES)
         .ok_or(Error::BadLength)?;
-    if ring_pages == 0 || pages > ring_pages || out.len() < total_bytes {
+    check_ring_size(ring, ring_pages)?;
+    if pages > ring_pages || out.len() < total_bytes {
         return Err(Error::BufferTooSmall);
     }
     let mut page = start_page;
     for i in 0..(pages as usize) {
         let src_base = ((page % ring_pages) as usize) * MSG_PAGE_BYTES;
         let dst_base = i * MSG_PAGE_BYTES;
-        if src_base + MSG_PAGE_BYTES > ring.len() {
-            return Err(Error::BufferTooSmall);
-        }
         copy_bytes(
             &mut out[dst_base..dst_base + MSG_PAGE_BYTES],
             &ring[src_base..src_base + MSG_PAGE_BYTES],
@@ -548,6 +553,28 @@ mod tests {
     use std::path::Path;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn short_ring_does_not_publish_a_partial_message() {
+        let mut ring = vec![0x42; 3 * MSG_PAGE_BYTES - 1];
+        let mut out = vec![0xee; 2 * MSG_PAGE_BYTES];
+        for (start, count) in [(1, 2), (0, 1), (2, 2)] {
+            assert_eq!(
+                read_ring_pages(&ring, 3, start, count, &mut out),
+                Err(Error::BufferTooSmall)
+            );
+            assert!(out.iter().all(|&b| b == 0xee));
+        }
+        assert_eq!(
+            write_ring_pages(&mut ring, 3, 0, &[1]),
+            Err(Error::BufferTooSmall)
+        );
+        assert!(ring.iter().all(|&b| b == 0x42));
+        ring.push(0x43);
+        assert_eq!(read_ring_pages(&ring, 3, 2, 2, &mut out), Ok(out.len()));
+        assert_eq!(out[MSG_PAGE_BYTES - 1], 0x43);
+        assert_eq!(out[MSG_PAGE_BYTES], 0x42);
+    }
 
     struct FakeGb202Device {
         regs: BTreeMap<u32, u32>,
