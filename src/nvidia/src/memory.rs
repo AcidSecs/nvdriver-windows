@@ -95,23 +95,34 @@ impl<const N: usize> VaSpace<N> {
             return Err(VaError::Alignment);
         }
         let bytes = bytes.checked_add(self.page - 1).ok_or(VaError::Overflow)? & !(self.page - 1);
-        let mut start = self.start;
+        let mut start = self
+            .start
+            .checked_next_multiple_of(alignment)
+            .ok_or(VaError::Overflow)?;
+        let mut end = start.checked_add(bytes).ok_or(VaError::Overflow)?;
         loop {
-            start = start.checked_add(alignment - 1).ok_or(VaError::Overflow)? & !(alignment - 1);
-            let end = start.checked_add(bytes).ok_or(VaError::Overflow)?;
             if end > self.end {
                 return Err(VaError::Exhausted);
             }
-            let overlap_end = self
-                .slots
-                .iter()
-                .filter_map(|s| s.current)
-                .filter(|r| start < r.start + r.bytes && r.start < end)
-                .map(|r| r.start + r.bytes)
-                .max();
-            match overlap_end {
-                Some(next) => start = next,
-                None => return self.reserve_at(start, bytes),
+            // Walk consecutive reservations in one pass. Slots are reused out
+            // of order, so remember the earliest reservation we skipped ahead
+            // of the candidate. Only crossing it requires another pass.
+            let mut skipped = self.end;
+            for r in self.slots.iter().filter_map(|s| s.current) {
+                if r.start >= end {
+                    skipped = skipped.min(r.start);
+                } else if r.start + r.bytes > start {
+                    start = (r.start + r.bytes)
+                        .checked_next_multiple_of(alignment)
+                        .ok_or(VaError::Overflow)?;
+                    end = start.checked_add(bytes).ok_or(VaError::Overflow)?;
+                    if end > self.end {
+                        return Err(VaError::Exhausted);
+                    }
+                }
+            }
+            if end <= skipped {
+                return self.reserve_at(start, bytes);
             }
         }
     }
@@ -171,6 +182,34 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn unsorted_slots_and_alignment_match_a_first_fit_bitmap() {
+        for mask in 0u32..256 {
+            let mut space = VaSpace::<9>::new(0, 8 * 4096, 4096).unwrap();
+            for bit in [6, 1, 5, 4, 2, 0, 7, 3] {
+                if mask & (1 << bit) != 0 {
+                    space.reserve_at(bit * 4096, 4096).unwrap();
+                }
+            }
+            for alignment in [1, 2, 4, 8] {
+                for pages in 1..=8 {
+                    let expected = (0u64..=8 - pages).find(|&start| {
+                        start.is_multiple_of(alignment)
+                            && (start..start + pages).all(|i| mask & (1 << i) == 0)
+                    });
+                    let res = space.allocate(pages * 4096 - 1, alignment * 4096);
+                    assert_eq!(
+                        res.map(|r| r.start / 4096),
+                        expected.ok_or(VaError::Exhausted)
+                    );
+                    if let Ok(r) = res {
+                        space.release(r).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn alignment_holes_and_reuse() {
         let mut v = VaSpace::<4>::new(0x1000, 0x10000, 4096).unwrap();
