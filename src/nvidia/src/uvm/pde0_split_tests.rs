@@ -222,9 +222,13 @@ impl Pde0Entry for Model {
 
     fn write_2m(&mut self, pte: u64) {
         assert_eq!(self.pde, None, "2 MiB PTE written over a 4 KiB table");
+        self.ops.push(Op::Pte2m);
+        if self.fail_store_on == Some(Op::Pte2m) {
+            self.store_failed = true;
+            return;
+        }
         self.low = pte;
         self.tlb_2m |= pte & PTE_VALID_TRUE != 0;
-        self.ops.push(Op::Pte2m);
         self.check_walk();
     }
 
@@ -755,6 +759,41 @@ fn a_4k_write_into_an_unmapped_page_maps_only_that_page() {
     assert_eq!(s.m.translate(1), Some(sys(0x20_1000)));
 }
 
+#[test]
+fn a_failed_2m_replacement_keeps_holes_for_the_next_split() {
+    let mut s = Seq::new(sys(0x4000_0000));
+    assert_eq!(s.unmap(3), Unmap4k::Recorded);
+    s.m.fail_store_on = Some(Op::Pte2m);
+    assert_eq!(write_2m(&mut s.m, sys(0x8000_0000)), Write2m::StoreFailed);
+    assert_eq!(s.m.low, sys(0x4000_0000));
+    s.m.store_failed = false;
+    s.m.fail_store_on = None;
+    assert_eq!(s.write(7, sys(0x9000)), Write4k::Split);
+    assert_eq!(s.m.translate(3), None);
+}
+
+#[test]
+fn fallback_clear_failure_is_visible_and_preserves_the_record() {
+    for no_table in [true, false] {
+        let mut m = Model::with_2m(sys(0x4000_0000));
+        assert_eq!(unmap_4k(&mut m, 3), Unmap4k::Recorded);
+        if no_table {
+            m.memory = 0;
+        } else {
+            m.invalidates = false;
+        }
+        m.fail_store_on = Some(Op::Clear);
+        assert_eq!(unmap_4k_now(&mut m, 9), Unmap4k::StoreFailed);
+        assert_eq!(m.low, sys(0x4000_0000));
+        assert_eq!(m.unmapped()[0], (1 << 3) | (1 << 9));
+        m.fail_store_on = None;
+        m.store_failed = false;
+        assert_eq!(unmap_4k_now(&mut m, 9), Unmap4k::NoMemory);
+        assert_eq!(m.low, 0);
+        assert_eq!(m.unmapped(), [0; 8]);
+    }
+}
+
 /// A new 2 MiB PTE maps the whole window again: the pages unmapped under the old one are no longer recorded.
 #[test]
 fn a_new_2m_pte_drops_the_unmapped_pages() {
@@ -762,7 +801,7 @@ fn a_new_2m_pte_drops_the_unmapped_pages() {
     assert_eq!(s.unmap(3), Unmap4k::Recorded);
     s.m.ops.clear();
     assert_eq!(s.write_2m(sys(0x8000_0000)), Write2m::Written);
-    assert_eq!(s.m.ops, [Op::Forget, Op::Pte2m]);
+    assert_eq!(s.m.ops, [Op::Pte2m, Op::Forget]);
     assert_eq!(s.write(7, sys(0x9000)), Write4k::Split);
     assert_eq!(s.m.translate(3), Some(sys(0x8000_3000)));
 }
