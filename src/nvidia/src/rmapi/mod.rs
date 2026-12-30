@@ -97,6 +97,7 @@ pub mod nvml_ctrl;
 #[cfg(test)]
 mod oracle_tests;
 pub mod power_log;
+pub mod prom_copy;
 pub mod providers;
 pub mod r620_translate;
 #[cfg(test)]

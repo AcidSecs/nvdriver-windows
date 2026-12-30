@@ -2961,39 +2961,83 @@ unsafe fn start_runtime(
     ) {
         return status.raw();
     }
-    ctx.adapter.probe_vbios_version(&ctx.bar0_map);
-    ctx.rm_server
-        .probe_vbios_volt_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
-    ctx.rm_server
-        .probe_vbios_volt_policies(ctx.adapter.bar0.size, &ctx.bar0_map);
-    ctx.rm_server
-        .probe_vbios_pwr_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
-    if matches!(
-        identity.arch_family,
-        nv_win_core::gpu::chip_arch::ArchFamily::Maxwell1
-            | nv_win_core::gpu::chip_arch::ArchFamily::Maxwell2
-            | nv_win_core::gpu::chip_arch::ArchFamily::Pascal
-    ) {
+    {
+        struct PromPoolBuf(*mut u8);
+        impl PromPoolBuf {
+            fn alloc() -> Self {
+                // SAFETY: `DxgkDdiStartDevice` runs at PASSIVE_LEVEL; `ExAllocatePool2` with
+                // `POOL_FLAG_NON_PAGED` returns `PromCopy::BYTES` zero-initialized bytes or null.
+                let ptr = unsafe {
+                    ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED,
+                        nv_win_core::rmapi::prom_copy::PromCopy::BYTES,
+                        NVWIN_POOL_TAG,
+                    )
+                };
+                Self(ptr.cast())
+            }
+
+            fn copy(&mut self) -> Option<nv_win_core::rmapi::prom_copy::PromCopy<'_>> {
+                if self.0.is_null() {
+                    return None;
+                }
+                // SAFETY: `self.0` came from `ExAllocatePool2` with `PromCopy::BYTES` zeroed bytes
+                // and stays uniquely owned and valid for the lifetime of `&mut self`.
+                let slice = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.0,
+                        nv_win_core::rmapi::prom_copy::PromCopy::BYTES,
+                    )
+                };
+                nv_win_core::rmapi::prom_copy::PromCopy::new(slice)
+            }
+        }
+        impl Drop for PromPoolBuf {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `ExAllocatePool2` with `NVWIN_POOL_TAG`.
+                    unsafe { ExFreePoolWithTag(self.0.cast(), NVWIN_POOL_TAG) };
+                }
+            }
+        }
+
+        let mut prom_buf = PromPoolBuf::alloc();
+        let prom_mmio =
+            nv_win_core::rmapi::prom_copy::PromMmio::new(&ctx.bar0_map, prom_buf.copy());
+        ctx.adapter.probe_vbios_version(&prom_mmio);
         ctx.rm_server
-            .probe_vbios_pwr_topology(ctx.adapter.bar0.size, &ctx.bar0_map);
+            .probe_vbios_volt_devices(ctx.adapter.bar0.size, &prom_mmio);
         ctx.rm_server
-            .probe_vbios_pwr_policy_table(ctx.adapter.bar0.size, &ctx.bar0_map);
+            .probe_vbios_volt_policies(ctx.adapter.bar0.size, &prom_mmio);
         ctx.rm_server
-            .probe_vbios_fan_policies(ctx.adapter.bar0.size, &ctx.bar0_map);
-        ctx.rm_server
-            .probe_vbios_fan_tests(false, ctx.adapter.bar0.size, &ctx.bar0_map);
-    } else {
-        ctx.rm_server.reset_vbios_pwr_topology();
-        ctx.rm_server.reset_vbios_pwr_policy_table();
-        ctx.rm_server.reset_vbios_fan_policies();
-        ctx.rm_server.reset_vbios_fan_tests();
+            .probe_vbios_pwr_devices(ctx.adapter.bar0.size, &prom_mmio);
+        if matches!(
+            identity.arch_family,
+            nv_win_core::gpu::chip_arch::ArchFamily::Maxwell1
+                | nv_win_core::gpu::chip_arch::ArchFamily::Maxwell2
+                | nv_win_core::gpu::chip_arch::ArchFamily::Pascal
+        ) {
+            ctx.rm_server
+                .probe_vbios_pwr_topology(ctx.adapter.bar0.size, &prom_mmio);
+            ctx.rm_server
+                .probe_vbios_pwr_policy_table(ctx.adapter.bar0.size, &prom_mmio);
+            ctx.rm_server
+                .probe_vbios_fan_policies(ctx.adapter.bar0.size, &prom_mmio);
+            ctx.rm_server
+                .probe_vbios_fan_tests(false, ctx.adapter.bar0.size, &prom_mmio);
+        } else {
+            ctx.rm_server.reset_vbios_pwr_topology();
+            ctx.rm_server.reset_vbios_pwr_policy_table();
+            ctx.rm_server.reset_vbios_fan_policies();
+            ctx.rm_server.reset_vbios_fan_tests();
+        }
+        ctx.rm_server.probe_vbios_nvdec_caps(
+            identity.boot0,
+            identity.pci_device_id,
+            ctx.adapter.bar0.size,
+            &prom_mmio,
+        );
     }
-    ctx.rm_server.probe_vbios_nvdec_caps(
-        identity.boot0,
-        identity.pci_device_id,
-        ctx.adapter.bar0.size,
-        &ctx.bar0_map,
-    );
 
     // The live session implementation supports Blackwell2. A terminal
     // error on this path cannot fall through to adapter publication.
