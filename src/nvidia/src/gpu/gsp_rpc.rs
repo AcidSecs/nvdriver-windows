@@ -1956,8 +1956,6 @@ impl ContinuationAssembler {
             if hdr.function != self.expected_func {
                 return Err(Error::BadSignature);
             }
-            self.received_primary = true;
-            self.primary_status = hdr.rpc_result;
         } else if hdr.function != func::CONTINUATION_RECORD {
             return Err(Error::BadSignature);
         }
@@ -1972,6 +1970,12 @@ impl ContinuationAssembler {
             &mut out[self.received_bytes..self.received_bytes + take],
             &payload[..take],
         );
+        // Commit the primary only after the payload fits. A short destination
+        // must allow the same (function, sequence) to be retried.
+        if !self.received_primary {
+            self.received_primary = true;
+            self.primary_status = hdr.rpc_result;
+        }
         self.last_status = hdr.rpc_result;
         self.fragmented |= hdr.function == func::CONTINUATION_RECORD;
         self.received_bytes += take;
@@ -2484,6 +2488,33 @@ mod tests {
         assert_eq!(unpack_message(&frame[..total]), Err(Error::BadChecksum));
         // Short buffer -> BufferTooSmall.
         assert_eq!(unpack_message(&frame[..16]), Err(Error::BufferTooSmall));
+    }
+
+    #[test]
+    fn short_destination_does_not_consume_a_fragment() {
+        let mut asm = ContinuationAssembler::new(0x1234, u32::MAX, 4);
+        let mut primary = RpcHeader::request(0x1234, 2, u32::MAX, 0);
+        primary.rpc_result = 7;
+        let next = RpcHeader::request(func::CONTINUATION_RECORD, 2, 0, 0);
+        let mut out = [0xee; 4];
+        assert_eq!(
+            asm.push(&primary, b"AB", &mut out[..1]),
+            Err(Error::BufferTooSmall)
+        );
+        assert!(asm.matches(&primary));
+        assert_eq!(asm.primary_status(), NvStatus(RPC_RESULT_SENTINEL));
+        assert_eq!(asm.received_bytes(), 0);
+        assert_eq!(out, [0xee; 4]);
+        assert_eq!(asm.push(&primary, b"AB", &mut out), Ok(false));
+        assert_eq!(asm.primary_status(), NvStatus(7));
+        assert_eq!(
+            asm.push(&next, b"CD", &mut out[..3]),
+            Err(Error::BufferTooSmall)
+        );
+        assert!(asm.matches(&next));
+        assert_eq!(&out, b"AB\xee\xee");
+        assert_eq!(asm.push(&next, b"CD", &mut out), Ok(true));
+        assert_eq!(&out, b"ABCD");
     }
 
     #[test]
