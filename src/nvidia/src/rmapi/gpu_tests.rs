@@ -3576,7 +3576,10 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
 
 #[test]
 fn attach_temperature_comes_from_the_chips_die_sensor() {
-    use super::node::{attach_register_optional, ATTACH_REGISTERS, ATTACH_TEMPERATURE};
+    use super::node::{
+        attach_register_optional, ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_REGISTERS,
+        ATTACH_TEMPERATURE,
+    };
     use crate::gpu::thermal_power::{DieSensor, I2CS_SENSOR};
     let open = |boot: u32| {
         let mut node = Box::new(Node::new());
@@ -3597,9 +3600,11 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
             .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
-            // Only GV100 has the Titan fuse (`44`), and Maxwell (`GM107`) has no `0x22408` NVENC strap (`46`).
-            let absent = (index == ATTACH_REGISTERS.len() - 3 && boot != 0x1400_00a1)
-                || (index == ATTACH_REGISTERS.len() - 1 && boot == 0x1170_00a2);
+            // Only GV100 has the Titan fuse (`44`), Maxwell (`GM107`) has no `0x22408` NVENC
+            // strap (`46`), and `0x1380` is not a qualified PCIe GV100 (`ATTACH_GV100_HOTSPOT`).
+            let absent = (index == 44 && boot != 0x1400_00a1)
+                || (index == ATTACH_NVENC + 1 && boot == 0x1170_00a2)
+                || index == ATTACH_GV100_HOTSPOT;
             if absent {
                 assert_eq!(register, None, "{boot:#x} index {index}");
                 continue;
@@ -3878,7 +3883,7 @@ mod failed_attach_reads {
             words[TPC_FUSE + last as usize] = (1 << tpcs) - 1;
             words[ATTACH_VGX_FUSE] = 0;
             if chip == V100 {
-                words[ATTACH_NVENC..].fill(0);
+                words[ATTACH_NVENC..ATTACH_NVENC + 2].fill(0);
             }
             node.gpu_attach_registers(0, &words).unwrap();
             let fs = facts(&node).gr_fs.expect("no used word failed");
@@ -3929,7 +3934,7 @@ mod failed_attach_reads {
                 let missing = if word == ATTACH_VGX_FUSE {
                     ATTACH_VGX_FUSE..ATTACH_NVENC
                 } else {
-                    ATTACH_NVENC..ATTACH_REGISTERS.len()
+                    ATTACH_NVENC..ATTACH_NVENC + 2
                 };
                 let missing = missing.collect::<std::vec::Vec<_>>();
                 assert_eq!(read(&node), missing, "{word} = {bad:#x}");
@@ -4114,7 +4119,7 @@ mod failed_attach_reads {
         ]);
         // VGX, and the brand words of a Quadro.
         words[ATTACH_VGX_FUSE..ATTACH_NVENC].copy_from_slice(&[1, 0, 1 << 16, 1]);
-        words[ATTACH_NVENC..].copy_from_slice(&[1, 0x2000_0000]);
+        words[ATTACH_NVENC..ATTACH_NVENC + 2].copy_from_slice(&[1, 0x2000_0000]);
         words
     }
 
@@ -10661,6 +10666,119 @@ fn gsp_fb_info_v2_bar1_avail_matches_stock_cpu_rm_cap() {
         u32::from_le_bytes(other[8..12].try_into().unwrap()),
         262_144
     );
+}
+
+#[test]
+fn gv100_pcie_thermal_channel_one_uses_the_signed_provider_sample() {
+    use crate::gpu::thermal_power::NvTemp;
+    let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    const HBM: u32 = 1 << 28;
+    let fractional = Some(NvTemp(-8));
+    for (die, hotspot, hbm, request, expected) in [
+        (42, None, None, 3, 1),
+        (42, None, None, 2, 0),
+        (42, fractional, None, 3, 3),
+        (42, Some(NvTemp(54 * 256 + 8)), None, 3, 3),
+        (0, fractional, None, 2, 2),
+        (0, fractional, None, 3, 2),
+        (-1, Some(NvTemp(0)), Some(55), HBM | 7, HBM | 2),
+        (0, None, Some(0), HBM | 3, HBM),
+        (0, None, None, 3, 0),
+        (0, fractional, Some(55), 1, 0),
+        (0, None, Some(55), 2, 0),
+        (42, Some(NvTemp(i32::MIN)), None, 2, 2),
+    ] {
+        let facts = gpu.facts();
+        facts.temp_celsius = die;
+        facts.gv100_hotspot = hotspot;
+        facts.hbm_celsius = hbm;
+        let mut reply = std::vec![0xa5; 1832];
+        crate::le::idx::put_u32(&mut reply, 4, request);
+        let before = reply.clone();
+        let result = gpu.control(CMD_THERMAL_CHANNEL_GET_STATUS, &mut reply);
+        if expected == 0 {
+            assert_eq!(result, status::NOT_SUPPORTED.0);
+            assert_eq!(reply, before);
+            continue;
+        }
+        assert_eq!(result, status::OK.0);
+        assert_eq!(word(&reply, 4), expected);
+        for (channel, temp) in [
+            (0, die << 8),
+            (1, hotspot.map_or(0, |temp| temp.0)),
+            (28, i32::from(hbm.unwrap_or(0)) << 8),
+        ] {
+            let base = 0x28 + channel * 0x38;
+            let present = expected & (1 << channel) != 0;
+            assert_eq!(word(&reply, base), u32::from(present));
+            let expected_temp = if present { temp } else { 0 };
+            assert_eq!(word(&reply, base + 4) as i32, expected_temp);
+        }
+    }
+}
+
+#[test]
+fn gv100_pcie_attach_reads_hotspot_provider_six_and_answers_channel_one() {
+    use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_REGISTERS, ATTACH_TEMPERATURE};
+    use crate::gpu::thermal_power::{NvTemp, NV_THERM_TEMP1_SENSOR_TSENSE_BASE};
+
+    let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    assert_eq!(
+        gpu.node.gpu_attach_register(0, ATTACH_GV100_HOTSPOT),
+        Some(NV_THERM_TEMP1_SENSOR_TSENSE_BASE + 6 * 4)
+    );
+
+    // First attach fails provider 6 with a PRI fault, and second returns an unready non-fault
+    // word (bits [30:29] == 0) -> die (42 C) is populated, channel 1 omitted, and the node keeps
+    // requesting ATTACH_GV100_HOTSPOT until a valid sample arrives.
+    let mut values = [0u32; ATTACH_REGISTERS.len()];
+    values[ATTACH_TEMPERATURE] = 42;
+    for invalid_word in [0xbadf_5040, 0x0000_0000] {
+        values[ATTACH_GV100_HOTSPOT] = invalid_word;
+        gpu.node.gpu_attach_registers(0, &values).unwrap();
+        assert_eq!(gpu.facts().temp_celsius, 42);
+        assert_eq!(gpu.facts().gv100_hotspot, None);
+        assert_eq!(
+            gpu.node.gpu_attach_register(0, ATTACH_GV100_HOTSPOT),
+            Some(0x2_0478)
+        );
+    }
+
+    // Next attach succeeds provider 6 read (54.03125 C = 54 * 256 + 8 in SFXP24.8).
+    let hotspot_raw = 0x4000_0000 | ((54 * 32 + 1) << 3);
+    values[ATTACH_GV100_HOTSPOT] = hotspot_raw;
+    gpu.node.gpu_attach_registers(0, &values).unwrap();
+    assert_eq!(gpu.facts().gv100_hotspot, Some(NvTemp(54 * 256 + 8)));
+    assert_eq!(gpu.node.gpu_attach_register(0, ATTACH_GV100_HOTSPOT), None);
+
+    let mut reply = std::vec![0u8; 1832];
+    crate::le::idx::put_u32(&mut reply, 4, 0x3);
+    assert_eq!(
+        gpu.control(CMD_THERMAL_CHANNEL_GET_STATUS, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(word(&reply, 4), 0x3);
+    assert_eq!(word(&reply, 0x28 + 4) as i32, 42 << 8);
+    assert_eq!(word(&reply, 0x28 + 0x38 + 4) as i32, 54 * 256 + 8);
+
+    // On-demand refresh updates channel 1 directly from BAR0 0x20478.
+    let refreshed_raw = 0x4000_0000 | ((61 * 32) << 3);
+    let mut read_addr = 0u32;
+    assert_eq!(
+        gpu.node.refresh_gv100_hotspot(gpu.gpu_id, |addr| {
+            read_addr = addr;
+            Some(refreshed_raw)
+        }),
+        Some(NvTemp(61 << 8))
+    );
+    assert_eq!(read_addr, 0x2_0478);
+    crate::le::idx::put_u32(&mut reply, 4, 0x2);
+    assert_eq!(
+        gpu.control(CMD_THERMAL_CHANNEL_GET_STATUS, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(word(&reply, 4), 0x2);
+    assert_eq!(word(&reply, 0x28 + 0x38 + 4) as i32, 61 << 8);
 }
 
 #[test]
@@ -38062,6 +38180,7 @@ mod pr10_tests {
             ]));
             facts.ce = CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
             (facts.vgx_fuse_read, facts.nvenc_caps_words) = (true, Some([0; 2]));
+            facts.gv100_hotspot = Some(crate::gpu::thermal_power::NvTemp(40 << 8));
         }
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
         // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay

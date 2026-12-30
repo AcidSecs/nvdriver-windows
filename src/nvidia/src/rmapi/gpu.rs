@@ -3148,6 +3148,7 @@ pub struct GpuFacts {
     pub temp_celsius: i32,
     /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
     pub hbm_celsius: Option<u8>,
+    pub gv100_hotspot: Option<crate::gpu::thermal_power::NvTemp>,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`)
@@ -3651,6 +3652,7 @@ impl GpuFacts {
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
             hbm_celsius: None,
+            gv100_hotspot: None,
             gpu_initialized: false,
             uuid: [0; 16],
             gpu_name: [0; 64],
@@ -4671,17 +4673,25 @@ impl GpuFacts {
     pub fn has_nvenc_strap_bits(&self) -> bool {
         self.has_nvenc_engine() && self.has_video_strap_bits()
     }
+    /// Whether this GPU is a qualified physical PCIe GV100 board (`0x1dba`, `0x1db4`) with
+    /// calibrated TSENSE provider 6 (`0x20478`) for channel-1 hotspot temperature.
+    pub fn has_gv100_hotspot_sensor(&self) -> bool {
+        self.is_gv100()
+            && self.is_physical()
+            && crate::rmapi::nvml_ctrl::is_qualified_pcie_gv100((self.pci_device_id >> 16) as u16)
+    }
     /// Whether this chip has attach register `index` (`node::ATTACH_REGISTERS`): Maxwell, Pascal and GV100 have the
-    /// branding registers, only GV100 the Titan fuse, pre-GSP NVENC chips the `0x21610` fuse, and Pascal/GV100 the
-    /// `0x22408` strap word.
+    /// branding registers, only GV100 the Titan fuse, pre-GSP NVENC chips the `0x21610` fuse, Pascal/GV100 the
+    /// `0x22408` strap word, and qualified physical PCIe GV100 boards the `0x20478` hotspot TSENSE provider 6.
     pub fn has_attach_register(&self, index: usize) -> bool {
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_VGX_FUSE};
         match index {
             0..ATTACH_VGX_FUSE => true,
             ATTACH_VGX_FUSE..=43 => self.is_gv100() || self.maxwell_pascal_chip().is_some(),
             44 => self.is_gv100(),
             ATTACH_NVENC => self.has_nvenc_engine(),
             46 => self.has_nvenc_strap_bits(),
+            ATTACH_GV100_HOTSPOT => self.has_gv100_hotspot_sensor(),
             _ => false,
         }
     }
@@ -4691,7 +4701,7 @@ impl GpuFacts {
     /// floorsweeping words.
     pub fn lacks_attach_register(&self, index: usize) -> bool {
         const ATTACH_FB: usize = 30;
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_VGX_FUSE};
         let display = !self.display_fuse_read();
         let ce = self.ce == CeState::Unknown;
         let floorsweeping = self.gr_fs.is_none();
@@ -4712,7 +4722,8 @@ impl GpuFacts {
                 (!self.vgx_fuse_read || unread) && self.has_attach_register(index)
             }
             ATTACH_NVENC..47 => self.nvenc_caps_words.is_none() && self.has_attach_register(index),
-            _ => display || ce || floorsweeping || unread,
+            ATTACH_GV100_HOTSPOT => self.gv100_hotspot.is_none() && self.has_attach_register(index),
+            _ => (display || ce || floorsweeping || unread) && self.has_attach_register(index),
         }
     }
     /// Whether an unread attach register `index` leaves a value of this chip missing that no fact of its own
@@ -4721,7 +4732,7 @@ impl GpuFacts {
     /// NVLink state from a chip without NVLink, or the geometry from the words of the other generation.
     pub fn attach_word_decides(&self, index: usize) -> bool {
         const ATTACH_FB: usize = 30;
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_VGX_FUSE};
         let arch = self.arch();
         let maxwell = matches!(arch[0], 0x110 | 0x120);
         match index {
@@ -4733,7 +4744,7 @@ impl GpuFacts {
                 7..=9 => !maxwell,
                 _ => true,
             },
-            ATTACH_NVENC..47 => false,
+            ATTACH_NVENC..47 | ATTACH_GV100_HOTSPOT => false,
             _ => self.has_attach_register(index),
         }
     }
@@ -18876,11 +18887,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(
-                    gpu.temp_celsius,
-                    gpu.hbm_celsius,
-                    params,
-                )
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(gpu, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
