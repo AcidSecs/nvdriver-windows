@@ -5,6 +5,7 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation wire codecs for
 //! Turing–Blackwell (`GB202` RTX 5090)–Rubin.
 
+use crate::le::idx::{self, copy as copy_slice, zero as zero_slice};
 use nv_win_abi::NvStatus;
 
 #[path = "gsp_init.rs"]
@@ -34,6 +35,8 @@ pub const MSG_PAGE_BYTES: usize = 0x1000;
 pub const NV_PGSP_QUEUE_HEAD_0: u32 = 0x0011_0c00;
 pub const NV_PGSP_CMDQ_TAIL_0: u32 = 0x0011_0c04;
 pub const NV_PGSP_QUEUE_TAIL_0: u32 = 0x0011_0c80;
+/// Canonical alias for `NV_PGSP_MSGQ_HEAD(0)` (`0x110c80`).
+pub const NV_PGSP_MSGQ_HEAD_0: u32 = 0x0011_0c80;
 pub const NV_PGSP_MSGQ_TAIL_0: u32 = 0x0011_0c84;
 pub const GSP_QUEUE_COUNT: u32 = 8;
 
@@ -242,15 +245,10 @@ impl RmControlHeader {
             0,
             0,
         ];
-        for (field, value) in out[..RM_CONTROL_HEADER_BYTES]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(words)
-        {
-            field.copy_from_slice(&value.to_le_bytes());
+        for (i, &value) in words.iter().enumerate() {
+            idx::put_u32(out, i * 4, value);
         }
-        out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
+        copy_slice(&mut out[RM_CONTROL_HEADER_BYTES..total], params);
         Ok(total)
     }
 
@@ -260,16 +258,14 @@ impl RmControlHeader {
         if bytes.len() < RM_CONTROL_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         Ok(Self {
-            client: rd(0),
-            object: rd(4),
-            cmd: rd(8),
-            status: rd(12),
-            params_size: rd(16),
-            flags: rd(20),
-            metadata: [rd(24), rd(28)],
+            client: idx::u32(bytes, 0),
+            object: idx::u32(bytes, 4),
+            cmd: idx::u32(bytes, 8),
+            status: idx::u32(bytes, 12),
+            params_size: idx::u32(bytes, 16),
+            flags: idx::u32(bytes, 20),
+            metadata: [idx::u32(bytes, 24), idx::u32(bytes, 28)],
         })
     }
 
@@ -298,7 +294,7 @@ impl RmControlHeader {
             let data = body[RM_CONTROL_HEADER_BYTES..]
                 .get(..out.len())
                 .ok_or(Error::BufferTooSmall)?;
-            out.copy_from_slice(data);
+            copy_slice(out, data);
         }
         Ok(NvStatus(result.status))
     }
@@ -336,16 +332,14 @@ impl RmAllocHeader {
         if out.len() < total || self.params_size as usize != params.len() {
             return Err(Error::BufferTooSmall);
         }
-        for b in &mut out[..RM_ALLOC_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.class.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.status.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.params_size.to_le_bytes());
-        out[RM_ALLOC_HEADER_BYTES..total].copy_from_slice(params);
+        zero_slice(&mut out[..RM_ALLOC_HEADER_BYTES]);
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.class);
+        idx::put_u32(out, 0x10, self.status);
+        idx::put_u32(out, 0x14, self.params_size);
+        copy_slice(&mut out[RM_ALLOC_HEADER_BYTES..total], params);
         Ok(total)
     }
 
@@ -353,15 +347,13 @@ impl RmAllocHeader {
         if bytes.len() < RM_ALLOC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         let hdr = Self {
-            client: rd(0x00),
-            parent: rd(0x04),
-            object: rd(0x08),
-            class: rd(0x0c),
-            status: rd(0x10),
-            params_size: rd(0x14),
+            client: idx::u32(bytes, 0x00),
+            parent: idx::u32(bytes, 0x04),
+            object: idx::u32(bytes, 0x08),
+            class: idx::u32(bytes, 0x0c),
+            status: idx::u32(bytes, 0x10),
+            params_size: idx::u32(bytes, 0x14),
         };
         let total = RM_ALLOC_HEADER_BYTES
             .checked_add(hdr.params_size as usize)
@@ -387,10 +379,10 @@ impl FreePayload {
         if out.len() < FREE_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.status);
         Ok(FREE_PAYLOAD_BYTES)
     }
 }
@@ -647,14 +639,12 @@ impl RecoveryEvent {
             return Err(Error::BadLength);
         }
         let payload = &body[RPC_HEADER_BYTES..n];
-        let read =
-            |i| u32::from_le_bytes([payload[i], payload[i + 1], payload[i + 2], payload[i + 3]]);
         Ok(Some(Self {
-            engine: read(0),
-            channel: read(4),
-            exception: read(16),
-            address: u64::from(read(28)) | u64::from(read(32)) << 32,
-            fault_type: read(36),
+            engine: idx::u32(payload, 0),
+            channel: idx::u32(payload, 4),
+            exception: idx::u32(payload, 16),
+            address: u64::from(idx::u32(payload, 28)) | u64::from(idx::u32(payload, 32)) << 32,
+            fault_type: idx::u32(payload, 36),
         }))
     }
 }
@@ -678,18 +668,31 @@ impl RpcHeader {
         }
     }
 
+    pub const fn continuation(payload_bytes: u32, sequence: u32) -> Self {
+        Self {
+            header_version: RPC_HEADER_VERSION,
+            signature: RPC_SIGNATURE,
+            length: payload_bytes.saturating_add(RPC_HEADER_BYTES as u32),
+            function: func::CONTINUATION_RECORD,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence,
+            cpu_rm_gfid: 0,
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0..4].copy_from_slice(&self.header_version.to_le_bytes());
-        out[4..8].copy_from_slice(&self.signature.to_le_bytes());
-        out[8..12].copy_from_slice(&self.length.to_le_bytes());
-        out[12..16].copy_from_slice(&self.function.to_le_bytes());
-        out[16..20].copy_from_slice(&self.rpc_result.to_le_bytes());
-        out[20..24].copy_from_slice(&self.rpc_result_private.to_le_bytes());
-        out[24..28].copy_from_slice(&self.sequence.to_le_bytes());
-        out[28..32].copy_from_slice(&self.cpu_rm_gfid.to_le_bytes());
+        idx::put_u32(out, 0, self.header_version);
+        idx::put_u32(out, 4, self.signature);
+        idx::put_u32(out, 8, self.length);
+        idx::put_u32(out, 12, self.function);
+        idx::put_u32(out, 16, self.rpc_result);
+        idx::put_u32(out, 20, self.rpc_result_private);
+        idx::put_u32(out, 24, self.sequence);
+        idx::put_u32(out, 28, self.cpu_rm_gfid);
         Ok(())
     }
 
@@ -715,17 +718,15 @@ impl RpcHeader {
     /// Stock `GspMsgQueueReceiveStatus` (`_nv000342rm`) and `_kgspRpcDrainOneEvent` do not check
     /// `header_version` or `signature` on received status elements. Panics if `bytes.len() < 32`.
     pub fn read(bytes: &[u8]) -> Self {
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         Self {
-            header_version: rd(0),
-            signature: rd(4),
-            length: rd(8),
-            function: rd(12),
-            rpc_result: rd(16),
-            rpc_result_private: rd(20),
-            sequence: rd(24),
-            cpu_rm_gfid: rd(28),
+            header_version: idx::u32(bytes, 0),
+            signature: idx::u32(bytes, 4),
+            length: idx::u32(bytes, 8),
+            function: idx::u32(bytes, 12),
+            rpc_result: idx::u32(bytes, 16),
+            rpc_result_private: idx::u32(bytes, 20),
+            sequence: idx::u32(bytes, 24),
+            cpu_rm_gfid: idx::u32(bytes, 28),
         }
     }
 
@@ -775,11 +776,11 @@ impl GmcApiHeader {
         if out.len() < GMCAPI_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.command.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.size.to_le_bytes());
-        out[0x08..0x10].copy_from_slice(&self.sequence.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.param.to_le_bytes());
-        out[0x14..GMCAPI_HEADER_BYTES].fill(0);
+        idx::put_u32(out, 0x00, self.command);
+        idx::put_u32(out, 0x04, self.size);
+        idx::put_u64(out, 0x08, self.sequence);
+        idx::put_u32(out, 0x10, self.param);
+        idx::zero(&mut out[0x14..GMCAPI_HEADER_BYTES]);
         Ok(())
     }
 
@@ -788,13 +789,10 @@ impl GmcApiHeader {
             return Err(Error::BufferTooSmall);
         }
         Ok(Self {
-            command: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            size: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            sequence: u64::from_le_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
-                bytes[15],
-            ]),
-            param: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            command: idx::u32(bytes, 0x00),
+            size: idx::u32(bytes, 0x04),
+            sequence: idx::u64(bytes, 0x08),
+            param: idx::u32(bytes, 0x10),
         })
     }
 }
@@ -802,10 +800,12 @@ impl GmcApiHeader {
 /// 32-bit folded 64-bit XOR checksum used by R580 `GSP_MSG_QUEUE_ELEMENT`.
 pub fn message_checksum(bytes: &[u8]) -> u32 {
     let mut acc = 0u64;
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        acc ^= u64::from_le_bytes(*chunk);
+    let mut off = 0usize;
+    while off + 8 <= bytes.len() {
+        acc ^= idx::u64(bytes, off);
+        off += 8;
     }
+    let rem = &bytes[off..];
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -840,8 +840,8 @@ pub fn pack_message(
     }
     zero_slice(&mut frame[..MSG_ELEM_HEADER_BYTES]);
     let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
-    frame[0x24..0x28].copy_from_slice(&seq_num.to_le_bytes());
-    frame[0x28..0x2c].copy_from_slice(&elem_count.to_le_bytes());
+    idx::put_u32(frame, 0x24, seq_num);
+    idx::put_u32(frame, 0x28, elem_count);
     rpc.encode(&mut frame[MSG_ELEM_HEADER_BYTES..MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES])?;
     copy_slice(
         &mut frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
@@ -852,7 +852,7 @@ pub fn pack_message(
         zero_slice(&mut frame[total..aligned_total]);
     }
     let csum = message_checksum(&frame[0..total]);
-    frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
+    idx::put_u32(frame, 0x20, csum);
     Ok((total, elem_count))
 }
 
@@ -876,7 +876,7 @@ pub fn unpack_message(frame: &[u8]) -> Result<(u32, RpcHeader, &[u8]), Error> {
     if message_checksum(&frame[0..total]) != 0 {
         return Err(Error::BadChecksum);
     }
-    let seq_num = u32::from_le_bytes([frame[0x24], frame[0x25], frame[0x26], frame[0x27]]);
+    let seq_num = idx::u32(frame, 0x24);
     Ok((
         seq_num,
         rpc,
@@ -920,21 +920,21 @@ pub fn pack_message_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    frame[..hdr_bytes].fill(0);
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
+    idx::zero(&mut frame[..hdr_bytes]);
+    idx::put_u32(frame, 0x00, MCTP_MAGIC);
+    idx::put_u32(frame, 0x04, mctp_payload_size as u32);
+    idx::put_u32(frame, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+    idx::put_u32(frame, 0x0c, mctp_create_nvdm_header(nvdm_type));
     if encrypted {
         if let Some(tag) = auth_tag {
-            frame[0x10..0x20].copy_from_slice(tag);
+            copy_slice(&mut frame[0x10..0x20], tag);
         }
-        frame[0x20..0x24].copy_from_slice(&(rpc_len as u32).to_le_bytes());
+        idx::put_u32(frame, 0x20, rpc_len as u32);
     } else {
-        frame[0x10..0x14].copy_from_slice(&(rpc_len as u32).to_le_bytes());
+        idx::put_u32(frame, 0x10, rpc_len as u32);
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
-    frame[hdr_bytes + RPC_HEADER_BYTES..total].copy_from_slice(payload);
+    copy_slice(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
     Ok((total, elem_count))
 }
 
@@ -974,16 +974,19 @@ pub fn pack_gmcapi_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    frame[..MSG_ELEM_HDR_620_NO_ENC].fill(0);
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_GMCAPI).to_le_bytes());
-    frame[0x10..0x14].copy_from_slice(&(gmc_len as u32).to_le_bytes());
+    idx::zero(&mut frame[..MSG_ELEM_HDR_620_NO_ENC]);
+    idx::put_u32(frame, 0x00, MCTP_MAGIC);
+    idx::put_u32(frame, 0x04, total as u32);
+    idx::put_u32(frame, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+    idx::put_u32(frame, 0x0c, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
+    idx::put_u32(frame, 0x10, gmc_len as u32);
     header.encode(
         &mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
     )?;
-    frame[MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES..total].copy_from_slice(payload);
+    copy_slice(
+        &mut frame[MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES..total],
+        payload,
+    );
     Ok((total, elem_count))
 }
 
@@ -1092,52 +1095,28 @@ impl QueueRing {
     }
 }
 
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-fn copy_slice(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(s);
-    }
-}
-
 fn rd_u16(bytes: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+    idx::u16(bytes, off)
 }
 
 fn rd_u32(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    idx::u32(bytes, off)
 }
 
 fn rd_u64(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
+    idx::u64(bytes, off)
 }
 
 fn wr_u16(out: &mut [u8], off: usize, v: u16) {
-    let b = v.to_le_bytes();
-    out[off..off + 2].copy_from_slice(&b);
+    idx::put_u16(out, off, v);
 }
 
 fn wr_u32(out: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    out[off..off + 4].copy_from_slice(&b);
+    idx::put_u32(out, off, v);
 }
 
 fn wr_u64(out: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    out[off..off + 8].copy_from_slice(&b);
+    idx::put_u64(out, off, v);
 }
 
 /// Fixed payload byte size of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`, `_nv054780rm`).
@@ -1177,35 +1156,40 @@ impl PciBusInfo {
 /// `write_system_info` verified on real Turing/Ampere/Ada/Blackwell silicon).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GspSystemInfo {
-    pub gpu_phys_addr: u64,             // +0x00 BAR0 physical address
-    pub gpu_phys_fb_addr: u64,          // +0x08 BAR1 physical address
-    pub gpu_phys_inst_addr: u64,        // +0x10 BAR2/BAR3 physical address
-    pub gpu_phys_io_addr: u64,          // +0x18 PCI I/O BAR (0 on Blackwell)
-    pub nv_domain_bus_device_func: u64, // +0x20 (domain << 32) | (bus << 8) | slot
-    pub console_mem_size: u64,          // +0x40 ReservedConsoleDispMemSize (0 under passthrough)
-    pub max_user_va: u64,               // +0x48
-    pub pci_config_mirror_base: u32,    // +0x50 (0 on Blackwell; 0x88000 TU..AD; 0x92000 GH100)
-    pub pci_config_mirror_size: u32,    // +0x54 (0 on Blackwell; 0x1000 TU..GH100)
-    pub pci_vendor_device_id: u32,      // +0x58 (device << 16) | vendor
-    pub pci_sub_id: u32,                // +0x5c (subsys_dev << 16) | subsys_ven
-    pub pci_rev_id: u32,                // +0x60 revision
-    pub oor_arch: u8,                   // +0x68 OOR_ARCH (0 = X86_64, 3 = AARCH64, 4 = NONE)
-    pub cl_pdb_properties: u64,         // +0x70 bit 0 = PCIe root port / sysmem access
-    pub chipset: u32,                   // +0x78 clFindFHBAndGetChipsetInfoIndex chipset ID
-    pub behind_bridge: bool,            // +0x7c bGpuBehindBridge
-    pub flr_supported: bool,            // +0x7d bFlrSupported
-    pub bar0_64b: bool,                 // +0x7e b64bBar0Supported
-    pub chipset_l1ss_enable: u32,       // +0x80 upstream L1SS control
-    pub upstream_l0s_unsupported: bool, // +0x84 bUpstreamL0sUnsupported
-    pub upstream_l1_unsupported: bool,  // +0x85 bUpstreamL1Unsupported
-    pub upstream_address_valid: bool,   // +0x89 upstreamAddressValid
-    pub fhb_bus_info: PciBusInfo,       // +0x8a FHBBusInfo (9 bytes)
-    pub chipset_id_info: PciBusInfo,    // +0x94 chipsetIDInfo (9 bytes)
-    pub hypervisor_type: u32,           // +0x344 HYPERVISOR_TYPE (4 = OS_HYPERVISOR_UNKNOWN)
-    pub is_passthru: bool,              // +0x34a bIsPassthru
-    pub link_cap: u32,                  // +0x384 PCI_EXP_LNKCAP
-    pub host_page_size: u64,            // +0x398 host PAGE_SIZE (0x1000)
+    pub gpu_phys_addr: u64,              // +0x00 BAR0 physical address
+    pub gpu_phys_fb_addr: u64,           // +0x08 BAR1 physical address
+    pub gpu_phys_inst_addr: u64,         // +0x10 BAR2/BAR3 physical address
+    pub gpu_phys_io_addr: u64,           // +0x18 PCI I/O BAR (0 on Blackwell)
+    pub nv_domain_bus_device_func: u64,  // +0x20 (domain << 32) | (bus << 8) | slot
+    pub notify_op_shared_surf_addr: u64, // +0x30 notifyOpSharedSurfacePhysAddr
+    pub console_mem_size: u64,           // +0x40 ReservedConsoleDispMemSize (0 under passthrough)
+    pub max_user_va: u64,                // +0x48
+    pub pci_config_mirror_base: u32,     // +0x50 (0 on Blackwell; 0x88000 TU..AD; 0x92000 GH100)
+    pub pci_config_mirror_size: u32,     // +0x54 (0 on Blackwell; 0x1000 TU..GH100)
+    pub pci_vendor_device_id: u32,       // +0x58 (device << 16) | vendor
+    pub pci_sub_id: u32,                 // +0x5c (subsys_dev << 16) | subsys_ven
+    pub pci_rev_id: u32,                 // +0x60 revision
+    pub oor_arch: u8,                    // +0x68 OOR_ARCH (0 = X86_64, 3 = AARCH64, 4 = NONE)
+    pub cl_pdb_properties: u64,          // +0x70 bit 0 = PCIe root port / sysmem access
+    pub chipset: u32,                    // +0x78 clFindFHBAndGetChipsetInfoIndex chipset ID
+    pub behind_bridge: bool,             // +0x7c bGpuBehindBridge
+    pub flr_supported: bool,             // +0x7d bFlrSupported
+    pub bar0_64b: bool,                  // +0x7e b64bBar0Supported
+    pub chipset_l1ss_enable: u32,        // +0x80 upstream L1SS control
+    pub upstream_l0s_unsupported: bool,  // +0x84 bUpstreamL0sUnsupported
+    pub upstream_l1_unsupported: bool,   // +0x85 bUpstreamL1Unsupported
+    pub upstream_address_valid: bool,    // +0x89 upstreamAddressValid
+    pub fhb_bus_info: PciBusInfo,        // +0x8a FHBBusInfo (9 bytes)
+    pub chipset_id_info: PciBusInfo,     // +0x94 chipsetIDInfo (9 bytes)
+    pub hypervisor_type: u32,            // +0x344 HYPERVISOR_TYPE (4 = OS_HYPERVISOR_UNKNOWN)
+    pub is_passthru: bool,               // +0x34a bIsPassthru
+    pub is_primary: bool,                // +0x380 bIsPrimary
+    pub link_cap: u32,                   // +0x384 PCI_EXP_LNKCAP
+    pub host_page_size: u64,             // +0x398 host PAGE_SIZE (0x1000)
 }
+
+/// Alias matching upstream `nvdriver`'s `GspSetSystemInfo`.
+pub type GspSetSystemInfo = GspSystemInfo;
 
 impl GspSystemInfo {
     /// Populates R580 `clPdbProperties`, `chipset`, `chipsetL1ssEnable`, and `chipsetIDInfo`
@@ -1273,6 +1257,7 @@ impl GspSystemInfo {
         wr_u64(out, 0x10, self.gpu_phys_inst_addr);
         wr_u64(out, 0x18, self.gpu_phys_io_addr);
         wr_u64(out, 0x20, self.nv_domain_bus_device_func);
+        wr_u64(out, 0x30, self.notify_op_shared_surf_addr);
         wr_u64(out, 0x40, self.console_mem_size);
         wr_u64(out, 0x48, self.max_user_va);
         wr_u32(out, 0x50, self.pci_config_mirror_base);
@@ -1302,6 +1287,7 @@ impl GspSystemInfo {
         self.chipset_id_info.encode(out, 0x94);
         wr_u32(out, 0x344, self.hypervisor_type);
         out[0x34a] = u8::from(self.is_passthru);
+        out[0x380] = u8::from(self.is_primary);
         wr_u32(out, 0x384, self.link_cap);
         wr_u64(
             out,
@@ -1421,6 +1407,7 @@ impl GspSystemInfo {
             gpu_phys_inst_addr: rd_u64(bytes, 0x10),
             gpu_phys_io_addr: rd_u64(bytes, 0x18),
             nv_domain_bus_device_func: rd_u64(bytes, 0x20),
+            notify_op_shared_surf_addr: rd_u64(bytes, 0x30),
             console_mem_size: rd_u64(bytes, 0x40),
             max_user_va: rd_u64(bytes, 0x48),
             pci_config_mirror_base: rd_u32(bytes, 0x50),
@@ -1442,6 +1429,7 @@ impl GspSystemInfo {
             chipset_id_info: PciBusInfo::decode(bytes, 0x94),
             hypervisor_type: rd_u32(bytes, 0x344),
             is_passthru: bytes[0x34a] != 0,
+            is_primary: bytes[0x380] != 0,
             link_cap: rd_u32(bytes, 0x384),
             host_page_size: rd_u64(bytes, 0x398),
         })
@@ -1771,6 +1759,38 @@ pub fn pack_unlock_registry(cfg: GspUnlockRegistryConfig, out: &mut [u8]) -> Res
     encode_packed_registry(&entries[..n], out)
 }
 
+/// Minimum payload byte size of `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm`).
+pub const GSP_POST_NOCAT_RECORD_MIN_BYTES: usize = 0xb4;
+
+/// Decoded `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm` `[A]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspPostNocatRecord {
+    pub timestamp: u64,  // +0x08 (RPC +0x28)
+    pub source: u8,      // +0x10 (RPC +0x30)
+    pub error_code: u32, // +0x14 (RPC +0x34)
+    pub pstate: u32,     // +0x5c (RPC +0x7c)
+    pub error_id: u64,   // +0x60 (RPC +0x80)
+    pub bugcheck: u32,   // +0xac (RPC +0xcc)
+    pub flags: u32,      // +0xb0 (RPC +0xd0)
+}
+
+impl GspPostNocatRecord {
+    pub fn decode(payload: &[u8]) -> Result<Self, Error> {
+        if payload.len() < GSP_POST_NOCAT_RECORD_MIN_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(Self {
+            timestamp: rd_u64(payload, 0x08),
+            source: payload[0x10],
+            error_code: rd_u32(payload, 0x14),
+            pstate: rd_u32(payload, 0x5c),
+            error_id: rd_u64(payload, 0x60),
+            bugcheck: rd_u32(payload, 0xac),
+            flags: rd_u32(payload, 0xb0),
+        })
+    }
+}
+
 /// Multi-page `CONTINUATION_RECORD` (`0x47`) fragmentation iterator matching `_nv013893rm`.
 #[derive(Clone, Copy, Debug)]
 pub struct ContinuationSplitter<'a> {
@@ -1911,8 +1931,6 @@ impl ContinuationAssembler {
             if hdr.function != self.expected_func {
                 return Err(Error::BadSignature);
             }
-            self.received_primary = true;
-            self.primary_status = hdr.rpc_result;
         } else if hdr.function != func::CONTINUATION_RECORD {
             return Err(Error::BadSignature);
         }
@@ -1927,12 +1945,149 @@ impl ContinuationAssembler {
             &mut out[self.received_bytes..self.received_bytes + take],
             &payload[..take],
         );
+        // Commit the primary only after the payload fits. A short destination
+        // must allow the same (function, sequence) to be retried.
+        if !self.received_primary {
+            self.received_primary = true;
+            self.primary_status = hdr.rpc_result;
+        }
         self.last_status = hdr.rpc_result;
         self.fragmented |= hdr.function == func::CONTINUATION_RECORD;
         self.received_bytes += take;
         self.has_gap = had_gap || payload.len() < declared_span;
         self.expected_seq = self.expected_seq.wrapping_add(1);
         Ok(self.is_complete())
+    }
+}
+
+/// Fixed payload byte size of `MAP_MEMORY_DMA` (`func::MAP_MEMORY_DMA = 0x0e`).
+pub const MAP_MEMORY_DMA_PAYLOAD_BYTES: usize = 56;
+
+/// Exact 56-byte `MAP_MEMORY_DMA` payload (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm` `[A]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapMemoryDmaPayload {
+    pub client: u32,     // +0x00 (RPC +0x20)
+    pub device: u32,     // +0x04 (RPC +0x24)
+    pub dma: u32,        // +0x08 (RPC +0x28)
+    pub memory: u32,     // +0x0c (RPC +0x2c)
+    pub offset: u64,     // +0x10 (RPC +0x30)
+    pub length: u64,     // +0x18 (RPC +0x38)
+    pub flags: u32,      // +0x20 (RPC +0x40)
+    pub dma_offset: u64, // +0x28 (RPC +0x48, in/out)
+}
+
+impl MapMemoryDmaPayload {
+    /// `NVOS46_PARAMETERS_v2C_05.kindOverride`: RPC versions from 0x2C05 (620's GSP-RM) use the
+    /// v03_00 padding at +0x24 for it (`rpcMapMemoryDma_v2C_05`); R580 (`_nv054844rm`, v03_00) has
+    /// no such field.
+    pub const KIND_OVERRIDE: usize = 0x24;
+
+    /// The v2C_05 payload: the v03_00 one with `kind_override` in its padding.
+    pub fn encode_v2c05(&self, kind_override: u32, out: &mut [u8]) -> Result<usize, Error> {
+        let len = self.encode(out)?;
+        crate::le::idx::put_u32(out, Self::KIND_OVERRIDE, kind_override);
+        Ok(len)
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        if out.len() < MAP_MEMORY_DMA_PAYLOAD_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        crate::le::idx::zero(&mut out[..MAP_MEMORY_DMA_PAYLOAD_BYTES]);
+        crate::le::idx::put_u32(out, 0x00, self.client);
+        crate::le::idx::put_u32(out, 0x04, self.device);
+        crate::le::idx::put_u32(out, 0x08, self.dma);
+        crate::le::idx::put_u32(out, 0x0c, self.memory);
+        crate::le::idx::put_u64(out, 0x10, self.offset);
+        crate::le::idx::put_u64(out, 0x18, self.length);
+        crate::le::idx::put_u32(out, 0x20, self.flags);
+        crate::le::idx::put_u64(out, 0x28, self.dma_offset);
+        Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() < MAP_MEMORY_DMA_PAYLOAD_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(Self {
+            client: crate::le::idx::u32(bytes, 0x00),
+            device: crate::le::idx::u32(bytes, 0x04),
+            dma: crate::le::idx::u32(bytes, 0x08),
+            memory: crate::le::idx::u32(bytes, 0x0c),
+            offset: crate::le::idx::u64(bytes, 0x10),
+            length: crate::le::idx::u64(bytes, 0x18),
+            flags: crate::le::idx::u32(bytes, 0x20),
+            dma_offset: crate::le::idx::u64(bytes, 0x28),
+        })
+    }
+}
+
+/// Bytes of the VF's `MAP_MEMORY_DMA` escape block (`0x57`).
+pub const VF_MAP_MEMORY_DMA_BYTES: usize = 0x40;
+
+/// The VF's `MAP_MEMORY_DMA` escape block (`0x57`), the one layout its producer (the VF mediator
+/// backend) and its consumer (the PF) share: `NVOS46_PARAMETERS` with hClient +0x00, hDevice
+/// +0x04, hDma +0x08, hMemory +0x0c, offset +0x10, length +0x18, flags +0x20, flags2 +0x24,
+/// kindOverride +0x28, dmaOffset +0x30 (in/out) and status +0x38. The PF forwards it as
+/// [`MapMemoryDmaPayload`], which carries no kindOverride (`_nv054844rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfMapMemoryDma {
+    pub map: MapMemoryDmaPayload,
+    pub flags2: u32,
+    pub kind_override: u32,
+}
+
+impl VfMapMemoryDma {
+    const DMA_OFFSET: usize = 0x30;
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
+        let out = out
+            .get_mut(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        crate::le::idx::zero(out);
+        crate::le::idx::put_u32(out, 0x00, self.map.client);
+        crate::le::idx::put_u32(out, 0x04, self.map.device);
+        crate::le::idx::put_u32(out, 0x08, self.map.dma);
+        crate::le::idx::put_u32(out, 0x0c, self.map.memory);
+        crate::le::idx::put_u64(out, 0x10, self.map.offset);
+        crate::le::idx::put_u64(out, 0x18, self.map.length);
+        crate::le::idx::put_u32(out, 0x20, self.map.flags);
+        crate::le::idx::put_u32(out, 0x24, self.flags2);
+        crate::le::idx::put_u32(out, 0x28, self.kind_override);
+        crate::le::idx::put_u64(out, Self::DMA_OFFSET, self.map.dma_offset);
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes = bytes
+            .get(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        Ok(Self {
+            map: MapMemoryDmaPayload {
+                client: crate::le::idx::u32(bytes, 0x00),
+                device: crate::le::idx::u32(bytes, 0x04),
+                dma: crate::le::idx::u32(bytes, 0x08),
+                memory: crate::le::idx::u32(bytes, 0x0c),
+                offset: crate::le::idx::u64(bytes, 0x10),
+                length: crate::le::idx::u64(bytes, 0x18),
+                flags: crate::le::idx::u32(bytes, 0x20),
+                dma_offset: crate::le::idx::u64(bytes, Self::DMA_OFFSET),
+            },
+            flags2: crate::le::idx::u32(bytes, 0x24),
+            kind_override: crate::le::idx::u32(bytes, 0x28),
+        })
+    }
+
+    pub fn dma_offset(bytes: &[u8]) -> Result<u64, Error> {
+        Self::decode(bytes).map(|block| block.map.dma_offset)
+    }
+
+    pub fn set_dma_offset(out: &mut [u8], dma_offset: u64) -> Result<(), Error> {
+        let out = out
+            .get_mut(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        crate::le::idx::put_u64(out, Self::DMA_OFFSET, dma_offset);
+        Ok(())
     }
 }
 
@@ -2442,6 +2597,33 @@ mod tests {
     }
 
     #[test]
+    fn short_destination_does_not_consume_a_fragment() {
+        let mut asm = ContinuationAssembler::new(0x1234, u32::MAX, 4);
+        let mut primary = RpcHeader::request(0x1234, 2, u32::MAX, 0);
+        primary.rpc_result = 7;
+        let next = RpcHeader::request(func::CONTINUATION_RECORD, 2, 0, 0);
+        let mut out = [0xee; 4];
+        assert_eq!(
+            asm.push(&primary, b"AB", &mut out[..1]),
+            Err(Error::BufferTooSmall)
+        );
+        assert!(asm.matches(&primary));
+        assert_eq!(asm.primary_status(), NvStatus(RPC_RESULT_SENTINEL));
+        assert_eq!(asm.received_bytes(), 0);
+        assert_eq!(out, [0xee; 4]);
+        assert_eq!(asm.push(&primary, b"AB", &mut out), Ok(false));
+        assert_eq!(asm.primary_status(), NvStatus(7));
+        assert_eq!(
+            asm.push(&next, b"CD", &mut out[..3]),
+            Err(Error::BufferTooSmall)
+        );
+        assert!(asm.matches(&next));
+        assert_eq!(&out, b"AB\xee\xee");
+        assert_eq!(asm.push(&next, b"CD", &mut out), Ok(true));
+        assert_eq!(&out, b"ABCD");
+    }
+
+    #[test]
     fn continuation_assembler_preserves_short_declared_span_gaps() {
         // Primary frame declares 4 bytes but only delivers 2 -> later continuation must not shift.
         let mut asm = ContinuationAssembler::new(0x1234, 7, 4);
@@ -2505,5 +2687,110 @@ mod tests {
             RmControlHeader::finish_input_only(NvStatus::OK, &hdr_only),
             Ok(NvStatus::NOT_SUPPORTED)
         );
+    }
+
+    #[test]
+    fn map_memory_dma_v2c05_kind_override_and_short_buffer() {
+        use crate::le::idx;
+        let payload = MapMemoryDmaPayload {
+            client: 0xc1e0_0001,
+            device: 0x0000_0080,
+            dma: 0xdead_0002,
+            memory: 0xbeef_0003,
+            offset: 0x0000_0010_0000_1000,
+            length: 0x0000_0000_0020_0000,
+            flags: 0x0000_4001,
+            dma_offset: 0x0000_007f_8000_0000,
+        };
+        let mut v0300 = [0x55u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        assert_eq!(payload.encode(&mut v0300), Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES));
+        assert_eq!(idx::u32(&v0300, MapMemoryDmaPayload::KIND_OVERRIDE), 0);
+        assert_eq!(MapMemoryDmaPayload::decode(&v0300), Ok(payload));
+
+        let mut v2c05 = [0x55u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        let kind_override = 0x1234_5678;
+        assert_eq!(
+            payload.encode_v2c05(kind_override, &mut v2c05),
+            Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES)
+        );
+        assert_eq!(MapMemoryDmaPayload::KIND_OVERRIDE, 0x24);
+        assert_eq!(idx::u32(&v2c05, 0x24), kind_override);
+        assert_eq!(idx::u64(&v2c05, 0x28), payload.dma_offset);
+        assert_eq!(&v2c05[..0x24], &v0300[..0x24]);
+        assert_eq!(&v2c05[0x28..], &v0300[0x28..]);
+        assert_eq!(MapMemoryDmaPayload::decode(&v2c05), Ok(payload));
+
+        let mut short = [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1];
+        assert_eq!(
+            payload.encode_v2c05(kind_override, &mut short),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(short, [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1]);
+        assert_eq!(payload.encode(&mut short), Err(Error::BufferTooSmall));
+        assert_eq!(short, [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1]);
+    }
+
+    #[test]
+    fn vf_map_memory_dma_round_trip_offsets_and_short_buffers() {
+        use crate::le::idx;
+        let vf = VfMapMemoryDma {
+            map: MapMemoryDmaPayload {
+                client: 0xc1e0_000a,
+                device: 0xcaf0_0001,
+                dma: 0xcaf0_0002,
+                memory: 0xcaf0_0003,
+                offset: 0x0000_0001_2345_6000,
+                length: 0x0000_0000_0040_0000,
+                flags: 0x0001_0002,
+                dma_offset: 0x0000_0088_99aa_0000,
+            },
+            flags2: 0x1357_2468,
+            kind_override: 0x9abc_def0,
+        };
+        let mut buf = [0x55u8; VF_MAP_MEMORY_DMA_BYTES];
+        assert_eq!(vf.encode(&mut buf), Ok(()));
+        assert_eq!(idx::u32(&buf, 0x00), vf.map.client);
+        assert_eq!(idx::u32(&buf, 0x04), vf.map.device);
+        assert_eq!(idx::u32(&buf, 0x08), vf.map.dma);
+        assert_eq!(idx::u32(&buf, 0x0c), vf.map.memory);
+        assert_eq!(idx::u64(&buf, 0x10), vf.map.offset);
+        assert_eq!(idx::u64(&buf, 0x18), vf.map.length);
+        assert_eq!(idx::u32(&buf, 0x20), vf.map.flags);
+        assert_eq!(idx::u32(&buf, 0x24), vf.flags2);
+        assert_eq!(idx::u32(&buf, 0x28), vf.kind_override);
+        assert_eq!(idx::u32(&buf, 0x2c), 0);
+        assert_eq!(idx::u64(&buf, 0x30), vf.map.dma_offset);
+        assert_eq!(idx::u64(&buf, 0x38), 0);
+        assert_eq!(VfMapMemoryDma::decode(&buf), Ok(vf));
+        assert_eq!(VfMapMemoryDma::dma_offset(&buf), Ok(vf.map.dma_offset));
+
+        // set_dma_offset must update only +0x30..+0x38 and preserve surrounding bytes.
+        idx::put_u64(&mut buf, 0x38, 0xfeed_face_cafe_babe);
+        let before = buf;
+        let new_dma_offset = 0x0000_00ab_cdef_0000;
+        assert_eq!(
+            VfMapMemoryDma::set_dma_offset(&mut buf, new_dma_offset),
+            Ok(())
+        );
+        assert_eq!(&buf[..0x30], &before[..0x30]);
+        assert_eq!(&buf[0x38..], &before[0x38..]);
+        assert_eq!(VfMapMemoryDma::dma_offset(&buf), Ok(new_dma_offset));
+        let mut expected = vf;
+        expected.map.dma_offset = new_dma_offset;
+        assert_eq!(VfMapMemoryDma::decode(&buf), Ok(expected));
+
+        let mut short = [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1];
+        assert_eq!(vf.encode(&mut short), Err(Error::BufferTooSmall));
+        assert_eq!(short, [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1]);
+        assert_eq!(VfMapMemoryDma::decode(&short), Err(Error::BufferTooSmall));
+        assert_eq!(
+            VfMapMemoryDma::dma_offset(&short),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            VfMapMemoryDma::set_dma_offset(&mut short, new_dma_offset),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(short, [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1]);
     }
 }

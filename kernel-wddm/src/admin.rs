@@ -159,145 +159,10 @@ fn trial_exchange(buf: &mut [u8], in_len: usize, live: &TrialWords) -> Result<us
         .chain(sites)
         .chain([live.mode])
         .chain(crate::dxgk::intr::COUNT.iter());
-    for (dst, word) in buf.chunks_exact_mut(4).zip(words) {
-        dst.copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+    for (dst, word) in buf.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *dst = word.load(Ordering::Relaxed).to_le_bytes();
     }
     Ok(TRIAL_REPLY_BYTES)
-}
-
-#[cfg(test)]
-mod trial_tests {
-    use super::*;
-
-    const MODE_WORD: usize =
-        4 * (2 + crate::hw_exec::TRIAL_COUNTERS + 2 * crate::hw_exec::FLUSH_SITES);
-
-    fn word(buf: &[u8], at: usize) -> u32 {
-        u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
-    }
-
-    /// A request with a mask and a completion mode whose reply buffer is
-    /// one byte short, and every shorter length down to the request itself.
-    #[test]
-    fn a_reply_that_does_not_fit_leaves_the_mask_and_the_mode_as_they_were() {
-        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
-        let live = TrialWords {
-            admitted: &admitted,
-            mask: &mask,
-            mode: &mode,
-            administrator: true,
-        };
-        for len in [4, 8, 9, TRIAL_REPLY_BYTES / 2, TRIAL_REPLY_BYTES - 1] {
-            let mut buf = std::vec![0u8; len];
-            buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
-            let in_len = if len >= 8 {
-                buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
-                8
-            } else {
-                4
-            };
-            let request = buf.clone();
-            assert_eq!(
-                trial_exchange(&mut buf, in_len, &live),
-                Err(NtStatus::BUFFER_TOO_SMALL),
-                "length {len}"
-            );
-            assert_eq!(mask.load(Ordering::Relaxed), 0x21, "length {len}");
-            assert_eq!(mode.load(Ordering::Relaxed), 3, "length {len}");
-            assert_eq!(buf, request, "length {len}");
-        }
-    }
-
-    #[test]
-    fn a_reply_that_fits_stores_the_request_and_reports_it() {
-        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
-        let live = TrialWords {
-            admitted: &admitted,
-            mask: &mask,
-            mode: &mode,
-            administrator: true,
-        };
-        // No request: a report only.
-        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
-        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
-        assert_eq!(
-            (word(&buf, 0), word(&buf, 4), word(&buf, MODE_WORD)),
-            (0x21, 1, 3)
-        );
-        // The mask alone keeps the mode.
-        buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
-        assert_eq!(trial_exchange(&mut buf, 4, &live), Ok(TRIAL_REPLY_BYTES));
-        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (0x0c, 3));
-        // Mask and mode.
-        buf[..4].copy_from_slice(&4u32.to_le_bytes());
-        buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
-        assert_eq!(trial_exchange(&mut buf, 8, &live), Ok(TRIAL_REPLY_BYTES));
-        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (4, 0x1409));
-        assert_eq!(mask.load(Ordering::Relaxed), 4);
-        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
-        // Not admitted at device start: refused, nothing stored.
-        admitted.store(0, Ordering::Relaxed);
-        buf[..4].copy_from_slice(&0xffu32.to_le_bytes());
-        assert_eq!(
-            trial_exchange(&mut buf, 8, &live),
-            Err(NtStatus::INVALID_DEVICE_REQUEST)
-        );
-        assert_eq!(mask.load(Ordering::Relaxed), 4);
-        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
-    }
-
-    /// Measured on the RTX 5090 before this check: an unelevated process cleared the bit
-    /// that arms the safety watchdog (state 1 -> 0).
-    #[test]
-    fn a_caller_without_administrator_rights_reads_but_cannot_replace_the_mask() {
-        let armed = crate::hw_exec::EXP_OC_WATCHDOG_TEST;
-        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(armed), AtomicU32::new(3));
-        let live = TrialWords {
-            admitted: &admitted,
-            mask: &mask,
-            mode: &mode,
-            administrator: false,
-        };
-        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
-        for in_len in [4, 8] {
-            buf[..8].fill(0);
-            assert_eq!(
-                trial_exchange(&mut buf, in_len, &live),
-                Err(NtStatus::ACCESS_DENIED)
-            );
-            assert_eq!(mask.load(Ordering::Relaxed), armed);
-            assert_eq!(mode.load(Ordering::Relaxed), 3);
-        }
-        // A report needs no rights.
-        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
-        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (armed, 3));
-    }
-
-    /// The control device dispatches by number, first match wins: two requests with one
-    /// number means the second can never be reached (`OC_STATE` had `READ_KLOG`'s).
-    #[test]
-    fn every_request_of_the_control_device_has_its_own_number() {
-        let numbers = [
-            ("ENUM_ADAPTERS", IOCTL_NV_ADMIN_ENUM_ADAPTERS),
-            ("ESCAPE", IOCTL_NV_ADMIN_ESCAPE),
-            ("TRIAL", IOCTL_NV_ADMIN_TRIAL),
-            ("PEEK", IOCTL_NV_ADMIN_PEEK),
-            ("FORCE_HANG", IOCTL_NV_ADMIN_FORCE_HANG),
-            ("CHANNELS", IOCTL_NV_ADMIN_CHANNELS),
-            ("FORCE_NO_ROOT", IOCTL_NV_ADMIN_FORCE_NO_ROOT),
-            ("READ_KLOG", IOCTL_NV_ADMIN_READ_KLOG),
-            ("CLEAR_KLOG", IOCTL_NV_ADMIN_CLEAR_KLOG),
-            ("OC_STATE", IOCTL_NV_ADMIN_OC_STATE),
-        ];
-        for (i, (name, number)) in numbers.iter().enumerate() {
-            // METHOD_BUFFERED, as the dispatch routine requires.
-            assert_eq!(number & 3, 0, "{name}");
-            for (other, other_number) in &numbers[i + 1..] {
-                assert_ne!(number, other_number, "{name} and {other}");
-            }
-        }
-        assert_eq!(IOCTL_NV_ADMIN_OC_STATE, 0x08DE_00F8);
-    }
 }
 
 /// # Safety
@@ -392,6 +257,13 @@ impl Drop for AdapterUse {
     }
 }
 
+/// KMT mappings need the same lifetime as the admin path once the spinlocks drop.
+pub(crate) fn complete_readings_escape(ctx: *mut WddmAdapterContext, buf: &mut [u8]) {
+    if let Some(adapter) = AdapterUse::enter().filter(|a| a.0 == ctx) {
+        unsafe { crate::dxgk::readings::complete(adapter.0, buf) };
+    }
+}
+
 /// Wait until no request of this control device uses an adapter context.
 /// Call after [`clear_active_adapter_ctx`], before unmapping BAR0 or
 /// freeing the context. The requests are bounded, so the wait ends.
@@ -455,9 +327,15 @@ unsafe fn handle_peek(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> 
             if end.is_none_or(|end| end > bar0.len() as u64) {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
-            for (i, out) in buf.chunks_exact_mut(4).take(words).enumerate() {
+            for (i, out) in buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .take(words)
+                .enumerate()
+            {
                 let value = bar0.read32(address as u32 + (i as u32) * 4);
-                out.copy_from_slice(&value.to_le_bytes());
+                *out = value.to_le_bytes();
             }
         }
         1 => {
@@ -483,9 +361,9 @@ unsafe fn handle_peek(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> 
                 }
                 for (value, out) in chunk[..n]
                     .iter()
-                    .zip(buf.chunks_exact_mut(4).skip(done).take(n))
+                    .zip(buf.as_chunks_mut::<4>().0.iter_mut().skip(done).take(n))
                 {
-                    out.copy_from_slice(&value.to_le_bytes());
+                    *out = value.to_le_bytes();
                 }
                 done += n;
             }
@@ -505,8 +383,12 @@ pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
 
 /// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
 /// Requests already counted keep using it until [`drain_adapter_users`] returns.
-pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
-    process_exit::remove_adapter(ctx);
+///
+/// # Safety
+/// If `ctx` is non-null, it must point to a valid, live [`WddmAdapterContext`] that remains
+/// allocated until this function returns.
+pub unsafe fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    unsafe { process_exit::remove_adapter(ctx) };
     let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
         ctx,
         core::ptr::null_mut(),
@@ -688,7 +570,13 @@ pub(crate) unsafe fn admin_gr_get_info(
     let mut st_gr = NvStatus::INVALID_ARGUMENT;
     let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
     if copy_in(ptr, eslice) {
-        nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+        if ctx_ptr.is_null() {
+            nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+        } else {
+            let _state_guard =
+                unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+            unsafe { &*(&raw const (*ctx_ptr).rm_server) }.fill_gr_info(identity, eslice);
+        }
         if copy_out(ptr, eslice) {
             st_gr = NvStatus::OK;
         }
@@ -735,8 +623,8 @@ pub(crate) unsafe fn admin_gpu_get_engines_v1(
         Ok(n) => n,
         Err(st) => return st,
     };
-    let requested = u32::from_le_bytes(params[0..4].try_into().unwrap()) as usize;
-    let list_ptr = u64::from_le_bytes(params[8..16].try_into().unwrap());
+    let requested = nv_win_core::le::idx::u32(params, 0) as usize;
+    let list_ptr = nv_win_core::le::idx::u64(params, 8);
     if list_ptr != 0 {
         if requested < count {
             return NvStatus::BUFFER_TOO_SMALL;
@@ -817,6 +705,186 @@ pub(crate) unsafe fn admin_caps_v1(
         },
         copy_out,
     )
+}
+
+/// Marshals pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`, `I2C_BUFFER_RW`)
+/// at `PASSIVE_LEVEL` for both `\\.\NvAdminDevice` and `DxgkDdiEscape` callers (`#268`).
+///
+/// Validates `(h_client, h_object)` first, copies any outbound write bytes from user space
+/// outside all spinlocks, forwards the FINN-serialized payload to GSP-RM under
+/// `gsp_lock -> state_lock`, and copies read bytes back to user space only when GSP-RM
+/// returns `NV_OK` (leaving the user buffer untouched on error such as `0x14`).
+#[inline(never)]
+pub(crate) unsafe fn admin_i2c_transaction_buffer_rw(
+    ctx_ptr: *mut WddmAdapterContext,
+    h_client: u32,
+    h_object: u32,
+    params: Option<&[u8]>,
+    copy_in: impl FnOnce(u64, &mut [u8]) -> bool,
+    copy_out: impl FnOnce(u64, &[u8]) -> bool,
+) -> NvStatus {
+    let handle_check = if !ctx_ptr.is_null() {
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+        rm_server.check_control_handles(h_client, h_object)
+    } else {
+        let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+        if srv_ptr.is_null() {
+            Err(NvStatus::INVALID_CLIENT)
+        } else {
+            let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+            let srv = unsafe { &*srv_ptr };
+            srv.check_control_handles(h_client, h_object)
+        }
+    };
+    if let Err(st) = handle_check {
+        return st;
+    }
+    let Some(raw_params) = params else {
+        return NvStatus::INVALID_ARGUMENT;
+    };
+    let req = match nv_win_core::gpu::hwmon_12vhpwr::parse_i2c_buffer_rw_params(raw_params) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    if ctx_ptr.is_null() {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    let len = req.message_length as usize;
+    let msg_raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, len, NVWIN_POOL_TAG) };
+    if msg_raw.is_null() {
+        return NvStatus::INSUFFICIENT_RESOURCES;
+    }
+    let msg_slice = unsafe { core::slice::from_raw_parts_mut(msg_raw.cast::<u8>(), len) };
+    let mut status = if req.write {
+        if !copy_in(req.message_ptr, msg_slice) {
+            unsafe { ExFreePoolWithTag(msg_raw, NVWIN_POOL_TAG) };
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        NvStatus::OK
+    } else {
+        nv_win_core::le::idx::zero(msg_slice);
+        NvStatus::OK
+    };
+    if status == NvStatus::OK {
+        let _gsp_guard =
+            crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+        if gsp_ptr.is_null() {
+            status = NvStatus::NOT_SUPPORTED;
+        } else {
+            let mut bar0 =
+                unsafe { crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+            let gsp = unsafe { &mut *gsp_ptr };
+            status = match gsp.forward_i2c_buffer_rw_live(&mut bar0, &req, msg_slice) {
+                Ok(st) | Err(st) => st,
+            };
+        }
+    }
+    if status == NvStatus::OK && !req.write && !copy_out(req.message_ptr, msg_slice) {
+        status = NvStatus::INVALID_ARGUMENT;
+    }
+    unsafe { ExFreePoolWithTag(msg_raw, NVWIN_POOL_TAG) };
+    status
+}
+
+/// Result of the GSP-RM stage of an administrator RM control, finished under `state_lock`.
+enum AdminOutcome {
+    /// Final status.
+    Done(NvStatus),
+    /// `0x2080_1823` forwarded: finish the bus info in the request's parameters.
+    BusInfo(NvStatus),
+    /// `0x2080_1823` forwarded through the V2 bounce buffer: finish the bus info there.
+    BusInfoV2(NvStatus),
+    /// `PERF_CUDA_LIMIT_SET_CONTROL`: needs `rm_server`, run under `state_lock`.
+    CudaLimit,
+    /// Not forwarded, or the firmware did not take it: the host RM server answers, after
+    /// recording this recovery action.
+    Local(u32),
+}
+
+/// The GSP-RM stage of `handle_admin_rm_control_nvos54`: runs under `gsp_lock` only, at
+/// PASSIVE_LEVEL, and touches no `rm_server` state.
+#[allow(clippy::too_many_arguments)]
+fn admin_control_gsp_stage(
+    gsp_ptr: *mut crate::gsp_session::GspRuntimeSession,
+    bar0: &mut crate::pci::MappedBar0,
+    identity: Option<nv_win_core::gpu::ProbedIdentity>,
+    req: &RmControl,
+    bus_v2_raw: *mut core::ffi::c_void,
+    bus_v2_len: usize,
+    clk_v2_raw: *mut core::ffi::c_void,
+    clk_v2_len: usize,
+    params_slice: &mut [u8],
+    uptime_s: u32,
+) -> AdminOutcome {
+    if !bus_v2_raw.is_null() && !gsp_ptr.is_null() {
+        let vslice =
+            unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
+        let gsp = unsafe { &mut *gsp_ptr };
+        let st = gsp
+            .forward_rm_control_live(bar0, 0x2080_1823, vslice)
+            .unwrap_or_else(|status| status);
+        return AdminOutcome::BusInfoV2(st);
+    }
+    if !clk_v2_raw.is_null() && !gsp_ptr.is_null() {
+        let vslice =
+            unsafe { core::slice::from_raw_parts_mut(clk_v2_raw.cast::<u8>(), clk_v2_len) };
+        let gsp = unsafe { &mut *gsp_ptr };
+        return AdminOutcome::Done(
+            gsp.forward_rm_control_live(bar0, 0x2080_1037, vslice)
+                .unwrap_or_else(|status| status),
+        );
+    }
+    // The shared forwarding predicate below also keeps the R620
+    // identity provider (2080014ah) on the same path as KMT escapes.
+    let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
+    let can_gsp = !keep_local_first
+        && !gsp_ptr.is_null()
+        && matches!(req.cmd >> 16, 0x0073 | 0x0080 | 0x2080 | 0x402c | 0x9096)
+        && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
+            nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
+            req.cmd,
+        )
+        && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, req.cmd);
+    if !can_gsp {
+        let action = if gsp_ptr.is_null() {
+            0
+        } else {
+            unsafe { (*gsp_ptr).recovery.action() }
+        };
+        return AdminOutcome::Local(action);
+    }
+    let gsp = unsafe { &mut *gsp_ptr };
+    if !gsp.ready {
+        return AdminOutcome::Local(gsp.recovery.action());
+    }
+    // The list walk of host RM comes first, as on the KMT escape path.
+    if req.cmd == nv_win_core::rmapi::gpu_info::CMD
+        && let Some(st) = gsp.gpu_info_host_pass(bar0, params_slice, uptime_s)
+    {
+        return AdminOutcome::Done(st);
+    }
+    if req.cmd == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL {
+        return AdminOutcome::CudaLimit;
+    }
+    nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
+    // The host range check applies to administrators as well (#204).
+    let vetted = gsp.vet_set_control(bar0, req.cmd, params_slice);
+    let sent = vetted.and_then(|()| gsp.forward_rm_control_live(bar0, req.cmd, params_slice));
+    gsp.note_set_result(req.cmd, &sent);
+    match sent {
+        Err(st) if vetted.is_err() => AdminOutcome::Done(st),
+        Ok(st) if req.cmd == 0x2080_1823 => AdminOutcome::BusInfo(st),
+        Ok(st) => AdminOutcome::Done(st),
+        Err(st)
+            if matches!(req.cmd, 0x2080_1823 | 0x2080_1303) && st != NvStatus::NOT_SUPPORTED =>
+        {
+            AdminOutcome::Done(st)
+        }
+        Err(_) => AdminOutcome::Local(gsp.recovery.action()),
+    }
 }
 
 /// Marshals `NVOS54_PARAMETERS` (`RM_CONTROL = 0x05000024`) over `\\.\NvAdminDevice` at
@@ -900,8 +968,8 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
     // `+0x00 grInfoListSize`, `+0x08 NvP64 grInfoList`) at PASSIVE_LEVEL.
     if req.cmd == 0x2080_1201 && !bounce_raw.is_null() && psize >= 16 {
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
-        let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
-        let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
+        let cnt = nv_win_core::le::idx::u32(bslice, 0x00) as usize;
+        let ptr = nv_win_core::le::idx::u64(bslice, 0x08);
         let st_gr = unsafe {
             admin_gr_get_info(
                 ctx_ptr,
@@ -969,21 +1037,51 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         return Ok(total);
     }
+    // Handle pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`, 0x60 B)
+    // via FINN serialization at PASSIVE_LEVEL (#268).
+    if req.cmd == nv_win_core::gpu::hwmon_12vhpwr::CMD_I2C_TRANSACTION {
+        let params_opt =
+            if psize != nv_win_core::gpu::hwmon_12vhpwr::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES {
+                Some(&[][..])
+            } else if bounce_raw.is_null() {
+                None
+            } else {
+                Some(unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) })
+            };
+        let st_i2c = unsafe {
+            admin_i2c_transaction_buffer_rw(
+                ctx_ptr,
+                req.h_client,
+                req.h_object,
+                params_opt,
+                |va, dst| copy_from_user(va, dst),
+                |va, src| copy_to_user(va, src),
+            )
+        };
+        if !bounce_raw.is_null() {
+            unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
+        }
+        req.status = st_i2c.0;
+        let _ = req.encode(&mut buf[payload_off..payload_off + RmControl::SIZE]);
+        buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+            .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return Ok(total);
+    }
     let mut clk_v2_raw: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut clk_v2_len: usize = 0;
     let mut clk_info_user_ptr: u64 = 0;
     let mut clk_info_count: usize = 0;
     if req.cmd == 0x2080_1002 && !bounce_raw.is_null() && psize >= 16 {
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
-        let cnt = u32::from_le_bytes(bslice[0x04..0x08].try_into().unwrap()) as usize;
-        let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
+        let cnt = nv_win_core::le::idx::u32(bslice, 0x04) as usize;
+        let ptr = nv_win_core::le::idx::u64(bslice, 0x08);
         if cnt > 0 && cnt <= 32 && ptr != 0 {
             const CLK_1037_SIZE: usize = 0x1788;
             let vp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, CLK_1037_SIZE, NVWIN_POOL_TAG) };
             if !vp.is_null() {
                 let vslice =
                     unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
-                vslice.fill(0);
+                nv_win_core::le::idx::zero(vslice);
                 vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
                 clk_info_user_ptr = ptr;
                 clk_info_count = cnt;
@@ -994,8 +1092,8 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
     }
     if req.cmd == 0x2080_1802 && !bounce_raw.is_null() && psize >= 16 {
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
-        let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
-        let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
+        let cnt = nv_win_core::le::idx::u32(bslice, 0x00) as usize;
+        let ptr = nv_win_core::le::idx::u64(bslice, 0x08);
         if cnt > 0 && cnt <= 52 && ptr != 0 {
             // Verified in `621.01` `nvlddmkm.sys` (`0x14015eaf7`): `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS`
             // is 0x1a4 = 420 bytes (4B listSize + 52 * 8B entries).
@@ -1007,7 +1105,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                 let vslice = unsafe {
                     core::slice::from_raw_parts_mut(vp.cast::<u8>(), BUS_GET_INFO_V2_SIZE)
                 };
-                vslice.fill(0);
+                nv_win_core::le::idx::zero(vslice);
                 vslice[0..4].copy_from_slice(&(cnt as u32).to_le_bytes());
                 if unsafe { copy_from_user(ptr, &mut vslice[4..4 + cnt * 8]) } {
                     bus_info_user_ptr = ptr;
@@ -1034,55 +1132,57 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
         let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
         let _gsp_guard =
             crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
-        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-        let mut bar0 = unsafe { crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
-        let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
-        if let Err(st) = rm_server.check_control_handles(req.h_client, req.h_object) {
-            st
-        } else if !bus_v2_raw.is_null() && !gsp_ptr.is_null() {
-            let vslice =
-                unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
-            let gsp = unsafe { &mut *gsp_ptr };
-            let st = gsp
-                .forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
-                .unwrap_or_else(|status| status);
-            nv_win_core::rmapi::controls::finish_bus_info(st, rm_server.gpu_id(), vslice)
-        } else if !clk_v2_raw.is_null() && !gsp_ptr.is_null() {
-            let vslice =
-                unsafe { core::slice::from_raw_parts_mut(clk_v2_raw.cast::<u8>(), clk_v2_len) };
-            let gsp = unsafe { &mut *gsp_ptr };
-            gsp.forward_rm_control_live(&mut bar0, 0x2080_1037, vslice)
-                .unwrap_or_else(|status| status)
-        } else {
-            // The shared forwarding predicate below also keeps the R620
-            // identity provider (2080014ah) on the same path as KMT escapes.
-            let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
-            let can_gsp = !keep_local_first
-                && !gsp_ptr.is_null()
-                && matches!(req.cmd >> 16, 0x0073 | 0x0080 | 0x2080)
-                && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
-                    nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
-                    req.cmd,
-                )
-                && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, req.cmd);
-            if can_gsp {
-                let gsp = unsafe { &mut *gsp_ptr };
-                if gsp.ready {
-                    // The list walk of host RM comes first, as on the KMT escape path.
-                    let host_done = if req.cmd == nv_win_core::rmapi::gpu_info::CMD {
-                        let uptime_s = rm_server.uptime_seconds();
-                        gsp.gpu_info_host_pass(&mut bar0, params_slice, uptime_s)
-                    } else {
-                        None
-                    };
-                    if let Some(st) = host_done {
-                        st
-                    } else if req.cmd
-                        == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
-                    {
+        // The GSP-RM round trip runs under `gsp_lock` only, at PASSIVE_LEVEL, as the
+        // `0x2080_1037` escape does: at DISPATCH_LEVEL the reply wait cannot sleep and
+        // spins up to its 500 ms deadline while `state_lock` would block the DPC routine.
+        // `state_lock` is held briefly before (handles, GPU id, uptime) and after (the
+        // `rm_server` part of the answer).
+        let pre = {
+            let _state_guard =
+                unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+            let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+            rm_server
+                .check_control_handles(req.h_client, req.h_object)
+                .map(|()| (rm_server.gpu_id(), rm_server.uptime_seconds()))
+        };
+        match pre {
+            Err(st) => st,
+            Ok((gpu_id, uptime_s)) => {
+                let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                let mut bar0 =
+                    unsafe { crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+                let outcome = admin_control_gsp_stage(
+                    gsp_ptr,
+                    &mut bar0,
+                    identity,
+                    &req,
+                    bus_v2_raw,
+                    bus_v2_len,
+                    clk_v2_raw,
+                    clk_v2_len,
+                    params_slice,
+                    uptime_s,
+                );
+                let _state_guard =
+                    unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+                match outcome {
+                    AdminOutcome::Done(st) => st,
+                    AdminOutcome::BusInfoV2(st) => {
+                        let vslice = unsafe {
+                            core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len)
+                        };
+                        nv_win_core::rmapi::controls::finish_bus_info(st, gpu_id, vslice)
+                    }
+                    AdminOutcome::BusInfo(st) => {
+                        nv_win_core::rmapi::controls::finish_bus_info(st, gpu_id, params_slice)
+                    }
+                    AdminOutcome::CudaLimit => {
+                        // Needs `rm_server` during its round trip: stays under `state_lock`,
+                        // as before.
                         // The count on the kernel-issued device belongs to the
                         // requesting process (#385), as on the escape path.
+                        let gsp = unsafe { &mut *gsp_ptr };
                         let caller = crate::process_exit::current_process();
                         let sent = rm_server.with_caller(caller, |server| {
                             gsp.set_cuda_limit_for_caller(
@@ -1096,71 +1196,25 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                         match sent {
                             Ok(st) | Err(st) => st,
                         }
-                    } else {
-                        nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
-                        // The host range check applies to administrators as well (#204).
-                        let vetted = gsp.vet_set_control(&mut bar0, req.cmd, params_slice);
-                        let sent = vetted.and_then(|()| {
-                            gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice)
-                        });
-                        gsp.note_set_result(req.cmd, &sent);
-                        match sent {
-                            Err(st) if vetted.is_err() => st,
-                            Ok(st) if req.cmd == 0x2080_1823 => {
-                                nv_win_core::rmapi::controls::finish_bus_info(
-                                    st,
-                                    rm_server.gpu_id(),
-                                    params_slice,
-                                )
-                            }
-                            Ok(st) => st,
-                            Err(st)
-                                if matches!(req.cmd, 0x2080_1823 | 0x2080_1303)
-                                    && st != NvStatus::NOT_SUPPORTED =>
-                            {
-                                st
-                            }
-                            Err(_) => {
-                                rm_server.set_recovery_action(gsp.recovery.action());
-                                rm_server.with_caller_priv(0, caller_admin, |server| {
-                                    server.dispatch_control_params(
-                                        identity,
-                                        req.h_client,
-                                        req.h_object,
-                                        req.cmd,
-                                        params_slice,
-                                    )
-                                })
-                            }
-                        }
                     }
-                } else {
-                    rm_server.set_recovery_action(gsp.recovery.action());
-                    rm_server.with_caller_priv(0, caller_admin, |server| {
-                        server.dispatch_control_params(
-                            identity,
-                            req.h_client,
-                            req.h_object,
-                            req.cmd,
-                            params_slice,
-                        )
-                    })
+                    AdminOutcome::Local(action) => {
+                        rm_server.set_recovery_action(action);
+                        let caller = if req.cmd == nv_win_core::rmapi::rusd::CMD_REQUEST_DATA_POLL {
+                            process_exit::current_process()
+                        } else {
+                            0
+                        };
+                        rm_server.with_caller_priv(caller, caller_admin, |server| {
+                            server.dispatch_control_params(
+                                identity,
+                                req.h_client,
+                                req.h_object,
+                                req.cmd,
+                                params_slice,
+                            )
+                        })
+                    }
                 }
-            } else {
-                rm_server.set_recovery_action(if gsp_ptr.is_null() {
-                    0
-                } else {
-                    unsafe { (*gsp_ptr).recovery.action() }
-                });
-                rm_server.with_caller_priv(0, caller_admin, |server| {
-                    server.dispatch_control_params(
-                        identity,
-                        req.h_client,
-                        req.h_object,
-                        req.cmd,
-                        params_slice,
-                    )
-                })
             }
         }
     } else {
@@ -1196,14 +1250,14 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
         if rm_st == NvStatus::OK && clk_info_user_ptr != 0 && clk_info_count > 0 {
             let vslice =
                 unsafe { core::slice::from_raw_parts(clk_v2_raw.cast::<u8>(), clk_v2_len) };
-            let gpc_khz = u32::from_le_bytes(vslice[0x20..0x24].try_into().unwrap());
-            let mclk_khz = u32::from_le_bytes(vslice[0x24..0x28].try_into().unwrap());
-            let vid_khz = u32::from_le_bytes(vslice[0x28..0x2c].try_into().unwrap());
+            let gpc_khz = nv_win_core::le::idx::u32(vslice, 0x20);
+            let mclk_khz = nv_win_core::le::idx::u32(vslice, 0x24);
+            let vid_khz = nv_win_core::le::idx::u32(vslice, 0x28);
             let mut entry = [0u8; 28];
             for i in 0..clk_info_count {
                 let ea = clk_info_user_ptr.wrapping_add((i * 28) as u64);
                 if unsafe { copy_from_user(ea, &mut entry) } {
-                    let dom = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+                    let dom = nv_win_core::le::idx::u32(&entry, 4);
                     let freq_khz = match dom {
                         0x0000_0020 | 0x0000_0040 => mclk_khz,
                         0x0000_0001 | 0x0000_0080 | 0x0001_0000 => gpc_khz,
@@ -1224,9 +1278,9 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             // Populate nested user-mode output string buffers for pointer-bearing NV0000 controls
             // at PASSIVE_LEVEL (safely via `MmCopyVirtualMemory`).
             if req.cmd == 0x0000_0101 && psize >= 0x20 {
-                let p_drv = u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap());
-                let p_ver = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
-                let p_tit = u64::from_le_bytes(slice[0x18..0x20].try_into().unwrap());
+                let p_drv = nv_win_core::le::idx::u64(slice, 0x08);
+                let p_ver = nv_win_core::le::idx::u64(slice, 0x10);
+                let p_tit = nv_win_core::le::idx::u64(slice, 0x18);
                 if p_drv != 0 {
                     let _ = unsafe { copy_to_user(p_drv, b"621.47\0") };
                 }
@@ -1237,7 +1291,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                     let _ = unsafe { copy_to_user(p_tit, b"nvdriver-windows\0") };
                 }
             } else if req.cmd == 0x0000_0202 && psize >= 0x28 {
-                let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
+                let p_name = nv_win_core::le::idx::u64(slice, 0x10);
                 if p_name != 0 {
                     let name = if !ctx_ptr.is_null() {
                         unsafe { (*ctx_ptr).adapter.identity }
@@ -1282,13 +1336,13 @@ pub(crate) fn refuse_unelevated_set(buf: &mut [u8]) -> bool {
     if buf.len() < ESC + 0x3c {
         return false;
     }
-    let eid = u32::from_le_bytes(buf[ESC + 0x10..ESC + 0x14].try_into().unwrap());
+    let eid = nv_win_core::le::idx::u32(buf, ESC + 0x10);
     let status_off = match eid {
         0x0500_002b => ESC + 0x40,
         0x0500_0024 => ESC + 0x4c,
         _ => return false,
     };
-    let cmd = u32::from_le_bytes(buf[ESC + 0x38..ESC + 0x3c].try_into().unwrap());
+    let cmd = nv_win_core::le::idx::u32(buf, ESC + 0x38);
     if !nv_win_core::rmapi::set_gate::is_set_control(cmd) {
         return false;
     }
@@ -1445,17 +1499,15 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     let (esc_id, esc_sub) = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 0x3c {
         // NvAdminIoctlHeader is 12 bytes (0x00..0x0c); NvlEscapeHeader starts at +0x0c:
         // +0x0c: sig, +0x10: ver, +0x14: size, +0x18: client_sig, +0x1c: escape_id, +0x3c: payload
-        let eid = u32::from_le_bytes(buf[0x1c..0x20].try_into().unwrap());
+        let eid = nv_win_core::le::idx::u32(buf, 0x1c);
         let sub = match eid {
-            0x0500_002b | 0x0500_0024 if buf.len() >= 0x48 => {
-                u32::from_le_bytes(buf[0x44..0x48].try_into().unwrap())
-            }
+            0x0500_002b | 0x0500_0024 if buf.len() >= 0x48 => nv_win_core::le::idx::u32(buf, 0x44),
             0x0500_0003 | 0x0500_000a | 0x0500_001d | 0x0500_0022 | 0x0500_002a
                 if buf.len() >= 0x4c =>
             {
-                u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap())
+                nv_win_core::le::idx::u32(buf, 0x48)
             }
-            _ => u32::from_le_bytes(buf[0x0c..0x10].try_into().unwrap()),
+            _ => nv_win_core::le::idx::u32(buf, 0x0c),
         };
         (eid, sub)
     } else {
@@ -1466,8 +1518,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         && esc_sub == 0x0000_0135
         && crate::nt::caller_is_administrator();
     let res = if ioctl == IOCTL_NV_ADMIN_ESCAPE && refuse_unelevated_set(buf) {
-        let total =
-            NvAdminIoctlHeader::SIZE + u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        let total = NvAdminIoctlHeader::SIZE + nv_win_core::le::idx::u32(buf, 8) as usize;
         Ok(total.min(buf.len()))
     } else if ioctl == IOCTL_NV_ADMIN_ESCAPE && esc_id == esc_id::RM_CONTROL {
         unsafe { handle_admin_rm_control_nvos54(ctx_ptr, buf) }
@@ -1526,6 +1577,20 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         }
     };
 
+    // NVML maps over NvAdminDevice even when it allocated the object via KMT.
+    if res.is_ok()
+        && ioctl == IOCTL_NV_ADMIN_ESCAPE
+        && mode == 1
+        && !ctx_ptr.is_null()
+        && crate::dxgk::readings::is_view_escape(esc_id)
+        && unsafe { crate::nt::IoGetRequestorProcess(irp) == crate::nt::IoGetCurrentProcess() }
+    {
+        let n = nv_win_core::le::idx::u32(buf, 8) as usize;
+        if let Some(escape) = buf[NvAdminIoctlHeader::SIZE..].get_mut(..n) {
+            unsafe { crate::dxgk::readings::complete(ctx_ptr, escape) };
+        }
+    }
+
     // For pointer-based root client allocation (`0x05000003`), write the allocated
     // `h_client` into `*pAllocParms` back at PASSIVE_LEVEL so `nvml.dll` / `nvcuda64.dll` receive it.
     if res.is_ok()
@@ -1533,9 +1598,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         && esc_id == esc_id::RM_ALLOC_NVOS21
         && buf.len() >= 0x5c
     {
-        let class_id = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap());
-        let h_new = u32::from_le_bytes(buf[0x44..0x48].try_into().unwrap());
-        let p_alloc = u64::from_le_bytes(buf[0x4c..0x54].try_into().unwrap());
+        let class_id = nv_win_core::le::idx::u32(buf, 0x48);
+        let h_new = nv_win_core::le::idx::u32(buf, 0x44);
+        let p_alloc = nv_win_core::le::idx::u64(buf, 0x4c);
         if matches!(
             class_id,
             rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
@@ -1602,6 +1667,11 @@ unsafe extern "system" fn nvwin_major_dispatch(
 /// Hooks `DriverObject->MajorFunction` after `DxgkInitialize` (matching `0x1461f05bd..0x1461f0a15`)
 /// and saves `driver_object` so `\Device\NvAdminDevice` can be created in `DxgkDdiAddDevice` and
 /// deleted in `DxgkDdiRemoveDevice` for clean zero-reboot driver unloads.
+///
+/// # Safety
+///
+/// Must be called once from `DriverEntry` at `PASSIVE_LEVEL` after `DxgkInitialize`
+/// with a valid `driver_object` pointer owned by the OS for the lifetime of the driver.
 pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus {
     if driver_object.is_null() {
         return NtStatus::INVALID_PARAMETER;
@@ -1622,6 +1692,11 @@ pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus
 
 /// Ensures `\Device\NvAdminDevice` (or fallback `\Device\NvAdminDeviceDiag` on name collision)
 /// and its NonPagedPool `RmServer` exist for active adapters.
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` after [`hook_major_functions`] has initialized
+/// the global admin state and saved the driver object.
 pub unsafe fn ensure_admin_device_created() -> NtStatus {
     let notify_st = unsafe { process_exit::register() };
     if !notify_st.is_success() {
@@ -1725,6 +1800,11 @@ pub(crate) fn release_process_client(pid: u64) -> bool {
 
 /// Tears down `\DosDevices\NvAdminDevice`, `\Device\NvAdminDevice`, and the global `RmServer`.
 /// Calling this when the last adapter is removed allows Windows to unload the `.sys` cleanly without reboot.
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` during last-adapter removal or driver unload,
+/// with no concurrent admin IOCTLs or active adapters still referencing `ADMIN_RM_SERVER`.
 pub unsafe fn destroy_admin_device() {
     // Waits for a running callback, which may be using the server freed below.
     unsafe { process_exit::unregister() };
@@ -1747,5 +1827,140 @@ pub unsafe fn destroy_admin_device() {
         // The last adapter is quiescent and the server is unpublished.
         unsafe { (*srv_ptr).unregister_gpu() };
         unsafe { ExFreePoolWithTag(srv_ptr.cast(), NVWIN_POOL_TAG) };
+    }
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+
+    const MODE_WORD: usize =
+        4 * (2 + crate::hw_exec::TRIAL_COUNTERS + 2 * crate::hw_exec::FLUSH_SITES);
+
+    fn word(buf: &[u8], at: usize) -> u32 {
+        nv_win_core::le::idx::u32(buf, at)
+    }
+
+    /// A request with a mask and a completion mode whose reply buffer is
+    /// one byte short, and every shorter length down to the request itself.
+    #[test]
+    fn a_reply_that_does_not_fit_leaves_the_mask_and_the_mode_as_they_were() {
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+            administrator: true,
+        };
+        for len in [4, 8, 9, TRIAL_REPLY_BYTES / 2, TRIAL_REPLY_BYTES - 1] {
+            let mut buf = std::vec![0u8; len];
+            buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
+            let in_len = if len >= 8 {
+                buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
+                8
+            } else {
+                4
+            };
+            let request = buf.clone();
+            assert_eq!(
+                trial_exchange(&mut buf, in_len, &live),
+                Err(NtStatus::BUFFER_TOO_SMALL),
+                "length {len}"
+            );
+            assert_eq!(mask.load(Ordering::Relaxed), 0x21, "length {len}");
+            assert_eq!(mode.load(Ordering::Relaxed), 3, "length {len}");
+            assert_eq!(buf, request, "length {len}");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_fits_stores_the_request_and_reports_it() {
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+            administrator: true,
+        };
+        // No request: a report only.
+        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
+        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!(
+            (word(&buf, 0), word(&buf, 4), word(&buf, MODE_WORD)),
+            (0x21, 1, 3)
+        );
+        // The mask alone keeps the mode.
+        buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
+        assert_eq!(trial_exchange(&mut buf, 4, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (0x0c, 3));
+        // Mask and mode.
+        buf[..4].copy_from_slice(&4u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
+        assert_eq!(trial_exchange(&mut buf, 8, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (4, 0x1409));
+        assert_eq!(mask.load(Ordering::Relaxed), 4);
+        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
+        // Not admitted at device start: refused, nothing stored.
+        admitted.store(0, Ordering::Relaxed);
+        buf[..4].copy_from_slice(&0xffu32.to_le_bytes());
+        assert_eq!(
+            trial_exchange(&mut buf, 8, &live),
+            Err(NtStatus::INVALID_DEVICE_REQUEST)
+        );
+        assert_eq!(mask.load(Ordering::Relaxed), 4);
+        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
+    }
+
+    /// Measured on the RTX 5090 before this check: an unelevated process cleared the bit
+    /// that arms the safety watchdog (state 1 -> 0).
+    #[test]
+    fn a_caller_without_administrator_rights_reads_but_cannot_replace_the_mask() {
+        let armed = crate::hw_exec::EXP_OC_WATCHDOG_TEST;
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(armed), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+            administrator: false,
+        };
+        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
+        for in_len in [4, 8] {
+            buf[..8].fill(0);
+            assert_eq!(
+                trial_exchange(&mut buf, in_len, &live),
+                Err(NtStatus::ACCESS_DENIED)
+            );
+            assert_eq!(mask.load(Ordering::Relaxed), armed);
+            assert_eq!(mode.load(Ordering::Relaxed), 3);
+        }
+        // A report needs no rights.
+        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (armed, 3));
+    }
+
+    /// The control device dispatches by number, first match wins: two requests with one
+    /// number means the second can never be reached (`OC_STATE` had `READ_KLOG`'s).
+    #[test]
+    fn every_request_of_the_control_device_has_its_own_number() {
+        let numbers = [
+            ("ENUM_ADAPTERS", IOCTL_NV_ADMIN_ENUM_ADAPTERS),
+            ("ESCAPE", IOCTL_NV_ADMIN_ESCAPE),
+            ("TRIAL", IOCTL_NV_ADMIN_TRIAL),
+            ("PEEK", IOCTL_NV_ADMIN_PEEK),
+            ("FORCE_HANG", IOCTL_NV_ADMIN_FORCE_HANG),
+            ("CHANNELS", IOCTL_NV_ADMIN_CHANNELS),
+            ("FORCE_NO_ROOT", IOCTL_NV_ADMIN_FORCE_NO_ROOT),
+            ("READ_KLOG", IOCTL_NV_ADMIN_READ_KLOG),
+            ("CLEAR_KLOG", IOCTL_NV_ADMIN_CLEAR_KLOG),
+            ("OC_STATE", IOCTL_NV_ADMIN_OC_STATE),
+        ];
+        for (i, (name, number)) in numbers.iter().enumerate() {
+            // METHOD_BUFFERED, as the dispatch routine requires.
+            assert_eq!(number & 3, 0, "{name}");
+            for (other, other_number) in &numbers[i + 1..] {
+                assert_ne!(number, other_number, "{name} and {other}");
+            }
+        }
+        assert_eq!(IOCTL_NV_ADMIN_OC_STATE, 0x08DE_00F8);
     }
 }

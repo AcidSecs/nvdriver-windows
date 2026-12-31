@@ -364,7 +364,7 @@ impl XidQueue {
         if self.rc_printed.take(e.xid, e.chid) {
             return LogPush::RcPrinted;
         }
-        let queued = self.queued(e.xid, e.chid, |r| r.from_rc && !r.logged);
+        let queued = self.queued(e.xid, e.chid, |r| r.has_channel && r.from_rc && !r.logged);
         if let Some(i) = queued.filter(|_| e.text.is_empty()) {
             // The RC report keeps its details and client; the log adds its `preemptiveRemovalPreviousXid`.
             self.ring[i].prev_xid = e.prev_xid;
@@ -540,7 +540,7 @@ impl XidQueue {
         if self.count != 0 {
             let r = &self.ring[usize::from(self.head)];
             if r.printed && !r.reused {
-                if r.from_rc && !r.logged {
+                if r.has_channel && r.from_rc && !r.logged {
                     self.rc_printed.remember(r.xid, r.chid);
                 } else if !r.from_rc && r.text_len == 0 && r.has_channel {
                     self.log_printed.remember(r.xid, r.chid);

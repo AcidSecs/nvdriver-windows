@@ -235,20 +235,56 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
     if abi == GspAbiVersion::R620 && crate::rmapi::stock_local::keeps_local(cmd) {
         return false;
     }
+    // CPU-RM-only controls (no ROUTE_TO_PHYSICAL in stock): keep them on host RM across
+    // all Windows dispatch paths (`GspSession::dispatch_escape`, admin RM control, and
+    // `escape_forwards_flat`).
+    if crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) {
+        return false;
+    }
     !holds_user_pointer(abi, cmd)
+}
+
+/// The ROUTE_TO_PHYSICAL controls stock forwards flat although they hold an `NvP64` (module doc).
+pub const FLAT_NVP64_CONTROLS: [u32; 3] = [0x5080_0101, 0x5080_0104, 0xb06f_010d];
+
+/// Whether a VF guest's control `cmd` may go to GSP-RM as its flat block under `abi`: only when it
+/// holds no `NvP64` at all. The PF's flat exceptions are refused too, since stock copies their
+/// buffer in first and the VF mediator converts no pointer.
+pub fn vf_forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
+    forwards_flat(abi, cmd) && !FLAT_NVP64_CONTROLS.contains(&cmd)
 }
 
 /// Returns true if a Windows `D3DKMTEscape` / `NvAdminDevice` RM control escape may be forwarded
 /// flat to GSP-RM under `abi`.
 pub fn escape_forwards_flat(abi: GspAbiVersion, escape_id: u32, payload: &[u8]) -> bool {
     match escape_id {
-        esc_id::RM_CONTROL | esc_id::RM_CONTROL_INLINE if payload.len() >= 12 => {
+        esc_id::RM_CONTROL | esc_id::RM_CONTROL_INLINE | crate::rmapi::escape::RM_CONTROL
+            if payload.len() >= 12 =>
+        {
             let cmd = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
             forwards_flat(abi, cmd)
         }
         _ => true,
     }
 }
+
+/// Returns true if the GA10x GSP-RM router may forward `cmd` flat without a nested buffer.
+///
+/// The R620 `NVP64_CONTROLS_620` list is a superset of `NVP64_CONTROLS_580`, so checking R620
+/// covers both ABIs while also blocking the six deprecated v1 caps controls when no nested
+/// buffer was copied in.
+pub fn ga10x_route_forwards_flat(cmd: u32, nested_empty: bool) -> bool {
+    nested_empty
+        && !matches!(
+            cmd,
+            0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701 | 0x0080_1801 | 0x2080_2a01
+        )
+        && !holds_user_pointer(GspAbiVersion::R620, cmd)
+}
+
+#[cfg(test)]
+#[path = "gsp_pointer_controls_tests.rs"]
+mod upstream_tests;
 
 #[cfg(test)]
 mod tests {

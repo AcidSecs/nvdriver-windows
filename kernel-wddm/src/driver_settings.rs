@@ -165,7 +165,7 @@ unsafe fn query_value(key: Handle, name: &str) -> Option<Value> {
     Some(Value {
         kind: data.kind,
         len: data.len,
-        bytes: data.data[..4].try_into().unwrap(),
+        bytes: [data.data[0], data.data[1], data.data[2], data.data[3]],
     })
 }
 
@@ -521,6 +521,9 @@ mod tests {
     }
     #[unsafe(no_mangle)]
     unsafe extern "system" fn ZwClose(key: Handle) -> i32 {
+        if crate::dxgk::readings::tests::close_section(key) {
+            return 0;
+        }
         if let Some(status) = crate::host::worker::try_close(key) {
             return status;
         }

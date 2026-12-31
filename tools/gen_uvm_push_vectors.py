@@ -324,8 +324,8 @@ def extract(raw_bytes, ce_class):
 
 def run_oracle(raw_bytes, files, units, defines):
     """Build the oracle over the extracted units twice (debug assertions, then release) and return its vectors."""
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
         snapshot = tmp / "stock"
         for rel in CLASS_HEADERS + COMMON_HEADERS:
             dst = snapshot / rel
@@ -344,12 +344,18 @@ def run_oracle(raw_bytes, files, units, defines):
               "-I" + str(snapshot / UVM)] + defines
         # every stock assertion evaluated: the cases' inputs must pass all of them (the output is discarded)
         debug = tmp / "oracle-debug"
-        subprocess.run(cc + ["-DUVM_ORACLE_DEBUG_ASSERTS"] + sources + ["-o", str(debug)], check=True)
-        subprocess.run([str(debug)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            cc + ["-DUVM_ORACLE_DEBUG_ASSERTS"] + sources + ["-o", str(debug)],
+            check=True,
+            timeout=120,
+        )
+        subprocess.run([str(debug)], check=True, stdout=subprocess.DEVNULL, timeout=120)
         # the release build's assertions, as nvidia-uvm.ko ships: the vectors
         exe = tmp / "oracle"
-        subprocess.run(cc + sources + ["-o", str(exe)], check=True)
-        return subprocess.run([str(exe)], check=True, stdout=subprocess.PIPE, text=True).stdout
+        subprocess.run(cc + sources + ["-o", str(exe)], check=True, timeout=120)
+        return subprocess.run(
+            [str(exe)], check=True, stdout=subprocess.PIPE, text=True, timeout=120
+        ).stdout
 
 
 def generate(tree):

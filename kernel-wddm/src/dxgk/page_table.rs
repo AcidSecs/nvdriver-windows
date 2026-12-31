@@ -8,7 +8,7 @@ use paging::table::{Physical, Source};
 struct CpuTable<'a> {
     input: Input<'a>,
     dst: *mut u64,
-    ctx: &'a WddmAdapterContext,
+    ctx: *const WddmAdapterContext,
 }
 
 struct Input<'a>(&'a DxgkBuildPagingUpdatePageTable);
@@ -65,12 +65,12 @@ impl Tables for CpuTable<'_> {
         if self.input.0.page_table_level == 3 && word == crate::hw_exec::KMD_PD2_INDEX {
             // SAFETY: this CPU table must be resident throughout the DDI.
             let root = unsafe { MmGetPhysicalAddress(self.dst.cast()) };
-            let _guard = unsafe { self.ctx.state_lock.lock_raise_to_dpc() };
-            let bound = self
-                .ctx
-                .wddm_state
-                .private_root_entry(root)
-                .unwrap_or(value);
+            let _guard = unsafe { (&*(&raw const (*self.ctx).state_lock)).lock_raise_to_dpc() };
+            let bound = unsafe {
+                (&*(&raw const (*self.ctx).wddm_state))
+                    .private_root_entry(root)
+                    .unwrap_or(value)
+            };
             unsafe { self.dst.add(word).write_volatile(bound) };
         } else {
             // SAFETY: the writer validates word capacity against the published
@@ -88,7 +88,7 @@ impl Tables for CpuTable<'_> {
 /// update union. Only entry pointers are followed, never hProcess or
 /// hAllocation. No WDK pointer is retained after the callback.
 pub(super) unsafe fn apply(
-    ctx: &mut WddmAdapterContext,
+    ctx: *mut WddmAdapterContext,
     arg: &mut DxgkArgBuildPagingBuffer,
 ) -> Result<(), NtStatus> {
     let u = unsafe {
@@ -121,8 +121,8 @@ pub(super) unsafe fn apply(
     let system = if u.h_process.is_null() {
         false
     } else {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.system_mapping(u.h_process as usize)
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        unsafe { (&*(&raw const (*ctx).wddm_state)).system_mapping(u.h_process as usize) }
     };
     let request = Update {
         level,
@@ -153,12 +153,14 @@ pub(super) unsafe fn apply(
         let table = u.page_table_address_hi;
         let stride = if level == Level::Middle { 16 } else { 8 };
         let end = (u64::from(request.start) + u64::from(request.count)) * stride;
+        let bar1_size = unsafe { (&raw const (*ctx).adapter.bar1.size).read() };
+        let fb_bytes = unsafe { (&raw const (*ctx).fb_bytes).read() };
         if active
             && (end > 4096
                 || table & 7 != 0
-                || table
-                    .checked_add(end)
-                    .is_none_or(|end| end > segments::local_bytes(ctx.adapter.bar1.size)))
+                || table.checked_add(end).is_none_or(|end| {
+                    end > segments::local_bytes(segments::local_span(bar1_size, fb_bytes))
+                }))
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -174,12 +176,13 @@ pub(super) unsafe fn apply(
         let step = unsafe {
             build_dma_with(ctx, arg, |ctx, id, packet, out, private| {
                 let buffer = {
-                    let _guard = ctx.state_lock.lock_raise_to_dpc();
-                    ctx.paging_batches.prepare_table(id, packet, out, private)?
+                    let _guard = (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc();
+                    (&mut *(&raw mut (*ctx).paging_batches))
+                        .prepare_table(id, packet, out, private)?
                 };
                 let encoded = buffer.encode(args)?;
-                let _guard = ctx.state_lock.lock_raise_to_dpc();
-                let step = encoded.commit(&mut ctx.paging_batches)?;
+                let _guard = (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc();
+                let step = encoded.commit(&mut *(&raw mut (*ctx).paging_batches))?;
                 Ok((step.bytes, step))
             })
         }
@@ -208,7 +211,7 @@ pub(super) unsafe fn apply(
     // bit 25 takes the adapter +C18C path (`Policy::CARD`).
     let named = !u.h_allocation.is_null() && (level == Level::Middle || level == Level::Leaf);
     let mapped = if named {
-        unsafe { allocation::Mapped::of(core::ptr::from_mut(ctx), u.h_allocation) }
+        unsafe { allocation::Mapped::of(ctx, u.h_allocation) }
     } else {
         None
     };
@@ -233,7 +236,7 @@ pub(super) unsafe fn apply(
     let mut tables = CpuTable {
         input: Input(&u),
         dst,
-        ctx,
+        ctx: ctx.cast_const(),
     };
     // fill_page_table_level_desc currently publishes 4096 bytes for every
     // level. The 44-bit OS root spans multiple hardware pages on stock.
@@ -260,7 +263,7 @@ pub(super) unsafe fn apply(
 /// on the external path and cannot be encoded directly in MEM_OP_C.
 #[inline(never)]
 pub(super) unsafe fn flush(
-    ctx: &mut WddmAdapterContext,
+    ctx: *mut WddmAdapterContext,
     arg: &mut DxgkArgBuildPagingBuffer,
 ) -> Result<(), NtStatusRaw> {
     let request = unsafe {
@@ -270,9 +273,11 @@ pub(super) unsafe fn flush(
             .read()
     };
     // native_preemption_for_model derives these fields from the probed
-    // GB202 boot identity. Other capability combinations need their own
-    // verified producer. Never turn a missing channel into a BAR0 flush.
-    if !ctx.preemption_caps.architecture_1b0 || !ctx.preemption_caps.wide_signal {
+    // architecture, so every Blackwell2 chip passes. Older architectures need
+    // their own verified producer. Never turn a missing channel into a BAR0
+    // flush. dxgmms2 bugchecks 0x10E (0xB) on any failure returned here.
+    let caps = unsafe { (&raw const (*ctx).preemption_caps).read() };
+    if !caps.architecture_1b0 || !caps.wide_signal {
         return Err(NtStatus::NOT_SUPPORTED.raw());
     }
     let Some(system) = (unsafe { arg.h_system_context.cast::<WddmContextWrapper>().as_ref() })
@@ -285,15 +290,16 @@ pub(super) unsafe fn flush(
     }
     unsafe {
         build_dma_with(ctx, arg, |ctx, id, packet, dma, private| {
-            let _guard = ctx.state_lock.lock_raise_to_dpc();
-            let command = match ctx.wddm_state.channel_flush(
+            let _guard = (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc();
+            let state = &mut *(&raw mut (*ctx).wddm_state);
+            let command = match state.channel_flush(
                 handle,
                 request.h_process as usize,
                 request.start_virtual_address,
                 request.end_virtual_address,
             ) {
                 Some(cmd) => cmd,
-                None => match ctx.wddm_state.channel_flush_global(handle) {
+                None => match state.channel_flush_global(handle) {
                     Some(cmd) => cmd,
                     None => {
                         // System paging context has no installed directory yet (e.g.
@@ -310,8 +316,7 @@ pub(super) unsafe fn flush(
                     }
                 },
             };
-            let n = ctx
-                .paging_batches
+            let n = (&mut *(&raw mut (*ctx).paging_batches))
                 .flush_channel(id, packet, command, dma, private)?;
             Ok((n, ()))
         })

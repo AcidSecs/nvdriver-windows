@@ -138,12 +138,26 @@ impl PrefetchPageMask {
         }
     }
 
-    pub fn region_fill(&mut self, region: PrefetchRegion) {
-        let mut page = usize::from(region.first);
+    // Visit only words intersecting [first, outer). Clipping the end before
+    // constructing the range also makes reversed and out-of-block ranges empty.
+    fn region_words(region: PrefetchRegion) -> impl Iterator<Item = (usize, u64)> {
+        let first = usize::from(region.first);
         let outer = usize::from(region.outer).min(PREFETCH_PAGES_PER_BLOCK);
-        while page < outer {
-            self.set(page);
-            page += 1;
+        let end = if first < outer {
+            outer.div_ceil(64)
+        } else {
+            first / 64
+        };
+        (first / 64..end).map(move |i| {
+            let lo = first.saturating_sub(i * 64);
+            let hi = (outer - i * 64).min(64);
+            (i, (u64::MAX << lo) & (u64::MAX >> (64 - hi)))
+        })
+    }
+
+    pub fn region_fill(&mut self, region: PrefetchRegion) {
+        for (i, mask) in Self::region_words(region) {
+            self.words[i] |= mask;
         }
     }
 
@@ -156,16 +170,9 @@ impl PrefetchPageMask {
     }
 
     pub fn region_weight(&self, region: PrefetchRegion) -> u32 {
-        let mut n = 0u32;
-        let mut page = usize::from(region.first);
-        let outer = usize::from(region.outer).min(PREFETCH_PAGES_PER_BLOCK);
-        while page < outer {
-            if self.test(page) {
-                n += 1;
-            }
-            page += 1;
-        }
-        n
+        Self::region_words(region)
+            .map(|(i, mask)| (self.words[i] & mask).count_ones())
+            .sum()
     }
 
     pub fn or(&self, other: &Self) -> Self {
@@ -186,13 +193,14 @@ impl PrefetchPageMask {
 
     pub fn shift_right(&self, shift: usize) -> Self {
         let mut out = Self::empty();
-        let limit = PREFETCH_PAGES_PER_BLOCK.saturating_sub(shift);
-        let mut page = 0;
-        while page < limit {
-            if self.test(page + shift) {
-                out.set(page);
+        let whole = shift / 64;
+        let bits = shift % 64;
+        for src in whole..self.words.len() {
+            let mut word = self.words[src] >> bits;
+            if bits != 0 && src + 1 < self.words.len() {
+                word |= self.words[src + 1] << (64 - bits);
             }
-            page += 1;
+            out.words[src - whole] = word;
         }
         out
     }
@@ -327,6 +335,57 @@ pub fn prefetch_compute_ats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_operations_match_individual_page_operations() {
+        let mut mask = PrefetchPageMask::empty();
+        for i in 0..512 {
+            if i % 5 < 2 {
+                mask.set(i);
+            }
+        }
+        for shift in (0..=513).chain([usize::MAX]) {
+            let actual = mask.shift_right(shift);
+            for i in 0usize..512 {
+                assert_eq!(actual.test(i), mask.test(i.saturating_add(shift)));
+            }
+        }
+        let edges = [
+            0,
+            1,
+            31,
+            63,
+            64,
+            65,
+            127,
+            128,
+            191,
+            255,
+            256,
+            320,
+            384,
+            448,
+            511,
+            512,
+            513,
+            u16::MAX,
+        ];
+        for first in edges {
+            for outer in edges {
+                let region = PrefetchRegion::new(first, outer);
+                let mut expected = mask;
+                let mut count = 0;
+                for i in usize::from(first)..usize::from(outer).min(512) {
+                    count += u32::from(mask.test(i));
+                    expected.set(i);
+                }
+                let mut actual = mask;
+                actual.region_fill(region);
+                assert_eq!(actual, expected);
+                assert_eq!(mask.region_weight(region), count);
+            }
+        }
+    }
 
     include!("prefetch_vectors.rs");
 

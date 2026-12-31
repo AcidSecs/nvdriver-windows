@@ -285,7 +285,7 @@ pub fn write_nvdm_byte_packet(
         return Err(FspError::Truncated);
     }
     let pkt = &mut out[..12];
-    pkt.fill(0);
+    crate::le::idx::zero(pkt);
     pkt[0..4].copy_from_slice(&MCTP_SINGLE_PACKET.to_le_bytes());
     pkt[4..8].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
     pkt[8] = payload;
@@ -333,7 +333,7 @@ pub fn write_cot_packet_for_profile(
         CotProfile::Sec2Rsa3k => MCTP_SOM_EOM,
     };
     let pkt = &mut out[..COT_PACKET_BYTES];
-    pkt.fill(0);
+    crate::le::idx::zero(pkt);
     pkt[0..4].copy_from_slice(&mctp_hdr.to_le_bytes());
     pkt[4..8].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_COT).to_le_bytes());
 
@@ -409,7 +409,7 @@ pub fn cot_packet_for_resume(packet: &mut [u8]) -> Result<(), FspError> {
     let payload = packet
         .get_mut(8..COT_PACKET_BYTES)
         .ok_or(FspError::Truncated)?;
-    payload[12..36].fill(0);
+    crate::le::idx::zero(&mut payload[12..36]);
     Ok(())
 }
 
@@ -419,7 +419,7 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
         return Err(FspError::Truncated);
     }
     let dst = &mut out[..FMC_ARGS_BYTES];
-    dst.fill(0);
+    crate::le::idx::zero(dst);
     dst[8..12].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
     dst[12..16].copy_from_slice(&256u32.to_le_bytes());
     dst[16..24].copy_from_slice(&wpr_meta_dma.to_le_bytes());
@@ -494,7 +494,9 @@ impl CotChannel {
         Ok(())
     }
 
-    /// Takes the reply out of channel 0's message queue; `None` while there is none.
+    /// Takes the reply out of channel 0's message queue. Returns `None` while empty.
+    /// The caller must serialize receives. A refill with identical cursors and
+    /// identical response words cannot be distinguished from the original reply.
     pub fn take_reply(&self, io: &mut impl MmioAccess) -> Result<Option<FspReply>, NvStatus> {
         let head = io.read32(self.msgq_head);
         let tail = io.read32(self.msgq_tail);
@@ -507,6 +509,26 @@ impl CotChannel {
             io.write32(self.ememc, EMEMC_AINCR);
             for v in &mut w {
                 *v = io.read32(self.ememd);
+            }
+        }
+        // Recheck the snapshot before acknowledging. A reset or a refill can
+        // change the reply while we read EMEM, even with the same queue offsets.
+        // NV_ERR_INVALID_STATE leaves the replacement available to the caller.
+        let stale = NvStatus(0x40);
+        if io.read32(self.msgq_head) != head || io.read32(self.msgq_tail) != tail {
+            return Err(stale);
+        }
+        if (20..=FSP_CHANNEL_BYTES).contains(&bytes) {
+            io.write32(self.ememc, EMEMC_AINCR);
+            for expected in w {
+                if io.read32(self.ememd) != expected {
+                    return Err(stale);
+                }
+            }
+            // A refill can move either cursor during the second EMEM
+            // pass even when all five response words are unchanged.
+            if io.read32(self.msgq_head) != head || io.read32(self.msgq_tail) != tail {
+                return Err(stale);
             }
         }
         // TAIL = HEAD: the packet was received (TAIL strictly before HEAD).
@@ -816,6 +838,129 @@ mod tests {
             u64::from_le_bytes(pkt[8 + 852..8 + 860].try_into().unwrap()),
             0x2_0000_2000
         );
+    }
+
+    #[test]
+    fn cot_does_not_acknowledge_a_replaced_reply() {
+        struct Refill {
+            io: MockChannel,
+            changed: u32,
+            reads: Cell<usize>,
+        }
+        impl MmioAccess for Refill {
+            fn read32(&self, offset: u32) -> u32 {
+                let value = self.io.read32(offset);
+                if offset == self.changed {
+                    let n = self.reads.get();
+                    self.reads.set(n + 1);
+                    // Change only the last response word on the second EMEM pass.
+                    if n == if offset == self.io.ch.ememd { 9 } else { 1 } {
+                        return value ^ 4;
+                    }
+                }
+                value
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.io.write32(offset, value);
+            }
+        }
+
+        for ch in [FSP_CHANNEL, SEC2_GB20B_CHANNEL] {
+            for changed in [ch.msgq_head, ch.msgq_tail, ch.ememd] {
+                let mut io = MockChannel::new(ch);
+                io.regs.insert(ch.msgq_tail, 16);
+                io.emem = vec![
+                    MCTP_SOM_EOM,
+                    mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE),
+                    1,
+                    0x14,
+                    0,
+                ];
+                let mut refill = Refill {
+                    io,
+                    changed,
+                    reads: Cell::new(0),
+                };
+                assert_eq!(ch.take_reply(&mut refill), Err(NvStatus(0x40)));
+                assert!(!refill.io.order.contains(&ch.msgq_tail));
+                assert!(!refill.io.order.contains(&ch.msgq_head));
+                assert_eq!(
+                    ch.take_reply(&mut refill.io),
+                    Ok(Some(FspReply {
+                        task_id: 1,
+                        command: 0x14,
+                        error: 0
+                    }))
+                );
+                assert_eq!(ch.take_reply(&mut refill.io), Ok(None));
+            }
+        }
+    }
+
+    #[test]
+    fn cot_keeps_a_reply_replaced_during_the_second_emem_pass() {
+        use core::cell::RefCell;
+
+        struct Refill {
+            io: RefCell<MockChannel>,
+            cursor: u32,
+            words: Cell<usize>,
+        }
+
+        impl MmioAccess for Refill {
+            fn read32(&self, offset: u32) -> u32 {
+                let mut io = self.io.borrow_mut();
+                let value = io.read32(offset);
+                if offset == io.ch.ememd {
+                    self.words.set(self.words.get() + 1);
+                    // Replace the reply as the last word of the second pass
+                    // is returned. All five response words stay identical.
+                    if self.words.get() == 10 {
+                        *io.regs.get_mut(&self.cursor).unwrap() += 4;
+                    }
+                }
+                value
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.io.get_mut().write32(offset, value);
+            }
+        }
+
+        for ch in [FSP_CHANNEL, SEC2_GB20B_CHANNEL] {
+            for cursor in [ch.msgq_head, ch.msgq_tail] {
+                let mut io = MockChannel::new(ch);
+                // Leave room for either cursor to advance by one word.
+                io.regs.insert(ch.msgq_tail, 20);
+                io.emem = vec![
+                    MCTP_SOM_EOM,
+                    mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE),
+                    1,
+                    0x14,
+                    0,
+                ];
+                let mut refill = Refill {
+                    io: RefCell::new(io),
+                    cursor,
+                    words: Cell::new(0),
+                };
+                assert_eq!(ch.take_reply(&mut refill), Err(NvStatus(0x40)));
+                assert_eq!(refill.words.get(), 10);
+                let mut io = refill.io.into_inner();
+                assert!(!io.order.contains(&ch.msgq_tail));
+                assert!(!io.order.contains(&ch.msgq_head));
+                assert_eq!(
+                    ch.take_reply(&mut io),
+                    Ok(Some(FspReply {
+                        task_id: 1,
+                        command: 0x14,
+                        error: 0
+                    }))
+                );
+                assert_eq!(ch.take_reply(&mut io), Ok(None));
+            }
+        }
     }
 
     #[test]

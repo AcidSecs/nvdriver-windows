@@ -487,6 +487,23 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             power_mw: (38_000, 300_000),
             bar0_mb: 16,
         },
+        ArchFamily::Kepler => ChipSpecs {
+            name: b"NVIDIA GeForce GTX 770\0",
+            short_name: b"GK104\0",
+            pci_device_id: 0x1184,
+            vram_mb: 2 * 1024,
+            bus_width_bits: 256,
+            sm_count: 8,
+            max_threads_per_sm: 2048,
+            cc_major: 3,
+            pcie_gen: 3,
+            pcie_lanes: 16,
+            uses_gsp: false,
+            gb202_row: false,
+            clocks_khz: (1_046_000, 1_752_000),
+            power_mw: (38_000, 230_000),
+            bar0_mb: 16,
+        },
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
             name: b"NVIDIA GeForce GTX 980 Ti\0",
             short_name: b"GM200\0",
@@ -569,7 +586,7 @@ fn handle_sys_build_version(params: &mut [u8]) -> NvStatus {
     // +0x18 pTitleBuffer, +0x20 changelistNumber, +0x24 officialChangelistNumber.
     // Preserve caller user-mode pointers at +0x08..+0x20!
     if params.len() >= 48 {
-        params.fill(0);
+        crate::le::idx::zero(params);
         wr32(params, 0, 32);
         let n = DRIVER_VERSION.len().min(31);
         params[16..16 + n].copy_from_slice(&DRIVER_VERSION[..n]);
@@ -608,24 +625,23 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
 /// on non-GB202 chips (GB202 keeps `classes::GB202`). Mirrors `nvdriver/nvdriver`
 /// `primary_classes`, `ChipProfile::usermode_class`, and `MediaEngineProfile::for_chip`
 /// (Linux commit `238454ee`, issues `#274`, `#256`).
-fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]) -> usize {
-    let (compute, graphics, channel, copy) = match (family, boot42_impl) {
-        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
-        (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
-        (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
-        (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
-        (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
-        (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
-        (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
-        (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
-        (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
-        (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
-        (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
-        (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
-        (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
-    };
+fn fill_chip_classlist(
+    family: ArchFamily,
+    boot42_arch: u32,
+    boot42_impl: u32,
+    out: &mut [u32; 16],
+) -> usize {
+    let primary = crate::gpu::chip_arch::primary_classes_for_chip(family, boot42_arch, boot42_impl);
+    let (compute, graphics, channel, copy) = (
+        u32::from(primary.compute),
+        u32::from(primary.graphics),
+        u32::from(primary.channel),
+        u32::from(primary.copy),
+    );
     let usermode = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            None
+        }
         ArchFamily::Volta => Some(0xc361),
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
         ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
@@ -633,6 +649,7 @@ fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]
     };
     let (nvdec, nvenc, nvjpg, ofa): (u32, Option<u32>, Option<u32>, Option<u32>) =
         match (family, boot42_impl) {
+            (ArchFamily::Kepler, _) => (0xa0b0, Some(0xa0b7), None, None),
             (ArchFamily::Maxwell1, 7) => (0xa0b0, Some(0xc0b7), None, None),
             (ArchFamily::Maxwell1, _) => (0xb0b0, Some(0xc0b7), None, None),
             (ArchFamily::Maxwell2, _) => (0xb6b0, Some(0xd0b7), None, None),
@@ -689,15 +706,22 @@ fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]
 
 #[inline(never)]
 fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
-    if super::capabilities::gb202(identity) {
+    let Some(id) = identity else {
+        return super::classes::write_list(super::classes::GB202, params);
+    };
+    if super::capabilities::gb202(Some(id)) {
         return super::classes::write_list(super::classes::GB202, params);
     }
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let id = identity.expect("gb202(None) handled above");
     let mut classes = [0u32; 16];
-    let total = fill_chip_classlist(id.arch_family, id.boot_id.implementation, &mut classes);
+    let total = fill_chip_classlist(
+        id.arch_family,
+        id.boot_id.boot42_arch(),
+        id.boot_id.implementation,
+        &mut classes,
+    );
     let cap = ((params.len() - 4) / 4).min(total);
     wr32(params, 0, cap as u32);
     for (i, &cls) in classes[..cap].iter().enumerate() {
@@ -719,7 +743,7 @@ fn handle_gpu_name(specs: &ChipSpecs, short: bool, params: &mut [u8]) -> NvStatu
     } else {
         (specs.name, 4)
     };
-    params.fill(0);
+    crate::le::idx::zero(params);
     let max_len = params.len().saturating_sub(dst_off).saturating_sub(1);
     let trimmed = src.strip_suffix(b"\0").unwrap_or(src);
     let n = trimmed.len().min(max_len);
@@ -807,6 +831,20 @@ pub(super) fn specs_are_gb202(identity: Option<ProbedIdentity>) -> bool {
     identity.is_none_or(|id| id.boot_id.chip_id == 0x1b2)
 }
 
+/// Memory bandwidth from the captured RTX 5090 row, in bytes per second.
+pub fn qai_captured_memory_bandwidth(identity: Option<ProbedIdentity>, pci_device_id: u16) -> u64 {
+    let pci = if pci_device_id != 0 {
+        pci_device_id
+    } else {
+        identity.map_or(0x2b85, |id| id.pci_device_id)
+    };
+    if pci == 0x2b85 {
+        1_792_000_000_000
+    } else {
+        0
+    }
+}
+
 #[inline(never)]
 fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -853,8 +891,11 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 200 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    params.fill(0);
-    // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
+    crate::le::idx::zero(params);
+    // Sizes follow the family row (BAR0 from chip_specs, BAR1 is that row's VRAM,
+    // BAR2 stays 32 MiB). The four offsets are one live RTX 5090 capture — host
+    // PA / IO, not a per-GPU measurement — so they stay on 10de:2b85. Other
+    // device ids keep the zero fill.
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
     let bar0_mb: u32 = specs.bar0_mb;
@@ -866,17 +907,19 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 
     wr32(params, 0x0c, bar0_mb);
     params[0x10..0x18].copy_from_slice(&bar0_bytes.to_le_bytes());
-    params[0x18..0x20].copy_from_slice(&0x0000_0000_8000_0000u64.to_le_bytes());
 
     wr32(params, 0x24, bar1_mb);
     params[0x28..0x30].copy_from_slice(&bar1_bytes.to_le_bytes());
-    params[0x30..0x38].copy_from_slice(&0x0000_3828_0000_0000u64.to_le_bytes());
 
     wr32(params, 0x3c, bar2_mb);
     params[0x40..0x48].copy_from_slice(&bar2_bytes.to_le_bytes());
-    params[0x48..0x50].copy_from_slice(&0x0000_3830_0000_0000u64.to_le_bytes());
 
-    params[0x60..0x68].copy_from_slice(&0x6000u64.to_le_bytes());
+    if specs.pci_device_id == 0x2b85 {
+        params[0x18..0x20].copy_from_slice(&0x0000_0000_8000_0000u64.to_le_bytes());
+        params[0x30..0x38].copy_from_slice(&0x0000_3828_0000_0000u64.to_le_bytes());
+        params[0x48..0x50].copy_from_slice(&0x0000_3830_0000_0000u64.to_le_bytes());
+        params[0x60..0x68].copy_from_slice(&0x6000u64.to_le_bytes());
+    }
     NvStatus::OK
 }
 
@@ -1234,6 +1277,9 @@ fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 
 #[inline(never)]
 fn handle_nvlink_caps(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
+    if params.len() < crate::gpu::nvlink::CAPS_PARAMS_BYTES {
+        return NvStatus::INVALID_ARGUMENT;
+    }
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     let profile = crate::gpu::nvlink::NvlinkProfile::for_family(family);
     let mask = if profile.max_links == 0 {
@@ -1273,6 +1319,7 @@ pub fn finish_bus_info(status: NvStatus, gpu_id: u32, params: &mut [u8]) -> NvSt
 // at 0x14041d0a0 and 0x1404140bb reject zero and out-of-capacity counts.
 #[inline(never)]
 pub(super) fn indexed_gb202(
+    identity: Option<ProbedIdentity>,
     cmd_id: u32,
     gpu_id: u32,
     params: &mut [u8],
@@ -1295,7 +1342,7 @@ pub(super) fn indexed_gb202(
                 wr32(entry, 4, 0);
                 return NvStatus::INVALID_ARGUMENT;
             }
-            super::capabilities::bus_entry(index, gpu_id)
+            super::capabilities::bus_entry_for_chip(index, identity, gpu_id)
         } else {
             if index >= 69 {
                 return NvStatus::NOT_SUPPORTED;
@@ -1308,7 +1355,12 @@ pub(super) fn indexed_gb202(
                     Err(status) => return status,
                 }
             } else {
-                super::capabilities::fb_entry(index, super::capabilities::GB202_RAM_KIB)
+                let ram_kib = if specs_are_gb202(identity) {
+                    super::capabilities::GB202_RAM_KIB
+                } else {
+                    chip_specs(identity).vram_mb.saturating_mul(1024)
+                };
+                super::capabilities::fb_entry_for_chip(index, identity, ram_kib)
             }
         };
         wr32(entry, 4, value);
@@ -1395,7 +1447,7 @@ pub(super) fn dispatch_registered(
             if params.len() < 16 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            params[0..16].fill(0xff);
+            crate::le::idx::fill(&mut params[0..16], 0xff);
             NvStatus::OK
         }
         cmd::NV0000_CTRL_CMD_GPU_GET_SLI_CONFIG_INFO => {
@@ -1492,7 +1544,7 @@ pub(super) fn dispatch_registered(
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 | cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2
             if super::capabilities::gb202(identity) =>
         {
-            indexed_gb202(control_cmd, gpu_id, params, None)
+            indexed_gb202(identity, control_cmd, gpu_id, params, None)
         }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
@@ -1505,7 +1557,7 @@ pub(super) fn dispatch_registered(
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            params.fill(0);
+            crate::le::idx::zero(params);
             NvStatus::OK
         }
         cmd::NV2080_CTRL_CMD_GSP_GET_FEATURES => {
@@ -1519,7 +1571,7 @@ pub(super) fn dispatch_registered(
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            params.fill(0);
+            crate::le::idx::zero(params);
             NvStatus::OK
         }
         cmd::NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION => NvStatus::OK,
@@ -1552,7 +1604,7 @@ pub(super) fn dispatch_registered(
             if params.len() < 16 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            params.fill(0);
+            crate::le::idx::zero(params);
             wr32(params, 0, 1); // 1% idle GPU util
             NvStatus::OK
         }
@@ -1569,7 +1621,7 @@ pub(super) fn dispatch_registered(
         cmd::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS => handle_nvlink_caps(identity, params),
         cmd::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS
         | cmd::NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
-            params.fill(0);
+            crate::le::idx::zero(params);
             NvStatus::OK
         }
         cmd::NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT => {
@@ -1853,6 +1905,22 @@ mod tests {
             pci_device_id,
             pci_subsys_id: 0,
         }
+    }
+
+    #[test]
+    fn captured_bandwidth_requires_a_known_5090_or_default_profile() {
+        let gb202 = identity(ArchFamily::Blackwell2, 0x1b2 << 20, 0, None);
+        let mut rtx5090 = gb202;
+        rtx5090.pci_device_id = 0x2b85;
+        let mut rtx5090d = gb202;
+        rtx5090d.pci_device_id = 0x2b87;
+        let captured = 1_792_000_000_000;
+        assert_eq!(qai_captured_memory_bandwidth(Some(gb202), 0), 0);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090d), 0), 0);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090), 0), captured);
+        assert_eq!(qai_captured_memory_bandwidth(Some(gb202), 0x2b85), captured);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090), 0x2b87), 0);
+        assert_eq!(qai_captured_memory_bandwidth(None, 0), captured);
     }
 
     #[test]
@@ -2437,6 +2505,29 @@ mod tests {
                 );
                 assert_eq!(rd32(&bad, 8), 0xa5a5_a5a5);
             }
+        }
+    }
+
+    #[test]
+    fn kepler_classlist_uses_per_chip_primary_classes() {
+        for (arch, imp, expected_channel, expected_gfx, expected_compute) in [
+            (0x0e, 7, 0xa06f, 0xa097, 0xa0c0), // GK107 (Gen A)
+            (0x0f, 0, 0xa16f, 0xa197, 0xa1c0), // GK110 (Gen B)
+            (0x10, 8, 0xa06f, 0xa197, 0xa1c0), // GK208 (Gen B gfx/compute + Gen A channel)
+        ] {
+            let mut classes = [0u32; 16];
+            let n = fill_chip_classlist(ArchFamily::Kepler, arch, imp, &mut classes);
+            let slice = &classes[..n];
+            assert!(
+                slice.contains(&expected_channel),
+                "arch={arch:#x} imp={imp}"
+            );
+            assert!(slice.contains(&expected_gfx), "arch={arch:#x} imp={imp}");
+            assert!(
+                slice.contains(&expected_compute),
+                "arch={arch:#x} imp={imp}"
+            );
+            assert!(slice.contains(&0xa0b5), "arch={arch:#x} imp={imp}");
         }
     }
 }

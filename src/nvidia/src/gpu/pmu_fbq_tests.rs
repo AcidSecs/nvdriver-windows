@@ -723,6 +723,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         sequence: 5,
         bytes: 0x18,
         done: false,
+        settled: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
         live_voltage_set: false,
@@ -1381,7 +1382,7 @@ fn a_refusal_after_the_reply_cancels_nothing() {
     model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
     let mut request = bootstrap_request(FALCON_FECS, true);
     let outcome =
-        transport.execute_with_scratch_scoped(&mut model, Queue::Low, &mut request, 0, None);
+        transport.execute_with_scratch_outcome(&mut model, Queue::Low, &mut request, 0, None);
     // The trailing zeroed slot has number 0 != expected 2 before unit 0 refusal.
     assert_eq!(
         outcome,
@@ -1391,6 +1392,7 @@ fn a_refusal_after_the_reply_cancels_nothing() {
         classify_pmu_fan_load_reply(outcome, transport.has_failed()),
         PmuFanLoadReply::Uncertain(0x8000_0056)
     );
+    assert_eq!(transport.settled_receive_error(), Some(NOT_SUPPORTED));
     assert_eq!(transport.pending, None);
     assert_eq!(transport.cancelled_mask, 0);
     assert_eq!(command_free(&transport), before);
@@ -1778,6 +1780,7 @@ fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_sta
         sequence: 1,
         bytes: 0x18,
         done: false,
+        settled: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
         live_voltage_set: false,
@@ -2677,7 +2680,7 @@ fn fixed_surface_attaches_only_on_actual_cancellation() {
                 scratch,
                 surface,
             ),
-            Err(NOT_SUPPORTED)
+            Ok(NvStatus::OK)
         );
         assert_eq!(transport.cancelled_mask, 0);
         assert!(!transport.is_fixed_surface_held(surface));
@@ -3560,6 +3563,41 @@ fn gv100_vf_status_post_uses_stock_scratch_and_checks_reply_framing() {
     }
 }
 
+fn refuse_post_ack_head(model: &mut Model, head: u32, reads: usize) {
+    let lost = crate::gpu::stage::GPU_IS_LOST;
+    model
+        .read_overrides
+        .extend(core::iter::repeat_n((MSGQ_HEAD, Ok(head)), reads));
+    model.read_overrides.push_back((MSGQ_HEAD, Err(lost)));
+}
+
+#[test]
+fn fan_group_status_reports_post_ack_receive_error() {
+    let (mut model, mut transport) = ready();
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    refuse_post_ack_head(&mut model, 2, 3);
+    let mut rpc = fan_cooler_status_rpc();
+    let surface = Some(FixedSurface::FanCoolerStatus);
+    let out =
+        transport.execute_with_scratch_outcome(&mut model, Queue::Low, &mut rpc, 0x70, surface);
+    let lost = crate::gpu::stage::GPU_IS_LOST;
+    let expected = outcome_of(Err(lost), true, ReplyCopy::CallerFull, false);
+    assert_eq!(out, expected);
+    let reply = classify_pmu_fan_load_reply(out, transport.has_failed());
+    assert_eq!(reply, PmuFanLoadReply::Uncertain(0x8000_0000 | lost.0));
+}
+
+#[test]
+fn i2c_post_ack_error_prevents_copy_out() {
+    use crate::gpu::{pmgr_i2c::I2cError, pmu_i2c::pmu_i2c_read_reg16_be};
+    let (mut io, mut transport) = ready();
+    io.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    refuse_post_ack_head(&mut io, 2, 3);
+    io.surface.resize(0x1_b900, 0xa5);
+    let result = pmu_i2c_read_reg16_be(&mut io, &mut transport, 2, 0x40, 2, 100);
+    assert_eq!(result, Err(I2cError::BusError));
+}
+
 #[test]
 fn gv100_vf_output_copy_requires_clean_retirement() {
     use crate::gpu::pmu_clk_vf_status::{CLK_VF_POINT_STATUS_OFFSET, RM_WINDOW_BYTES};
@@ -3573,6 +3611,7 @@ fn gv100_vf_output_copy_requires_clean_retirement() {
         (0, 0x13, 0, false, Err(TIMEOUT)),
         (0, 0, 1, false, Err(INVALID_STATE)),
         (0, 0, 0, true, Err(NvStatus(0x999))),
+        (0, 0, 0, false, Err(crate::gpu::stage::GPU_IS_LOST)),
     ] {
         let (mut model, mut transport) = ready();
         model.surface.resize(end, 0xa5);
@@ -3580,6 +3619,9 @@ fn gv100_vf_output_copy_requires_clean_retirement() {
         model.surface[end - 1] = 0x34;
         model.replies = vec![(1, 1, 1, flags, status, checksum_error, 4)];
         model.fail_head_after_successful_copy = fail_retire;
+        if expected == Err(crate::gpu::stage::GPU_IS_LOST) {
+            refuse_post_ack_head(&mut model, 2, 3);
+        }
 
         let mut bytes = vec![0; RM_WINDOW_BYTES];
         let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
@@ -4433,6 +4475,48 @@ mod fan_session_tests {
     fn ack_unload(session: &mut Gv100CoolingSession, transport: &mut Transport, model: &mut Model) {
         schedule_reply(model, transport, 0, 0, 0, 0);
         assert_eq!(session.unload_pmu_fan(transport, model), Ok(()));
+    }
+
+    #[test]
+    fn post_ack_errors_keep_fan_ownership_uncertain() {
+        use crate::gpu::stage::GPU_IS_LOST;
+        for load in [true, false] {
+            for (mode, expected) in [(0, GPU_IS_LOST), (1, NOT_SUPPORTED), (2, GPU_IS_LOST)] {
+                let (mut io, mut transport, mut session) =
+                    new_configured_session(ACTIVE_SCI_SUMMARY);
+                if !load {
+                    ack_load(&mut session, &mut transport, &mut io);
+                }
+                schedule_reply(&mut io, &transport, 0, 0, 0, 0);
+                let head = io.registers[&MSGQ_TAIL] + 1;
+                if mode == 0 {
+                    refuse_post_ack_head(&mut io, head, 3);
+                } else {
+                    io.trailing = 1;
+                    let (unit, checksum) = if mode == 1 { (0, 0) } else { (0x0f, 1) };
+                    let number = transport.next_number + 1;
+                    let next = message_element(unit, 24, 20, unit, 4, 1, 0, number, checksum);
+                    let start = (MSGQ_OFFSET + head * MESSAGE_ELEMENT) as usize;
+                    io.surface[start..start + next.len()].copy_from_slice(&next);
+                    if mode == 2 {
+                        refuse_post_ack_head(&mut io, head + 1, 5);
+                    }
+                }
+                let code = 0x8000_0000 | expected.0;
+                if load {
+                    assert_eq!(
+                        session.load_pmu_fan(&mut transport, &mut io),
+                        PmuFanLoadReply::Uncertain(code)
+                    );
+                } else {
+                    assert_eq!(session.unload_pmu_fan(&mut transport, &mut io), Err(code));
+                }
+                assert_eq!(session_tuple(&session, &transport, &io), HELD_UNCERTAIN);
+                assert_eq!(transport.irregular_messages, 0);
+                assert_eq!(transport.cancelled_mask, 0);
+                assert!(transport.pending.is_none());
+            }
+        }
     }
 
     fn rejected_load(
@@ -5431,4 +5515,169 @@ fn receive_init_after_shutdown_resets_region_sent_and_next_number() {
     );
     assert!(transport.region_sent());
     assert_eq!(transport.next_number, 3);
+}
+
+#[test]
+fn high_queue_startup_vf_status_timeout_does_not_block_try_settle_timeouts() {
+    use super::super::pmu_clk_vf_status::RM_WINDOW_BYTES;
+    use super::super::pmu_vfe::build_gv100_vfe_load_rpc;
+
+    let (mut model, mut transport) = ready();
+    model.registers.insert(HPQ_HEAD, 0);
+    let mut bytes = vec![0; RM_WINDOW_BYTES];
+    let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status_on(&mut model, out, Queue::High),
+        Err(TIMEOUT)
+    );
+    assert_eq!(
+        transport.fixed_surface_owner(FixedSurface::ClkVfPointStatus),
+        Some(1)
+    );
+    assert!(transport.cancelled_offset(1).is_some());
+    // Isolated high-queue startup timeout keeps its reservation without blocking low-queue monitor reads.
+    assert_eq!(transport.try_settle_timeouts(&mut model), Ok(NvStatus::OK));
+
+    // High-queue VFE LOAD startup timeout is also isolated from try_settle_timeouts.
+    let mut vfe_req = build_gv100_vfe_load_rpc(true);
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.execute_on(&mut model, Queue::High, &mut vfe_req),
+        Ok(TIMEOUT)
+    );
+    assert!(transport.cancelled_offset(2).is_some());
+    assert_eq!(transport.try_settle_timeouts(&mut model), Ok(NvStatus::OK));
+
+    // Late replies retire both cancelled startup sequences and clear the fixed surface owner.
+    inject_reply(&mut model, 1, transport.next_number);
+    assert_eq!(transport.receive(&mut model, &mut []), Ok(()));
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert!(!transport.is_fixed_surface_held(FixedSurface::ClkVfPointStatus));
+
+    inject_reply(&mut model, 2, transport.next_number);
+    assert_eq!(transport.receive(&mut model, &mut []), Ok(()));
+    assert_eq!(transport.cancelled_offset(2), None);
+
+    // A low-queue VF status timeout is not an isolated startup command and still blocks try_settle_timeouts.
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.try_settle_timeouts(&mut model), Ok(STATE_IN_USE));
+}
+
+#[test]
+fn direct_poll_keeps_the_completed_reply_on_later_message_error() {
+    // Cover the regular pass, the last pass after expiry and a firmware refusal.
+    for (checks, pass, fw, expected) in [
+        (vec![], 1, 0, NvStatus::OK),
+        (vec![TIMEOUT.0], 2, 0, NvStatus::OK),
+        (vec![], 1, 2, NvStatus(0x1f)),
+    ] {
+        let (mut m, mut t) = ready();
+        (m.trailing, m.checks, m.replies) = (1, checks, vec![(pass, 1, 1, 0, fw, 0, 4)]);
+        assert_eq!(t.execute(&mut m, &mut hshub_update()), Ok(expected));
+        assert_eq!(t.settled_receive_error(), Some(NOT_SUPPORTED));
+        // A clean follow-up call resets the per-execution settled-receive error.
+        let tail = m.registers[&MSGQ_TAIL];
+        (m.trailing, m.passes, m.checks) = (0, 0, vec![]);
+        m.replies = vec![(1, tail, 1, 0, 0, 0, 4)];
+        assert_eq!(t.execute(&mut m, &mut hshub_update()), Ok(NvStatus::OK));
+        assert_eq!(t.settled_receive_error(), None);
+    }
+}
+
+#[test]
+fn gated_poll_rearms_rejected_frames_and_preserves_irq_errors() {
+    // Rejecting a malformed frame still clears and re-raises the message interrupt.
+    let (mut g, mut t) = EventModel::gated();
+    enqueue_raw(
+        &mut g.inner,
+        &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 1, 0),
+    );
+    enqueue_raw(
+        &mut g.inner,
+        &message_element(0x03, 49, 20, 0x03, 0, 0, 0, 2, 0),
+    );
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Ok(NvStatus::OK));
+    assert_eq!(g.irqsclr_writes, [pmu_irq_service::BIT_MESSAGE]);
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!(t.settled_receive_error(), None);
+
+    // A trailing unit-0 refusal skips IRQSCLR without cancelling the completed slot.
+    let (mut g, mut t) = EventModel::gated();
+    (g.inner.trailing, g.inner.replies) = (1, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(NOT_SUPPORTED));
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+
+    // A failed IRQSCLR must still reach the caller.
+    let (mut g, mut t) = EventModel::gated();
+    (g.fail_irqsclr, g.inner.replies) = (true, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(INVALID_STATE));
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+}
+
+#[test]
+fn gated_poll_reports_halt_over_a_trailing_message_error() {
+    let (mut g, mut t) = EventModel::gated();
+    (g.inner.trailing, g.inner.replies) = (1, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    g.irqstat = pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT;
+    g.halted_result = Err(INVALID_STATE);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(INVALID_STATE));
+    assert_eq!(g.halted_calls, 1);
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(t.settled_receive_error(), None);
+}
+
+#[test]
+fn memory_wait_propagates_late_retirement_errors_before_publication() {
+    for checks in [vec![0, TIMEOUT.0], vec![TIMEOUT.0, TIMEOUT.0]] {
+        let (mut m, mut t) = ready();
+        let n = command_free(&t) / 0x40;
+        leave_unanswered(&mut m, &mut t, Queue::Low, n);
+        (m.passes, m.reply_sequence, m.checks) = (0, Some(1), checks);
+        m.replies = vec![(2, 1, 1, 0, 0, 0, 4), (3, 2, 2, 0, 0, 0, 4)];
+        m.read_overrides.push_back((LPQ_HEAD, Err(NvStatus(0x999))));
+        let out = t.execute_outcome(&mut m, &mut hshub_update());
+        assert_eq!((out.status, out.published), (Err(NvStatus(0x999)), false));
+    }
+}
+
+#[test]
+fn direct_poll_preserves_late_cancelled_retirement_errors() {
+    // Active reply settles first, then a late cancelled reply's retirement fails in the same pass:
+    // direct poll must propagate the retirement error without releasing retained voltage ownership.
+    for fail_late_retire in [true, false] {
+        let (mut m, mut t) = ready();
+        m.registers.insert(HPQ_HEAD, 0);
+        timeout_live_voltage(&mut m, &mut t);
+        assert!(t.has_unretired_voltage_set() && t.cancelled_mask == (1 << 1));
+        (m.passes, m.trailing, m.reply_sequence, m.checks) = (0, 1, Some(2), vec![TIMEOUT.0]);
+        m.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+        let late_slot = (MSGQ_OFFSET + 2 * MESSAGE_ELEMENT) as usize;
+        m.surface[late_slot..late_slot + MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&reply_message(1, (1, 2, 2, 0, 0, 0, 4)));
+        if fail_late_retire {
+            m.read_overrides.push_back((LPQ_HEAD, Err(NvStatus(0x999))));
+            assert_eq!(
+                t.execute_on(&mut m, Queue::High, &mut hshub_update()),
+                Err(NvStatus(0x999))
+            );
+            assert!(t.has_unretired_voltage_set());
+            assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+        } else {
+            assert_eq!(
+                t.execute_on(&mut m, Queue::High, &mut hshub_update()),
+                Ok(NvStatus::OK)
+            );
+            assert!(!t.has_unretired_voltage_set());
+            assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+        }
+    }
 }

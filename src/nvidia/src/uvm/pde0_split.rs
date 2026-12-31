@@ -91,16 +91,21 @@ pub enum Write2m {
     Written,
     /// The entry points at a 4 KiB table: nothing was written.
     HasTable,
+    /// The replacement store failed. Keep the record of previously unmapped pages.
+    StoreFailed,
 }
 
 /// Writes the 2 MiB PTE `pte` into an entry without a 4 KiB table. The new PTE maps every page of the window, so the
-/// record of unmapped pages is dropped first.
+/// record of unmapped pages is dropped only once the store succeeds.
 pub fn write_2m<E: Pde0Entry>(entry: &mut E, pte: u64) -> Write2m {
     if entry.table().is_some() {
         return Write2m::HasTable;
     }
-    entry.forget_unmapped();
     entry.write_2m(pte);
+    if !entry.stores_ok() {
+        return Write2m::StoreFailed;
+    }
+    entry.forget_unmapped();
     Write2m::Written
 }
 
@@ -162,17 +167,16 @@ pub fn unmap_4k<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
 ///   other one; then the entry points at the table. The split's own invalidates are the caller's invalidate of the
 ///   whole range, so the entry is marked ([`Pde0Entry::set_pending_invalidate`]): a later [`write_4k`] invalidates
 ///   first. Without memory for the table, or without the record of unmapped pages, the whole window is cleared
-///   ([`unmap_2m`]): an over-unmap, never a page that stays mapped.
+///   ([`unmap_2m`]). A failed clear returns [`Unmap4k::StoreFailed`] because the window may still be mapped.
 pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
     let result = unmap_4k(entry, index);
     if !matches!(result, Unmap4k::Recorded | Unmap4k::NoMemory) {
         return result;
     }
     // ponytail: without the record, a table or the split's TLB lock the whole window goes (an
-    // over-unmap, never a page that stays mapped) and the caller's flush stands alone.
+    // over-unmap if the clear succeeds) and the caller's flush stands alone.
     if !entry.unmapped_known() || !entry.begin_split() {
-        unmap_2m(entry);
-        return Unmap4k::NoMemory;
+        return clear_fallback(entry);
     }
     let Some(pte_2m) = entry.low() else {
         entry.end_split();
@@ -180,8 +184,7 @@ pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
     };
     let Some(table) = entry.alloc_table() else {
         entry.end_split();
-        unmap_2m(entry);
-        return Unmap4k::NoMemory;
+        return clear_fallback(entry);
     };
     let unmapped = entry.unmapped();
     for i in 0..512u16 {
@@ -232,6 +235,15 @@ pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
     Unmap4k::Split
 }
 
+fn clear_fallback<E: Pde0Entry>(entry: &mut E) -> Unmap4k {
+    unmap_2m(entry);
+    if entry.stores_ok() {
+        Unmap4k::NoMemory
+    } else {
+        Unmap4k::StoreFailed
+    }
+}
+
 /// Unmaps the whole window of `entry`: every PTE of its 4 KiB table is written to 0, or, without a table, both halves
 /// of the entry are written to 0 and the record of unmapped pages is dropped. The page tree unmaps whole windows itself
 /// (`SysmemPageTree::unmap_pde0_2m_run`, several entries per write); [`unmap_4k_now`] uses this for a single entry.
@@ -242,8 +254,10 @@ pub(super) fn unmap_2m<E: Pde0Entry>(entry: &mut E) {
         }
     } else {
         entry.clear();
-        entry.forget_unmapped();
-        entry.set_pending_invalidate(false);
+        if entry.stores_ok() {
+            entry.forget_unmapped();
+            entry.set_pending_invalidate(false);
+        }
     }
 }
 
@@ -270,8 +284,8 @@ pub enum Write4k {
     UnmappedUnknown,
     /// The low 8 bytes could not be read ([`Pde0Entry::low`]). Nothing was written. An unread entry is not an empty one.
     Unreadable,
-    /// A page-table store failed during a 2 MiB split ([`Pde0Entry::stores_ok`]). The previous 2 MiB entry was kept
-    /// or restored and the new table was not published.
+    /// A page-table store failed ([`Pde0Entry::stores_ok`]). Unpublished tables are released.
+    /// A failed leaf store leaves an already published table in place for a retry.
     StoreFailed,
 }
 
@@ -332,6 +346,11 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
         };
         entry.write_pde(table);
         if !entry.stores_ok() {
+            // Only an unpublished table still belongs to this operation.
+            // A linked table must survive a later leaf-store failure and retry.
+            if entry.table().is_none() {
+                entry.free_table(table);
+            }
             return Write4k::StoreFailed;
         }
         entry.write_pte(table, index, pte);

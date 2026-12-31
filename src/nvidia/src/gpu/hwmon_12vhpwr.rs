@@ -37,6 +37,12 @@ pub const CMD_I2C_GET_PORT_INFO: u32 = 0x402c_0101;
 pub const LEN_I2C_GET_PORT_INFO: usize = 16;
 /// `NV402C_CTRL_CMD_I2C_TRANSACTION` (FINN-serialized over GSP-RM `RM_CONTROL`).
 pub const CMD_I2C_TRANSACTION: u32 = 0x402c_0105;
+/// Flat `NV402C_CTRL_I2C_TRANSACTION_PARAMS` size in bytes (`0x60` B, verified in `ctrl402c.h` & 621.47).
+pub const NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES: usize = 96;
+/// `NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX` (`ctrl402c.h:120`).
+pub const NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX: usize = 4096;
+/// `NVOS54_FLAGS_FINN_SERIALIZED` (`nvos.h:2240`), mapped by `control_request_flags` to `RM_CONTROL_FLAG_SERIALIZED` (`0x2`).
+pub const NVOS54_FLAGS_FINN_SERIALIZED: u32 = 0x4;
 /// `rpc_gsp_rm_control_v03_00.flags` bit 1 (`SERIALIZED`, verified in 580.178.04 GSP RM-control RPC header at `+0x14`).
 pub const RM_CONTROL_FLAG_SERIALIZED: u32 = 0x2;
 
@@ -77,6 +83,12 @@ const IT8915FN_MIN_VOLT_MV: u32 = 5_000;
 const IT8915FN_MAX_VOLT_MV: u32 = 16_000;
 const IT8915FN_MAX_CURR_MA: u32 = 25_000;
 
+fn rd_u16(buf: &[u8], off: usize) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    let b = buf.get(off..end)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
 fn rd_u32(buf: &[u8], off: usize) -> Option<u32> {
     let end = off.checked_add(4)?;
     let b = buf.get(off..end)?;
@@ -107,12 +119,37 @@ fn wr_u64(buf: &mut [u8], off: usize, v: u64) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PwrRailChannelMap {
     pub channels: [u8; PIN_COUNT],
+    /// Slots bound so far, including temporarily absent rails.
     pub count: u8,
+    descriptors: [u16; PIN_COUNT],
+    confirmed: u8,
 }
 
 impl PwrRailChannelMap {
     pub const fn is_empty(&self) -> bool {
-        self.count == 0
+        self.confirmed == 0
+    }
+
+    /// Keep existing slots and append newly advertised shunts to unused slots.
+    /// Only refresh bindings that match the latest complete R580 `GET_INFO`.
+    pub fn rediscovered(mut self, buf: &[u8]) -> Option<(u32, Self)> {
+        use super::hwmon_telemetry as ht;
+        if buf.len() != ht::LEN_PMGR_PWR_MONITOR_GET_INFO {
+            return None;
+        }
+        let mask = ht::parse_pwr_monitor_info(buf).unwrap_or(0);
+        let mut unbound = mask;
+        self.confirmed = 0;
+        for i in 0..usize::from(self.count).min(PIN_COUNT) {
+            let ch = self.channels[i];
+            if shunt_descriptor(buf, mask, ch) == Some(self.descriptors[i]) {
+                self.confirmed |= 1 << i;
+            }
+            // A changed descriptor must not gain a second slot for this channel.
+            unbound &= !1u32.checked_shl(u32::from(ch)).unwrap_or(0);
+        }
+        append_unbound_shunts(&mut self, buf, unbound);
+        Some((mask, self))
     }
 }
 
@@ -212,46 +249,49 @@ pub fn evaluate_pin_guard(snap: &PinTelemetrySnapshot) -> u8 {
     flags
 }
 
+/// The low byte is the channel type and the high byte is the power rail.
+fn shunt_descriptor(buf: &[u8], mask: u32, ch: u8) -> Option<u16> {
+    if !super::gv100_pmu_tables::e32_contains(mask, ch) {
+        return None;
+    }
+    let off = PWR_MON_INFO_CHANNELS_OFF + usize::from(ch) * PWR_MON_INFO_CHANNEL_STRIDE;
+    let descriptor = rd_u16(buf, off)?;
+    (!matches!(descriptor as u8, 0 | PWR_CH_TYPE_SUMMATION)).then_some(descriptor)
+}
+
 /// Parses up to 6 electrical sensor channels from a `0x2080_a612` (`PMGR_PWR_MONITOR_GET_INFO`)
 /// reply. Prefers input power rails (`pwrRail >= 0xe0`, e.g. 12VHPWR / 8-pin / PEX12V / total
 /// board input) with real electrical sensors (`type != 0 && type != SUMMATION`), then fills
 /// remaining slots with other non-summation sensor channels (e.g. `OUTPUT_NVVDD` / `FBVDDQ`).
 pub fn parse_pwr_monitor_rail_channels(buf: &[u8]) -> PwrRailChannelMap {
     let mut map = PwrRailChannelMap::default();
-    let mask8 = rd_u32(buf, 0x08).unwrap_or(0);
-    let mask = if mask8 != 0 {
-        mask8
-    } else {
-        rd_u32(buf, 0x04).unwrap_or(0)
-    };
-    if mask == 0 {
-        return map;
+    if let Some(mask) = super::hwmon_telemetry::parse_pwr_monitor_info(buf) {
+        append_unbound_shunts(&mut map, buf, mask);
     }
+    map
+}
 
+fn append_unbound_shunts(map: &mut PwrRailChannelMap, buf: &[u8], mask: u32) {
     // Pass 1: input 12V / external / board-input electrical sensors.
     // Pass 2: remaining non-summation electrical sensors (e.g. NVVDD / FBVDDQ).
     let mut pass = 0u8;
-    while pass < 2 && usize::from(map.count) < PIN_COUNT {
+    while mask != 0 && pass < 2 && usize::from(map.count) < PIN_COUNT {
         let mut ch = 0u8;
         while ch < 32 && usize::from(map.count) < PIN_COUNT {
-            if (mask & (1u32 << ch)) != 0 {
-                let off = PWR_MON_INFO_CHANNELS_OFF + usize::from(ch) * PWR_MON_INFO_CHANNEL_STRIDE;
-                if let Some(hdr) = buf.get(off..off + 2) {
-                    let ch_type = hdr[0];
-                    let pwr_rail = hdr[1];
-                    let is_sensor = ch_type != 0 && ch_type != PWR_CH_TYPE_SUMMATION;
-                    let is_input = pwr_rail >= PWR_RAIL_INPUT_MIN;
-                    if is_sensor && ((pass == 0 && is_input) || (pass == 1 && !is_input)) {
-                        map.channels[usize::from(map.count)] = ch;
-                        map.count += 1;
-                    }
+            if let Some(descriptor) = shunt_descriptor(buf, mask, ch) {
+                let is_input = (descriptor >> 8) as u8 >= PWR_RAIL_INPUT_MIN;
+                if is_input == (pass == 0) {
+                    let i = usize::from(map.count);
+                    map.channels[i] = ch;
+                    map.descriptors[i] = descriptor;
+                    map.confirmed |= 1 << i;
+                    map.count += 1;
                 }
             }
             ch += 1;
         }
         pass += 1;
     }
-    map
 }
 
 /// Decodes multi-rail currents (mA) and voltages (mV) from a `0x2080_a613`
@@ -269,7 +309,9 @@ pub fn decode_pwr_monitor_rail_status(buf: &[u8], map: &PwrRailChannelMap) -> Pi
     let mut i = 0usize;
     while i < n {
         let ch = map.channels[i];
-        if ch < 32 && (reply_mask == 0 || (reply_mask & (1u32 << ch)) != 0) {
+        // The header can supply board power without selecting any rail.
+        // Only refresh a shunt from its selected status record.
+        if map.confirmed & (1 << i) != 0 && super::gv100_pmu_tables::e32_contains(reply_mask, ch) {
             let base =
                 PWR_MON_STATUS_CHANNELS_OFF + usize::from(ch) * PWR_MON_STATUS_CHANNEL_STRIDE;
             if let (Some(curr_ma), Some(volt_uv)) = (
@@ -503,23 +545,91 @@ pub const fn finn_i2c_buffer_rw_size(data_len: usize) -> usize {
     FINN_HEADER_BYTES + words * 8
 }
 
+/// Parsed flat `NV402C_CTRL_I2C_TRANSACTION_PARAMS` (`0x60` B) for `I2C_BUFFER_RW` (`transType = 3`).
+///
+/// Field offsets verified against `ctrl402c.h` (`NV402C_CTRL_I2C_TRANSACTION_PARAMS` and
+/// `NV402C_CTRL_I2C_TRANSACTION_DATA_I2C_BUFFER_RW`) and stock 621.47 on RTX 5090 (`#268`):
+/// `+0x00 portId (u8)`, `+0x04 flags (u32)`, `+0x08 deviceAddress (u16, 8-bit shifted)`,
+/// `+0x0c transType (u32 = 3)`, `+0x10 bWrite (u8)`, `+0x14 warFlags (u32)`,
+/// `+0x18 registerAddress (u8)`, `+0x1c messageLength (u32)`, `+0x20 pMessage (u64)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct I2cBufferRwRequest {
+    pub port_id: u8,
+    pub flags: u32,
+    pub device_address: u16,
+    pub write: bool,
+    pub war_flags: u32,
+    pub register_address: u8,
+    pub message_length: u32,
+    pub message_ptr: u64,
+}
+
+/// Parses a 96-byte (`0x60` B) flat `NV402C_CTRL_I2C_TRANSACTION_PARAMS` block for
+/// `NV402C_CTRL_I2C_TRANSACTION_TYPE_I2C_BUFFER_RW` (`transType = 3`).
+pub fn parse_i2c_buffer_rw_params(
+    params: &[u8],
+) -> Result<I2cBufferRwRequest, nv_win_abi::NvStatus> {
+    if params.len() != NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES {
+        return Err(nv_win_abi::NvStatus(0x3a));
+    }
+    let port_id = params[0x00];
+    let flags = crate::le::idx::u32(params, 0x04);
+    let device_address = crate::le::idx::u16(params, 0x08);
+    let trans_type = crate::le::idx::u32(params, 0x0c);
+    if trans_type != I2C_TRANS_TYPE_BUFFER_RW {
+        return Err(nv_win_abi::NvStatus::NOT_SUPPORTED);
+    }
+    let write = params[0x10] != 0;
+    let war_flags = crate::le::idx::u32(params, 0x14);
+    let register_address = params[0x18];
+    let message_length = crate::le::idx::u32(params, 0x1c);
+    let message_ptr = crate::le::idx::u64(params, 0x20);
+    if message_length == 0
+        || (message_length as usize) > NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX
+        || message_ptr == 0
+    {
+        return Err(nv_win_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(I2cBufferRwRequest {
+        port_id,
+        flags,
+        device_address,
+        write,
+        war_flags,
+        register_address,
+        message_length,
+        message_ptr,
+    })
+}
+
 /// Encodes a FINN-serialized `0x402c_0105` (`NV402C_CTRL_CMD_I2C_TRANSACTION`,
-/// `transType = I2C_BUFFER_RW`) read request for `data_len` bytes starting at register `reg` on
-/// 7-bit address `addr_7bit` via logical port `port_id`.
+/// `transType = I2C_BUFFER_RW`) read or write request into `out`.
+///
+/// For write transactions (`req.write == true`), `write_data` must be `Some(bytes)` with
+/// `bytes.len() == req.message_length as usize`. For reads, `write_data` is ignored and
+/// zero payload bytes are emitted.
 ///
 /// Exact bitstream verified against `finnSerializeInternal_FINN_RM_API` (`0x1392d0`),
 /// `finnSerializeRoot_FINN_RM_API` (`0x137980..0x137a96`), and
 /// `finnSerializeUnion_NV402C_CTRL_I2C_TRANSACTION_DATA` (`0x137070..0x1371b0`).
-pub fn encode_i2c_buffer_read_finn(
-    port_id: u8,
-    addr_7bit: u8,
-    reg: u8,
-    data_len: usize,
+pub fn encode_i2c_buffer_rw_finn(
+    req: &I2cBufferRwRequest,
+    write_data: Option<&[u8]>,
     out: &mut [u8],
 ) -> Option<usize> {
-    if data_len == 0 || data_len > 64 {
+    let data_len = req.message_length as usize;
+    if data_len == 0 || data_len > NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX {
         return None;
     }
+    let src_bytes = if req.write {
+        let bytes = write_data?;
+        if bytes.len() != data_len {
+            return None;
+        }
+        Some(bytes)
+    } else {
+        None
+    };
     let needed = finn_i2c_buffer_rw_size(data_len);
     if out.len() < needed {
         return None;
@@ -531,17 +641,16 @@ pub fn encode_i2c_buffer_read_finn(
     wr_u64(out, 0x18, FINN_MSG_I2C_TRANSACTION);
 
     let mut w = FinnBitWriter::new(&mut out[..needed]);
-    // Top-level NV402C_CTRL_I2C_TRANSACTION_PARAMS fields.
-    if !w.write_present(u64::from(port_id), 8)
-        || !w.write_present(0, 32) // flags = 0
-        || !w.write_present(u64::from(addr_7bit) << 1, 16) // 8-bit shifted deviceAddress
+    if !w.write_present(u64::from(req.port_id), 8)
+        || !w.write_present(u64::from(req.flags), 32)
+        || !w.write_present(u64::from(req.device_address), 16)
         || !w.write_present(u64::from(I2C_TRANS_TYPE_BUFFER_RW), 32)
         || !w.write_bits(1, 1) // transData union present
         || !w.write_bits(1, 1) // i2cBufferData variant present
-        || !w.write_present(0, 1) // bWrite = 0 (read)
-        || !w.write_present(0, 32) // transFlags = 0
-        || !w.write_present(u64::from(reg), 8) // registerAddress
-        || !w.write_present(data_len as u64, 32) // messageLength
+        || !w.write_present(u64::from(req.write), 1)
+        || !w.write_present(u64::from(req.war_flags), 32)
+        || !w.write_present(u64::from(req.register_address), 8)
+        || !w.write_present(u64::from(req.message_length), 32)
         || !w.write_bits(1, 1)
     // pMessage != NULL
     {
@@ -549,7 +658,8 @@ pub fn encode_i2c_buffer_read_finn(
     }
     let mut i = 0usize;
     while i < data_len {
-        if !w.write_present(0, 8) {
+        let byte = src_bytes.map_or(0, |b| b[i]);
+        if !w.write_present(u64::from(byte), 8) {
             return None;
         }
         i += 1;
@@ -560,6 +670,32 @@ pub fn encode_i2c_buffer_read_finn(
     }
     wr_u64(out, 0x08, written as u64);
     Some(written)
+}
+
+/// Encodes a FINN-serialized `0x402c_0105` (`NV402C_CTRL_CMD_I2C_TRANSACTION`,
+/// `transType = I2C_BUFFER_RW`) read request for `data_len` bytes starting at register `reg` on
+/// 7-bit address `addr_7bit` via logical port `port_id`.
+pub fn encode_i2c_buffer_read_finn(
+    port_id: u8,
+    addr_7bit: u8,
+    reg: u8,
+    data_len: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    if data_len == 0 || data_len > 64 {
+        return None;
+    }
+    let req = I2cBufferRwRequest {
+        port_id,
+        flags: 0,
+        device_address: u16::from(addr_7bit) << 1,
+        write: false,
+        war_flags: 0,
+        register_address: reg,
+        message_length: data_len as u32,
+        message_ptr: 1,
+    };
+    encode_i2c_buffer_rw_finn(&req, None, out)
 }
 
 /// Decodes the returned payload bytes from a FINN-serialized `0x402c_0105` `I2C_BUFFER_RW` reply.
@@ -657,6 +793,7 @@ mod tests {
         status[s1 + PWR_MON_STATUS_VOLT_UV_OFF..s1 + PWR_MON_STATUS_VOLT_UV_OFF + 4]
             .copy_from_slice(&750_000u32.to_le_bytes());
 
+        status[0x08..0x0c].copy_from_slice(&39_500u32.to_le_bytes());
         let snap = decode_pwr_monitor_rail_status(&status, &map);
         assert_eq!(snap.source, PIN_SOURCE_PMGR_RAIL);
         assert_eq!(snap.valid_mask, 0b11);
@@ -665,6 +802,117 @@ mod tests {
         assert_eq!(snap.volt_mv[0], 12_288);
         assert_eq!(snap.curr_ma[1], 49_096);
         assert_eq!(snap.volt_mv[1], 750);
+
+        // Vary only the reply mask, leaving both shunts populated. A partial
+        // reply keeps the selected rail in its original hwmon slot.
+        status[0x04..0x08].copy_from_slice(&0x02u32.to_le_bytes());
+        let partial = decode_pwr_monitor_rail_status(&status, &map);
+        assert_eq!(partial.valid_mask, 0b10);
+        assert_eq!(&partial.curr_ma[..2], &[0, 49_096]);
+        assert_eq!(&partial.volt_mv[..2], &[0, 750]);
+
+        // Neither the summation channel alone nor an empty selection supplies
+        // a rail sample. The independent board total remains available.
+        use crate::gpu::hwmon_telemetry as ht;
+        for mask in [0x80u32, 0] {
+            status[0x04..0x08].copy_from_slice(&mask.to_le_bytes());
+            let mut sample = ht::HwmonSample::default();
+            assert!(ht::mirror_control_reply_with_rails(
+                ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                &status,
+                ht::ThermalChannelMap::default(),
+                None,
+                Some(&map),
+                &mut sample,
+            ));
+            assert_eq!(sample.valid_mask, ht::VALID_POWER, "mask {mask:#x}");
+            assert_eq!(sample.power_uw, 39_500_000);
+            assert_eq!(sample.pin_source, PIN_SOURCE_NONE);
+            assert_eq!(sample.pin_valid_mask, 0);
+        }
+    }
+
+    #[test]
+    fn pmgr_rediscovery_adds_only_unbound_channels() {
+        use crate::gpu::hwmon_telemetry as ht;
+
+        let put_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // AD102 R580 shunt descriptors and readings. The narrower discovery
+        // masks and the temporary change of rail at channel 19 are synthetic.
+        let mut info = vec![0u8; ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+        let mut status = vec![0u8; ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        for (ch, descriptor, ma, uv) in [
+            (3, 0xf705, 0, 0),
+            (4, 0xff05, 0, 0),
+            (5, 0xda05, 200, 0),
+            (9, 0xe005, 0, 0),
+            (10, 0xfe02, 0, 12_000_000),
+            (18, 0x0103, 28_486, 975_000),
+            (19, 0x0103, 28_616, 975_000),
+        ] {
+            put_u16(&mut info, 0x1c + ch * 316, descriptor);
+            let base = 0x0c + ch * 0x204;
+            put_u32(&mut status, base + 8, ma);
+            put_u32(&mut status, base + 12, uv);
+        }
+        put_u32(&mut info, 8, 1 << 19);
+        let first = parse_pwr_monitor_rail_channels(&info);
+        assert_eq!(first.rediscovered(&info[..info.len() - 1]), None);
+
+        put_u32(&mut info, 8, (1 << 19) | (1 << 10));
+        let rail = 0x1c + 19 * 316 + 1;
+        info[rail] = 2;
+        let (_, next) = first.rediscovered(&info).expect("complete GET_INFO");
+        assert_eq!(next.count, 2);
+        assert_eq!(&next.channels[..2], &[19, 10]);
+        assert_eq!(next.confirmed, 0b10);
+
+        // Unconfirmed channel 19 is skipped even when present in the status reply.
+        put_u32(&mut status, 4, (1 << 19) | (1 << 10));
+        let unconfirmed_snap = decode_pwr_monitor_rail_status(&status, &next);
+        assert_eq!(unconfirmed_snap.valid_mask, 0b10);
+        assert_eq!(&unconfirmed_snap.curr_ma[..2], &[0, 0]);
+        assert_eq!(&unconfirmed_snap.volt_mv[..2], &[0, 12_000]);
+
+        // Restoring 19 must not move it or let 18 with the same descriptor
+        // take its place. Fill only the four remaining slots, inputs first.
+        info[rail] = 1;
+        let shunts = 0xc0638;
+        put_u32(&mut info, 8, shunts);
+        let (_, full) = next.rediscovered(&info).expect("complete GET_INFO");
+        assert_eq!(full.channels, [19, 10, 3, 4, 9, 5]);
+        put_u32(&mut status, 4, shunts);
+        let snap = decode_pwr_monitor_rail_status(&status, &full);
+        assert_eq!(snap.valid_mask, 0b100011);
+        assert_eq!(snap.curr_ma, [28_616, 0, 0, 0, 0, 200]);
+        assert_eq!(snap.volt_mv, [975, 12_000, 0, 0, 0, 0]);
+        put_u32(&mut status, 4, 1 << 18);
+        assert_eq!(decode_pwr_monitor_rail_status(&status, &full).valid_mask, 0);
+
+        // Even with a waiting seventh channel, absence does not free a slot.
+        let subset = shunts & !(1 << 19);
+        put_u32(&mut info, 8, subset);
+        let (mask, reduced) = full.rediscovered(&info).expect("complete GET_INFO");
+        assert_eq!(mask, subset);
+        assert_eq!(reduced.channels, full.channels);
+        assert_eq!(reduced.confirmed, 0x3e);
+        put_u32(&mut info, 8, shunts);
+        assert_eq!(reduced.rediscovered(&info), Some((shunts, full)));
+
+        // When all bound channels disappear, is_empty() reports no confirmed slots
+        // while keeping existing slots reserved for rediscovery.
+        put_u32(&mut info, 8, 0);
+        let (zero_mask, unconfirmed_all) = full.rediscovered(&info).expect("complete GET_INFO");
+        assert_eq!(zero_mask, 0);
+        assert!(unconfirmed_all.is_empty());
+        assert_eq!(unconfirmed_all.count, PIN_COUNT as u8);
+        assert_eq!(unconfirmed_all.channels, full.channels);
     }
 
     #[test]
@@ -840,5 +1088,113 @@ mod tests {
         let snap = decode_it8915fn_pins(&decoded).expect("decoded pins valid");
         assert_eq!(snap.volt_mv[5], 0x2f44);
         assert_eq!(snap.curr_ma[5], 0x16a8);
+    }
+
+    #[test]
+    fn parse_and_encode_i2c_buffer_rw_params_and_write_payload() {
+        use nv_win_abi::NvStatus;
+
+        // Wrong struct size -> NV_ERR_INVALID_PARAM_STRUCT (0x3a).
+        assert_eq!(parse_i2c_buffer_rw_params(&[0u8; 92]), Err(NvStatus(0x3a)));
+
+        // Build exact 96-byte NV402C_CTRL_I2C_TRANSACTION_PARAMS matching Issue #268 stock layout:
+        // +0x00 portId=3, +0x04 flags=0, +0x08 deviceAddress=0x56, +0x0c transType=3,
+        // +0x10 bWrite=0, +0x14 warFlags=0, +0x18 registerAddress=0x80,
+        // +0x1c messageLength=24, +0x20 pMessage=0x0000_1234_5678_0000.
+        let mut raw = [0u8; NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES];
+        raw[0x00] = 3;
+        raw[0x08..0x0a].copy_from_slice(&0x0056u16.to_le_bytes());
+        raw[0x0c..0x10].copy_from_slice(&I2C_TRANS_TYPE_BUFFER_RW.to_le_bytes());
+        raw[0x10] = 0;
+        raw[0x18] = IT8915FN_REG_BASE;
+        raw[0x1c..0x20].copy_from_slice(&(IT8915FN_DATA_LEN as u32).to_le_bytes());
+        raw[0x20..0x28].copy_from_slice(&0x0000_1234_5678_0000u64.to_le_bytes());
+
+        let req = parse_i2c_buffer_rw_params(&raw).expect("valid read request");
+        assert_eq!(req.port_id, 3);
+        assert_eq!(req.flags, 0);
+        assert_eq!(req.device_address, 0x56);
+        assert!(!req.write);
+        assert_eq!(req.war_flags, 0);
+        assert_eq!(req.register_address, 0x80);
+        assert_eq!(req.message_length, 24);
+        assert_eq!(req.message_ptr, 0x0000_1234_5678_0000);
+
+        let mut wire_rw = [0u8; FINN_I2C_BUFFER_24_BYTES];
+        let mut wire_rd = [0u8; FINN_I2C_BUFFER_24_BYTES];
+        assert_eq!(
+            encode_i2c_buffer_rw_finn(&req, None, &mut wire_rw),
+            Some(FINN_I2C_BUFFER_24_BYTES)
+        );
+        assert_eq!(
+            encode_i2c_buffer_read_finn(
+                3,
+                IT8915FN_I2C_ADDR_7BIT,
+                IT8915FN_REG_BASE,
+                24,
+                &mut wire_rd
+            ),
+            Some(FINN_I2C_BUFFER_24_BYTES)
+        );
+        assert_eq!(wire_rw, wire_rd);
+
+        // Write transaction encodes caller bytes and decodes back cleanly.
+        let write_req = I2cBufferRwRequest {
+            port_id: 5,
+            flags: 0x10,
+            device_address: 0x56,
+            write: true,
+            war_flags: 1,
+            register_address: 0x42,
+            message_length: 4,
+            message_ptr: 0x0000_0000_0020_0000,
+        };
+        let payload = [0xde, 0xad, 0xbe, 0xef];
+        let needed = finn_i2c_buffer_rw_size(payload.len());
+        let mut wbuf = [0u8; 64];
+        assert_eq!(
+            encode_i2c_buffer_rw_finn(&write_req, Some(&payload), &mut wbuf[..needed]),
+            Some(needed)
+        );
+        assert_eq!(
+            encode_i2c_buffer_rw_finn(&write_req, None, &mut wbuf[..needed]),
+            None
+        );
+        let mut decoded = [0u8; 4];
+        assert_eq!(
+            decode_i2c_buffer_read_finn(&wbuf[..needed], &mut decoded),
+            Some(4)
+        );
+        assert_eq!(decoded, payload);
+
+        // Unsupported transType -> NOT_SUPPORTED; invalid length or null ptr -> INVALID_ARGUMENT.
+        let mut bad_type = raw;
+        bad_type[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_i2c_buffer_rw_params(&bad_type),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        let mut zero_len = raw;
+        zero_len[0x1c..0x20].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            parse_i2c_buffer_rw_params(&zero_len),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let mut huge_len = raw;
+        huge_len[0x1c..0x20]
+            .copy_from_slice(&((NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX as u32) + 1).to_le_bytes());
+        assert_eq!(
+            parse_i2c_buffer_rw_params(&huge_len),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let mut null_ptr = raw;
+        null_ptr[0x20..0x28].fill(0);
+        assert_eq!(
+            parse_i2c_buffer_rw_params(&null_ptr),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
     }
 }

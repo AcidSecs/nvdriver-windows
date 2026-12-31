@@ -70,13 +70,6 @@ mod oracle_tests;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
 
-pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
-    assert_eq!(dst.len(), src.len());
-    for (slot, &value) in dst.iter_mut().zip(src) {
-        *slot = value;
-    }
-}
-
 /// Element-wise fill matching `slice::fill`'s contract without lowering to `memset`.
 pub(crate) fn fill_slice<T: Copy>(dst: &mut [T], value: T) {
     for slot in dst {
@@ -138,7 +131,7 @@ pub enum Architecture {
 impl Architecture {
     pub const fn from_arch_family(family: ArchFamily) -> Self {
         match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => Self::Maxwell,
+            ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => Self::Maxwell,
             ArchFamily::Pascal => Self::Pascal,
             ArchFamily::Volta => Self::Volta,
             ArchFamily::Turing => Self::Turing,
@@ -204,6 +197,9 @@ pub const K128: u64 = 131072;
 pub const M2: u64 = 2 * 1024 * 1024;
 pub const M512: u64 = 512 * 1024 * 1024;
 pub const G256: u64 = 256 * 1024 * 1024 * 1024;
+/// The driver's own mappings (rings, semaphores, contexts of the engines) are at the same addresses in every address space: at
+/// the top of the 40 bits that a GPFIFO entry can name. They take a whole entry of the root, 256 GiB.
+pub const DRIVER_WINDOW: core::ops::Range<u64> = 3 * G256..4 * G256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aperture {
@@ -731,6 +727,9 @@ pub fn encode_pde_v3(child_pa: u64, aperture: Aperture, volatile: bool) -> Resul
         Aperture::SystemNonCoherent => 3u64,
         Aperture::Peer(_) => return Err(Error::InvalidAperture),
     };
+    if child_pa > mask(52) {
+        return Err(Error::AddressWidth);
+    }
     let pcf = if volatile { 3u64 } else { 2u64 }; // ATS_NOT_ALLOWED
     Ok((ap << 1) | (pcf << 3) | (child_pa & 0x000f_ffff_ffff_f000))
 }
@@ -752,6 +751,9 @@ pub fn encode_dual_pde0_v3(
                 Aperture::SystemNonCoherent => 3u64,
                 Aperture::Peer(_) => return Err(Error::InvalidAperture),
             };
+            if pa > mask(52) {
+                return Err(Error::AddressWidth);
+            }
             let pcf = if vol { 3u64 } else { 2u64 };
             (ap_bits << 1) | (pcf << 3) | (pa & 0x000f_ffff_ffff_ff00)
         }
@@ -868,32 +870,47 @@ impl VaSpace {
             return Err(Error::InvalidRange);
         }
         let align = page_size.max(K4);
-        let va = (self.next_va + align - 1) & !(align - 1);
+        let va = self
+            .next_va
+            .checked_next_multiple_of(align)
+            .ok_or(Error::Overflow)?;
         let span = (num_pages as u64)
             .checked_mul(page_size)
             .ok_or(Error::Overflow)?;
+        let next_va = va.checked_add(span).ok_or(Error::Overflow)?;
         if let Some(out) = pte_out {
             if out.len() < num_pages {
                 return Err(Error::BufferTooSmall);
             }
-            for (i, slot) in out.iter_mut().take(num_pages).enumerate() {
-                let pa = phys_base
-                    .checked_add((i as u64) * page_size)
-                    .ok_or(Error::Overflow)?;
-                *slot = encode_pte(
+            let encode = |address| {
+                encode_pte(
                     self.arch,
                     Pte {
-                        address: pa,
+                        address,
                         aperture,
                         protection: Protection::ReadWriteAtomic,
                         cached: true,
                         access_counters_disabled: false,
                     },
                     page_size,
-                )?;
+                )
+            };
+            // All entries have the same attributes and page stride. Validate
+            // both ends before publishing any PTE to the caller's buffer.
+            let first = encode(phys_base)?;
+            if num_pages > 1 {
+                let last = phys_base
+                    .checked_add(span - page_size)
+                    .ok_or(Error::Overflow)?;
+                let last_word = encode(last)?;
+                for (i, slot) in out[1..num_pages - 1].iter_mut().enumerate() {
+                    *slot = encode(phys_base + (i as u64 + 1) * page_size)?;
+                }
+                out[num_pages - 1] = last_word;
             }
+            out[0] = first;
         }
-        self.next_va = va.checked_add(span).ok_or(Error::Overflow)?;
+        self.next_va = next_va;
         self.mapped_pages = self.mapped_pages.saturating_add(num_pages as u64);
         self.tlb_generation = self.tlb_generation.wrapping_add(1);
         Ok(va)
@@ -903,6 +920,34 @@ impl VaSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ver3_directory_addresses_must_fit_the_hardware_field() {
+        let ap = Aperture::Video;
+        let limit = 1u64 << 52;
+        let big = (limit - 256, ap, false);
+        let small = (limit - K4, ap, true);
+        let [lo, hi] = encode_dual_pde0_v3(Some(big), Some(small)).unwrap();
+        assert_eq!(lo & !0xff, big.0);
+        assert_eq!(hi & !0xfff, small.0);
+        for pa in [limit, limit + K4, 1 << 63] {
+            let bad = Some((pa, ap, false));
+            assert_eq!(encode_pde_v3(pa, ap, false), Err(Error::AddressWidth));
+            assert_eq!(
+                encode_dual_pde0_v3(bad, Some(small)),
+                Err(Error::AddressWidth)
+            );
+            assert_eq!(
+                encode_dual_pde0_v3(Some(big), bad),
+                Err(Error::AddressWidth)
+            );
+        }
+        assert_eq!(encode_pde_v3(limit + 1, ap, false), Err(Error::Alignment));
+        assert_eq!(
+            encode_pde_v3(limit, Aperture::Peer(0), false),
+            Err(Error::InvalidAperture)
+        );
+    }
 
     #[test]
     fn wddm_root_bytes_round_after_the_narrow_conversion() {
@@ -918,6 +963,40 @@ mod tests {
             let mut count = input;
             assert_eq!(root_table_bytes(&mut count), bytes);
             assert_eq!(count, entries);
+        }
+    }
+
+    #[test]
+    fn invalid_paging_ranges_leave_output_and_accounting_intact() {
+        let mut vas = VaSpace::empty();
+        let mut out = [0x55; 3];
+        for (start, pa, error) in [
+            (u64::MAX, 0, Error::Overflow),
+            (u64::MAX - (K4 - 1), 0, Error::Overflow),
+            (K4, (1 << 40) - 2 * K4, Error::AddressWidth),
+        ] {
+            vas.next_va = start;
+            assert_eq!(
+                vas.map_range(pa, 3, K4, Aperture::Video, Some(&mut out)),
+                Err(error)
+            );
+            assert_eq!(out, [0x55; 3]);
+            assert_eq!(
+                (vas.next_va, vas.mapped_pages, vas.tlb_generation),
+                (start, 0, 0)
+            );
+        }
+        for count in 1..=2 {
+            let pa = (1 << 40) - count as u64 * K4;
+            vas.map_range(pa, count, K4, Aperture::Video, Some(&mut out))
+                .unwrap();
+            for (i, &word) in out[..count].iter().enumerate() {
+                assert_eq!(
+                    decode_pte(vas.arch, word, K4).unwrap().address,
+                    pa + i as u64 * K4
+                );
+            }
+            assert_eq!(out[count], 0x55);
         }
     }
 

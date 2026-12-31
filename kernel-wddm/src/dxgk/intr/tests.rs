@@ -453,3 +453,15 @@ fn the_notification_names_the_node_where_the_wdk_puts_it() {
     (want[0], want[2]) = (11, 5);
     assert_eq!(words, want);
 }
+
+#[test]
+fn scheduling_log_notification_matches_621_and_wdk() {
+    for (node, engine) in [(0, 0), (3, 7), (u32::MAX, 0x8000_0000)] {
+        let packet = super::super::DxgkArgCbNotifyInterruptData::scheduling_log(node, engine);
+        // SAFETY: all 0x50 bytes are named fields.
+        let words: [u32; 20] = unsafe { core::mem::transmute(packet) };
+        let mut want = [0; 20];
+        (want[0], want[2], want[3]) = (15, node, engine);
+        assert_eq!(words, want);
+    }
+}

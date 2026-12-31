@@ -172,6 +172,9 @@ pub fn service<S: Io>(
     } else {
         Ok(())
     };
+    // Retain the halt for poll_pass even when dispatch returns a trailing
+    // message error first. The standalone service still reports the first error.
+    transport.pass_halt_err = halt.err();
     let serviced = dispatch?;
     halt?;
     io.write32(IRQSCLR, pass.pending)?;

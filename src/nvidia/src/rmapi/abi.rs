@@ -344,6 +344,22 @@ pub const fn embedded_entries_refused(count: u32, list: u64, entry_bytes: u32) -
     (count == 0) != (list == 0) || count > 0x10_0000 / entry_bytes
 }
 
+/// Check the embedded list before either the server or a direct GSP route answers the control.
+pub const fn control_list_refused(
+    count: u32,
+    list: u64,
+    entry_bytes: u32,
+    skip_copy: bool,
+) -> bool {
+    if skip_copy {
+        // stock divergence SD-124: Node::nested_plan does not map a longer word list.
+        // The list of encoder sessions is never mapped.
+        entry_bytes == 4 && list != 0 && count > EMBEDDED_WORDS_MAX
+    } else {
+        embedded_entries_refused(count, list, entry_bytes)
+    }
+}
+
 /// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:
 /// `60` B on R580 (`580.178.04` `ctrl0073dp.h:1725-1744`), `64` B on GMCAPI/R620+
 /// (`620.73.04` `ctrl0073dp.h:1725-1745`, which inserted `bPollingEnabledForDpMstDetection`
@@ -574,10 +590,18 @@ pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
         // `0x2080_01a3` (`GET_GPU_FABRIC_PROBE_INFO`, flags 0x118, CPU-RM local) grew from 56 to
         // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`
         // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's body (`state` only) matches both.
+        // `0x0041_0103` (`GET_SURFACE_PHYS_ATTR`, CPU-RM local) is not in 580's table;
+        // nvdriver's body is the 620.85.02 one (`gpu::surface_phys_attr`).
+        // `0x2080_132f` (`FB_STATS_GET`, 615+, flags 0x8, no ROUTE_TO_PHYSICAL) is not in 580's
+        // table; nvdriver's CPU-side body is `gpu::fb_heap_gmc::FbStats::write`.
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
                 && if cmd == CMD_GPU_GET_FABRIC_PROBE_STATE {
                     size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
+                } else if cmd == crate::rmapi::memory::CMD_MEM_SURFACE_PHYS_ATTR {
+                    size == crate::rmapi::memory::SURFACE_PHYS_ATTR_PARAMS
+                } else if cmd == crate::gpu::fb_heap_gmc::CMD_FB_STATS_GET {
+                    size == crate::gpu::fb_heap_gmc::FB_STATS_BYTES as u32
                 } else {
                     control_info_in(Abi::R580, cmd).is_some_and(|m| m.param_size == size)
                 }

@@ -2138,6 +2138,86 @@ fn pstate_flag_bits_and_number_limits_follow_the_stock_parser() {
     assert_eq!(perf_level_group(0x1b, &rows, 0x0f).unwrap()[0x46], 1);
 }
 
+#[test]
+fn p0_notice_data_reads_p0_rank_and_masked_disp_nominal_khz() {
+    let build_rom = |bs: u8, ss: u8, sn: u8, rows: &[(u8, u16)]| -> Vec<u8> {
+        let mut rom = rom_with_p(0x80);
+        let row_stride = usize::from(bs) + usize::from(ss) * usize::from(sn);
+        let table_len = 6 + rows.len() * row_stride;
+        rom.resize(0x100 + table_len + 0x20, 0);
+        rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x100..0x106].copy_from_slice(&[0x50, 6, bs, rows.len() as u8, ss, sn]);
+        for (row_idx, &(id, disp_nominal)) in rows.iter().enumerate() {
+            let at = 0x106 + row_idx * row_stride;
+            rom[at] = id;
+            for dom in 0..usize::from(sn) {
+                let sub = at + usize::from(bs) + dom * usize::from(ss);
+                let nominal = if dom == 7 {
+                    disp_nominal
+                } else {
+                    0x100 + (row_idx as u16) * 0x20 + (dom as u16)
+                };
+                if usize::from(ss) >= 2 {
+                    rom[sub..sub + 2].copy_from_slice(&nominal.to_le_bytes());
+                }
+                // Fill min/max subwords with distinct sentinels so reading +2 or +4 fails.
+                if usize::from(ss) >= 4 {
+                    rom[sub + 2..sub + 4].copy_from_slice(&0x2222u16.to_le_bytes());
+                }
+                if usize::from(ss) >= 6 {
+                    rom[sub + 4..sub + 6].copy_from_slice(&0x3333u16.to_le_bytes());
+                }
+            }
+        }
+        rom
+    };
+
+    let notice = |rom: &[u8]| {
+        let vb = Vbios::new(rom, 0, rom.len() as u32, 0).expect("token found");
+        p0_notice_data(&vb)
+    };
+
+    // Tesla V100: three skipped slots followed by a single P0 row (rank 0).
+    // Upper two bits in the 16-bit packed word are flags masked by 0x3fff.
+    let tesla_rom = build_rom(
+        3,
+        6,
+        9,
+        &[(0xff, 0), (0xff, 0), (0xff, 0), (0x0f, 0xc000 | 1080)],
+    );
+    assert_eq!(notice(&tesla_rom), Some((0, 1_080_000)));
+
+    // Quadro GV100: two skipped slots, P2 (0x0d, rank 0), and P0 (0x0f, rank 1).
+    // Distinct DISP words on P2 and P0 ensure P0's row and domain 7 are read.
+    let quadro_rom = build_rom(
+        3,
+        6,
+        9,
+        &[
+            (0xff, 0x0555),
+            (0xff, 0x0666),
+            (0x0d, 0x4000 | 540),
+            (0x0f, 0x8000 | 810),
+        ],
+    );
+    assert_eq!(notice(&quadro_rom), Some((1, 810_000)));
+
+    // Absent P0 (only skipped slots and P2): returns None.
+    let no_p0_rom = build_rom(3, 6, 9, &[(0xff, 0), (0x0d, 540)]);
+    assert_eq!(notice(&no_p0_rom), None);
+
+    // Absent DISP domain (only 7 sub-entries, domains 0..=6): returns None.
+    let no_disp_rom = build_rom(3, 6, 7, &[(0xff, 0), (0x0f, 1080)]);
+    assert_eq!(notice(&no_disp_rom), None);
+
+    // Undersized base/sub-entry strides guard against reading out-of-format DISP words.
+    let short_sub_rom = build_rom(3, 4, 9, &[(0x0f, 1080)]);
+    assert_eq!(notice(&short_sub_rom), None);
+
+    let short_base_rom = build_rom(2, 6, 9, &[(0x0f, 1080)]);
+    assert_eq!(notice(&short_base_rom), None);
+}
+
 /// Lowest output and linear coefficient sent for the last of `rows` type-1 VFE equations that
 /// all hold `min` and `linear`, on a board with these names in its BIT 'i' tokens. Each token
 /// has a version, a size and a VBIOS build of its own.
@@ -3000,6 +3080,50 @@ fn volt_rail_equations_follow_the_stock_parser() {
 }
 
 #[test]
+fn rollback_pwm_authority_checks_the_selected_logical_devices_raw_stride() {
+    let mut dev = VoltDevSpec::DEFAULT;
+    (dev.min_uv, dev.max_uv) = (650_000, 1_300_000);
+    let bounds = (650_000, 1_050_000);
+    let mut devices = [dev; 2];
+    devices[0].raw_op = 1;
+    for (other_stride, default_stride, expected) in
+        [(1, 159, false), (159, 1, true), (159, 0, true)]
+    {
+        (devices[0].stride, devices[1].stride) = (other_stride, default_stride);
+        let rom = volt_rom(
+            0xa0,
+            [0x10, 5, 12, 1, 0],
+            &[750_000],
+            [0x10, 4, 24, 2],
+            &devices,
+            true,
+        );
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        assert_eq!(parse_volt_config(&vb).unwrap().volt_step_uv, 6250);
+        assert_eq!(vbios_volt_authority(&vb), Some((bounds, expected)));
+    }
+    for (freq_hz, base_raw24, scale_raw24) in [
+        (1_350_000, 300_000, 1_000_000),
+        (675_000, 312_500, 1_000_000),
+        (675_000, 300_000, 1_000_100),
+    ] {
+        let mut profile = dev;
+        (profile.freq_hz, profile.base_raw24, profile.scale_raw24) =
+            (freq_hz, base_raw24, scale_raw24);
+        let rom = volt_rom_one(profile);
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        assert_eq!(vbios_volt_authority(&vb), Some((bounds, false)));
+    }
+    // A valid absent device is the explicit generic-policy case, unlike a failed table parse.
+    for (ptr, expected) in [(0u32, Some((bounds, true))), (u32::MAX, None)] {
+        let mut rom = volt_rom_one(VoltDevSpec::DEFAULT);
+        rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&ptr.to_le_bytes());
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        assert_eq!(vbios_volt_authority(&vb), expected);
+    }
+}
+
+#[test]
 fn parse_volt_config_decodes_v1_v2_hal_slopes_stride_and_extended_rom() {
     // Real GV100 v1.x SINGLE_RAIL shape (`10 05 0c 01 00` / `10 04 18 08`, 1 PWM + 7 disabled).
     let mut devs_v100 = [VoltDevSpec {
@@ -3023,6 +3147,7 @@ fn parse_volt_config_decodes_v1_v2_hal_slopes_stride_and_extended_rom() {
             logic_rail_idx: 0,
             default_pwm_dev_idx: 0,
             raw_period: 160,
+            duty_stride: 0,
             volt_base_uv: 300_000,
             volt_offset_scale_uv: 1_000_000,
             volt_min_uv: 500_000,
@@ -3740,4 +3865,16 @@ fn parse_clk_prog_master_ratio_uses_last_bit_c_v2_token() {
     rom[24..30].copy_from_slice(&[b'C', 2, 0x17, 0, 0x60, 0]);
     let got = parse_clk_prog_master_ratio(&rom, 0, 0x140, 0, 0).expect("v2 before short v2");
     assert_eq!(got.max_mhz, 0x1234);
+}
+
+#[test]
+fn volt_pwm_step_uv_allow_zero_step_edges() {
+    for (per, base, sc, min, max) in [
+        (40, 300_000, 100_000, 500_000, 600_000),
+        (40, 500_000, 100_000, 500_000, 500_000),
+        (40, 500_000, 1, 500_000, 600_000),
+    ] {
+        assert_eq!(volt_pwm_step_uv(per, base, sc, min, max, 1, true), Some(0));
+        assert_eq!(volt_pwm_step_uv(per, base, sc, min, max, 1, false), None);
+    }
 }

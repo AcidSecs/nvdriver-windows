@@ -93,8 +93,12 @@ const KMD_UMD_PROVIDER_BYTES: usize = 0x1_0000;
 /// like `MAIN` and `PATCH`, so `Span` gives them the context encoding.
 const KMD_ZCULL_VA_BASE: u64 = 0x0000_00ff_f920_0000;
 const KMD_ZCULL_VA_END: u64 = KMD_VA_BASE;
+/// The `KMD_*_FB_*` addresses are those of a 32 GiB board. `own_window` moves
+/// them to where the driver's part starts on this board.
+///
 /// GR global buffers in local video memory (IDs 3..7).
 const KMD_GR_FB_BASE: u64 = 0x0000_0007_8000_0000;
+type PromotedGrCtx = (Option<DmaAllocation>, Option<DmaAllocation>, u64, u64, bool);
 const KMD_GR_FB_END: u64 = 0x0000_0007_8400_0000;
 /// Local video memory behind the ZCull images, directly above the GR
 /// global reserve and outside the 30 GiB VidMm local segment. 621.47
@@ -160,6 +164,21 @@ const _: () = assert!(
         && GFXP_VA_SLOTS <= 8
         && GFXP_VA_SLOTS * GFXP_SLOT_TABLES == 256
 );
+const _: () = assert!(
+    nv_win_core::segments::division(0).own == KMD_GR_FB_BASE
+        && KMD_BAR1_FB_END - KMD_GR_FB_BASE == nv_win_core::segments::OWN_BYTES
+);
+
+/// `base..end` of the 32 GiB layout on a board with `fb_bytes`, cut where the
+/// driver's part ends. Empty or short when the window does not fit.
+pub(crate) const fn own_window(base: u64, end: u64, fb_bytes: u64) -> (u64, u64) {
+    let part = nv_win_core::segments::division(fb_bytes);
+    let end = end - KMD_GR_FB_BASE + part.own;
+    (
+        base - KMD_GR_FB_BASE + part.own,
+        if end < part.end { end } else { part.end },
+    )
+}
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
 fn primary_gp_base(slot: usize) -> u64 {
@@ -186,6 +205,7 @@ const fn sibling_capacity(index: usize) -> u32 {
 const KMD_GR_PD0_START: usize = 0;
 const KMD_GR_PT_SLOTS: usize = 256;
 pub(crate) const KMD_PD2_INDEX: usize = (KMD_GR_VA_BASE >> 38) as usize;
+const _: () = assert!(KMD_PD2_INDEX as u64 == nv_win_core::mmu::DRIVER_WINDOW.start >> 38);
 const KMD_PD1_INDEX: usize = 511;
 
 /// `NV_LITTER_NUM_SUBCTX` on Blackwell `GB202`: 64 x 4 KiB per-VEID subcontext headers appended to `MAIN`.
@@ -1432,6 +1452,11 @@ impl HwExecManager {
     }
 
     /// Allocates and zero-initializes `HwExecManager` in NonPagedPool.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `IRQL <= DISPATCH_LEVEL`. Any non-null pointer returned
+    /// is owned by the caller and must be torn down via [`Self::teardown_and_free`].
     #[inline(never)]
     pub unsafe fn alloc_uninit() -> *mut Self {
         let raw =
@@ -1464,16 +1489,14 @@ impl HwExecManager {
         if root_pd2_pa == 0 || root_pd2_pa & 0xfff != 0 {
             return None;
         }
-        for i in 0..MAX_HW_VASPACES {
-            if self.vaspaces[i].in_use && self.vaspaces[i].root_pd2_pa == root_pd2_pa {
+        for (i, vs) in self.vaspaces.iter().enumerate() {
+            if vs.in_use && vs.root_pd2_pa == root_pd2_pa {
                 return Some(i);
             }
         }
         let mut slot = None;
-        for i in 0..MAX_HW_VASPACES {
-            if !self.vaspaces[i].in_use
-                && matches!(self.vaspaces[i].paging_backing, primary::Backing::Empty)
-            {
+        for (i, vs) in self.vaspaces.iter().enumerate() {
+            if !vs.in_use && matches!(vs.paging_backing, primary::Backing::Empty) {
                 slot = Some(i);
                 break;
             }
@@ -1695,7 +1718,7 @@ impl HwExecManager {
         }
         let rd_sz = |buf: &[u8], idx: usize| -> usize {
             let off = idx * 8;
-            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize
+            nv_win_core::le::idx::u32(buf, off) as usize
         };
         let main_raw = rd_sz(&self.rpc_buf, 0x00);
         let patch_raw = rd_sz(&self.rpc_buf, 0x10);
@@ -1733,12 +1756,8 @@ impl HwExecManager {
             b"GrZcBuf",
             self.gr_global.zcull.size as u64,
             self.gr_global.zcull.alignment as u64,
-            u64::from(u32::from_le_bytes(
-                self.rpc_buf[0x40..0x44].try_into().unwrap(),
-            )),
-            u64::from(u32::from_le_bytes(
-                self.rpc_buf[0x44..0x48].try_into().unwrap(),
-            )),
+            u64::from(nv_win_core::le::idx::u32(&self.rpc_buf, 0x40)),
+            u64::from(nv_win_core::le::idx::u32(&self.rpc_buf, 0x44)),
         );
         let specs = &mut self.gr_global.specs;
         // GFXP control storage accompanies the preemption pool.
@@ -1764,9 +1783,9 @@ impl HwExecManager {
         );
         // Place hot GPU-only global GR rendering buffers (indices 0..5 = IDs 3..7:
         // BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL) in dedicated local
-        // GDDR7 VRAM above the 30 GiB VidMm ceiling (0x7_8000_0000..0x7_8400_0000).
-        let mut vram_cursor: u64 = KMD_GR_FB_BASE;
-        let vram_end = KMD_GR_FB_END.min(gsp.static_info.fb_length);
+        // VRAM above the VidMm local segment.
+        let (mut vram_cursor, vram_end) =
+            own_window(KMD_GR_FB_BASE, KMD_GR_FB_END, gsp.static_info.fb_length);
         let specs = self.gr_global.specs;
         for (i, spec) in specs.iter().enumerate() {
             if spec.size == 0 {
@@ -1814,7 +1833,7 @@ impl HwExecManager {
         va_idx: usize,
         ch_idx: usize,
         chan_h: u32,
-    ) -> Option<(Option<DmaAllocation>, Option<DmaAllocation>, u64, u64, bool)> {
+    ) -> Option<PromotedGrCtx> {
         if !unsafe { self.ensure_gr_global_ctx(gsp, bar0) } {
             return None;
         }
@@ -1845,14 +1864,14 @@ impl HwExecManager {
         // Ensure GPU-global GR buffers are mapped into `va_idx` (once per VASpace).
         let mut g = 0usize;
         while g < GR_GLOBAL_COUNT {
-            if self.vaspaces[va_idx].global_gr_vas[g] == 0 {
-                if let Some((pa, sz)) = self.gr_global.backing(g) {
-                    let alignment = self.gr_global.specs[g].alignment;
-                    let is_vram = self.gr_global.is_vram(g);
-                    self.vaspaces[va_idx].global_gr_vas[g] = unsafe {
-                        self.alloc_and_map_gr_va(va_idx, pa, sz as usize, alignment, is_vram)?
-                    };
-                }
+            if self.vaspaces[va_idx].global_gr_vas[g] == 0
+                && let Some((pa, sz)) = self.gr_global.backing(g)
+            {
+                let alignment = self.gr_global.specs[g].alignment;
+                let is_vram = self.gr_global.is_vram(g);
+                self.vaspaces[va_idx].global_gr_vas[g] = unsafe {
+                    self.alloc_and_map_gr_va(va_idx, pa, sz as usize, alignment, is_vram)?
+                };
             }
             g += 1;
         }
@@ -1934,9 +1953,11 @@ impl HwExecManager {
         {
             return None;
         }
-        let pa = KMD_MAIN_FB_BASE + ch_idx as u64 * KMD_CH_GR_STRIDE;
+        let (base, limit) =
+            own_window(KMD_MAIN_FB_BASE, KMD_MAIN_FB_END, gsp.static_info.fb_length);
+        let pa = base + ch_idx as u64 * KMD_CH_GR_STRIDE;
         let end = pa.checked_add(len as u64)?;
-        if end > KMD_MAIN_FB_END.min(gsp.static_info.fb_length) {
+        if end > limit {
             return None;
         }
         unsafe { self.zero_fb(bar0, pa, len) }.then_some(pa)
@@ -2134,7 +2155,11 @@ impl HwExecManager {
         };
         let (va, pa) = {
             use nv_win_core::wddm_state::zcull_slot;
-            let fb_end = KMD_ZCULL_FB_END.min(gsp.static_info.fb_length);
+            let (fb_base, fb_end) = own_window(
+                KMD_ZCULL_FB_BASE,
+                KMD_ZCULL_FB_END,
+                gsp.static_info.fb_length,
+            );
             // The address follows the channel's slot in its address space,
             // the video memory its video-memory slot.
             let ch = &self.channels[ch_idx];
@@ -2143,7 +2168,7 @@ impl HwExecManager {
             };
             match (
                 zcull_slot(KMD_ZCULL_VA_BASE, KMD_ZCULL_VA_END, spec, ch.va_slot),
-                zcull_slot(KMD_ZCULL_FB_BASE, fb_end, spec, fb),
+                zcull_slot(fb_base, fb_end, spec, fb),
             ) {
                 (Some(va), Some(pa)) => (va, pa),
                 _ => return fail(1),
@@ -2223,13 +2248,12 @@ impl HwExecManager {
             let placed = match (fb, slot) {
                 (Some(fb), Some(slot)) if specs.iter().any(|s| s.0 != 0) => {
                     let base = KMD_GFXP_VA_BASE + slot as u64 * GFXP_SLOT_STRIDE;
-                    let pa = KMD_GFXP_FB_BASE + fb as u64 * GFXP_SLOT_STRIDE;
+                    let (fb_base, fb_end) =
+                        own_window(KMD_GFXP_FB_BASE, KMD_GFXP_FB_END, gsp.static_info.fb_length);
+                    let pa = fb_base + fb as u64 * GFXP_SLOT_STRIDE;
                     nv_win_core::wddm_state::gfxp_layout(base, &specs)
                         .map(|(addresses, end)| (addresses, (end - base + 0xfff) & !0xfff))
-                        .filter(|&(_, len)| {
-                            len <= GFXP_SLOT_STRIDE
-                                && pa + len <= KMD_GFXP_FB_END.min(gsp.static_info.fb_length)
-                        })
+                        .filter(|&(_, len)| len <= GFXP_SLOT_STRIDE && pa + len <= fb_end)
                         .map(|(addresses, len)| (fb, slot, pa, addresses, len))
                 }
                 _ => None,
@@ -2384,10 +2408,9 @@ impl HwExecManager {
                 self.gr_partners = GrPartners::discover(&mut self.rpc_buf, |cmd, p| {
                     // Reuse the same ordered class inventory as KMT and RM.
                     if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+                        && let Some(inv) = &gsp.r620_engines
                     {
-                        if let Some(inv) = &gsp.r620_engines {
-                            return inv.write(p) == NvStatus::OK;
-                        }
+                        return inv.write(p) == NvStatus::OK;
                     }
                     let result = gsp.forward_rm_control_obj_live(bar0, client, subdev, cmd, p);
                     if !matches!(result, Ok(NvStatus::OK)) {
@@ -2853,6 +2876,11 @@ impl HwExecManager {
     ///
     /// A failed batch stays owned for release. No later request may
     /// schedule a group containing an incompletely constructed member.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding the GSP owner lock and
+    /// exclusive access to `self`, with a valid mapped `bar0`.
     #[inline(never)]
     pub unsafe fn materialize_members(
         &mut self,
@@ -3206,7 +3234,9 @@ impl HwExecManager {
         for slot in &mut va.private {
             slot.take();
         }
-        va.auxiliary.fill(0);
+        for word in &mut va.auxiliary {
+            *word = core::hint::black_box(0);
+        }
         va.paging_backing.retire();
         va.paging = primary::Source::Absent;
         va.paging_aliases_mapped = false;
@@ -3216,6 +3246,16 @@ impl HwExecManager {
     }
 
     /// Ensures the `HwVaSpace` has a live GSP-RM `FERMI_VASPACE_A` bound to `PD4 -> PD3 -> root_pd2_pa`.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding the GSP owner lock and
+    /// exclusive access to `self`, with `root_pd2_pa` naming a valid 4 KiB-aligned
+    /// root page directory in `root_ap`. `retained` must have bit `1u64 << slot`
+    /// set for every VA-space slot whose page tables may still be referenced by
+    /// queued or in-flight GPU work until that work completes; any unretained
+    /// channel-less slot may have its page tables reclaimed and freed by
+    /// `reclaim_directory` during this call.
     #[inline(never)]
     pub unsafe fn bind_vaspace_live(
         &mut self,
@@ -3315,6 +3355,11 @@ impl HwExecManager {
     }
 
     /// Ensures WDDM context `context_handle` (`node_ordinal`) has a live scheduled Blackwell hardware channel.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding the GSP owner lock and
+    /// exclusive access to `self`, with a valid mapped `bar0`.
     #[inline(never)]
     pub unsafe fn ensure_channel_live(
         &mut self,
@@ -3635,7 +3680,7 @@ impl HwExecManager {
             &mut self.rpc_buf[..0x178],
         );
         let st_ch = res_ch.status().0;
-        let class_output = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
+        let class_output = nv_win_core::le::idx::u32(&self.rpc_buf, 0x8c);
         // The top byte of `c` is the number of channel slots in use.
         let in_use = self.channels.iter().filter(|c| c.in_use).count() as u64;
         klog::record(
@@ -3965,23 +4010,30 @@ impl HwExecManager {
         let total = 16 + live * SLOT_RECORD_BYTES + spaces * VA_RECORD_BYTES;
         let out = out.get_mut(..total)?;
         let (head, body) = out.split_at_mut(16);
-        for (dst, value) in
-            head.chunks_exact_mut(4)
-                .zip([1u32, MAX_HW_CHANNELS as u32, live as u32, spaces as u32])
-        {
-            dst.copy_from_slice(&value.to_le_bytes());
+        for (dst, value) in head.as_chunks_mut::<4>().0.iter_mut().zip([
+            1u32,
+            MAX_HW_CHANNELS as u32,
+            live as u32,
+            spaces as u32,
+        ]) {
+            *dst = value.to_le_bytes();
         }
         let (slots, vas) = body.split_at_mut(live * SLOT_RECORD_BYTES);
         let in_use = self.channels.iter().enumerate().filter(|(_, c)| c.in_use);
-        for (dst, (i, c)) in slots.chunks_exact_mut(SLOT_RECORD_BYTES).zip(in_use) {
+        for (dst, (i, c)) in slots
+            .as_chunks_mut::<SLOT_RECORD_BYTES>()
+            .0
+            .iter_mut()
+            .zip(in_use)
+        {
             let words = [
                 i as u32,
                 c.context_handle,
                 c.owner_pid,
                 c.submissions.load(Ordering::Relaxed),
             ];
-            for (d, w) in dst.chunks_exact_mut(4).zip(words) {
-                d.copy_from_slice(&w.to_le_bytes());
+            for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *d = w.to_le_bytes();
             }
             dst[16..].copy_from_slice(&[
                 c.node_ordinal as u8,
@@ -3995,7 +4047,12 @@ impl HwExecManager {
             ]);
         }
         let in_use = self.vaspaces.iter().enumerate().filter(|(_, v)| v.in_use);
-        for (dst, (i, v)) in vas.chunks_exact_mut(VA_RECORD_BYTES).zip(in_use) {
+        for (dst, (i, v)) in vas
+            .as_chunks_mut::<VA_RECORD_BYTES>()
+            .0
+            .iter_mut()
+            .zip(in_use)
+        {
             let channels = self
                 .channels
                 .iter()
@@ -4078,6 +4135,12 @@ impl HwExecManager {
     /// Enqueues pre-encoded 64-bit Blackwell GPFIFO entries onto channel `ch_idx`, appends a
     /// 64-bit WFI semaphore release + `NON_STALL_INTERRUPT`, rings BAR0 `0x00BB_0090`, and
     /// waits (up to `timeout_us`) for the RTX 5090 to write `fence_id` to `sem_dma`.
+    ///
+    /// # Safety
+    ///
+    /// `ch_idx` must be in bounds (`< MAX_HW_CHANNELS`) for an initialized channel
+    /// whose DMA rings are resident, and `bar0` must be validly mapped. Caller holds
+    /// exclusive access to `self` at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn submit_and_wait(
         &mut self,
@@ -4091,7 +4154,7 @@ impl HwExecManager {
             return (0, 0, 0);
         }
         let ch = &mut self.channels[ch_idx];
-        let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd), Some(ref sem)) = (
+        let (Some(gpfifo), Some(fence_pb), Some(userd), Some(sem)) = (
             ch.gpfifo_dma.as_mut(),
             ch.fence_pb_dma.as_mut(),
             ch.userd_dma.as_mut(),
@@ -4180,6 +4243,12 @@ impl HwExecManager {
     /// Returns `true` if hardware already completed `fence_id` (caller notifies immediately),
     /// or `false` if left pending for the background completion poller thread (preventing
     /// `GR0` <-> `COPY0` cross-channel scheduler deadlocks on `dxgmms2`).
+    ///
+    /// # Safety
+    ///
+    /// `ch_idx` must be in bounds (`< MAX_HW_CHANNELS`) for an initialized channel,
+    /// `bar0` must be validly mapped, and caller holds exclusive access to `self`
+    /// at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn submit_async(
         &mut self,
@@ -4249,6 +4318,13 @@ impl HwExecManager {
     /// first `routes[0]` entries go to the channel itself and the next
     /// `routes[s + 1]` to sibling `s`, every one of them. The caller has
     /// checked each written sibling with `group_readiness`.
+    ///
+    /// # Safety
+    ///
+    /// `ch_idx` must be in bounds (`< MAX_HW_CHANNELS`) for an initialized channel,
+    /// `bar0` must be validly mapped, caller holds exclusive access to `self` at
+    /// `IRQL <= DISPATCH_LEVEL`, and every sibling written via `routes` must have
+    /// been verified ready with [`Self::group_readiness`].
     #[inline(never)]
     pub unsafe fn submit_async_ex(
         &mut self,
@@ -4879,6 +4955,13 @@ impl HwExecManager {
         (found, released)
     }
 
+    /// Maps a 4 KiB physical page at `pa` and reads the `qidx`-th `u64` entry.
+    ///
+    /// # Safety
+    ///
+    /// `pa` must be a valid 4 KiB-aligned host physical RAM page safe to map with
+    /// `MmMapIoSpaceEx`, `qidx` must be `< 512` (within the single mapped 4 KiB page),
+    /// and caller must execute at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn read_phys_u64(pa: u64, qidx: usize) -> u64 {
         if pa == 0 || (pa & 0xfff) != 0 {
@@ -4893,6 +4976,14 @@ impl HwExecManager {
         v
     }
 
+    /// Walks the 5-level Blackwell GPU page tables for channel `ch_idx` to translate `va`
+    /// into `(physical_address, page_size)`.
+    ///
+    /// # Safety
+    ///
+    /// `ch_idx` must be in bounds (`< MAX_HW_CHANNELS`), the channel's sysmem page-table
+    /// hierarchy must remain valid and resident for the duration of the walk, and caller
+    /// must execute at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn walk_va_to_pa(&self, ch_idx: usize, va: u64) -> Result<(u64, u64), u32> {
         let va_i = self.channels[ch_idx].vaspace_idx;
@@ -4938,27 +5029,27 @@ impl HwExecManager {
             return Ok((pa, ap));
         }
         let hi_ap = (hi >> 1) & 3;
-        if hi_ap != 0 {
-            if let Some(pt_pa) = host_pa(hi & 0x000f_ffff_ffff_f000, hi_ap) {
-                let pte_idx = ((va >> 12) & 0x1ff) as usize;
-                let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
-                if (pte & 1) != 0 {
-                    let ap = (pte >> 1) & 3;
-                    let pa = (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff);
-                    return Ok((pa, ap));
-                }
+        if hi_ap != 0
+            && let Some(pt_pa) = host_pa(hi & 0x000f_ffff_ffff_f000, hi_ap)
+        {
+            let pte_idx = ((va >> 12) & 0x1ff) as usize;
+            let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
+            if (pte & 1) != 0 {
+                let ap = (pte >> 1) & 3;
+                let pa = (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff);
+                return Ok((pa, ap));
             }
         }
         let lo_ap = (lo >> 1) & 3;
-        if lo_ap != 0 {
-            if let Some(pt_pa) = host_pa(lo & 0x000f_ffff_ffff_f000, lo_ap) {
-                let pte_idx = ((va >> 16) & 0x1f) as usize;
-                let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
-                if (pte & 1) != 0 {
-                    let ap = (pte >> 1) & 3;
-                    let pa = (pte & 0x000f_ffff_ffff_0000) | (va & 0xffff);
-                    return Ok((pa, ap));
-                }
+        if lo_ap != 0
+            && let Some(pt_pa) = host_pa(lo & 0x000f_ffff_ffff_f000, lo_ap)
+        {
+            let pte_idx = ((va >> 16) & 0x1f) as usize;
+            let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
+            if (pte & 1) != 0 {
+                let ap = (pte >> 1) & 3;
+                let pa = (pte & 0x000f_ffff_ffff_0000) | (va & 0xffff);
+                return Ok((pa, ap));
             }
         }
         Err(if hi_ap == 0 && lo_ap == 0 { 5 } else { 6 })
@@ -5070,6 +5161,12 @@ impl HwExecManager {
     /// Distinguishes transient ring/channel backpressure (`Busy`) from
     /// permanent per-submission defects (`Rejected`, such as oversize
     /// counts or an unconstructed sibling stream).
+    ///
+    /// # Safety
+    ///
+    /// `id` must be in bounds (`< MAX_HW_CHANNELS`) and the caller must hold
+    /// synchronization ensuring the channel and sibling DMA rings remain alive
+    /// for the duration of the check (`IRQL <= DISPATCH_LEVEL`).
     pub unsafe fn group_readiness(
         &self,
         id: usize,
@@ -5153,12 +5250,22 @@ impl HwExecManager {
 
     /// Readiness of a legacy submission, including the sibling channel
     /// that the pushbuffer ring of its entry selects.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::group_readiness`]: `id < MAX_HW_CHANNELS`
+    /// with channel and sibling DMA rings kept alive across the call.
     #[inline(never)]
     pub unsafe fn legacy_readiness(&self, id: usize, fence_id: u32, entries: &[u64]) -> Readiness {
         let routes = self.ring_routes(id, entries);
         unsafe { self.group_readiness(id, fence_id, 0, entries.len(), false, &[], routes.as_ref()) }
     }
 
+    /// Returns `true` when [`Self::group_readiness`] reports `Readiness::Ready`.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::group_readiness`].
     pub unsafe fn group_ready(
         &self,
         id: usize,
@@ -5253,6 +5360,12 @@ impl HwExecManager {
 
     /// Reads D3D12 GPFIFO entries from GPU memory and submits them in-order to the channel.
     /// Must be called at PASSIVE_LEVEL.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding exclusive access to `self`
+    /// with `ch_idx < MAX_HW_CHANNELS` and a validly mapped `bar0`; `gp_va` and
+    /// channel page tables must remain valid for the duration of the read/submit.
     #[inline(never)]
     pub unsafe fn submit_d3d_async(
         &mut self,
@@ -5327,11 +5440,10 @@ impl HwExecManager {
             unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false, own) };
         }
         let mut any_sib_rang = sync.is_some();
-        for s in 1..lim {
+        for (s, &sc) in sub_counts.iter().enumerate().take(lim).skip(1) {
             let Some(GpRoute::Auxiliary(sib_idx)) = descriptor_route(s) else {
                 continue;
             };
-            let sc = sub_counts[s];
             if sc > 0 {
                 any_sib_rang = true;
                 self.channels[ch_idx].siblings[sib_idx].arm_fence(fence_id);
@@ -5340,17 +5452,17 @@ impl HwExecManager {
                 };
             }
         }
-        if let Some(gate) = acquire {
-            if has_main {
-                // The main range below writes GP_PUT and rings once more.
-                let own = !(gp_va != 0 && exp(EXP_ONE_MAIN_KICK));
-                trial_count(if own {
-                    TC_ACQUIRE_KICK
-                } else {
-                    TC_ACQUIRE_FOLDED
-                });
-                unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true, own) };
-            }
+        if let Some(gate) = acquire
+            && has_main
+        {
+            // The main range below writes GP_PUT and rings once more.
+            let own = !(gp_va != 0 && exp(EXP_ONE_MAIN_KICK));
+            trial_count(if own {
+                TC_ACQUIRE_KICK
+            } else {
+                TC_ACQUIRE_FOLDED
+            });
+            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true, own) };
         }
 
         if (gp_va != 0 && has_main) || !setup.is_empty() || any_sib_rang {

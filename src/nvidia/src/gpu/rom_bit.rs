@@ -84,7 +84,7 @@ pub fn check_versions(data: &[u8], offset: u32, read_disabled: bool) -> NvStatus
             let record_offset = if format_bytes == 6 {
                 u16::from_le_bytes([entry[4], entry[5]]) as usize
             } else {
-                u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize
+                crate::le::idx::u32(entry, 4) as usize
             };
             let needed = match entry[0] {
                 b'B' => 22,
@@ -96,7 +96,7 @@ pub fn check_versions(data: &[u8], offset: u32, read_disabled: bool) -> NvStatus
                 else {
                     return NvStatus(0xffff);
                 };
-                let version = u32::from_le_bytes(record[..4].try_into().unwrap());
+                let version = crate::le::idx::u32(record, 0);
                 if entry[0] == b'B' {
                     bios = Some(version);
                 } else {
@@ -339,8 +339,8 @@ pub enum BitClockPtrs {
         clock_script_ptr: u32,
         /// Bytes 8-9.
         pll_info_ptr: u16,
-        /// Bytes 14-15, in a 16-byte token.
-        fifo_table_ptr: Option<u16>,
+        /// Bytes 14-15, in a 16-byte token: the noise-aware PLL table.
+        noise_aware_pll_table_ptr: Option<u16>,
     },
     /// Data version 2, 24 bytes or more, all fields 32 bits wide.
     V2 {
@@ -592,7 +592,7 @@ pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClock
             pll_register_table_ptr: word(0),
             clock_script_ptr: word(4),
             pll_info_ptr: word(8) as u16,
-            fifo_table_ptr: (tok.data_size >= 16).then_some((word(12) >> 16) as u16),
+            noise_aware_pll_table_ptr: (tok.data_size >= 16).then_some((word(12) >> 16) as u16),
         }),
         (2, 24..) => Ok(BitClockPtrs::V2 {
             pll_info_ptr: word(0),
@@ -1464,7 +1464,7 @@ mod tests {
                 pll_register_table_ptr: 0,
                 clock_script_ptr: 0,
                 pll_info_ptr: 0x5139,
-                fifo_table_ptr: Some(0x913d),
+                noise_aware_pll_table_ptr: Some(0x913d),
             }
         );
         assert_eq!(c.pll_info_ptr(), 0x5139);
@@ -1502,12 +1502,15 @@ mod tests {
                 pll_register_table_ptr: 0x1312_1110,
                 clock_script_ptr: 0x1716_1514,
                 pll_info_ptr: 0x1918,
-                fifo_table_ptr: None,
+                noise_aware_pll_table_ptr: None,
             })
         );
         assert_eq!(
             parse(1, 16).map(|c| match c {
-                BitClockPtrs::V1 { fifo_table_ptr, .. } => fifo_table_ptr,
+                BitClockPtrs::V1 {
+                    noise_aware_pll_table_ptr,
+                    ..
+                } => noise_aware_pll_table_ptr,
                 BitClockPtrs::V2 { .. } => None,
             }),
             Ok(Some(0x1f1e))
